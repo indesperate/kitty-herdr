@@ -69,7 +69,6 @@ pub struct PromptState {
 
 #[derive(Debug, Clone)]
 pub struct ConfirmState {
-    pub label: String,
     pub target_name: String,
     pub action: HubAction,
     pub ok_note: String,
@@ -567,6 +566,13 @@ pub fn actions_for(
         } else {
             Vec::new()
         };
+        let del = ActionBtn {
+            key: "x",
+            icon: T::ICON_TRASH,
+            label: "delete",
+            color: T::RED,
+            primary: false,
+        };
         let peek = ActionBtn {
             key: "p",
             icon: T::ICON_TERM,
@@ -576,6 +582,7 @@ pub fn actions_for(
         };
         if row.kind != "session" {
             let mut out = splits;
+            out.push(del);
             out.push(peek);
             return out;
         }
@@ -587,20 +594,7 @@ pub fn actions_for(
             primary: false,
         }];
         out.extend(splits);
-        out.push(ActionBtn {
-            key: "x",
-            icon: T::ICON_TRASH,
-            label: "pane",
-            color: T::RED,
-            primary: false,
-        });
-        out.push(ActionBtn {
-            key: "X",
-            icon: T::ICON_TAB,
-            label: "tab",
-            color: T::RED,
-            primary: false,
-        });
+        out.push(del);
         out.push(peek);
         return out;
     }

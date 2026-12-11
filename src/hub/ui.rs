@@ -1701,7 +1701,7 @@ fn render_confirm_modal(
     let header = vec![
         T::span_styled(T::ICON_WARN, Some(T::RED), None, true),
         T::span_styled(
-            format!("{}{}", T::icon_gap(T::ICON_WARN), cf.label),
+            format!("{}delete", T::icon_gap(T::ICON_WARN)),
             Some(T::RED),
             None,
             true,

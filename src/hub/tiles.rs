@@ -10,8 +10,6 @@ pub struct Tile {
     pub key: String,
     pub entry: StatusEntry,
     pub session: String,
-    pub tab_title: String,
-    pub tab_panes: Vec<String>,
     pub digit: Option<usize>,
     pub rect: Rect,
     pub is_active: bool,
@@ -490,17 +488,10 @@ pub fn render_tabs_tiles(
             };
             let ti = seq;
             seq += 1;
-            let trimmed_title = tab.title.trim();
             let tile = Tile {
                 key: pane.key.clone(),
                 entry: pane.clone(),
                 session: params.session.to_owned(),
-                tab_title: if trimmed_title.is_empty() {
-                    format!("tab {}", idx + 1)
-                } else {
-                    trimmed_title.to_owned()
-                },
-                tab_panes: tab.panes.clone(),
                 digit: if seq <= 9 { Some(seq) } else { None },
                 rect,
                 is_active: hc_id == tab.active_hc_id,
@@ -624,8 +615,6 @@ mod tests {
             key: k.into(),
             entry: StatusEntry::default(),
             session: String::new(),
-            tab_title: String::new(),
-            tab_panes: Vec::new(),
             digit: None,
             rect: Rect::new(x, y, w, h),
             is_active: false,

@@ -76,9 +76,6 @@ pub enum HubAction {
     RmTerminal {
         hc_id: String,
     },
-    RmTerminals {
-        hc_ids: Vec<String>,
-    },
     NewPane {
         session: String,
         location: &'static str,

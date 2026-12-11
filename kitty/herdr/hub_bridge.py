@@ -403,22 +403,6 @@ class HubBridge:
                 on_error=on_err,
             )
             return True
-        if action == "rm_terminals" and payload.get("hc_ids"):
-            raw_ids = payload["hc_ids"]
-            if not isinstance(raw_ids, list):
-                raise ValueError("hc_ids must be a list.")
-            hc_ids = [str(x) for x in raw_ids if x]
-            if not hc_ids:
-                raise ValueError("hc_ids cannot be empty.")
-            sessions.remove_terminals_async(
-                hc_ids,
-                hub_window_id=hub_wid,
-                on_done=lambda migrated: self._finish_async_hub_action(
-                    hub_wid, req_id, migrated=migrated
-                ),
-                on_error=on_err,
-            )
-            return True
         if action == "rename" and payload.get("session") and payload.get("new_name"):
             sessions.rename_session_async(
                 parse_session_spec(str(payload["session"])),

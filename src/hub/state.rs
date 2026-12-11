@@ -354,7 +354,6 @@ impl HubController {
         matches!(
             action,
             HubAction::RmTerminal { .. }
-                | HubAction::RmTerminals { .. }
                 | HubAction::Rm { .. }
                 | HubAction::Create { .. }
                 | HubAction::Rename { .. }
@@ -363,9 +362,7 @@ impl HubController {
 
     fn optimistic_status_note(action: &HubAction) -> Option<String> {
         match action {
-            HubAction::RmTerminal { .. } | HubAction::RmTerminals { .. } => {
-                Some("removing…".to_owned())
-            }
+            HubAction::RmTerminal { .. } => Some("deleting…".to_owned()),
             HubAction::Rm { session } => Some(format!("deleting {session}…")),
             HubAction::Create { session } => Some(format!("creating {session}…")),
             HubAction::Rename { new_name, .. } => Some(format!("renaming to {new_name}…")),
@@ -381,10 +378,7 @@ impl HubController {
 
     fn apply_optimistic_patch(&mut self, action: &HubAction) -> bool {
         match action {
-            HubAction::RmTerminal { hc_id } => self.prune_optimistic_terminals([hc_id.as_str()]),
-            HubAction::RmTerminals { hc_ids } => {
-                self.prune_optimistic_terminals(hc_ids.iter().map(String::as_str))
-            }
+            HubAction::RmTerminal { hc_id } => self.prune_optimistic_terminal(hc_id),
             HubAction::Rm { session } if !session.is_empty() => {
                 self.snapshot.entries.retain(|e| e.session != *session);
                 self.snapshot.session_panes.remove(session);
@@ -445,18 +439,17 @@ impl HubController {
         }
     }
 
-    fn prune_optimistic_terminals<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> bool {
-        let targets: HashSet<&str> = ids.into_iter().filter(|s| !s.is_empty()).collect();
-        if targets.is_empty() {
+    fn prune_optimistic_terminal(&mut self, target: &str) -> bool {
+        if target.is_empty() {
             return false;
         }
         self.snapshot
             .entries
-            .retain(|e| e.section == "session" || !targets.contains(e.hc_id.as_str()));
+            .retain(|e| e.section == "session" || e.hc_id != target);
         let mut emptied: HashSet<String> = HashSet::new();
         self.snapshot.session_panes.retain(|sess, panes| {
             let had = !panes.is_empty();
-            panes.retain(|p| !targets.contains(p.hc_id.as_str()));
+            panes.retain(|p| p.hc_id != target);
             if had && panes.is_empty() {
                 emptied.insert(sess.clone());
                 false
@@ -470,10 +463,10 @@ impl HubController {
             }
             for tab in tabs.iter_mut() {
                 let before = tab.panes.len();
-                tab.panes.retain(|id| !targets.contains(id.as_str()));
+                tab.panes.retain(|id| id != target);
                 if tab.panes.len() != before {
                     tab.splits = None;
-                    if targets.contains(tab.active_hc_id.as_str()) {
+                    if tab.active_hc_id == target {
                         tab.active_hc_id = tab.panes.first().cloned().unwrap_or_default();
                     }
                 }
@@ -1059,12 +1052,11 @@ impl HubController {
             tile.entry.hc_id.clone()
         };
         self.open_confirm(ConfirmState {
-            label: "close pane".to_owned(),
             target_name: name.clone(),
             action: HubAction::RmTerminal {
                 hc_id: tile.entry.hc_id.clone(),
             },
-            ok_note: format!("closed {name}"),
+            ok_note: format!("deleted {name}"),
         })
     }
 
@@ -1074,14 +1066,13 @@ impl HubController {
                 HubAction::RmTerminal {
                     hc_id: row.entry.hc_id.clone(),
                 },
-                format!("removed {}", row.entry.title),
+                format!("deleted {}", row.entry.title),
             );
             return true;
         }
         if row.kind == "session" {
             let s = row.entry.session.clone();
             return self.open_confirm(ConfirmState {
-                label: "delete".to_owned(),
                 target_name: s.clone(),
                 action: HubAction::Rm { session: s.clone() },
                 ok_note: format!("deleted {s}"),
@@ -1098,12 +1089,11 @@ impl HubController {
             row.entry.hc_id.clone()
         };
         self.open_confirm(ConfirmState {
-            label: "delete".to_owned(),
             target_name: name.clone(),
             action: HubAction::RmTerminal {
                 hc_id: row.entry.hc_id.clone(),
             },
-            ok_note: format!("killed {name}"),
+            ok_note: format!("deleted {name}"),
         })
     }
 
@@ -1371,27 +1361,6 @@ impl HubController {
                 }
                 self.delete_row(&row)
             }
-            "X" => {
-                let Some(t) = tile else {
-                    return false;
-                };
-                let hc_ids: Vec<String> = if !t.tab_panes.is_empty() {
-                    t.tab_panes
-                } else if !t.entry.hc_id.is_empty() {
-                    vec![t.entry.hc_id]
-                } else {
-                    Vec::new()
-                };
-                if hc_ids.is_empty() {
-                    return false;
-                }
-                self.open_confirm(ConfirmState {
-                    label: "close tab".to_owned(),
-                    target_name: t.tab_title.clone(),
-                    action: HubAction::RmTerminals { hc_ids },
-                    ok_note: format!("closed tab {}", t.tab_title),
-                })
-            }
             _ => false,
         }
     }
@@ -1622,7 +1591,6 @@ impl HubController {
                 't' => self.trigger_action("t"),
                 '-' => self.trigger_action("-"),
                 'x' => self.trigger_action("x"),
-                'X' => self.trigger_action("X"),
                 _ => false,
             },
             FocusCol::Middle => match ch {
