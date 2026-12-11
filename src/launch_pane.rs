@@ -2,6 +2,7 @@ use crate::daemon::store::LABEL_KITTY_SESSION;
 use crate::daemon::transport::{
     PROTOCOL_GENERATION, find_hc_binary, parse_rpc_error, resolve_socket_path,
 };
+use crate::protocol::{argv_program_title, term_window_titles};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::Args;
 use serde_json::{Value, json};
@@ -14,8 +15,6 @@ use std::time::Duration;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_HISTORY: &str = "2000";
-const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
-const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"];
 
 #[derive(Debug, Clone, Args)]
 pub struct LaunchPaneArgs {
@@ -79,80 +78,20 @@ pub fn build_terminal_run_params(
     })
 }
 
-fn collapse_ws(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn argv_program_title(argv: &[String]) -> Option<String> {
-    let parts: Vec<&str> = argv
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let first = *parts.first()?;
-    let base = Path::new(first)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(first)
-        .trim_start_matches('-');
-    if base.is_empty() {
-        return None;
-    }
-    if SHELL_BIN_NAMES.contains(&base) && parts.len() >= 3 && matches!(parts[1], "-c" | "-lc") {
-        let cmd = collapse_ws(parts[2]);
-        if !cmd.is_empty() {
-            let truncated: String = cmd.chars().take(40).collect();
-            return Some(truncated);
-        }
-    }
-    if WRAPPER_BIN_NAMES.contains(&base) {
-        return None;
-    }
-    Some(base.to_owned())
-}
-
-fn json_argv(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 pub fn extract_initial_title(
     term: &Value,
     fallback_argv: &[String],
     machine: &str,
     session: &str,
 ) -> String {
-    if let Some(title) = term.get("title").and_then(Value::as_str) {
-        let clean = collapse_ws(title);
-        if !clean.is_empty() {
-            return clean;
+    let fallback = argv_program_title(fallback_argv).unwrap_or_else(|| {
+        if machine.is_empty() {
+            session.to_owned()
+        } else {
+            format!("{machine}:{session}")
         }
-    }
-    let fg_argv = json_argv(term.get("foreground").and_then(|fg| fg.get("argv")));
-    if let Some(t) = argv_program_title(&fg_argv) {
-        return t;
-    }
-    let root_argv = json_argv(term.get("argv"));
-    if let Some(t) = argv_program_title(&root_argv) {
-        return t;
-    }
-    if let Some(t) = argv_program_title(fallback_argv) {
-        return t;
-    }
-    if machine.is_empty() {
-        session.to_owned()
-    } else {
-        format!("{machine}:{session}")
-    }
+    });
+    term_window_titles(Some(term), &fallback).1
 }
 
 /// Format Kitty `OSC 1337 SetUserVar` (`hc_id`, `hc_session`) and `OSC 0` title sequences.

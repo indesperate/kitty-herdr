@@ -167,10 +167,9 @@ class MockHerdrCore:
         self.removed: list[str] = []
         self.puts: list[tuple[str, str, bytes]] = []
         self.runs: list[dict[str, Any]] = []
-        self.peek_resizes: list[tuple[int, int]] = []
-        self.peek_facts: list[dict[str, Any]] = []
-        self.peek_inputs: list[bytes] = []
-        self.peek_closed = False
+        self._ev_lock = threading.Lock()
+        self._ev_conn: socket.socket | None = None
+        self._ev_seq = 12
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
@@ -178,6 +177,36 @@ class MockHerdrCore:
         self._srv.settimeout(0.2)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def _send(self, conn: socket.socket, ch: int, kind: int, payload: bytes) -> None:
+        with self._ev_lock:
+            _send_frame(conn, ch, kind, payload)
+
+    def push_status_event(
+        self,
+        terminal: str,
+        status: dict[str, Any],
+        *,
+        status_ms: int | None = None,
+    ) -> None:
+        with self._ev_lock:
+            conn = self._ev_conn
+            assert conn is not None, "events.subscribe has not established a stream"
+            self._ev_seq += 1
+            data: dict[str, Any] = {"status": status}
+            if status_ms is not None:
+                data["status_ms"] = status_ms
+            ev = {
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "seq": self._ev_seq,
+                    "type": "status",
+                    "terminal": terminal,
+                    "data": data,
+                },
+            }
+            _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
 
     def close(self) -> None:
         self._stop.set()
@@ -196,88 +225,83 @@ class MockHerdrCore:
             t.start()
 
     def _serve_conn(self, conn: socket.socket) -> None:
-        with conn:
-            conn.settimeout(0.2)
-            buf = bytearray()
-            while not self._stop.is_set() and b"\n" not in buf:
-                try:
-                    chunk = conn.recv(4096)
-                except TimeoutError:
-                    continue
-                except OSError:
+        try:
+            with conn:
+                conn.settimeout(0.2)
+                buf = bytearray()
+                while not self._stop.is_set() and b"\n" not in buf:
+                    try:
+                        chunk = conn.recv(4096)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                if b"\n" not in buf:
                     return
-                if not chunk:
-                    return
-                buf.extend(chunk)
-            if b"\n" not in buf:
-                return
-            nl = buf.index(b"\n")
-            hello = json.loads(buf[:nl].decode("utf-8"))
-            del buf[: nl + 1]
-            assert hello["method"] == "hello"
-            framed = bool((hello.get("params") or {}).get("framed", False))
-            hello_reply = {
-                "jsonrpc": "2.0",
-                "id": hello.get("id", 0),
-                "result": {
-                    "generation": 1,
-                    "framed": framed,
-                    "core": {"id": "local-core-id", "name": "workstation"},
-                    "features": ["size_control", "put_chunks"],
-                },
-            }
-            conn.sendall((json.dumps(hello_reply) + "\n").encode("utf-8"))
+                nl = buf.index(b"\n")
+                hello = json.loads(buf[:nl].decode("utf-8"))
+                del buf[: nl + 1]
+                assert hello["method"] == "hello"
+                framed = bool((hello.get("params") or {}).get("framed", False))
+                hello_reply = {
+                    "jsonrpc": "2.0",
+                    "id": hello.get("id", 0),
+                    "result": {
+                        "generation": 1,
+                        "framed": framed,
+                        "core": {"id": "local-core-id", "name": "workstation"},
+                        "features": ["size_control", "put_chunks"],
+                    },
+                }
+                conn.sendall((json.dumps(hello_reply) + "\n").encode("utf-8"))
 
-            if not framed:
-                # Plain line-delimited JSON-RPC (used by `kitty-herdr launch-pane`).
+                if not framed:
+                    # Plain line-delimited JSON-RPC (used by `kitty-herdr launch-pane`).
+                    while not self._stop.is_set():
+                        while b"\n" not in buf:
+                            try:
+                                chunk = conn.recv(8192)
+                            except TimeoutError:
+                                continue
+                            except OSError:
+                                return
+                            if not chunk:
+                                return
+                            buf.extend(chunk)
+                        nl = buf.index(b"\n")
+                        req = json.loads(buf[:nl].decode("utf-8"))
+                        del buf[: nl + 1]
+                        reply = self._dispatch_plain(req)
+                        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                    return
+
                 while not self._stop.is_set():
-                    while b"\n" not in buf:
-                        try:
-                            chunk = conn.recv(8192)
-                        except TimeoutError:
+                    try:
+                        chunk = conn.recv(8192)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                    while len(buf) >= FRAME_HDR.size:
+                        ch, kind, length = FRAME_HDR.unpack_from(buf, 0)
+                        if len(buf) < FRAME_HDR.size + length:
+                            break
+                        payload = bytes(buf[FRAME_HDR.size : FRAME_HDR.size + length])
+                        del buf[: FRAME_HDR.size + length]
+                        if ch != 0 or kind != 0:
                             continue
-                        except OSError:
-                            return
-                        if not chunk:
-                            return
-                        buf.extend(chunk)
-                    nl = buf.index(b"\n")
-                    req = json.loads(buf[:nl].decode("utf-8"))
-                    del buf[: nl + 1]
-                    reply = self._dispatch_plain(req)
-                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
-                return
-
-            while not self._stop.is_set():
-                try:
-                    chunk = conn.recv(8192)
-                except TimeoutError:
-                    continue
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                buf.extend(chunk)
-                while len(buf) >= FRAME_HDR.size:
-                    ch, kind, length = FRAME_HDR.unpack_from(buf, 0)
-                    if len(buf) < FRAME_HDR.size + length:
-                        break
-                    payload = bytes(buf[FRAME_HDR.size : FRAME_HDR.size + length])
-                    del buf[: FRAME_HDR.size + length]
-                    if ch == 42:
-                        if kind == 0:
-                            self.peek_inputs.append(payload)
-                        elif kind == 2:
-                            self.peek_closed = True
-                        elif kind == 3 and len(payload) >= 4:
-                            self.peek_resizes.append(struct.unpack("<HH", payload[:4]))
-                        elif kind == 5:
-                            self.peek_facts.append(json.loads(payload.decode("utf-8")))
-                        continue
-                    if ch != 0 or kind != 0:
-                        continue
-                    req = json.loads(payload.decode("utf-8"))
-                    self._handle_rpc(conn, req)
+                        req = json.loads(payload.decode("utf-8"))
+                        self._handle_rpc(conn, req)
+        finally:
+            with self._ev_lock:
+                if self._ev_conn is conn:
+                    self._ev_conn = None
 
     def _dispatch_plain(self, req: dict[str, Any]) -> dict[str, Any]:
         rid = req["id"]
@@ -319,7 +343,7 @@ class MockHerdrCore:
                     ]
                 },
             }
-            _send_frame(conn, 0, 0, json.dumps(reply).encode("utf-8"))
+            self._send(conn, 0, 0, json.dumps(reply).encode("utf-8"))
             return
 
         if method == "events.subscribe":
@@ -352,7 +376,7 @@ class MockHerdrCore:
                             "address": "t4",
                             "state": "live",
                             "pid": 404,
-                            "rm": False,
+                            "rm": True,
                             "parent": "local-core-id/t1",
                             "cwd": "/tmp/work",
                             "argv": ["cargo", "test"],
@@ -371,7 +395,7 @@ class MockHerdrCore:
                             "address": "vps/t3",
                             "state": "live",
                             "pid": 503,
-                            "rm": False,
+                            "rm": True,
                             "parent": "vps-host.lan/t1",
                             "cwd": "/srv/init",
                             "argv": ["claude"],
@@ -380,7 +404,6 @@ class MockHerdrCore:
                     ],
                 },
             }
-            _send_frame(conn, 0, 0, json.dumps(reply).encode("utf-8"))
             events = [
                 {
                     "jsonrpc": "2.0",
@@ -392,8 +415,10 @@ class MockHerdrCore:
                         "data": {
                             "status": {
                                 "state": "blocked",
+                                "kind": "permission",
                                 "app": "claude",
                                 "title": "Approve tool",
+                                "msg": "Run cargo test?",
                             },
                             "status_ms": 1700001000000,
                         },
@@ -415,13 +440,17 @@ class MockHerdrCore:
                     },
                 },
             ]
-            for ev in events:
-                _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
+            with self._ev_lock:
+                self._ev_conn = conn
+                self._ev_seq = 12
+                _send_frame(conn, 0, 0, json.dumps(reply).encode("utf-8"))
+                for ev in events:
+                    _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
             return
 
         if method == "terminal.list":
             self.terminal_list_calls += 1
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -433,7 +462,7 @@ class MockHerdrCore:
 
         if method == "terminal.get":
             self.terminal_get_calls += 1
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -442,7 +471,7 @@ class MockHerdrCore:
             return
 
         if method == "doc.get":
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -461,7 +490,7 @@ class MockHerdrCore:
             if self.conflict_once:
                 self.conflict_once = False
                 self.doc_version += 1
-                _send_frame(
+                self._send(
                     conn,
                     0,
                     0,
@@ -483,7 +512,7 @@ class MockHerdrCore:
             )
             self.doc_version += 1
             self.doc_val = params["value"] or {}
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -495,7 +524,7 @@ class MockHerdrCore:
 
         if method == "terminal.label":
             self.labeled.append((params["terminal"], params["labels"]))
-            _send_frame(
+            self._send(
                 conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
             )
             return
@@ -505,7 +534,7 @@ class MockHerdrCore:
             on = params.get("on")
             idx = 100 + len(self.runs)
             addr = f"{on}/t{idx}" if on else f"t{idx}"
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -531,7 +560,7 @@ class MockHerdrCore:
             name = params["name"]
             self.puts.append((params["terminal"], name, raw))
             remote_path = f"/tmp/hc-files/{name}"
-            _send_frame(
+            self._send(
                 conn,
                 0,
                 0,
@@ -544,7 +573,7 @@ class MockHerdrCore:
         if method == "terminal.kill":
             self.killed.append(params["terminal"])
             if params["terminal"] == "t_fin":
-                _send_frame(
+                self._send(
                     conn,
                     0,
                     0,
@@ -561,7 +590,7 @@ class MockHerdrCore:
                     ).encode(),
                 )
             else:
-                _send_frame(
+                self._send(
                     conn,
                     0,
                     0,
@@ -573,63 +602,12 @@ class MockHerdrCore:
 
         if method == "terminal.rm":
             self.removed.append(params["terminal"])
-            _send_frame(
+            self._send(
                 conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
             )
             return
 
-        if method == "terminal.attach":
-            target = params.get("terminal", "")
-            if target == "t_done":
-                _send_frame(
-                    conn,
-                    0,
-                    0,
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": rid,
-                            "error": {
-                                "code": -32000,
-                                "message": "already finished",
-                                "data": {"kind": "finished"},
-                            },
-                        }
-                    ).encode(),
-                )
-                return
-            _send_frame(
-                conn,
-                0,
-                0,
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "result": {"channel": 42, "cols": 111, "rows": 33},
-                    }
-                ).encode(),
-            )
-            _send_frame(conn, 42, 7, struct.pack("<HH", 111, 33))
-            _send_frame(conn, 42, 0, b"\x1b[36mHELLO_PEEK\x1b[0m\r\n")
-            return
-
-        if method == "terminal.read":
-            _send_frame(
-                conn,
-                0,
-                0,
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "result": {"text": "TASK_DONE_LINE1\nTASK_DONE_LINE2\n"},
-                    }
-                ).encode(),
-            )
-            return
-
-        _send_frame(
+        self._send(
             conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
         )
 
@@ -666,10 +644,10 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
             r, _, _ = select.select([master_fd], [], [], 0.05)
             if r:
                 out.extend(os.read(master_fd, 65536))
-            if b"Approve tool" in out and b"vps" in out:
+            if b"Run cargo test?" in out and b"vps" in out:
                 break
         os.write(master_fd, b"q")
-        assert b"Approve tool" in out, f"Hub failed to render daemon snapshot: {out!r}"
+        assert b"Run cargo test?" in out, f"Hub failed to render daemon snapshot: {out!r}"
         assert b"vps" in out, f"Hub failed to render machine rail: {out!r}"
     finally:
         proc.terminate()
@@ -834,21 +812,19 @@ def main() -> None:
         sock = td / "hc.sock"
         srv = MockHerdrCore(sock)
         fake_boss = FakeKittyPeerBoss()
-        bells: list[str] = []
+        attentions: list[dict[str, Any]] = []
         dirty: list[bool] = []
         pushed_snaps: list[tuple[str, tuple[int, int, int, int], bool, str | None, int | None]] = []
-        peek_events: list[dict[str, Any]] = []
         transport = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
         client = HerdrClient(transport)
         store = WorkspaceStore(client)
         sub = HcEventSubscriber(
             client,
-            on_bell=bells.append,
+            on_attention=attentions.append,
             on_ui_dirty=dirty.append,
             on_hub_snapshot=lambda sj, cnt, sh, vw, tw: pushed_snaps.append(
                 (sj, cnt, sh, vw, tw)
             ),
-            on_peek=peek_events.append,
         )
         transport.subscribe(sub.handle_message)
         # Start with KittyPeerMon wakeup (ZERO polling!).
@@ -858,11 +834,30 @@ def main() -> None:
             remove_timer=fake_boss.remove_timer,
         )
         try:
-            # 1. Zero-poll wakeup delivers urgent bell & ui_dirty automatically!
+            def _wait_seen_label(addr: str) -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and not any(
+                    a == addr and "herdr.seen" in lbls for a, lbls in srv.labeled
+                ):
+                    fake_boss.pump_main_loop(0.05)
+                assert any(
+                    a == addr and "herdr.seen" in lbls for a, lbls in srv.labeled
+                ), f"expected herdr.seen label write for {addr}, got {srv.labeled!r}"
+
+            # 1. Zero-poll wakeup delivers attention event & ui_dirty automatically!
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not bells:
+            while time.monotonic() < deadline and not attentions:
                 fake_boss.pump_main_loop(0.05)
-            assert bells == ["t1"], f"expected ['t1'], got {bells}"
+            assert len(attentions) == 1, f"expected 1 attention event, got {attentions!r}"
+            ev0 = attentions[0]
+            assert ev0["addr"] == "t1"
+            assert ev0["state"] == "blocked"
+            assert ev0["kind"] == "permission"
+            assert ev0["app"] == "claude"
+            assert ev0["session"] == "dev"
+            assert ev0["title"] == "Approve tool"
+            assert ev0["msg"] == "Run cargo test?"
+            assert ev0["unseen_count"] == 1
             assert True in dirty
             assert fake_boss.wake_frames >= 1, "expected KittyPeerMon wakeup frame"
             assert not fake_boss.timers, f"expected 0 idle timers, got {fake_boss.timers}"
@@ -920,11 +915,17 @@ def main() -> None:
             assert srv.terminal_list_calls == 0, (
                 f"expected 0 terminal.list RPCs with EventLines, got {srv.terminal_list_calls}"
             )
-            assert snap_res["counts"] == [0, 1, 2, 0], (
-                f"expected [0, 1, 2, 0], got {snap_res['counts']!r}"
+            assert snap_res["counts"] == [0, 1, 0, 0], (
+                f"expected [0, 1, 0, 0], got {snap_res['counts']!r}"
             )
             assert isinstance(snap_res["snapshot_json"], str)
             parsed_snap = json.loads(snap_res["snapshot_json"])
+            assert all(e.get("section") != "task" for e in parsed_snap["entries"]), (
+                "legacy section:'task' entries must not be emitted"
+            )
+            assert all("exit_code" not in e for e in parsed_snap["entries"]), (
+                "legacy exit_code must not be present on StatusEntry"
+            )
             assert parsed_snap["session_tabs"]["detached"][0]["title"] == "editor"
             # Verify local core_id parent normalization (t4 -> t1 -> session "dev")
             dev_panes = {p["hc_id"] for p in parsed_snap["session_panes"]["dev"]}
@@ -942,14 +943,130 @@ def main() -> None:
             )
             _verify_hub_consumes_snapshot_dcs(dcs)
 
-            # 5. mark_seen clears unseen and writes labels["herdr.seen"]
-            client.mark_seen("t1")
+            # 5. Attention events (blocked/error/done + (state, status_since_ms) dedupe),
+            #    next_attention priority (blocked > error > done, newest first, exclude_addr),
+            #    and mark_seen clearing unseen & updating next_attention / unseen_count.
+            # Ensure machine.list has loaded so remote parent host normalization is active.
+            assert client.lookup_machine("vps") is not None
+
+            # Duplicate (state="blocked", status_ms=1700001000000) on t1 must be deduped.
+            srv.push_status_event(
+                "t1",
+                {
+                    "state": "blocked",
+                    "kind": "permission",
+                    "app": "claude",
+                    "title": "Approve tool",
+                    "msg": "Still waiting",
+                },
+                status_ms=1700001000000,
+            )
+            # Error on vps/t3 (resolved via host parent vps-host.lan/t1 -> session "vps:api").
+            srv.push_status_event(
+                "vps/t3",
+                {
+                    "state": "error",
+                    "kind": "crash",
+                    "app": "codex",
+                    "title": "Build failed",
+                    "msg": "exit 1",
+                },
+                status_ms=1700002000000,
+            )
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not any(
-                addr == "t1" and "herdr.seen" in lbls for addr, lbls in srv.labeled
-            ):
+            while time.monotonic() < deadline and len(attentions) < 2:
                 fake_boss.pump_main_loop(0.05)
-            assert any(addr == "t1" and "herdr.seen" in lbls for addr, lbls in srv.labeled)
+            assert len(attentions) == 2, (
+                f"duplicate (state, status_since_ms) should be deduped: {attentions!r}"
+            )
+            ev1 = attentions[1]
+            assert ev1["addr"] == "vps/t3"
+            assert ev1["state"] == "error"
+            assert ev1["kind"] == "crash"
+            assert ev1["app"] == "codex"
+            assert ev1["session"] == "vps:api"
+            assert ev1["title"] == "Build failed"
+            assert ev1["msg"] == "exit 1"
+            assert ev1["unseen_count"] == 2
+
+            # Emit done on t2 (older), done on t4 (newer, local parent -> dev),
+            # and blocked on vps/t1 (newer blocked than t1).
+            srv.push_status_event(
+                "t2",
+                {
+                    "state": "done",
+                    "app": "task",
+                    "title": "lint",
+                    "msg": "ok",
+                },
+                status_ms=1700003000000,
+            )
+            srv.push_status_event(
+                "t4",
+                {
+                    "state": "done",
+                    "app": "task",
+                    "title": "cargo test",
+                    "msg": "passed",
+                },
+                status_ms=1700004000000,
+            )
+            srv.push_status_event(
+                "vps/t1",
+                {
+                    "state": "blocked",
+                    "kind": "input",
+                    "app": "claude",
+                    "title": "Question",
+                    "msg": "Proceed?",
+                },
+                status_ms=1700005000000,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(attentions) < 5:
+                fake_boss.pump_main_loop(0.05)
+            assert len(attentions) == 5, f"expected 5 attention events, got {attentions!r}"
+            assert attentions[2]["addr"] == "t2" and attentions[2]["state"] == "done"
+            assert attentions[2]["session"] == "detached" and attentions[2]["unseen_count"] == 3
+            assert attentions[3]["addr"] == "t4" and attentions[3]["state"] == "done"
+            assert attentions[3]["session"] == "dev" and attentions[3]["unseen_count"] == 4
+            assert attentions[4]["addr"] == "vps/t1" and attentions[4]["state"] == "blocked"
+            assert attentions[4]["kind"] == "input" and attentions[4]["session"] == "vps:api"
+            assert attentions[4]["unseen_count"] == 5
+
+            # next_attention: blocked > error > done, newest status_since_ms first, exclude_addr supported.
+            assert client.next_attention() == {
+                "addr": "vps/t1",
+                "session": "vps:api",
+                "state": "blocked",
+                "unseen_count": 5,
+            }
+            assert client.next_attention(exclude_addr="vps/t1") == {
+                "addr": "t1",
+                "session": "dev",
+                "state": "blocked",
+                "unseen_count": 5,
+            }
+
+            # mark_seen clears unseen, writes labels["herdr.seen"], and updates next_attention / unseen_count.
+            client.mark_seen("vps/t1")
+            _wait_seen_label("vps/t1")
+            assert client.next_attention() == {
+                "addr": "t1",
+                "session": "dev",
+                "state": "blocked",
+                "unseen_count": 4,
+            }
+
+            client.mark_seen("t1")
+            _wait_seen_label("t1")
+            # error (1700002000000) beats done (1700004000000) even though done is newer.
+            assert client.next_attention() == {
+                "addr": "vps/t3",
+                "session": "vps:api",
+                "state": "error",
+                "unseen_count": 3,
+            }
 
             snap_res2: dict[str, Any] = {}
             client.build_hub_snapshot_async(
@@ -965,6 +1082,30 @@ def main() -> None:
                 e for e in json.loads(snap_res2["snapshot_json"])["entries"] if e["hc_id"] == "t1"
             )
             assert osc_t1_after["unseen"] is False
+
+            client.mark_seen("vps/t3")
+            _wait_seen_label("vps/t3")
+            # Newer done (t4 @ 1700004000000) beats older done (t2 @ 1700003000000).
+            assert client.next_attention() == {
+                "addr": "t4",
+                "session": "dev",
+                "state": "done",
+                "unseen_count": 2,
+            }
+
+            client.mark_seen("t4")
+            _wait_seen_label("t4")
+            assert client.next_attention() == {
+                "addr": "t2",
+                "session": "detached",
+                "state": "done",
+                "unseen_count": 1,
+            }
+            assert client.next_attention(exclude_addr="t2") is None
+
+            client.mark_seen("t2")
+            _wait_seen_label("t2")
+            assert client.next_attention() is None
 
             # 6. 2A Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
             ok_file = td / "my shot's.png"
@@ -1076,7 +1217,7 @@ def main() -> None:
                 "expected eager EventLines removal to prune alpha immediately"
             )
 
-            # 8c. S1-S5 E2E: 1-hop snapshot push, RAM lookups & Rust planning, claim_startup, zero-resize Peek
+            # 8c. E2E: 1-hop snapshot push, RAM lookups & Rust planning, claim_startup
             pushed_snaps.clear()
             client.sync_kitty_windows(
                 ["work"],
@@ -1104,13 +1245,14 @@ def main() -> None:
             assert len(cnt) == 4 and sh is True and vw == "tree" and tw == 77
             assert "work" in json.loads(sj)["session_panes"]
 
-            # S3 RAM lookups & planning (0 terminal.list RPCs)
+            # RAM lookups & planning (0 terminal.list RPCs)
             list_before_plan = srv.terminal_list_calls
             mach = client.lookup_machine("vps")
             assert mach is not None and mach.get("host") == "vps-host.lan"
             t1_info = client.terminal_info("t1", session="work")
             assert t1_info is not None and t1_info.get("cwd") == "/tmp/work"
             assert t1_info.get("default_title") == "nvim"
+            assert "is_task" not in t1_info
             assert client.is_stream_loss(None, "t1") is False
             picked = client.pick_new_session_key(None, open_sessions=["work"])
             assert picked.get("name") and picked["name"] != "work"
@@ -1125,65 +1267,8 @@ def main() -> None:
                 "multi",
             ), f"unexpected claim_startup result: {startup!r}"
             assert srv.terminal_list_calls == list_before_plan, (
-                "S3/S4 planning ops should run from EventLines RAM with 0 terminal.list RPCs"
+                "planning ops should run from EventLines RAM with 0 terminal.list RPCs"
             )
-
-            # S5 Zero-resize multiplexed Peek stream + input + stop + finished-task read fallback
-            peek_events.clear()
-            client.peek_start("t1")
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not any(
-                e.get("op") == "data" for e in peek_events
-            ):
-                fake_boss.pump_main_loop(0.05)
-            reset_ev = next(e for e in peek_events if e.get("op") == "reset")
-            assert (reset_ev["cols"], reset_ev["rows"]) == (111, 33)
-            assert reset_ev["interactive"] is True
-            data_bytes = b"".join(
-                base64.b64decode(e["data_b64"])
-                for e in peek_events
-                if e.get("op") == "data"
-            )
-            assert b"HELLO_PEEK" in data_bytes, f"missing peek output: {data_bytes!r}"
-            assert srv.peek_resizes == [], (
-                f"zero-resize Peek must NEVER send KIND_RESIZE, got {srv.peek_resizes}"
-            )
-            assert any(
-                f.get("size") == {"cols": 111, "rows": 33} for f in srv.peek_facts
-            ), f"expected KIND_FACTS size ack, got {srv.peek_facts}"
-
-            client.peek_input(base64.b64encode(b"echo hi\r").decode("ascii"))
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and b"echo hi\r" not in b"".join(srv.peek_inputs):
-                time.sleep(0.02)
-            assert b"echo hi\r" in b"".join(srv.peek_inputs)
-
-            client.peek_stop()
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not srv.peek_closed:
-                time.sleep(0.02)
-            assert srv.peek_closed, "expected peek_stop to send KIND_CLOSE on peek channel"
-
-            # Finished task falls back to terminal.read with CRLF normalization
-            peek_events.clear()
-            client.peek_start("t_done")
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not any(
-                e.get("op") == "closed" for e in peek_events
-            ):
-                fake_boss.pump_main_loop(0.05)
-            done_reset = next(e for e in peek_events if e.get("op") == "reset")
-            assert done_reset["interactive"] is False
-            done_data = b"".join(
-                base64.b64decode(e["data_b64"])
-                for e in peek_events
-                if e.get("op") == "data"
-            )
-            assert done_data == b"TASK_DONE_LINE1\r\nTASK_DONE_LINE2\r\n", (
-                f"unexpected finished-task fallback data: {done_data!r}"
-            )
-            done_closed = next(e for e in peek_events if e.get("op") == "closed")
-            assert done_closed["finished"] is True
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
 
             # 9. First-launch sync-before-start & inject_peer fallback regressions
@@ -1193,7 +1278,7 @@ def main() -> None:
             fake_boss.close()
             srv.close()
     print(
-        "Python Boss (KittyPeerMon 0-poll) -> daemon (S1-S5: 1-hop push/plan/startup/0-resize Peek) "
+        "Python Boss (KittyPeerMon 0-poll) -> daemon (1-hop push/plan/startup/attention/next_attention/mark_seen) "
         "-> launch-pane -> hub E2E: OK"
     )
 

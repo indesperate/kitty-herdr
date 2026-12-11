@@ -3,14 +3,12 @@ use crate::hub::model::{
     PromptKind, PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
     has_animated_entries, random_session_name, validate_session_name,
 };
-use crate::hub::peek::{PeekState, encode_peek_key};
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, PeekMessage, ReplyMessage,
-    SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view, split_session_display,
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, ReplyMessage, SnapshotMessage,
+    StatusEntry, StatusSnapshot, normalize_hub_view, split_session_display,
 };
 use crate::terminal::{KeyCode, KeyEvent};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tui_input::{Input, InputRequest};
@@ -70,7 +68,6 @@ pub struct HubController {
     pub prompt: Option<PromptState>,
     pub prompt_input: Input,
     pub confirm: Option<ConfirmState>,
-    pub peek: Option<PeekState>,
 
     pub status_note: String,
     pub toast: Option<ToastState>,
@@ -114,7 +111,6 @@ impl HubController {
             prompt: None,
             prompt_input: Input::default(),
             confirm: None,
-            peek: None,
             status_note: String::new(),
             toast: None,
             anim_frame: 0,
@@ -216,12 +212,6 @@ impl HubController {
         if !self.has_snapshot {
             return true;
         }
-        if self.mode == Mode::Peek {
-            return self
-                .peek
-                .as_ref()
-                .is_some_and(|p| !p.connected && p.error.is_empty());
-        }
         self.mode == Mode::Normal && has_animated_entries(&self.snapshot)
     }
 
@@ -230,14 +220,6 @@ impl HubController {
     }
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
-        if self.mode == Mode::Peek {
-            if hit_map.peek_view_h > 0
-                && let Some(peek) = self.peek.as_mut()
-            {
-                return peek.set_view_h(hit_map.peek_view_h);
-            }
-            return false;
-        }
         let mut dirty = false;
         if self.focus_col == FocusCol::Rail && hit_map.rail_x1 <= hit_map.rail_x0 {
             self.focus_col = FocusCol::Middle;
@@ -306,10 +288,6 @@ impl HubController {
     }
 
     pub fn begin_hide(&mut self) {
-        if self.peek.take().is_some() || self.mode == Mode::Peek {
-            self.mode = Mode::Normal;
-            self.emit_action(HubAction::PeekStop);
-        }
         self.hiding = true;
         self.clear_toast();
         self.clear_hover();
@@ -319,6 +297,7 @@ impl HubController {
         if matches!(
             action,
             HubAction::Back
+                | HubAction::Peek { .. }
                 | HubAction::Focus { .. }
                 | HubAction::Open { .. }
                 | HubAction::Attach { .. }
@@ -371,7 +350,6 @@ impl HubController {
                 "hsplit" => Some("splitting down…".to_owned()),
                 _ => Some("creating tab…".to_owned()),
             },
-            HubAction::RerunTask { .. } => Some("rerunning…".to_owned()),
             _ => None,
         }
     }
@@ -758,9 +736,6 @@ impl HubController {
             self.focused_pane = target;
         }
         if shown || pane_changed {
-            if self.peek.take().is_some() || self.mode == Mode::Peek {
-                self.emit_action(HubAction::PeekStop);
-            }
             self.hiding = false;
             self.pending_select_key.clear();
             self.optimistic_backup = None;
@@ -789,73 +764,7 @@ impl HubController {
             let err = self.snapshot.error.clone();
             self.set_toast(err, true);
         }
-        if let Some(peek) = self.peek.as_mut() {
-            let hc_id = peek.entry.hc_id.as_str();
-            if let Some(updated) = self
-                .snapshot
-                .entries
-                .iter()
-                .find(|e| e.hc_id == hc_id && e.section != "session")
-                .or_else(|| {
-                    self.snapshot
-                        .session_panes
-                        .values()
-                        .flatten()
-                        .find(|p| p.hc_id == hc_id)
-                })
-            {
-                peek.entry.state = updated.state.clone();
-                if updated.window_id.is_some() {
-                    peek.entry.window_id = updated.window_id;
-                }
-            }
-        }
         self.rebuild_rows(shown, pane_changed);
-        !self.hiding
-    }
-
-    pub fn apply_peek(&mut self, msg: PeekMessage) -> bool {
-        if self.closing || self.mode != Mode::Peek {
-            return false;
-        }
-        let Some(peek) = self.peek.as_mut() else {
-            return false;
-        };
-        if !msg.hc_id.is_empty() && msg.hc_id != peek.entry.hc_id {
-            return false;
-        }
-        match msg.op.as_str() {
-            "reset" => {
-                peek.reset(msg.cols, msg.rows, msg.interactive);
-            }
-            "data" => {
-                if let Ok(bytes) = B64.decode(msg.data_b64.as_bytes()) {
-                    peek.feed_bytes(&bytes);
-                }
-            }
-            "resize" => {
-                if msg.cols > 0 && msg.rows > 0 {
-                    peek.resize(msg.cols, msg.rows);
-                }
-            }
-            "closed" => {
-                peek.connected = true;
-                peek.closed = true;
-                peek.finished = msg.finished;
-                peek.typing = false;
-                peek.close_reason = msg.reason;
-            }
-            "error" => {
-                peek.connected = true;
-                peek.typing = false;
-                peek.error = if msg.message.is_empty() {
-                    "peek stream failed".to_owned()
-                } else {
-                    msg.message
-                };
-            }
-            _ => return false,
-        }
         !self.hiding
     }
 
@@ -898,9 +807,6 @@ impl HubController {
     }
 
     pub fn cancel_mode(&mut self) -> bool {
-        if self.peek.take().is_some() || self.mode == Mode::Peek {
-            self.emit_action(HubAction::PeekStop);
-        }
         self.mode = Mode::Normal;
         self.prompt = None;
         self.confirm = None;
@@ -1061,15 +967,6 @@ impl HubController {
     }
 
     fn delete_row(&mut self, row: &LeftRow) -> bool {
-        if row.kind == "task" && row.entry.state != "running" {
-            self.run_action(
-                HubAction::RmTerminal {
-                    hc_id: row.entry.hc_id.clone(),
-                },
-                format!("deleted {}", row.entry.title),
-            );
-            return true;
-        }
         if row.kind == "session" {
             let s = row.entry.session.clone();
             return self.open_confirm(ConfirmState {
@@ -1117,103 +1014,17 @@ impl HubController {
         }
     }
 
-    fn peek_entry(&mut self, e: &StatusEntry, session: &str) -> bool {
+    fn peek_entry(&mut self, e: &StatusEntry) -> bool {
         if e.hc_id.is_empty() {
             return false;
         }
-        let sess = if session.is_empty() {
-            e.session.as_str()
-        } else {
-            session
-        };
-        let label = if e.section == "task" {
-            e.title.as_str()
-        } else if !e.app.is_empty() {
-            e.app.as_str()
-        } else if !e.title.is_empty() {
-            e.title.as_str()
-        } else {
-            e.hc_id.as_str()
-        };
-        let title = if sess.is_empty() {
-            label.to_owned()
-        } else {
-            format!("{sess} · {label}")
-        };
-        self.peek = Some(PeekState::new(e.clone(), sess.to_owned(), title));
-        self.mode = Mode::Peek;
-        self.prompt = None;
-        self.confirm = None;
-        self.clear_toast();
-        self.clear_hover();
-        self.emit_action(HubAction::PeekStart {
-            hc_id: e.hc_id.clone(),
-        });
-        true
-    }
-
-    pub fn close_peek(&mut self) -> bool {
-        if self.peek.take().is_none() && self.mode != Mode::Peek {
-            return false;
-        }
-        self.mode = Mode::Normal;
-        self.clear_hover();
-        self.emit_action(HubAction::PeekStop);
-        true
-    }
-
-    fn jump_from_peek(&mut self) -> bool {
-        let Some(peek) = self.peek.take() else {
-            self.mode = Mode::Normal;
-            return true;
-        };
-        self.mode = Mode::Normal;
-        self.clear_hover();
-        self.emit_action(HubAction::PeekStop);
-        self.activate_pane(&peek.entry, &peek.session);
+        self.run_action(
+            HubAction::Peek {
+                hc_id: e.hc_id.clone(),
+            },
+            "",
+        );
         false
-    }
-
-    fn enter_peek_typing(&mut self) -> bool {
-        let Some(peek) = self.peek.as_mut() else {
-            return false;
-        };
-        if !peek.interactive || peek.closed || !peek.error.is_empty() {
-            return false;
-        }
-        peek.typing = true;
-        peek.scrollback = 0;
-        peek.sync_scrollback();
-        true
-    }
-
-    fn exit_peek_typing(&mut self) -> bool {
-        let Some(peek) = self.peek.as_mut() else {
-            return false;
-        };
-        if !peek.typing {
-            return false;
-        }
-        peek.typing = false;
-        peek.sync_scrollback();
-        true
-    }
-
-    fn send_peek_input(&mut self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
-            return false;
-        }
-        let Some(peek) = self.peek.as_mut() else {
-            return false;
-        };
-        if !peek.typing || !peek.interactive || peek.closed || !peek.error.is_empty() {
-            return false;
-        }
-        let snapped = peek.scroll_to_bottom();
-        self.emit_action(HubAction::PeekInput {
-            data_b64: B64.encode(bytes),
-        });
-        snapped
     }
 
     fn activate_pane(&mut self, e: &StatusEntry, session: &str) {
@@ -1234,7 +1045,6 @@ impl HubController {
                 HubAction::Attach {
                     hc_id: e.hc_id.clone(),
                     session: sess.to_owned(),
-                    is_task: e.section == "task" || e.kind.as_deref() == Some("task"),
                     cwd: e.cwd.clone(),
                     title: title.to_owned(),
                 },
@@ -1300,9 +1110,9 @@ impl HubController {
             }
             "p" => {
                 if let Some(t) = tile {
-                    self.peek_entry(&t.entry, &t.session)
+                    self.peek_entry(&t.entry)
                 } else if row.pane == HUB_VIEW_INBOX {
-                    self.peek_entry(&row.entry, "")
+                    self.peek_entry(&row.entry)
                 } else {
                     false
                 }
@@ -1340,19 +1150,6 @@ impl HubController {
                         short,
                     );
                 }
-                if row.kind == "task" && row.entry.state != "running" {
-                    let e = &row.entry;
-                    self.run_action(
-                        HubAction::RerunTask {
-                            hc_id: e.hc_id.clone(),
-                            line: e.title.clone(),
-                            session: e.session.clone(),
-                            cwd: e.cwd.clone(),
-                        },
-                        format!("reran {}", e.title),
-                    );
-                    return true;
-                }
                 false
             }
             "x" => {
@@ -1366,12 +1163,6 @@ impl HubController {
     }
 
     pub fn handle_interrupt(&mut self) -> bool {
-        if self.mode == Mode::Peek {
-            if self.peek.as_ref().is_some_and(|p| p.typing) {
-                return self.send_peek_input(&[0x03]);
-            }
-            return self.close_peek();
-        }
         if self.mode != Mode::Normal {
             return self.cancel_mode();
         }
@@ -1380,16 +1171,6 @@ impl HubController {
     }
 
     pub fn handle_eot(&mut self) -> bool {
-        if self.mode == Mode::Peek {
-            if let Some(peek) = self.peek.as_mut() {
-                if peek.typing {
-                    return self.send_peek_input(&[0x04]);
-                }
-                let step = (peek.view_h as isize / 2).max(1);
-                return peek.scroll_by(-step);
-            }
-            return false;
-        }
         if self.mode == Mode::Prompt && self.prompt.is_some() {
             self.prompt_input.handle(InputRequest::DeleteNextChar);
             return self.prompt_edited();
@@ -1401,9 +1182,6 @@ impl HubController {
     pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
         if self.closing || self.hiding {
             return false;
-        }
-        if self.mode == Mode::Peek {
-            return self.handle_peek_key(ev);
         }
         if self.mode == Mode::Prompt {
             return self.handle_prompt_key(ev);
@@ -1426,57 +1204,6 @@ impl HubController {
             KeyCode::Up => self.handle_char('k'),
             KeyCode::Right => self.handle_char('l'),
             KeyCode::Char(c) if !ev.mods.has_non_shift() => self.handle_char(c),
-            _ => false,
-        }
-    }
-
-    fn handle_peek_key(&mut self, ev: KeyEvent) -> bool {
-        let Some((typing, app_cursor, view_h)) = self
-            .peek
-            .as_ref()
-            .map(|p| (p.typing, p.parser.screen().application_cursor(), p.view_h))
-        else {
-            return self.close_peek();
-        };
-
-        if typing {
-            if ev.mods.ctrl && !ev.mods.alt && !ev.mods.super_key && ev.code == KeyCode::Char(']') {
-                return self.exit_peek_typing();
-            }
-            let bytes = encode_peek_key(ev, app_cursor);
-            return self.send_peek_input(&bytes);
-        }
-
-        let page = (view_h.saturating_sub(2).max(1)) as isize;
-        let half = (view_h / 2).max(1) as isize;
-        match ev.code {
-            KeyCode::Escape => self.close_peek(),
-            KeyCode::Enter => self.jump_from_peek(),
-            KeyCode::Up => self.peek.as_mut().is_some_and(|p| p.scroll_by(1)),
-            KeyCode::Down => self.peek.as_mut().is_some_and(|p| p.scroll_by(-1)),
-            KeyCode::PageUp => self.peek.as_mut().is_some_and(|p| p.scroll_by(page)),
-            KeyCode::PageDown => self.peek.as_mut().is_some_and(|p| p.scroll_by(-page)),
-            KeyCode::Home => self.peek.as_mut().is_some_and(PeekState::scroll_to_top),
-            KeyCode::End => self.peek.as_mut().is_some_and(PeekState::scroll_to_bottom),
-            KeyCode::Char('u' | 'U') if ev.mods.ctrl && !ev.mods.alt && !ev.mods.super_key => {
-                self.peek.as_mut().is_some_and(|p| p.scroll_by(half))
-            }
-            KeyCode::Char('d' | 'D') if ev.mods.ctrl && !ev.mods.alt && !ev.mods.super_key => {
-                self.peek.as_mut().is_some_and(|p| p.scroll_by(-half))
-            }
-            KeyCode::Char(ch) if !ev.mods.has_non_shift() => self.handle_peek_char(ch),
-            _ => false,
-        }
-    }
-
-    fn handle_peek_char(&mut self, ch: char) -> bool {
-        match ch {
-            'q' | 'p' => self.close_peek(),
-            'i' => self.enter_peek_typing(),
-            'k' => self.peek.as_mut().is_some_and(|p| p.scroll_by(1)),
-            'j' => self.peek.as_mut().is_some_and(|p| p.scroll_by(-1)),
-            'g' => self.peek.as_mut().is_some_and(PeekState::scroll_to_top),
-            'G' => self.peek.as_mut().is_some_and(PeekState::scroll_to_bottom),
             _ => false,
         }
     }
@@ -1651,39 +1378,6 @@ impl HubController {
         if self.closing || self.hiding || text.is_empty() {
             return false;
         }
-        if self.mode == Mode::Peek {
-            let Some((typing, target_bp)) = self
-                .peek
-                .as_ref()
-                .map(|p| (p.typing, p.parser.screen().bracketed_paste()))
-            else {
-                return self.close_peek();
-            };
-            if typing {
-                if bracketed_paste && target_bp {
-                    let mut wrapped = Vec::with_capacity(text.len() + 12);
-                    wrapped.extend_from_slice(b"\x1b[200~");
-                    wrapped.extend_from_slice(text.as_bytes());
-                    wrapped.extend_from_slice(b"\x1b[201~");
-                    return self.send_peek_input(&wrapped);
-                }
-                return self.send_peek_input(text.as_bytes());
-            }
-            let mut dirty = false;
-            for ch in text.chars() {
-                if self.mode != Mode::Peek || self.closing || self.hiding {
-                    break;
-                }
-                if self.peek.as_ref().is_some_and(|p| p.typing) {
-                    let mut buf = [0u8; 4];
-                    let bytes = ch.encode_utf8(&mut buf).as_bytes();
-                    dirty = self.send_peek_input(bytes) || dirty;
-                } else {
-                    dirty = self.handle_peek_char(ch) || dirty;
-                }
-            }
-            return dirty && !self.hiding;
-        }
         if self.mode == Mode::Prompt {
             if !bracketed_paste && text.contains('\x1b') {
                 return self.cancel_mode();
@@ -1760,10 +1454,6 @@ impl HubController {
         if self.closing || self.hiding {
             return false;
         }
-        if self.mode == Mode::Peek {
-            let delta = if up { 3 } else { -3 };
-            return self.peek.as_mut().is_some_and(|p| p.scroll_by(delta));
-        }
         if self.mode != Mode::Normal {
             return false;
         }
@@ -1827,21 +1517,6 @@ impl HubController {
 
     pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
         if self.closing || self.hiding || !self.has_snapshot {
-            return false;
-        }
-        if self.mode == Mode::Peek {
-            if !right {
-                match self.hit_button(cx, cy) {
-                    "i" => return self.enter_peek_typing(),
-                    "exit_type" => return self.exit_peek_typing(),
-                    "↵" | "jump" => return self.jump_from_peek(),
-                    "esc" | "close" => return self.close_peek(),
-                    _ => {}
-                }
-                if self.hit_map.modal_rect.is_some() && !self.hit_map.in_modal(cx, cy) {
-                    return self.close_peek();
-                }
-            }
             return false;
         }
         if self.mode == Mode::Prompt {
@@ -1918,7 +1593,7 @@ impl HubController {
             && let Some(row) = self.rows.get(ri).cloned()
         {
             if right {
-                return self.peek_entry(&row.entry, "");
+                return self.peek_entry(&row.entry);
             }
             if self.selected_key == row.key && self.focus_col == FocusCol::Middle {
                 return self.trigger_action("↵");
@@ -1929,7 +1604,7 @@ impl HubController {
         if let Some(ti) = self.hit_tile(cx, cy) {
             let tile = self.hit_map.tiles[ti].clone();
             if right {
-                return self.peek_entry(&tile.entry, &tile.session);
+                return self.peek_entry(&tile.entry);
             }
             if self.focus_col == FocusCol::Right && self.detail_sel_idx == ti {
                 self.activate_pane(&tile.entry, &tile.session);
@@ -2397,183 +2072,35 @@ mod tests {
     }
 
     #[test]
-    fn in_hub_vt100_peek_scrollback_typing_jump_and_close() {
+    fn native_float_peek_hides_hub_and_emits_peek_action() {
         let mut ctrl = HubController::new("inbox");
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("inbox"))));
         render_and_commit(&mut ctrl, 100, 20);
         ctrl.take_actions();
 
-        // Press `p` on inbox entry `osc:10:` (hc_id = "t1") -> opens Peek in-Hub without hiding!
-        assert!(ctrl.handle_char('p'));
-        assert_eq!(ctrl.mode, Mode::Peek);
-        assert!(!ctrl.hiding);
-        assert!(ctrl.needs_animation()); // spinner active until reset arrives
+        // Press `p` on inbox entry `osc:10:` (hc_id = "t1") -> hides Hub and emits native `peek`.
+        assert!(!ctrl.handle_char('p'));
+        assert!(ctrl.hiding);
+        assert_eq!(ctrl.mode, Mode::Normal);
+        let acts = ctrl.take_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].action, HubAction::Peek { hc_id: "t1".into() });
+
+        // Re-open in tree view, move to right tile (`t1`) and right-click -> emits `peek` + hides.
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        render_and_commit(&mut ctrl, 100, 20);
+        ctrl.take_actions();
+        let tile = ctrl.hit_map.tiles[0].clone();
+        assert!(!ctrl.handle_click(tile.rect.x, tile.rect.y, true));
+        assert!(ctrl.hiding);
         let acts = ctrl.take_actions();
         assert_eq!(acts.len(), 1);
         assert_eq!(
             acts[0].action,
-            HubAction::PeekStart { hc_id: "t1".into() }
-        );
-
-        // Render connecting state in floating Peek modal (100x20 -> pad_y=1 -> modal_h=18 -> body_h=14).
-        let area = Rect::new(0, 0, 100, 20);
-        let mut buf = Buffer::empty(area);
-        let layout = render_frame(&mut buf, area, &ctrl);
-        let modal = layout
-            .hit_map
-            .modal_rect
-            .expect("floating Peek must record modal_rect");
-        assert!(modal.x > 0 && modal.y > 0);
-        assert!(modal.right() < area.width && modal.bottom() < area.height);
-        assert_eq!(layout.hit_map.peek_view_h, 14);
-        // Dimmed 3-column Hub outer corner remains visible behind the floating Peek modal.
-        assert_eq!(buf[(0, 0)].symbol(), "╭");
-        ctrl.clamp_after_render(&layout.hit_map);
-        ctrl.commit_render(
-            layout.hit_map,
-            layout.rail_scroll,
-            layout.tree_scroll,
-            layout.agent_scroll,
-        );
-
-        // Daemon pushes `reset` with real target dims 120x30 (larger than modal -> 0 resize!).
-        assert!(ctrl.apply_peek(PeekMessage {
-            hc_id: "t1".into(),
-            op: "reset".into(),
-            cols: 120,
-            rows: 30,
-            interactive: true,
-            ..Default::default()
-        }));
-        assert!(!ctrl.needs_animation());
-
-        // Feed 40 ANSI-colored lines so both active-screen scrolling and vt100 scrollback engage.
-        let mut payload = String::new();
-        for i in 1..=40 {
-            payload.push_str(&format!("\x1b[32mline-{i:02}\x1b[0m\r\n"));
-        }
-        payload.push_str("prompt> ");
-        assert!(ctrl.apply_peek(PeekMessage {
-            hc_id: "t1".into(),
-            op: "data".into(),
-            data_b64: B64.encode(payload.as_bytes()),
-            ..Default::default()
-        }));
-
-        // Live bottom shows prompt and latest line (`line-40`), not `line-01`.
-        let render_text = |ctrl: &HubController| -> (String, Option<(u16, u16)>) {
-            let mut b = Buffer::empty(area);
-            let l = render_frame(&mut b, area, ctrl);
-            let mut out = String::new();
-            for y in 0..area.height {
-                for x in 0..area.width {
-                    out.push_str(b[(x, y)].symbol());
-                }
-                out.push('\n');
+            HubAction::Peek {
+                hc_id: tile.entry.hc_id
             }
-            (out, l.cursor_xy)
-        };
-        let (live_txt, live_cur) = render_text(&ctrl);
-        assert!(live_cur.is_none(), "view mode hides cursor");
-        assert!(
-            live_txt.contains("prompt>"),
-            "live bottom shows prompt:\n{live_txt}"
         );
-        assert!(
-            live_txt.contains("line-40"),
-            "live bottom shows line-40:\n{live_txt}"
-        );
-        assert!(
-            live_txt.contains("120×30"),
-            "header displays target real size:\n{live_txt}"
-        );
-
-        // Scroll to top with `g` -> reveals `line-01` and scroll indicator.
-        assert!(ctrl.handle_text("g", false));
-        let (top_txt, _) = render_text(&ctrl);
-        assert!(
-            top_txt.contains("line-01"),
-            "top scroll shows line-01:\n{top_txt}"
-        );
-        assert!(
-            top_txt.contains("↑"),
-            "header shows scrollback offset:\n{top_txt}"
-        );
-
-        // Scroll back to live bottom with `G`, enter interactive typing with `i`.
-        assert!(ctrl.handle_text("G", false));
-        assert!(ctrl.handle_text("i", false));
-        assert!(ctrl.peek.as_ref().unwrap().typing);
-        let (typing_txt, typing_cur) = render_text(&ctrl);
-        assert!(
-            typing_txt.contains("TYPING"),
-            "typing badge visible:\n{typing_txt}"
-        );
-        let (cx, cy) = typing_cur.expect("typing mode exposes cursor position");
-        assert!(
-            cx > modal.x && cx < modal.right() && cy > modal.y && cy < modal.bottom(),
-            "cursor ({cx},{cy}) must lie inside floating Peek modal {modal:?}"
-        );
-
-        // Type text + Enter + Ctrl+C -> forwarded as `peek_input` base64 without closing Peek.
-        ctrl.take_actions();
-        assert!(!ctrl.handle_text("ls", false));
-        assert!(!ctrl.handle_key(KeyEvent {
-            code: KeyCode::Enter,
-            mods: Modifiers::default(),
-        }));
-        assert!(!ctrl.handle_interrupt());
-        let in_acts = ctrl.take_actions();
-        assert_eq!(in_acts.len(), 3);
-        let decode_peek = |a: &HubAction| match a {
-            HubAction::PeekInput { data_b64 } => B64.decode(data_b64).unwrap(),
-            other => panic!("expected PeekInput, got {other:?}"),
-        };
-        assert_eq!(decode_peek(&in_acts[0].action), b"ls");
-        assert_eq!(decode_peek(&in_acts[1].action), b"\r");
-        assert_eq!(decode_peek(&in_acts[2].action), b"\x03");
-
-        // Ctrl+] exits typing mode back to Peek view mode; Esc closes Peek in 0ms!
-        assert!(ctrl.handle_key(KeyEvent {
-            code: KeyCode::Char(']'),
-            mods: Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
-        }));
-        assert!(!ctrl.peek.as_ref().unwrap().typing);
-        assert_eq!(ctrl.mode, Mode::Peek);
-        assert!(ctrl.handle_key(KeyEvent {
-            code: KeyCode::Escape,
-            mods: Modifiers::default(),
-        }));
-        assert_eq!(ctrl.mode, Mode::Normal);
-        assert!(ctrl.peek.is_none());
-        assert_eq!(ctrl.selected_key, "osc:10:"); // exact selection preserved
-        let close_acts = ctrl.take_actions();
-        assert_eq!(close_acts.len(), 1);
-        assert_eq!(close_acts[0].action, HubAction::PeekStop);
-
-        // Re-open Peek and click outside the floating modal -> closes Peek cleanly!
-        assert!(ctrl.handle_char('p'));
-        render_and_commit(&mut ctrl, 100, 20);
-        ctrl.take_actions();
-        assert!(ctrl.handle_click(0, 0, false));
-        assert_eq!(ctrl.mode, Mode::Normal);
-        assert!(ctrl.peek.is_none());
-
-        // Re-open Peek and press Enter -> emits `peek_stop` then `focus` window 10!
-        assert!(ctrl.handle_char('p'));
-        ctrl.take_actions();
-        assert!(!ctrl.handle_key(KeyEvent {
-            code: KeyCode::Enter,
-            mods: Modifiers::default(),
-        }));
-        assert!(ctrl.hiding);
-        let jump_acts = ctrl.take_actions();
-        assert_eq!(jump_acts.len(), 2);
-        assert_eq!(jump_acts[0].action, HubAction::PeekStop);
-        assert_eq!(jump_acts[1].action, HubAction::Focus { window_id: 10 });
     }
 
     #[test]

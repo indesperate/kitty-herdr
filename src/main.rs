@@ -8,6 +8,7 @@ mod launch_pane;
 mod protocol;
 mod terminal;
 mod theme;
+mod toast;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io;
@@ -34,6 +35,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
     },
+    /// Run the compact floating attention toast notification overlay.
+    Toast,
     /// Run the Boss sidecar daemon owning the framed herdr-core socket, store, and snapshot engine.
     Daemon {
         /// Override herdr-core Unix socket path (used for testing).
@@ -76,6 +79,7 @@ fn main() -> io::Result<()> {
             };
             hub::run(v)
         }
+        Command::Toast => toast::run(),
         Command::Daemon {
             socket,
             notify_sock,

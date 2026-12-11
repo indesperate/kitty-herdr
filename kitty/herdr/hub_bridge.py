@@ -7,9 +7,7 @@ from typing import TYPE_CHECKING, Any
 from .common import (
     RECOVERABLE_ERRORS,
     SessionSnapshot,
-    addr_machine,
     encode_hub_hidden_dcs,
-    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     log_kitty_error,
@@ -29,7 +27,7 @@ if TYPE_CHECKING:
 
 
 class HubBridge:
-    """Handles Hub IPC, 1-hop daemon snapshot/peek relay, and async Hub actions."""
+    """Handles Hub IPC, 1-hop daemon snapshot push, and async Hub actions."""
 
     def __init__(
         self,
@@ -58,7 +56,6 @@ class HubBridge:
         self._last_hub_push_at = 0.0
         self._ready_hub_wids: set[int] = set()
         self._hub_last_snapshot: str | None = None
-        self._peek_active = False
         self._last_synced_kitty_state: (
             tuple[
                 list[str],
@@ -79,11 +76,6 @@ class HubBridge:
 
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_hub_wids.discard(wid)
-
-    def _stop_peek(self) -> None:
-        if self._peek_active:
-            self._peek_active = False
-            self._client.peek_stop()
 
     def _write_to_hub_window(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
@@ -125,7 +117,6 @@ class HubBridge:
     def notify_hub_hidden(self, hub_win: Any) -> None:
         if self._is_shutting_down() or hub_win is None:
             return
-        self._stop_peek()
         hub_wid = int(hub_win.id)
         if hub_wid in self._ready_hub_wids:
             self._write_to_hub_window(hub_wid, encode_hub_hidden_dcs())
@@ -180,21 +171,6 @@ class HubBridge:
             self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
             self._on_bar_dirty(target_tm)
 
-    def on_daemon_peek(self, msg: dict[str, Any]) -> None:
-        if self._is_shutting_down():
-            return
-        if msg.get("op") in ("closed", "error"):
-            self._peek_active = False
-        targets = list(self._ready_hub_wids)
-        if not targets:
-            return
-        frame = encode_hub_peek_dcs(msg)
-        for wid in targets:
-            win = self._windows.boss.window_id_map.get(wid)
-            if win is not None and not self._hub.is_float_visible(win):
-                continue
-            self._write_to_hub_window(wid, frame)
-
     def handle_hub_action(self, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         raw_hub_wid = payload.get("hub_window_id")
@@ -204,6 +180,20 @@ class HubBridge:
             return
         if action == "focus" and payload.get("window_id") is not None:
             self._sessions.focus_window(int(payload["window_id"]))
+            return
+        if action == "peek" and payload.get("hc_id"):
+            hub_win = (
+                self._windows.boss.window_id_map.get(hub_wid)
+                if hub_wid is not None
+                else None
+            )
+            target_tm = (
+                (self._windows.window_tm(hub_win) if hub_win is not None else None)
+                or self._windows.find_last_session_tm()
+                or self._windows.boss.active_tab_manager
+            )
+            if target_tm is not None:
+                self._hub.open_peek_in_tm(target_tm, str(payload["hc_id"]))
             return
         raise ValueError(f"Unsupported hub-action: {action!r}")
 
@@ -308,9 +298,7 @@ class HubBridge:
     ) -> None:
         if req_id is None or self._is_shutting_down():
             return
-        self._write_to_hub_window(
-            hub_wid, encode_hub_reply_dcs(req_id, error=error)
-        )
+        self._write_to_hub_window(hub_wid, encode_hub_reply_dcs(req_id, error=error))
 
     def _finish_async_hub_action(
         self,
@@ -369,7 +357,6 @@ class HubBridge:
             sessions.attach_hc_async(
                 str(payload["hc_id"]),
                 session=str(payload.get("session") or ""),
-                is_task=bool(payload.get("is_task")),
                 cwd=str(payload.get("cwd") or "") or None,
                 title=str(payload.get("title") or "") or None,
                 on_done=self.sync_kitty_state,
@@ -423,38 +410,6 @@ class HubBridge:
                 on_error=on_err,
             )
             return True
-        if action == "rerun_task" and payload.get("line"):
-            old_hc = str(payload.get("hc_id") or "")
-            raw_sess = str(payload.get("session") or "")
-
-            def _after_rerun(_res: Any) -> None:
-                if not old_hc:
-                    self._finish_async_hub_action(hub_wid, req_id)
-                    return
-                try:
-                    sessions.remove_terminals_async(
-                        [old_hc],
-                        hub_window_id=hub_wid,
-                        on_done=lambda migrated: self._finish_async_hub_action(
-                            hub_wid, req_id, migrated=migrated
-                        ),
-                        on_error=lambda _exc: self._finish_async_hub_action(
-                            hub_wid, req_id
-                        ),
-                    )
-                except RECOVERABLE_ERRORS:
-                    self._finish_async_hub_action(hub_wid, req_id)
-
-            sessions.run_task_in_session_async(
-                str(payload["line"]),
-                key=parse_session_spec(raw_sess) if raw_sess else None,
-                machine=addr_machine(old_hc),
-                cwd=str(payload.get("cwd") or "") or None,
-                hub_window_id=hub_wid,
-                on_done=_after_rerun,
-                on_error=on_err,
-            )
-            return True
         return False
 
     def handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:
@@ -467,16 +422,6 @@ class HubBridge:
             self._hub.set_view_for_os_window(
                 int(hub_win.os_window_id), str(payload["view"])
             )
-            return
-        if action == "peek_start" and payload.get("hc_id"):
-            self._peek_active = True
-            self._client.peek_start(str(payload["hc_id"]))
-            return
-        if action == "peek_input" and payload.get("data_b64"):
-            self._client.peek_input(str(payload["data_b64"]))
-            return
-        if action == "peek_stop":
-            self._stop_peek()
             return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
@@ -546,5 +491,4 @@ class HubBridge:
         )
 
     def shutdown(self) -> None:
-        self._stop_peek()
         self._last_synced_kitty_state = None

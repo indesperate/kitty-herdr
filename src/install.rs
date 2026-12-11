@@ -262,6 +262,7 @@ mod tests {
         assert!(tmp.path().join("conf.d/mocha.conf").is_file());
         assert!(tmp.path().join("launch_wrapper.py").is_file());
         assert!(tmp.path().join("herdr/hooks.py").is_file());
+        assert!(tmp.path().join("herdr/toast.py").is_file());
         assert!(tmp.path().join("herdr/hub/manager.py").is_file());
         assert!(tmp.path().join("herdr/bar/bridge.py").is_file());
         assert_eq!(

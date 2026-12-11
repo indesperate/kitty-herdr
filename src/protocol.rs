@@ -1,6 +1,15 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 pub const USER_VAR_HC_ACTION: &str = "hc_act";
 pub const HUB_VIEW_INBOX: &str = "inbox";
@@ -43,13 +52,9 @@ pub enum HubAction {
     SetView {
         view: &'static str,
     },
-    PeekStart {
+    Peek {
         hc_id: String,
     },
-    PeekInput {
-        data_b64: String,
-    },
-    PeekStop,
     Focus {
         window_id: i64,
     },
@@ -59,7 +64,6 @@ pub enum HubAction {
     Attach {
         hc_id: String,
         session: String,
-        is_task: bool,
         cwd: String,
         title: String,
     },
@@ -83,12 +87,6 @@ pub enum HubAction {
         window_id: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
-    },
-    RerunTask {
-        hc_id: String,
-        line: String,
-        session: String,
-        cwd: String,
     },
 }
 
@@ -114,7 +112,7 @@ pub enum BossMessage {
     Bar(BarState),
     Snapshot(Box<SnapshotMessage>),
     Reply(ReplyMessage),
-    Peek(PeekMessage),
+    Toast(ToastMessage),
     Hidden,
 }
 
@@ -163,18 +161,24 @@ pub struct ReplyMessage {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct PeekMessage {
-    pub hc_id: String,
-    pub op: String,
-    pub data_b64: String,
-    pub cols: u16,
-    pub rows: u16,
-    pub interactive: bool,
-    pub reason: String,
-    pub finished: bool,
-    pub message: String,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ToastMessage {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub addr: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub app: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub session: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub msg: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub extra_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -194,7 +198,7 @@ pub struct StatusEntry {
     pub cwd: String,
     pub window_id: Option<i64>,
     pub hc_id: String,
-    pub exit_code: Option<i64>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub status_counts: Vec<(String, usize)>,
     pub status_since_ms: u64,
     pub unseen: bool,
@@ -289,6 +293,88 @@ pub fn addr_machine(address: &str) -> Option<&str> {
     }
 }
 
+pub const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
+pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
+
+pub fn collapse_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn argv_program_title<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+    let parts: Vec<&str> = argv
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let first = *parts.first()?;
+    let prog = std::path::Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .trim_start_matches('-');
+    if prog.is_empty() {
+        return None;
+    }
+    if SHELL_BIN_NAMES.contains(&prog) && parts.len() >= 3 && matches!(parts[1], "-c" | "-lc") {
+        let cmd = collapse_ws(parts[2]);
+        if !cmd.is_empty() {
+            return Some(cmd.chars().take(40).collect());
+        }
+    }
+    if WRAPPER_BIN_NAMES.contains(&prog) {
+        return None;
+    }
+    Some(prog.to_owned())
+}
+
+fn json_argv_strings(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve `(default_title, initial_title)` from a herdr-core terminal record.
+pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, String) {
+    let live_title = term
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .map(collapse_ws)
+        .unwrap_or_default();
+    let fg_argv = json_argv_strings(
+        term.and_then(|t| t.get("foreground"))
+            .and_then(|fg| fg.get("argv")),
+    );
+    let root_argv = json_argv_strings(term.and_then(|t| t.get("argv")));
+
+    let fg_prog = argv_program_title(&fg_argv).unwrap_or_default();
+    let root_prog = argv_program_title(&root_argv).unwrap_or_default();
+    let fb_clean = collapse_ws(fallback);
+
+    let default_title = if !root_prog.is_empty() {
+        root_prog
+    } else if !fg_prog.is_empty() {
+        fg_prog.clone()
+    } else {
+        fb_clean
+    };
+    let initial_title = if !live_title.is_empty() {
+        live_title
+    } else if !fg_prog.is_empty() {
+        fg_prog
+    } else {
+        default_title.clone()
+    };
+    (default_title, initial_title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_bar_and_snapshot_messages() {
+    fn decodes_bar_snapshot_and_toast_messages() {
         let bar_json = r#"{"herdr":"bar","session":"vps:dev","tabs":[{"tab_id":3,"title":"nvim","active":true,"status":"working","status_text":"42%"}],"errors":1,"blocked":2,"working":3,"done":4,"hub_open":true}"#;
         let msg: BossMessage = serde_json::from_str(bar_json).unwrap();
         match msg {
@@ -346,16 +432,67 @@ mod tests {
             _ => panic!("expected Snapshot"),
         }
 
-        let peek_json = r#"{"herdr":"peek","hc_id":"vps/t1","op":"reset","cols":120,"rows":36,"interactive":true}"#;
-        let msg: BossMessage = serde_json::from_str(peek_json).unwrap();
+        let toast_json = r#"{"herdr":"toast","addr":"vps/t1","state":"blocked","kind":"permission","app":"claude","session":"vps:dev","title":"Need approval","msg":"Run cargo test?","extra_count":2}"#;
+        let msg: BossMessage = serde_json::from_str(toast_json).unwrap();
         match msg {
-            BossMessage::Peek(p) => {
-                assert_eq!(p.hc_id, "vps/t1");
-                assert_eq!(p.op, "reset");
-                assert_eq!((p.cols, p.rows), (120, 36));
-                assert!(p.interactive);
+            BossMessage::Toast(t) => {
+                assert_eq!(t.addr, "vps/t1");
+                assert_eq!(t.state, "blocked");
+                assert_eq!(t.kind, "permission");
+                assert_eq!(t.app, "claude");
+                assert_eq!(t.session, "vps:dev");
+                assert_eq!(t.title, "Need approval");
+                assert_eq!(t.msg, "Run cargo test?");
+                assert_eq!(t.extra_count, 2);
             }
-            _ => panic!("expected Peek"),
+            _ => panic!("expected Toast"),
         }
+
+        // Null fields deserialize cleanly to defaults.
+        let null_toast = r#"{"herdr":"toast","addr":null,"state":"done","kind":null,"app":null,"session":null,"title":null,"msg":null,"extra_count":null}"#;
+        let msg: BossMessage = serde_json::from_str(null_toast).unwrap();
+        match msg {
+            BossMessage::Toast(t) => {
+                assert_eq!(t.state, "done");
+                assert_eq!(t.addr, "");
+                assert_eq!(t.extra_count, 0);
+            }
+            _ => panic!("expected Toast"),
+        }
+    }
+
+    #[test]
+    fn title_heuristics_match_shell_c_wrapper_and_live_title() {
+        let sh_cmd = json!({
+            "argv": ["/bin/sh", "-c", "cargo   test --all-targets"],
+            "title": ""
+        });
+        assert_eq!(
+            term_window_titles(Some(&sh_cmd), "dev"),
+            (
+                "cargo test --all-targets".into(),
+                "cargo test --all-targets".into()
+            )
+        );
+
+        let wrapped = json!({
+            "argv": ["/usr/bin/hc", "attach", "t1"],
+            "foreground": {"argv": ["/usr/bin/nvim", "src/main.rs"]},
+            "title": "main.rs - nvim"
+        });
+        assert_eq!(
+            term_window_titles(Some(&wrapped), "dev"),
+            ("nvim".into(), "main.rs - nvim".into())
+        );
+
+        let login_shell = json!({
+            "argv": ["-zsh"],
+            "foreground": {"argv": ["cargo", "build"]},
+            "title": ""
+        });
+        assert_eq!(
+            term_window_titles(Some(&login_shell), "dev"),
+            ("zsh".into(), "cargo".into())
+        );
     }
 }

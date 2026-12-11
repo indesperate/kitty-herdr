@@ -92,12 +92,8 @@ pub fn term_root_state(term: &Value) -> &str {
         .unwrap_or("")
 }
 
-pub fn term_is_task(term: &Value) -> bool {
-    !term.get("rm").and_then(Value::as_bool).unwrap_or(true)
-}
-
 pub fn term_is_restorable(term: &Value) -> bool {
-    term.get("state").and_then(Value::as_str) == Some("live") || term_is_task(term)
+    term.get("state").and_then(Value::as_str) == Some("live")
 }
 
 pub fn term_is_live_with_pid(term: &Value) -> bool {

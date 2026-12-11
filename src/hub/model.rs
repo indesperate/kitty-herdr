@@ -33,7 +33,6 @@ pub enum Mode {
     Normal,
     Prompt,
     ConfirmRm,
-    Peek,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +53,7 @@ pub struct MachineItem {
 pub struct LeftRow {
     pub key: String,
     pub pane: &'static str, // HUB_VIEW_TREE | HUB_VIEW_INBOX
-    pub kind: String,       // "session" | "osc" | "task"
+    pub kind: String,       // "session" | "osc"
     pub entry: StatusEntry,
     pub digit: Option<usize>,
 }
@@ -106,7 +105,6 @@ pub struct HitMap {
     pub inbox_div_y: Option<u16>,
     pub modal_rect: Option<Rect>,
     pub toast_rect: Option<Rect>,
-    pub peek_view_h: u16,
 }
 
 impl HitMap {
@@ -215,16 +213,16 @@ pub fn format_session_key(machine: Option<&str>, name: &str) -> String {
 
 fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     match state {
-        "error" | "failed" => Some((4, "error")),
+        "error" => Some((4, "error")),
         "blocked" => Some((3, "blocked")),
-        "working" | "running" => Some((2, "working")),
-        "done" | "finished" => Some((1, "done")),
+        "working" => Some((2, "working")),
+        "done" => Some((1, "done")),
         _ => None,
     }
 }
 
 pub fn is_inbox_section(section: &str) -> bool {
-    matches!(section, "osc" | "task")
+    section == "osc"
 }
 
 pub fn primary_inbox_entries(snapshot: &StatusSnapshot) -> Vec<&StatusEntry> {
@@ -483,14 +481,7 @@ pub fn tabs_and_panes_for_row(
                 key: format!("pane:{hc_id}"),
                 section: "pane".to_owned(),
                 state: e.state.clone(),
-                kind: Some(
-                    if row.kind == "task" {
-                        "task"
-                    } else {
-                        "terminal"
-                    }
-                    .to_owned(),
-                ),
+                kind: Some("terminal".to_owned()),
                 app: e.app.clone(),
                 title,
                 session: sname.clone(),
@@ -498,7 +489,6 @@ pub fn tabs_and_panes_for_row(
                 cwd: e.cwd.clone(),
                 window_id: e.window_id,
                 hc_id: hc_id.clone(),
-                exit_code: e.exit_code,
                 ..Default::default()
             },
         );
@@ -625,34 +615,26 @@ pub fn actions_for(
         ];
     }
 
-    let mut btns = vec![ActionBtn {
-        key: "p",
-        icon: T::ICON_TERM,
-        label: "peek",
-        color: T::CYAN,
-        primary: true,
-    }];
-    if row.kind == "task" && row.entry.state != "running" {
-        btns.push(ActionBtn {
-            key: "r",
-            icon: T::ICON_REFRESH,
-            label: "rerun",
-            color: T::GREEN,
+    vec![
+        ActionBtn {
+            key: "p",
+            icon: T::ICON_TERM,
+            label: "peek",
+            color: T::CYAN,
+            primary: true,
+        },
+        ActionBtn {
+            key: "x",
+            icon: T::ICON_TRASH,
+            label: "delete",
+            color: T::RED,
             primary: false,
-        });
-    }
-    btns.push(ActionBtn {
-        key: "x",
-        icon: T::ICON_TRASH,
-        label: "delete",
-        color: T::RED,
-        primary: false,
-    });
-    btns
+        },
+    ]
 }
 
 pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
-    let is_anim = |s: &str| matches!(s, "working" | "running" | "blocked");
+    let is_anim = |s: &str| matches!(s, "working" | "blocked");
     snapshot.machines.iter().any(|(_, st)| st == "connecting")
         || snapshot
             .entries

@@ -1,9 +1,11 @@
 use crate::daemon::store::{
-    LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, parse_seen_label, qualify_address, term_cwd,
-    term_is_live_with_pid, term_is_lost, term_is_task, term_label_session, term_root_state,
+    LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, display_session, parse_seen_label, qualify_address,
+    term_cwd, term_is_live_with_pid, term_is_lost, term_label_session, term_root_state,
 };
-use crate::protocol::addr_machine;
+use crate::protocol::{addr_machine, collapse_ws};
+use serde::Serialize;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,12 +18,17 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn is_urgent_state(state: &str) -> bool {
-    matches!(state, "blocked" | "error")
-}
-
 pub fn is_attention_state(state: &str) -> bool {
     matches!(state, "done" | "blocked" | "error")
+}
+
+fn attention_priority(state: &str) -> u8 {
+    match state {
+        "blocked" => 3,
+        "error" => 2,
+        "done" => 1,
+        _ => 0,
+    }
 }
 
 fn is_bar_status_event(etype: &str) -> bool {
@@ -31,9 +38,29 @@ fn is_bar_status_event(etype: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionEvent {
+    pub addr: String,
+    pub state: String,
+    pub kind: String,
+    pub app: String,
+    pub session: String,
+    pub title: String,
+    pub msg: String,
+    pub unseen_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttentionTarget {
+    pub addr: String,
+    pub session: String,
+    pub state: String,
+    pub unseen_count: usize,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EventAction {
-    Bell(String),
+    Attention(AttentionEvent),
     Restarted(String),
     Resync,
     UiDirty {
@@ -59,14 +86,12 @@ pub struct EventTracker {
     seeded: bool,
     hello_core_id: Option<String>,
     hello_core_name: Option<String>,
-    hello_features: HashSet<String>,
     machines: Vec<Value>,
     machines_loaded: bool,
     seen_watermarks: HashMap<String, u64>,
     status_since_ms: HashMap<String, u64>,
-    task_addrs: HashSet<String>,
     session_by_addr: HashMap<String, String>,
-    last_urgent: HashMap<String, String>,
+    last_attention: HashMap<String, (String, u64)>,
     lost_at: HashMap<String, Instant>,
     recently_restarted: HashMap<String, Instant>,
     pub pending_recovery: bool,
@@ -79,10 +104,6 @@ impl EventTracker {
 
     pub fn machines_loaded(&self) -> bool {
         self.machines_loaded
-    }
-
-    pub fn supports_feature(&self, feat: &str) -> bool {
-        self.hello_features.contains(feat)
     }
 
     #[cfg(test)]
@@ -98,23 +119,6 @@ impl EventTracker {
         self.machines
             .iter()
             .find(|m| m.get("name").and_then(Value::as_str) == Some(name))
-    }
-
-    pub fn terminal_size(&self, addr: &str) -> Option<(u16, u16)> {
-        let term = self.terminals.get(addr)?;
-        let cols = term
-            .get("cols")
-            .or_else(|| term.get("size").and_then(|s| s.get("cols")))
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&v| v > 0)?;
-        let rows = term
-            .get("rows")
-            .or_else(|| term.get("size").and_then(|s| s.get("rows")))
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&v| v > 0)?;
-        Some((cols, rows))
     }
 
     pub fn seen_watermarks(&self) -> &HashMap<String, u64> {
@@ -139,14 +143,6 @@ impl EventTracker {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.hello_features.clear();
-        if let Some(arr) = hello.get("features").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    self.hello_features.insert(s.to_owned());
-                }
-            }
-        }
     }
 
     /// Replace the cached machine list. Returns `true` if the list changed.
@@ -168,6 +164,100 @@ impl EventTracker {
         let term = self.terminals.get(addr)?;
         let cwd = term_cwd(term);
         if cwd.is_empty() { None } else { Some(cwd) }
+    }
+
+    fn resolved_session(&self, addr: &str) -> String {
+        let mut cur = addr.to_owned();
+        let mut visited = HashSet::new();
+        while !cur.is_empty() && visited.insert(cur.clone()) {
+            if let Some(sess_name) = self.session_by_addr.get(&cur)
+                && !sess_name.is_empty()
+            {
+                return display_session(addr_machine(addr), sess_name);
+            }
+            let Some(term) = self.terminals.get(&cur) else {
+                break;
+            };
+            if let Some(sess_name) = term_label_session(term) {
+                return display_session(addr_machine(addr), sess_name);
+            }
+            let Some(raw_parent) = term
+                .get("parent")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            else {
+                break;
+            };
+            let norm = self.normalize_parent(raw_parent);
+            cur = qualify_address(&norm, addr_machine(&cur));
+        }
+        String::new()
+    }
+
+    fn unseen_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
+        if term.get("state").and_then(Value::as_str) != Some("live") {
+            return None;
+        }
+        let state = term_root_state(term);
+        if !is_attention_state(state) {
+            return None;
+        }
+        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+        let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+        if since_ms > wm {
+            Some((state, since_ms))
+        } else {
+            None
+        }
+    }
+
+    pub fn unseen_attention_count(&self) -> usize {
+        self.terminals
+            .iter()
+            .filter(|(addr, term)| self.unseen_attention_state(addr, term).is_some())
+            .count()
+    }
+
+    pub fn pick_next_attention(&self, exclude_addr: Option<&str>) -> Option<AttentionTarget> {
+        let exclude = exclude_addr.filter(|s| !s.is_empty());
+        let mut total_unseen = 0usize;
+        let mut best: Option<(&str, &str, u64)> = None;
+
+        for (addr, term) in &self.terminals {
+            let Some((state, since_ms)) = self.unseen_attention_state(addr, term) else {
+                continue;
+            };
+            total_unseen += 1;
+            if exclude == Some(addr.as_str()) {
+                continue;
+            }
+            let cand = (addr.as_str(), state, since_ms);
+            let is_better = match best {
+                None => true,
+                Some((b_addr, b_state, b_since)) => {
+                    (
+                        Reverse(attention_priority(state)),
+                        Reverse(since_ms),
+                        addr.as_str(),
+                    ) < (
+                        Reverse(attention_priority(b_state)),
+                        Reverse(b_since),
+                        b_addr,
+                    )
+                }
+            };
+            if is_better {
+                best = Some(cand);
+            }
+        }
+
+        let (addr, state, _) = best?;
+        Some(AttentionTarget {
+            addr: addr.to_owned(),
+            session: self.resolved_session(addr),
+            state: state.to_owned(),
+            unseen_count: total_unseen,
+        })
     }
 
     pub fn is_lost_or_restarted(&mut self, addr: &str, now: Instant) -> bool {
@@ -354,9 +444,8 @@ impl EventTracker {
         self.terminals.remove(addr);
         self.status_since_ms.remove(addr);
         self.seen_watermarks.remove(addr);
-        self.task_addrs.remove(addr);
         self.session_by_addr.remove(addr);
-        self.last_urgent.remove(addr);
+        self.last_attention.remove(addr);
         self.lost_at.remove(addr);
         if include_recent {
             self.recently_restarted.remove(addr);
@@ -422,23 +511,75 @@ impl EventTracker {
         out.push(EventAction::Restarted(addr.to_owned()));
     }
 
-    fn check_urgent(&mut self, addr: &str, data: &Value, out: &mut Vec<EventAction>) {
-        let state = term_root_state(data);
-        if is_urgent_state(state) {
-            if self.last_urgent.get(addr).map(String::as_str) != Some(state) {
-                self.last_urgent.insert(addr.to_owned(), state.to_owned());
-                out.push(EventAction::Bell(addr.to_owned()));
-            }
-        } else {
-            self.last_urgent.remove(addr);
+    fn check_attention(&mut self, addr: &str, out: &mut Vec<EventAction>) {
+        let Some(term) = self.terminals.get(addr) else {
+            self.last_attention.remove(addr);
+            return;
+        };
+        if term.get("state").and_then(Value::as_str) != Some("live") {
+            self.last_attention.remove(addr);
+            return;
         }
+        let state = term_root_state(term);
+        if !is_attention_state(state) {
+            self.last_attention.remove(addr);
+            return;
+        }
+        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+        let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+        if since_ms <= wm {
+            return;
+        }
+        if self
+            .last_attention
+            .get(addr)
+            .is_some_and(|(prev_state, prev_ms)| prev_state == state && *prev_ms == since_ms)
+        {
+            return;
+        }
+
+        let state_owned = state.to_owned();
+        let status_obj = term.get("status").and_then(Value::as_object);
+        let status_str = |key: &str| -> String {
+            status_obj
+                .and_then(|s| s.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let app = status_str("app");
+        let kind = status_str("kind");
+        let msg = status_str("msg");
+        let mut title = status_str("title");
+        if title.is_empty() {
+            title = term
+                .get("title")
+                .and_then(Value::as_str)
+                .map(collapse_ws)
+                .unwrap_or_default();
+        }
+        let session = self.resolved_session(addr);
+        let unseen_count = self.unseen_attention_count();
+
+        self.last_attention
+            .insert(addr.to_owned(), (state_owned.clone(), since_ms));
+        out.push(EventAction::Attention(AttentionEvent {
+            addr: addr.to_owned(),
+            state: state_owned,
+            kind,
+            app,
+            session,
+            title,
+            msg,
+            unseen_count,
+        }));
     }
 
     fn store_full_record(
         &mut self,
         addr: &str,
         rec: &Value,
-        track_urgent: bool,
+        seed_attention: bool,
         fresh_fallback_ms: Option<u64>,
     ) {
         let prev_word = self
@@ -474,25 +615,21 @@ impl EventTracker {
 
         self.note_seen_from_labels(addr, stored.get("labels"));
 
-        if term_is_task(&stored) {
-            self.task_addrs.insert(addr.to_owned());
-        } else {
-            self.task_addrs.remove(addr);
-        }
         if let Some(sess) = term_label_session(&stored) {
             self.session_by_addr
                 .insert(addr.to_owned(), sess.to_owned());
         } else {
             self.session_by_addr.remove(addr);
         }
-        if track_urgent {
-            if is_urgent_state(new_word) {
-                self.last_urgent
-                    .insert(addr.to_owned(), new_word.to_owned());
-            } else {
-                self.last_urgent.remove(addr);
-            }
+
+        let is_live = stored.get("state").and_then(Value::as_str) == Some("live");
+        if !is_live || !is_attention_state(new_word) {
+            self.last_attention.remove(addr);
+        } else if seed_attention {
+            self.last_attention
+                .insert(addr.to_owned(), (new_word.to_owned(), next_ms));
         }
+
         self.terminals.insert(addr.to_owned(), stored);
     }
 
@@ -533,8 +670,7 @@ impl EventTracker {
         let mut tracked: HashSet<String> = HashSet::new();
         tracked.extend(self.terminals.keys().cloned());
         tracked.extend(self.session_by_addr.keys().cloned());
-        tracked.extend(self.task_addrs.iter().cloned());
-        tracked.extend(self.last_urgent.keys().cloned());
+        tracked.extend(self.last_attention.keys().cloned());
         tracked.extend(self.lost_at.keys().cloned());
         tracked.extend(self.status_since_ms.keys().cloned());
         tracked.extend(self.seen_watermarks.keys().cloned());
@@ -678,7 +814,7 @@ impl EventTracker {
                             });
                         }
                     }
-                    self.check_urgent(effective_addr, data, &mut out);
+                    self.check_attention(effective_addr, &mut out);
                     if addr_machine(effective_addr).is_some()
                         && self.pending_recovery
                         && term_is_live_with_pid(data)
@@ -780,7 +916,7 @@ impl EventTracker {
                             t.remove("status_ms");
                         }
                     }
-                    self.check_urgent(addr, data, &mut out);
+                    self.check_attention(addr, &mut out);
                 }
             }
             "turn" => {
@@ -875,13 +1011,8 @@ impl EventTracker {
                             }
                         }
                     }
-                    let was_task = self.task_addrs.contains(addr);
                     self.lost_at.remove(addr);
-                    self.last_urgent.remove(addr);
-                    let exit_code = data.get("exit_code").and_then(Value::as_i64);
-                    if was_task && !matches!(exit_code, None | Some(0)) {
-                        out.push(EventAction::Bell(addr.to_owned()));
-                    }
+                    self.last_attention.remove(addr);
                 }
             }
             "removed" if !addr.is_empty() => {
@@ -964,7 +1095,7 @@ mod tests {
                     "address": "t2",
                     "state": "live",
                     "pid": 200,
-                    "rm": false,
+                    "rm": true,
                     "cwd": "/proj",
                     "labels": {"kitty_session": "dev", "herdr.seen": "1000"}
                 }),
@@ -998,20 +1129,33 @@ mod tests {
         assert_eq!(tr.terminal("t1").unwrap()["status"]["state"], "working");
         assert_eq!(tr.terminal("t1").unwrap()["reported"]["ok"], true);
 
-        // status without status_ms changing root word -> uses now_ms; same root word preserves.
-        tr.handle_message_at(
+        // status without status_ms changing root word -> uses now_ms and emits Attention;
+        // same root word preserves status_since_ms and does NOT re-emit Attention.
+        let blocked_acts = tr.handle_message_at(
             &ev_msg(
                 13,
                 "status",
                 "t1",
-                json!({"status": {"state": "blocked", "app": "claude"}}),
+                json!({"status": {"state": "blocked", "app": "claude", "kind": "permission", "msg": "Allow?"}}),
             ),
             false,
             now,
             3000,
         );
         assert_eq!(tr.status_since_map().get("t1"), Some(&3000));
-        tr.handle_message_at(
+        assert!(
+            blocked_acts.contains(&EventAction::Attention(AttentionEvent {
+                addr: "t1".to_owned(),
+                state: "blocked".to_owned(),
+                kind: "permission".to_owned(),
+                app: "claude".to_owned(),
+                session: "dev".to_owned(),
+                title: String::new(),
+                msg: "Allow?".to_owned(),
+                unseen_count: 1,
+            }))
+        );
+        let dup_acts = tr.handle_message_at(
             &ev_msg(
                 14,
                 "status",
@@ -1023,6 +1167,12 @@ mod tests {
             3500,
         );
         assert_eq!(tr.status_since_map().get("t1"), Some(&3000));
+        assert!(
+            !dup_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_))),
+            "duplicate (state, status_since_ms) must not re-fire Attention"
+        );
 
         // 3. labels (with record preserving status_since_ms when root word unchanged, and without record)
         tr.handle_message_at(
@@ -1167,7 +1317,7 @@ mod tests {
         assert!(r_acts.contains(&EventAction::Restarted("t1".to_owned())));
         assert_eq!(tr.terminal("t1").unwrap()["pid"], 999);
 
-        // 11. finished -> state="finished", exit_code/signal/reason/finished_ms set, foreground removed
+        // 11. finished -> state="finished", no Attention emitted
         tr.handle_message_at(
             &ev_msg(
                 24,
@@ -1195,7 +1345,11 @@ mod tests {
             now,
             5000,
         );
-        assert!(fin_acts.contains(&EventAction::Bell("t2".to_owned())));
+        assert!(
+            !fin_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
         let t2_fin = tr.terminal("t2").unwrap();
         assert_eq!(t2_fin["state"], "finished");
         assert_eq!(t2_fin["exit_code"], 2);
@@ -1304,12 +1458,20 @@ mod tests {
                 ]
             }
         });
-        tr.handle_message_at(&sub, false, now, 6000);
+        let seed_acts = tr.handle_message_at(&sub, false, now, 6000);
+        // Seed must NOT emit Attention toast even when unseen.
+        assert!(
+            !seed_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
+        assert_eq!(tr.unseen_attention_count(), 1);
 
         // working is not an attention state -> None.
         assert_eq!(tr.mark_seen_at("t_work", 6000), None);
         // done with status_since_ms (5000) > seen (4000) -> bumps to max(now_ms, status_since_ms).
         assert_eq!(tr.mark_seen_at("t_done", 6000), Some(6000));
+        assert_eq!(tr.unseen_attention_count(), 0);
         assert_eq!(tr.seen_watermarks().get("t_done"), Some(&6000));
         assert_eq!(
             tr.terminal("t_done").unwrap()["labels"]["herdr.seen"],
@@ -1319,7 +1481,7 @@ mod tests {
         assert_eq!(tr.mark_seen_at("t_done", 7000), None);
 
         // New error status at 8000 makes it unseen again; clock skew now_ms < status_since_ms clamps to status_since_ms.
-        tr.handle_message_at(
+        let err_acts = tr.handle_message_at(
             &ev_msg(
                 6,
                 "status",
@@ -1330,7 +1492,188 @@ mod tests {
             now,
             7500,
         );
+        assert!(
+            err_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(ev) if ev.addr == "t_done" && ev.state == "error"))
+        );
         assert_eq!(tr.mark_seen_at("t_done", 7500), Some(8000));
         assert_eq!(tr.mark_seen_at("t_done", 8000), None);
+    }
+
+    #[test]
+    fn attention_events_and_pick_next_attention_priority_and_exclude() {
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 1,
+                "terminals": [
+                    {
+                        "address": "t_done_new",
+                        "state": "live",
+                        "status": {"state": "done", "app": "task", "title": "build"},
+                        "status_ms": 9000,
+                        "labels": {"kitty_session": "local"}
+                    },
+                    {
+                        "address": "vps/t_err",
+                        "state": "live",
+                        "status": {"state": "error", "app": "codex", "msg": "failed"},
+                        "status_ms": 5000,
+                        "labels": {"kitty_session": "dev"}
+                    },
+                    {
+                        "address": "t_dead",
+                        "state": "finished",
+                        "status": {"state": "blocked"},
+                        "status_ms": 99999,
+                        "labels": {"kitty_session": "local"}
+                    }
+                ]
+            }
+        });
+        let seed_acts = tr.handle_message_at(&sub, false, now, 10000);
+        assert!(
+            !seed_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
+        assert_eq!(tr.unseen_attention_count(), 2);
+
+        // error beats done even though done is newer.
+        assert_eq!(
+            tr.pick_next_attention(None),
+            Some(AttentionTarget {
+                addr: "vps/t_err".to_owned(),
+                session: "vps:dev".to_owned(),
+                state: "error".to_owned(),
+                unseen_count: 2,
+            })
+        );
+        // Excluding vps/t_err falls through to t_done_new.
+        assert_eq!(
+            tr.pick_next_attention(Some("vps/t_err")),
+            Some(AttentionTarget {
+                addr: "t_done_new".to_owned(),
+                session: "local".to_owned(),
+                state: "done".to_owned(),
+                unseen_count: 2,
+            })
+        );
+
+        // Created live terminal with unseen blocked status emits Attention with resolved remote session.
+        let created_acts = tr.handle_message_at(
+            &ev_msg(
+                2,
+                "created",
+                "vps/t_blk_a",
+                json!({
+                    "address": "vps/t_blk_a",
+                    "state": "live",
+                    "title": "Claude",
+                    "status": {"state": "blocked", "kind": "permission", "app": "claude", "msg": "Run tests?"},
+                    "status_ms": 11000,
+                    "labels": {"kitty_session": "api"}
+                }),
+            ),
+            false,
+            now,
+            11000,
+        );
+        assert!(
+            created_acts.contains(&EventAction::Attention(AttentionEvent {
+                addr: "vps/t_blk_a".to_owned(),
+                state: "blocked".to_owned(),
+                kind: "permission".to_owned(),
+                app: "claude".to_owned(),
+                session: "vps:api".to_owned(),
+                title: "Claude".to_owned(),
+                msg: "Run tests?".to_owned(),
+                unseen_count: 3,
+            }))
+        );
+
+        // Second blocked terminal with same timestamp: tie-breaks by addr ("t_blk_0" < "vps/t_blk_a").
+        tr.handle_message_at(
+            &ev_msg(
+                3,
+                "created",
+                "t_blk_0",
+                json!({
+                    "address": "t_blk_0",
+                    "state": "live",
+                    "status": {"state": "blocked"},
+                    "status_ms": 11000,
+                    "labels": {"kitty_session": "local"}
+                }),
+            ),
+            false,
+            now,
+            11000,
+        );
+        assert_eq!(
+            tr.pick_next_attention(None).map(|t| t.addr),
+            Some("t_blk_0".to_owned())
+        );
+
+        // Newer blocked beats older blocked.
+        tr.handle_message_at(
+            &ev_msg(
+                4,
+                "status",
+                "vps/t_blk_a",
+                json!({"status": {"state": "blocked", "msg": "New prompt"}, "status_ms": 12000}),
+            ),
+            false,
+            now,
+            12000,
+        );
+        assert_eq!(
+            tr.pick_next_attention(None).map(|t| t.addr),
+            Some("vps/t_blk_a".to_owned())
+        );
+
+        // Mark all others seen; when only one unseen remains and it is excluded -> None.
+        tr.mark_seen_at("t_done_new", 13000);
+        tr.mark_seen_at("vps/t_err", 13000);
+        tr.mark_seen_at("t_blk_0", 13000);
+        assert_eq!(tr.unseen_attention_count(), 1);
+        assert_eq!(tr.pick_next_attention(Some("vps/t_blk_a")), None);
+
+        // Leaving attention state and returning re-fires Attention.
+        let work_acts = tr.handle_message_at(
+            &ev_msg(
+                5,
+                "status",
+                "vps/t_blk_a",
+                json!({"status": {"state": "working"}, "status_ms": 14000}),
+            ),
+            false,
+            now,
+            14000,
+        );
+        assert!(
+            !work_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
+        assert_eq!(tr.unseen_attention_count(), 0);
+        let again_acts = tr.handle_message_at(
+            &ev_msg(
+                6,
+                "status",
+                "vps/t_blk_a",
+                json!({"status": {"state": "done", "app": "claude", "msg": "All set"}, "status_ms": 15000}),
+            ),
+            false,
+            now,
+            15000,
+        );
+        assert!(again_acts.iter().any(|a| {
+            matches!(a, EventAction::Attention(ev) if ev.addr == "vps/t_blk_a" && ev.state == "done" && ev.unseen_count == 1)
+        }));
     }
 }

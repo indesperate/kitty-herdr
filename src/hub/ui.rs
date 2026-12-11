@@ -28,18 +28,11 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn is_elapsed_state(state: &str) -> bool {
-    matches!(
-        state,
-        "working" | "running" | "blocked" | "error" | "failed" | "done" | "finished"
-    )
+    matches!(state, "working" | "blocked" | "error" | "done")
 }
 
 fn is_unseen_attention(entry: &StatusEntry) -> bool {
-    entry.unseen
-        && matches!(
-            entry.state.as_str(),
-            "done" | "finished" | "blocked" | "error" | "failed"
-        )
+    entry.unseen && matches!(entry.state.as_str(), "done" | "blocked" | "error")
 }
 
 fn attention_color(state: &str, frame: usize) -> Color {
@@ -771,9 +764,7 @@ fn render_left_pane(
                 e.title.as_str()
             };
             let (pi, pc) = T::program_icon(prog_src);
-            let label = if e.section == "task" {
-                e.title.as_str()
-            } else if !e.app.is_empty() {
+            let label = if !e.app.is_empty() {
                 e.app.as_str()
             } else if !e.title.is_empty() {
                 e.title.as_str()
@@ -1040,20 +1031,14 @@ fn build_status_lines(
 
     let scol = T::state_color(&e.state);
     let (g, _) = T::state_glyph(&e.state, ctrl.anim_frame);
-    let exit_v = if row.kind == "task" && e.state == "failed" {
-        e.exit_code.map(|c| format!("exit {c}")).unwrap_or_default()
-    } else {
-        String::new()
-    };
     let unseen = is_unseen_attention(e);
     let elapsed = is_elapsed_state(&e.state)
         .then(|| format_elapsed(e.status_since_ms, now_ms))
         .flatten();
     let mut st_segs = vec![Span::raw(" ")];
-    st_segs.extend(T::chip_spans(&g, &e.state, scol, &exit_v, "", None));
+    st_segs.extend(T::chip_spans(&g, &e.state, scol, "", "", None));
     if let Some(kind) = e.kind.as_deref()
         && !kind.is_empty()
-        && kind != "task"
     {
         st_segs.push(Span::raw(" "));
         st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW, "", "", None));
@@ -1082,9 +1067,7 @@ fn build_status_lines(
         fill_bg: None,
     });
 
-    let detail = if row.kind == "task" {
-        e.title.as_str()
-    } else if !e.msg.is_empty() {
+    let detail = if !e.msg.is_empty() {
         e.msg.as_str()
     } else if e.title != e.app {
         e.title.as_str()
@@ -2202,11 +2185,7 @@ fn render_frame_at(
         render_bottom_border(buf, bot_y, cols);
     }
 
-    let cursor_xy = if ctrl.mode == Mode::Peek
-        && let Some(peek) = ctrl.peek.as_ref()
-    {
-        crate::hub::peek::render_peek_modal(buf, area, ctrl, peek, &mut hit_map)
-    } else if ctrl.mode == Mode::Prompt
+    let cursor_xy = if ctrl.mode == Mode::Prompt
         && let Some(pr) = ctrl.prompt.as_ref()
     {
         render_prompt_modal(buf, area, ctrl, pr, &mut hit_map)

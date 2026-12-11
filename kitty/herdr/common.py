@@ -24,6 +24,8 @@ _DEFAULT_HISTORY_LINES = 2000
 USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_BAR = "hc_bar"
+USER_VAR_HC_PEEK = "hc_peek"
+USER_VAR_HC_TOAST = "hc_toast"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 LABEL_KITTY_SESSION = "kitty_session"
@@ -41,7 +43,6 @@ WRAPPER_BIN_NAMES = frozenset(
         "hc",
         "herdr-core",
         "herdr-hc-wrap",
-        "herdr-hc-task",
         "kitty-herdr",
     }
 )
@@ -275,10 +276,6 @@ def term_label_session(term: dict[str, Any]) -> str:
     return ""
 
 
-def term_is_task(term: dict[str, Any]) -> bool:
-    return not term.get("rm", True)
-
-
 def term_is_live_with_pid(term: dict[str, Any]) -> bool:
     return term.get("state") == "live" and term.get("pid") is not None
 
@@ -392,14 +389,12 @@ def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
     return encode_hub_dcs(payload)
 
 
-def encode_hub_peek_dcs(msg: dict[str, Any]) -> bytes:
-    payload = {k: v for k, v in msg.items() if k != "event"}
-    payload["herdr"] = "peek"
-    return encode_hub_dcs(payload)
-
-
 def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
     return encode_hub_dcs({"herdr": "bar", **payload})
+
+
+def encode_toast_dcs(payload: dict[str, Any]) -> bytes:
+    return encode_hub_dcs({"herdr": "toast", **payload})
 
 
 def _history_lines() -> int:
@@ -424,17 +419,8 @@ def make_attach_exec_prefix(hc_bin: str, address: str) -> list[str]:
     ]
 
 
-def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
-    hist = str(_history_lines())
-    if not is_task:
-        return [hc_bin, "attach", "--history", hist, address]
-    script = (
-        '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
-        'printf "\\n[%s — press Enter to close]" "$3"; '
-        "IFS= read -r _; "
-        '"$1" rm "$3" 2>/dev/null || true'
-    )
-    return ["/bin/sh", "-c", script, "herdr-hc-task", hc_bin, hist, address]
+def make_pane_cmd(hc_bin: str, address: str) -> list[str]:
+    return [hc_bin, "attach", "--history", str(_history_lines()), address]
 
 
 def pane_launch_args(key: SessionKey, hc_id: str, cwd: str | None) -> list[str]:

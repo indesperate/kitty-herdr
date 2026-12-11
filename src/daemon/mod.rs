@@ -9,7 +9,6 @@ use crate::daemon::events::{EventAction, EventTracker, now_epoch_ms};
 use crate::daemon::plan::{
     build_session_plan, classify_startup_plan, collect_startup_candidates, pick_host_replacement,
     pick_new_session_name, rank_best_startup_candidate, single_created_session_plan,
-    term_window_titles,
 };
 use crate::daemon::put::{PUT_FILE_TIMEOUT, put_files};
 use crate::daemon::snapshot::{
@@ -19,16 +18,12 @@ use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, MirrorSync,
     SESSIONS_DOC, apply_batch, display_session, listing_machine_states, listing_terms_by_addr,
     parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses,
-    term_cwd, term_is_lost, term_is_restorable, term_is_task, term_session_name,
-    validate_session_name,
+    term_cwd, term_is_lost, term_is_restorable, term_session_name, validate_session_name,
 };
 use crate::daemon::transport::{
-    DEFAULT_CALL_TIMEOUT, PeekStreamEvent, RpcError, TransportEvent, TransportHandle,
-    spawn_transport,
+    DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
-use crate::protocol::{TabInfo, addr_machine};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use bytes::Bytes;
+use crate::protocol::{TabInfo, addr_machine, term_window_titles};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -47,9 +42,6 @@ use tokio::time::{sleep, timeout};
 const BOSS_WAKE_FRAME: &[u8] = b"\x1bP@kitty-cmd{\"w\":1}\x1b\\";
 const STARTUP_REMOTE_DOC_TIMEOUT: Duration = Duration::from_millis(250);
 const SNAPSHOT_PUSH_COOLDOWN: Duration = Duration::from_millis(40);
-const PEEK_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
-const PEEK_FLUSH_BYTES: usize = 16 * 1024;
-const PEEK_DEFAULT_HISTORY: u32 = 2000;
 
 #[derive(Debug, Deserialize)]
 struct BossRequest {
@@ -76,8 +68,6 @@ struct BossRequest {
     old_name: String,
     #[serde(default)]
     new_name: String,
-    #[serde(default)]
-    line: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -137,20 +127,6 @@ struct SnapshotPushState {
     push_task: Option<JoinHandle<()>>,
 }
 
-#[derive(Default)]
-struct PeekRelayState {
-    stream_id: u64,
-    active: bool,
-    addr: String,
-    cols: u16,
-    rows: u16,
-    history: u32,
-    first_sent: bool,
-    buf: Vec<u8>,
-    flush_task: Option<JoinHandle<()>>,
-    fallback_task: Option<JoinHandle<()>>,
-}
-
 struct Shared {
     transport: TransportHandle,
     events: RefCell<EventTracker>,
@@ -158,7 +134,6 @@ struct Shared {
     detached_cache: RefCell<DetachedSnapsCache>,
     kitty_state: RefCell<KittyWindowState>,
     snap_push: RefCell<SnapshotPushState>,
-    peek: RefCell<PeekRelayState>,
     out_tx: mpsc::UnboundedSender<Value>,
     in_flight: RefCell<HashMap<u64, JoinHandle<()>>>,
     flush_tasks: RefCell<HashMap<Option<String>, JoinHandle<()>>>,
@@ -707,20 +682,18 @@ async fn op_spawn_detached_tab(
     shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
-    line: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<Value, RpcError> {
-    let is_task = line.is_some();
     let created = shared
         .rpc(
             "terminal.run",
             json!({
                 "no_parent": true,
-                "keep": !is_task,
-                "rm": !is_task,
+                "keep": true,
+                "rm": true,
                 "on": machine,
                 "argv": [],
-                "line": line,
+                "line": Value::Null,
                 "cwd": cwd,
                 "env": {},
                 "labels": { LABEL_KITTY_SESSION: name },
@@ -734,10 +707,7 @@ async fn op_spawn_detached_tab(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let title: String = line
-        .map(|s| s.chars().take(40).collect())
-        .unwrap_or_default();
-    let new_tab = make_single_tab_value(&addr, &title);
+    let new_tab = make_single_tab_value(&addr, "");
 
     let cached_snap = shared
         .detached_cache
@@ -1090,7 +1060,6 @@ async fn op_terminal_info(
     let (default_title, initial_title) = term_window_titles(Some(&t), fallback_title);
     Ok(json!({
         "terminal": t,
-        "is_task": term_is_task(&t),
         "cwd": term_cwd(&t),
         "default_title": default_title,
         "initial_title": initial_title,
@@ -1380,7 +1349,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                 .timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_CALL_TIMEOUT);
-            let res = shared.transport.call(&method, params.clone(), dur).await;
+            let res = shared.transport.call(&method, params, dur).await;
             if let Ok(ref val) = res {
                 match method.as_str() {
                     "terminal.run" => {
@@ -1389,9 +1358,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                     }
                     "machine.list" => {
                         apply_machines(&shared, extract_machines(val));
-                    }
-                    m if m.starts_with("machine.") => {
-                        spawn_refresh_machines(Rc::clone(&shared));
                     }
                     _ => {}
                 }
@@ -1424,7 +1390,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                 &shared,
                 req.machine.as_deref(),
                 &req.name,
-                req.line.as_deref(),
                 req.cwd.as_deref(),
             )
             .await?;
@@ -1496,251 +1461,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
     }
 }
 
-fn stop_active_peek(shared: &Shared) {
-    let old_stream = {
-        let mut p = shared.peek.borrow_mut();
-        if let Some(h) = p.flush_task.take() {
-            h.abort();
-        }
-        if let Some(h) = p.fallback_task.take() {
-            h.abort();
-        }
-        p.buf.clear();
-        p.active = false;
-        let id = p.stream_id;
-        p.stream_id = p.stream_id.wrapping_add(1);
-        id
-    };
-    if old_stream > 0 {
-        shared.transport.peek_stop(old_stream);
-    }
-}
-
-fn flush_peek_buf(shared: &Shared) {
-    let (addr, bytes) = {
-        let mut p = shared.peek.borrow_mut();
-        if let Some(h) = p.flush_task.take() {
-            h.abort();
-        }
-        if !p.active || p.buf.is_empty() {
-            p.buf.clear();
-            return;
-        }
-        p.first_sent = true;
-        (p.addr.clone(), std::mem::take(&mut p.buf))
-    };
-    let _ = shared.out_tx.send(json!({
-        "event": "peek",
-        "hc_id": addr,
-        "op": "data",
-        "data_b64": B64.encode(&bytes),
-    }));
-}
-
-fn normalize_crlf(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() + text.len() / 16);
-    let mut prev_cr = false;
-    for b in text.bytes() {
-        if b == b'\n' && !prev_cr {
-            out.push(b'\r');
-        }
-        out.push(b);
-        prev_cr = b == b'\r';
-    }
-    out
-}
-
-fn extract_read_text(val: &Value) -> String {
-    for key in ["output", "text", "data"] {
-        if let Some(s) = val.get(key).and_then(Value::as_str) {
-            return s.to_owned();
-        }
-    }
-    if let Some(arr) = val.get("lines").and_then(Value::as_array) {
-        let lines: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-        return lines.join("\n");
-    }
-    val.as_str().unwrap_or("").to_owned()
-}
-
-fn handle_peek_stream_event(shared: &Rc<Shared>, ev: PeekStreamEvent) {
-    match ev {
-        PeekStreamEvent::Opened {
-            stream_id,
-            addr,
-            cols,
-            rows,
-            interactive,
-        } => {
-            {
-                let mut p = shared.peek.borrow_mut();
-                if !p.active || p.stream_id != stream_id {
-                    return;
-                }
-                p.cols = cols;
-                p.rows = rows;
-                p.first_sent = false;
-                p.buf.clear();
-            }
-            let _ = shared.out_tx.send(json!({
-                "event": "peek",
-                "hc_id": addr,
-                "op": "reset",
-                "cols": cols,
-                "rows": rows,
-                "interactive": interactive,
-            }));
-        }
-        PeekStreamEvent::Data { stream_id, bytes } => {
-            let flush_now = {
-                let mut p = shared.peek.borrow_mut();
-                if !p.active || p.stream_id != stream_id {
-                    return;
-                }
-                p.buf.extend_from_slice(&bytes);
-                !p.first_sent || p.buf.len() >= PEEK_FLUSH_BYTES
-            };
-            if flush_now {
-                flush_peek_buf(shared);
-            } else {
-                let mut p = shared.peek.borrow_mut();
-                if p.flush_task.is_none() {
-                    let shared_clone = Rc::clone(shared);
-                    p.flush_task = Some(tokio::task::spawn_local(async move {
-                        sleep(PEEK_FLUSH_INTERVAL).await;
-                        shared_clone.peek.borrow_mut().flush_task = None;
-                        flush_peek_buf(&shared_clone);
-                    }));
-                }
-            }
-        }
-        PeekStreamEvent::Resize {
-            stream_id,
-            cols,
-            rows,
-        } => {
-            let addr = {
-                let p = shared.peek.borrow();
-                if !p.active || p.stream_id != stream_id {
-                    return;
-                }
-                p.addr.clone()
-            };
-            flush_peek_buf(shared);
-            {
-                let mut p = shared.peek.borrow_mut();
-                p.cols = cols;
-                p.rows = rows;
-            }
-            let _ = shared.out_tx.send(json!({
-                "event": "peek",
-                "hc_id": addr,
-                "op": "resize",
-                "cols": cols,
-                "rows": rows,
-            }));
-        }
-        PeekStreamEvent::Closed { stream_id, reason } => {
-            let addr = {
-                let p = shared.peek.borrow();
-                if !p.active || p.stream_id != stream_id {
-                    return;
-                }
-                p.addr.clone()
-            };
-            flush_peek_buf(shared);
-            shared.peek.borrow_mut().active = false;
-            let _ = shared.out_tx.send(json!({
-                "event": "peek",
-                "hc_id": addr,
-                "op": "closed",
-                "reason": reason,
-                "finished": false,
-            }));
-        }
-        PeekStreamEvent::AttachFailed {
-            stream_id,
-            addr,
-            error,
-        } => {
-            let (cols, rows, history) = {
-                let p = shared.peek.borrow();
-                if !p.active || p.stream_id != stream_id {
-                    return;
-                }
-                (p.cols, p.rows, p.history)
-            };
-            if error.class == "rpc" && error.kind == "finished" {
-                let shared_clone = Rc::clone(shared);
-                let addr_clone = addr.clone();
-                let handle = tokio::task::spawn_local(async move {
-                    let res = shared_clone
-                        .rpc(
-                            "terminal.read",
-                            json!({"terminal": addr_clone, "lines": history}),
-                        )
-                        .await;
-                    let still_same = {
-                        let mut p = shared_clone.peek.borrow_mut();
-                        p.fallback_task = None;
-                        p.active && p.stream_id == stream_id
-                    };
-                    if !still_same {
-                        return;
-                    }
-                    shared_clone.peek.borrow_mut().active = false;
-                    match res {
-                        Ok(val) => {
-                            let text = extract_read_text(&val);
-                            let bytes = normalize_crlf(&text);
-                            let _ = shared_clone.out_tx.send(json!({
-                                "event": "peek",
-                                "hc_id": addr_clone,
-                                "op": "reset",
-                                "cols": cols,
-                                "rows": rows,
-                                "interactive": false,
-                            }));
-                            if !bytes.is_empty() {
-                                let _ = shared_clone.out_tx.send(json!({
-                                    "event": "peek",
-                                    "hc_id": addr_clone,
-                                    "op": "data",
-                                    "data_b64": B64.encode(&bytes),
-                                }));
-                            }
-                            let _ = shared_clone.out_tx.send(json!({
-                                "event": "peek",
-                                "hc_id": addr_clone,
-                                "op": "closed",
-                                "reason": "finished",
-                                "finished": true,
-                            }));
-                        }
-                        Err(read_err) => {
-                            let _ = shared_clone.out_tx.send(json!({
-                                "event": "peek",
-                                "hc_id": addr_clone,
-                                "op": "error",
-                                "message": read_err.display_message(),
-                            }));
-                        }
-                    }
-                });
-                shared.peek.borrow_mut().fallback_task = Some(handle);
-            } else {
-                shared.peek.borrow_mut().active = false;
-                let _ = shared.out_tx.send(json!({
-                    "event": "peek",
-                    "hc_id": addr,
-                    "op": "error",
-                    "message": error.display_message(),
-                }));
-            }
-        }
-    }
-}
-
 fn dispatch_line(shared: &Rc<Shared>, line: &str) {
     if line.is_empty() {
         return;
@@ -1775,64 +1495,6 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
             } else if changed && wants_live {
                 schedule_snapshot_push(shared, false, false, None, None);
             }
-            return;
-        }
-        "peek_start" => {
-            let addr = if !req.addr.is_empty() {
-                req.addr
-            } else {
-                req.terminal
-            };
-            if addr.is_empty() {
-                return;
-            }
-            let history = req
-                .params
-                .get("history")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(PEEK_DEFAULT_HISTORY);
-            let (cols, rows, use_size_control) = {
-                let ev = shared.events.borrow();
-                let (c, r) = ev.terminal_size(&addr).unwrap_or((80, 24));
-                (c, r, ev.supports_feature("size_control"))
-            };
-            stop_active_peek(shared);
-            let stream_id = {
-                let mut p = shared.peek.borrow_mut();
-                p.stream_id = p.stream_id.wrapping_add(1).max(1);
-                p.active = true;
-                p.addr = addr.clone();
-                p.cols = cols;
-                p.rows = rows;
-                p.history = history;
-                p.first_sent = false;
-                p.buf.clear();
-                p.stream_id
-            };
-            shared
-                .transport
-                .peek_start(stream_id, addr, cols, rows, history, use_size_control);
-            return;
-        }
-        "peek_input" => {
-            if let Some(b64) = req.params.get("data_b64").and_then(Value::as_str)
-                && let Ok(raw) = B64.decode(b64)
-                && !raw.is_empty()
-            {
-                let (active, stream_id) = {
-                    let p = shared.peek.borrow();
-                    (p.active, p.stream_id)
-                };
-                if active {
-                    shared.transport.peek_input(stream_id, Bytes::from(raw));
-                }
-            }
-            return;
-        }
-        "peek_stop" => {
-            stop_active_peek(shared);
             return;
         }
         "set_pending_recovery" => {
@@ -1970,6 +1632,22 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
         return;
     }
 
+    if req.op == "next_attention" {
+        let exclude = if req.addr.is_empty() {
+            None
+        } else {
+            Some(req.addr.as_str())
+        };
+        let val = shared
+            .events
+            .borrow()
+            .pick_next_attention(exclude)
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or(Value::Null);
+        shared.send_reply(boss_id, Ok(val));
+        return;
+    }
+
     let default_timeout = if req.op == "put_files" {
         PUT_FILE_TIMEOUT.saturating_mul(req.paths.len().max(1) as u32)
     } else {
@@ -2002,7 +1680,6 @@ async fn run_event_processor(
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             TransportEvent::Log(msg) => shared.send_log(msg),
-            TransportEvent::Peek(peek_ev) => handle_peek_stream_event(&shared, peek_ev),
             TransportEvent::Connected {
                 hello,
                 is_reconnect,
@@ -2022,8 +1699,18 @@ async fn run_event_processor(
                         .handle_message(&msg, is_reconnect, Instant::now());
                 for action in actions {
                     match action {
-                        EventAction::Bell(addr) => {
-                            let _ = shared.out_tx.send(json!({"event": "bell", "addr": addr}));
+                        EventAction::Attention(ev) => {
+                            let _ = shared.out_tx.send(json!({
+                                "event": "attention",
+                                "addr": ev.addr,
+                                "state": ev.state,
+                                "kind": ev.kind,
+                                "app": ev.app,
+                                "session": ev.session,
+                                "title": ev.title,
+                                "msg": ev.msg,
+                                "unseen_count": ev.unseen_count,
+                            }));
                         }
                         EventAction::Restarted(addr) => {
                             let _ = shared
@@ -2156,7 +1843,6 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
             detached_cache: RefCell::new(DetachedSnapsCache::default()),
             kitty_state: RefCell::new(KittyWindowState::default()),
             snap_push: RefCell::new(SnapshotPushState::default()),
-            peek: RefCell::new(PeekRelayState::default()),
             out_tx,
             in_flight: RefCell::new(HashMap::new()),
             flush_tasks: RefCell::new(HashMap::new()),
@@ -2171,7 +1857,6 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
 
         // Shutdown cleanly on stdin EOF.
         ev_handle.abort();
-        stop_active_peek(&shared);
         {
             let mut sp = shared.snap_push.borrow_mut();
             if let Some(h) = sp.cooldown_task.take() {
@@ -2196,9 +1881,9 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::transport::{
-        Frame, FrameCodec, KIND_CLOSE, KIND_DATA, KIND_FACTS, KIND_RESIZE, KIND_SIZE_CONTROL,
-    };
+    use crate::daemon::transport::{Frame, FrameCodec, KIND_DATA};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
     use std::cell::Cell;
     use std::fs;
@@ -2535,7 +2220,6 @@ mod tests {
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
                 kitty_state: RefCell::new(KittyWindowState::default()),
                 snap_push: RefCell::new(SnapshotPushState::default()),
-                peek: RefCell::new(PeekRelayState::default()),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
                 flush_tasks: RefCell::new(HashMap::new()),
@@ -2543,9 +2227,28 @@ mod tests {
             let ev_handle =
                 tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
 
-            // Wait for urgent bell event from status push
-            let bell = next_matching(&mut out_rx, |v| v["event"] == "bell").await;
-            assert_eq!(bell["addr"], "t1");
+            // Wait for attention event from status push
+            let attn = next_matching(&mut out_rx, |v| v["event"] == "attention").await;
+            assert_eq!(attn["addr"], "t1");
+            assert_eq!(attn["state"], "blocked");
+            assert_eq!(attn["app"], "claude");
+            assert_eq!(attn["session"], "dev");
+            assert_eq!(attn["title"], "Need approval");
+            assert_eq!(attn["unseen_count"], 1);
+
+            // Sync in-RAM next_attention op returns t1 (or null when t1 is excluded)
+            dispatch_line(&shared, r#"{"id":100,"op":"next_attention","addr":""}"#);
+            let na_reply = next_matching(&mut out_rx, |v| v["id"] == 100).await;
+            assert_eq!(na_reply["ok"], true);
+            assert_eq!(na_reply["result"]["addr"], "t1");
+            assert_eq!(na_reply["result"]["session"], "dev");
+            assert_eq!(na_reply["result"]["state"], "blocked");
+            assert_eq!(na_reply["result"]["unseen_count"], 1);
+
+            dispatch_line(&shared, r#"{"id":101,"op":"next_attention","addr":"t1"}"#);
+            let na_excl = next_matching(&mut out_rx, |v| v["id"] == 101).await;
+            assert_eq!(na_excl["ok"], true);
+            assert_eq!(na_excl["result"], Value::Null);
 
             // Instant in-memory event_state query includes seeded + cwd!
             dispatch_line(&shared, r#"{"id":1,"op":"event_state","addr":"t1"}"#);
@@ -2588,6 +2291,7 @@ mod tests {
             let ti_reply = next_matching(&mut out_rx, |v| v["id"] == 11).await;
             assert_eq!(ti_reply["result"]["cwd"], "/tmp/work");
             assert_eq!(ti_reply["result"]["default_title"], "nvim");
+            assert!(ti_reply["result"].get("is_task").is_none());
 
             dispatch_line(&shared, r#"{"id":12,"op":"is_stream_loss","machine":null,"addr":"t1"}"#);
             let sl_reply = next_matching(&mut out_rx, |v| v["id"] == 12).await;
@@ -2609,6 +2313,11 @@ mod tests {
             dispatch_line(&shared, r#"{"op":"mark_seen","addr":"t1"}"#);
             let dirty = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty" && v["bar"] == true).await;
             assert_eq!(dirty["bar"], true);
+
+            // After mark_seen, next_attention returns null
+            dispatch_line(&shared, r#"{"id":102,"op":"next_attention"}"#);
+            let na_after = next_matching(&mut out_rx, |v| v["id"] == 102).await;
+            assert_eq!(na_after["result"], Value::Null);
 
             // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes!
             dispatch_line(
@@ -2787,7 +2496,6 @@ mod tests {
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
                 kitty_state: RefCell::new(KittyWindowState::default()),
                 snap_push: RefCell::new(SnapshotPushState::default()),
-                peek: RefCell::new(PeekRelayState::default()),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
                 flush_tasks: RefCell::new(HashMap::new()),
@@ -2810,272 +2518,6 @@ mod tests {
             assert_eq!(reply["result"]["kind"], "single");
             assert_eq!(reply["result"]["session"], "local-dev");
             assert_eq!(reply["result"]["pane"]["hc_id"], "t1");
-
-            ev_handle.abort();
-            server.abort();
-            drop(shared);
-        }));
-    }
-
-    #[test]
-    fn multiplexed_zero_resize_peek_and_finished_read_fallback() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = LocalSet::new();
-
-        rt.block_on(local.run_until(async {
-            let td = tempdir().unwrap();
-            let sock_path = td.path().join("hc_peek.sock");
-            let listener = UnixListener::bind(&sock_path).unwrap();
-
-            let saw_resize = Rc::new(Cell::new(false));
-            let saw_facts = Rc::new(RefCell::new(Vec::<Value>::new()));
-            let saw_input = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
-            let saw_close = Rc::new(Cell::new(false));
-            let attach_params = Rc::new(RefCell::new(Vec::<Value>::new()));
-
-            let sr_srv = Rc::clone(&saw_resize);
-            let sf_srv = Rc::clone(&saw_facts);
-            let si_srv = Rc::clone(&saw_input);
-            let sc_srv = Rc::clone(&saw_close);
-            let ap_srv = Rc::clone(&attach_params);
-
-            let server = tokio::task::spawn_local(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut hello_line = String::new();
-                reader.read_line(&mut hello_line).await.unwrap();
-                reader
-                    .get_mut()
-                    .write_all(
-                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true,"features":["size_control","resize_notifications"],"core":{"id":"c1","name":"local"}}}"#,
-                    )
-                    .await
-                    .unwrap();
-                reader.get_mut().write_all(b"\n").await.unwrap();
-
-                let leftover = reader.buffer().to_vec();
-                let mut parts = FramedParts::new(reader.into_inner(), FrameCodec);
-                parts.read_buf.extend_from_slice(&leftover);
-                let mut framed = Framed::from_parts(parts);
-
-                while let Some(Ok(frame)) = framed.next().await {
-                    if frame.channel == 12 {
-                        match frame.kind {
-                            KIND_RESIZE => sr_srv.set(true),
-                            KIND_FACTS => {
-                                if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
-                                    sf_srv.borrow_mut().push(v);
-                                }
-                            }
-                            KIND_DATA => si_srv.borrow_mut().push(frame.payload.to_vec()),
-                            KIND_CLOSE => sc_srv.set(true),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    if frame.channel != 0 || frame.kind != KIND_DATA {
-                        continue;
-                    }
-                    let req: Value = serde_json::from_slice(&frame.payload).unwrap();
-                    let id = req["id"].as_u64().unwrap();
-                    let method = req["method"].as_str().unwrap();
-                    let params = &req["params"];
-
-                    match method {
-                        "events.subscribe" => {
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "channel": 7,
-                                    "seq": 1,
-                                    "terminals": [
-                                        {"address": "t_live", "state": "live", "pid": 10, "rm": true, "cols": 132, "rows": 42, "labels": {"kitty_session": "dev"}},
-                                        {"address": "t_done", "state": "finished", "rm": false, "exit_code": 0, "cols": 100, "rows": 30, "labels": {"kitty_session": "dev"}}
-                                    ]
-                                }
-                            });
-                            framed
-                                .send(Frame {
-                                    channel: 0,
-                                    kind: KIND_DATA,
-                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                                })
-                                .await
-                                .unwrap();
-                        }
-                        "machine.list" => {
-                            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"machines": []}});
-                            framed
-                                .send(Frame {
-                                    channel: 0,
-                                    kind: KIND_DATA,
-                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                                })
-                                .await
-                                .unwrap();
-                        }
-                        "terminal.attach" => {
-                            ap_srv.borrow_mut().push(params.clone());
-                            if params["terminal"] == "t_live" {
-                                // Send attach reply with channel 12, then DATA + SIZE_CONTROL!
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {"channel": 12, "cols": 132, "rows": 42}
-                                });
-                                framed
-                                    .send(Frame {
-                                        channel: 0,
-                                        kind: KIND_DATA,
-                                        payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                                    })
-                                    .await
-                                    .unwrap();
-                                framed
-                                    .send(Frame {
-                                        channel: 12,
-                                        kind: KIND_DATA,
-                                        payload: Bytes::from_static(b"\x1b[32mhello peek\x1b[0m\r\n"),
-                                    })
-                                    .await
-                                    .unwrap();
-                                // Server notifies leader resized to 140x50.
-                                let mut sc_payload = Vec::with_capacity(5);
-                                sc_payload.extend_from_slice(&140u16.to_le_bytes());
-                                sc_payload.extend_from_slice(&50u16.to_le_bytes());
-                                sc_payload.push(0u8);
-                                framed
-                                    .send(Frame {
-                                        channel: 12,
-                                        kind: KIND_SIZE_CONTROL,
-                                        payload: Bytes::from(sc_payload),
-                                    })
-                                    .await
-                                    .unwrap();
-                            } else {
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32000,
-                                        "message": "terminal finished",
-                                        "data": {"kind": "finished"}
-                                    }
-                                });
-                                framed
-                                    .send(Frame {
-                                        channel: 0,
-                                        kind: KIND_DATA,
-                                        payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                                    })
-                                    .await
-                                    .unwrap();
-                            }
-                        }
-                        "terminal.read" => {
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {"output": "build ok\ndone\n"}
-                            });
-                            framed
-                                .send(Frame {
-                                    channel: 0,
-                                    kind: KIND_DATA,
-                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                                })
-                                .await
-                                .unwrap();
-                        }
-                        _ => {}
-                    }
-                }
-            });
-
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-            let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
-            let shared = Rc::new(Shared {
-                transport,
-                events: RefCell::new(EventTracker::default()),
-                mirror: RefCell::new(MirrorSync::default()),
-                detached_cache: RefCell::new(DetachedSnapsCache::default()),
-                kitty_state: RefCell::new(KittyWindowState::default()),
-                snap_push: RefCell::new(SnapshotPushState::default()),
-                peek: RefCell::new(PeekRelayState::default()),
-                out_tx,
-                in_flight: RefCell::new(HashMap::new()),
-                flush_tasks: RefCell::new(HashMap::new()),
-            });
-            let ev_handle =
-                tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
-
-            let _ = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty").await;
-
-            // 1. Live zero-resize peek on t_live (132x42, size_control+resumed).
-            dispatch_line(
-                &shared,
-                r#"{"op":"peek_start","addr":"t_live","params":{"history":2000}}"#,
-            );
-            let reset =
-                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "reset").await;
-            assert_eq!(reset["hc_id"], "t_live");
-            assert_eq!(reset["cols"], 132);
-            assert_eq!(reset["rows"], 42);
-            assert_eq!(reset["interactive"], true);
-
-            let data =
-                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "data").await;
-            let raw = B64.decode(data["data_b64"].as_str().unwrap()).unwrap();
-            assert_eq!(raw, b"\x1b[32mhello peek\x1b[0m\r\n");
-
-            let rsz =
-                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "resize").await;
-            assert_eq!(rsz["cols"], 140);
-            assert_eq!(rsz["rows"], 50);
-
-            // Forward interactive keystroke on multiplexed channel (0 SIGWINCH).
-            let inp = json!({"op": "peek_input", "params": {"data_b64": B64.encode(b"ls\r")}});
-            dispatch_line(&shared, &serde_json::to_string(&inp).unwrap());
-            // Stop peek -> sends KIND_CLOSE.
-            sleep(Duration::from_millis(20)).await;
-            dispatch_line(&shared, r#"{"op":"peek_stop"}"#);
-            sleep(Duration::from_millis(20)).await;
-
-            assert!(!saw_resize.get(), "Peek must NEVER send KIND_RESIZE (0 SIGWINCH)");
-            assert_eq!(saw_facts.borrow().len(), 1);
-            assert_eq!(saw_facts.borrow()[0]["size"], json!({"cols": 140, "rows": 50}));
-            assert_eq!(saw_input.borrow().as_slice(), &[b"ls\r".to_vec()]);
-            assert!(saw_close.get(), "peek_stop must send KIND_CLOSE");
-            assert_eq!(attach_params.borrow()[0]["size_control"], true);
-            assert_eq!(attach_params.borrow()[0]["resumed"], true);
-            assert_eq!(attach_params.borrow()[0]["cols"], 132);
-            assert_eq!(attach_params.borrow()[0]["rows"], 42);
-
-            // 2. Finished task falls back cleanly to terminal.read with CRLF normalization!
-            dispatch_line(
-                &shared,
-                r#"{"op":"peek_start","addr":"t_done","params":{"history":2000}}"#,
-            );
-            let done_reset = next_matching(&mut out_rx, |v| {
-                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "reset"
-            })
-            .await;
-            assert_eq!(done_reset["interactive"], false);
-            let done_data = next_matching(&mut out_rx, |v| {
-                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "data"
-            })
-            .await;
-            let done_raw = B64.decode(done_data["data_b64"].as_str().unwrap()).unwrap();
-            assert_eq!(done_raw, b"build ok\r\ndone\r\n");
-            let done_closed = next_matching(&mut out_rx, |v| {
-                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "closed"
-            })
-            .await;
-            assert_eq!(done_closed["finished"], true);
 
             ev_handle.abort();
             server.abort();

@@ -108,13 +108,12 @@ class HerdrClient:
         self,
         *,
         argv: list[str] | None = None,
-        line: str | None = None,
         cwd: str | None = None,
         on: str | None = None,
         labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
-        keep: bool = False,
-        rm: bool = False,
+        keep: bool = True,
+        rm: bool = True,
     ) -> dict[str, Any]:
         return self._call_dict(
             "terminal.run",
@@ -124,7 +123,7 @@ class HerdrClient:
                 "rm": rm,
                 "on": on,
                 "argv": argv or [],
-                "line": line,
+                "line": None,
                 "cwd": cwd,
                 "env": {},
                 "labels": labels or {},
@@ -136,13 +135,12 @@ class HerdrClient:
         self,
         *,
         argv: list[str] | None = None,
-        line: str | None = None,
         cwd: str | None = None,
         on: str | None = None,
         labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
-        keep: bool = False,
-        rm: bool = False,
+        keep: bool = True,
+        rm: bool = True,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
@@ -155,7 +153,7 @@ class HerdrClient:
                 "rm": rm,
                 "on": on,
                 "argv": argv or [],
-                "line": line,
+                "line": None,
                 "cwd": cwd,
                 "env": {},
                 "labels": labels or {},
@@ -222,7 +220,6 @@ class HerdrClient:
         machine: str | None,
         name: str,
         *,
-        line: str | None = None,
         cwd: str | None = None,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
@@ -232,7 +229,6 @@ class HerdrClient:
             {
                 "machine": machine,
                 "name": name,
-                "line": line,
                 "cwd": cwd,
             },
             on_reply=on_reply,
@@ -389,22 +385,13 @@ class HerdrClient:
         res = self.transport.request_sync("claim_startup", {})
         return res if isinstance(res, dict) else None
 
-    def peek_start(self, addr: str, *, history: int = 2000) -> None:
-        if addr:
-            self.transport.notify(
-                "peek_start",
-                {"addr": addr, "params": {"history": history}},
-            )
-
-    def peek_input(self, data_b64: str) -> None:
-        if data_b64:
-            self.transport.notify(
-                "peek_input",
-                {"params": {"data_b64": data_b64}},
-            )
-
-    def peek_stop(self) -> None:
-        self.transport.notify("peek_stop", {})
+    def next_attention(self, exclude_addr: str = "") -> dict[str, Any] | None:
+        res = self.transport.request_sync(
+            "next_attention",
+            {"addr": exclude_addr},
+            timeout=_EVENT_STATE_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else None
 
     def event_state(self, addr: str) -> dict[str, Any]:
         res = self.transport.request_sync(
@@ -452,7 +439,7 @@ class HcEventSubscriber:
         self,
         client: HerdrClient,
         *,
-        on_bell: Callable[[str], None] | None = None,
+        on_attention: Callable[[dict[str, Any]], None] | None = None,
         on_restarted: Callable[[str], None] | None = None,
         on_resync: Callable[[], None] | None = None,
         on_ui_dirty: Callable[[bool], None] | None = None,
@@ -460,15 +447,13 @@ class HcEventSubscriber:
             [str, tuple[int, int, int, int], bool, str | None, int | None], None
         ]
         | None = None,
-        on_peek: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._client = client
-        self._on_bell = on_bell
+        self._on_attention = on_attention
         self._on_restarted = on_restarted
         self._on_resync = on_resync
         self._on_ui_dirty = on_ui_dirty
         self._on_hub_snapshot = on_hub_snapshot
-        self._on_peek = on_peek
 
     def session_for_addr(self, addr: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -483,9 +468,9 @@ class HcEventSubscriber:
 
     def handle_message(self, msg: dict[str, Any]) -> None:
         ev = msg.get("event")
-        if ev == "bell":
-            if (addr := str(msg.get("addr") or "")) and self._on_bell is not None:
-                self._on_bell(addr)
+        if ev == "attention":
+            if str(msg.get("addr") or "") and self._on_attention is not None:
+                self._on_attention(msg)
         elif ev == "restarted":
             if (addr := str(msg.get("addr") or "")) and self._on_restarted is not None:
                 self._on_restarted(addr)
@@ -515,8 +500,5 @@ class HcEventSubscriber:
                         str(raw_view) if raw_view else None,
                         int(raw_twid) if raw_twid is not None else None,
                     )
-        elif ev == "peek":
-            if self._on_peek is not None:
-                self._on_peek(msg)
         elif ev == "log" and (text := str(msg.get("message") or "")):
             log_kitty_error(text)

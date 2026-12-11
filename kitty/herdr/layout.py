@@ -50,12 +50,11 @@ def materialize_session_plan(
         for pane in panes:
             hc_id = str(pane["hc_id"])
             cwd = str(pane.get("cwd") or "")
-            is_task = bool(pane.get("is_task"))
             session.add_window(
                 [
                     "--type=window",
                     *pane_launch_args(key, hc_id, cwd),
-                    *make_pane_cmd(hc_bin, hc_id, is_task=is_task),
+                    *make_pane_cmd(hc_bin, hc_id),
                 ]
             )
             if old_wid := int(pane.get("serialized_id") or 0):

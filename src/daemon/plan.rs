@@ -1,28 +1,16 @@
 use crate::daemon::store::{
     display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_is_restorable,
-    term_is_task, term_label_session, term_session_name,
+    term_label_session, term_session_name,
 };
 use crate::hub::model::random_session_name;
-use crate::protocol::{addr_machine, split_session_display};
+use crate::protocol::{addr_machine, split_session_display, term_window_titles};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-
-const WRAPPER_BIN_NAMES: [&str; 6] = [
-    "hc",
-    "herdr-core",
-    "herdr-hc-wrap",
-    "herdr-hc-task",
-    "herdr-hc-peek",
-    "kitty-herdr",
-];
-const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PanePlan {
     pub hc_id: String,
-    pub is_task: bool,
     pub cwd: String,
     pub serialized_id: i64,
     pub default_title: String,
@@ -61,102 +49,10 @@ impl CandidateKey {
     }
 }
 
-fn collapse_ws(raw: &str) -> String {
-    let mut out = String::new();
-    for word in raw.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
-}
-
-fn basename(s: &str) -> &str {
-    Path::new(s)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(s)
-}
-
-fn value_to_trimmed_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.trim().to_owned(),
-        Value::Null => String::new(),
-        other => other.to_string().trim().to_owned(),
-    }
-}
-
-pub fn argv_program_title(argv: Option<&[Value]>) -> String {
-    let Some(items) = argv else {
-        return String::new();
-    };
-    let parts: Vec<String> = items
-        .iter()
-        .map(value_to_trimmed_string)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return String::new();
-    }
-    let prog = basename(&parts[0]).trim_start_matches('-');
-    if SHELL_BIN_NAMES.contains(&prog)
-        && parts.len() >= 3
-        && matches!(parts[1].as_str(), "-c" | "-lc")
-    {
-        let cmd_line = collapse_ws(&parts[2]);
-        if !cmd_line.is_empty() {
-            return cmd_line.chars().take(40).collect();
-        }
-    }
-    if WRAPPER_BIN_NAMES.contains(&prog) {
-        return String::new();
-    }
-    prog.to_owned()
-}
-
-pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, String) {
-    let live_title = term
-        .and_then(|t| t.get("title"))
-        .and_then(Value::as_str)
-        .map(collapse_ws)
-        .unwrap_or_default();
-    let fg_argv = term
-        .and_then(|t| t.get("foreground"))
-        .and_then(|fg| fg.get("argv"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice);
-    let root_argv = term
-        .and_then(|t| t.get("argv"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice);
-
-    let fg_prog = argv_program_title(fg_argv);
-    let root_prog = argv_program_title(root_argv);
-    let fb_clean = collapse_ws(fallback);
-
-    let default_title = if !root_prog.is_empty() {
-        root_prog
-    } else if !fg_prog.is_empty() {
-        fg_prog.clone()
-    } else {
-        fb_clean
-    };
-    let initial_title = if !live_title.is_empty() {
-        live_title
-    } else if !fg_prog.is_empty() {
-        fg_prog
-    } else {
-        default_title.clone()
-    };
-    (default_title, initial_title)
-}
-
 fn pane_plan_from_term(hc_id: &str, info: &Value, serialized_id: i64, fallback: &str) -> PanePlan {
     let (default_title, initial_title) = term_window_titles(Some(info), fallback);
     PanePlan {
         hc_id: hc_id.to_owned(),
-        is_task: term_is_task(info),
         cwd: term_cwd(info),
         serialized_id,
         default_title,
@@ -306,12 +202,8 @@ pub fn build_session_plan(
         .collect();
 
     orphans.sort_by(|(a1, i1), (a2, i2)| {
-        (term_is_task(i1) as u8)
-            .cmp(&(term_is_task(i2) as u8))
-            .then_with(|| {
-                value_as_i64_lossy(i1.get("created_ms"))
-                    .cmp(&value_as_i64_lossy(i2.get("created_ms")))
-            })
+        value_as_i64_lossy(i1.get("created_ms"))
+            .cmp(&value_as_i64_lossy(i2.get("created_ms")))
             .then_with(|| a1.cmp(a2))
     });
 
@@ -533,11 +425,7 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
     if plan.pane_count == 0 || plan.tabs.is_empty() {
         return None;
     }
-    if plan.pane_count == 1
-        && plan.tabs.len() == 1
-        && plan.tabs[0].title.is_empty()
-        && !plan.tabs[0].panes[0].is_task
-    {
+    if plan.pane_count == 1 && plan.tabs.len() == 1 && plan.tabs[0].title.is_empty() {
         return Some(StartupClaim::Single {
             session: plan.session,
             machine: plan.machine,
@@ -548,7 +436,6 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
     if plan.tabs.len() > 1
         && plan.active_tab_index == 0
         && plan.tabs[0].panes.len() == 1
-        && !plan.tabs[0].panes[0].is_task
         && plan.tabs[0].layout == "splits"
         && plan.tabs[0].layout_state.is_none()
     {
@@ -588,49 +475,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn title_heuristics_match_shell_c_wrapper_and_live_title() {
-        let sh_task = json!({
-            "argv": ["/bin/sh", "-c", "cargo   test --all-targets"],
-            "title": ""
-        });
-        assert_eq!(
-            term_window_titles(Some(&sh_task), "dev"),
-            (
-                "cargo test --all-targets".into(),
-                "cargo test --all-targets".into()
-            )
-        );
-
-        let wrapped = json!({
-            "argv": ["/usr/bin/hc", "attach", "t1"],
-            "foreground": {"argv": ["/usr/bin/nvim", "src/main.rs"]},
-            "title": "main.rs - nvim"
-        });
-        assert_eq!(
-            term_window_titles(Some(&wrapped), "dev"),
-            ("nvim".into(), "main.rs - nvim".into())
-        );
-
-        let login_shell = json!({
-            "argv": ["-zsh"],
-            "foreground": {"argv": ["cargo", "build"]},
-            "title": ""
-        });
-        assert_eq!(
-            term_window_titles(Some(&login_shell), "dev"),
-            ("zsh".into(), "cargo".into())
-        );
-    }
-
-    #[test]
     fn build_session_plan_reconciles_saved_tabs_layout_state_and_sorted_orphans() {
         let listing = json!({
             "terminals": [
                 {"address": "t1", "state": "live", "rm": true, "cwd": "/repo", "argv": ["zsh"], "created_ms": 100, "labels": {"kitty_session": "dev"}},
                 {"address": "t2", "state": "live", "rm": true, "cwd": "/repo", "argv": ["nvim"], "created_ms": 200, "labels": {"kitty_session": "dev"}},
-                {"address": "t3", "state": "live", "rm": false, "cwd": "/repo", "argv": ["sh", "-c", "make test"], "created_ms": 50, "labels": {"kitty_session": "dev"}},
+                {"address": "t3", "state": "live", "rm": true, "cwd": "/repo", "argv": ["sh", "-c", "make test"], "created_ms": 50, "labels": {"kitty_session": "dev"}},
                 {"address": "t4", "state": "live", "rm": true, "cwd": "/repo", "argv": ["fish"], "created_ms": 300, "labels": {"kitty_session": "dev"}},
-                {"address": "t_dead", "state": "finished", "rm": true, "cwd": "/repo", "labels": {"kitty_session": "dev"}},
+                {"address": "t_dead", "state": "finished", "rm": false, "cwd": "/repo", "labels": {"kitty_session": "dev"}},
             ]
         });
         let terms = listing_terms_by_addr(Some(&listing));
@@ -673,11 +525,10 @@ mod tests {
         assert_eq!(plan.tabs[0].panes[0].serialized_id, 10);
         assert_eq!(plan.tabs[0].panes[1].serialized_id, 11);
 
-        // Orphans tab: non-task t4 sorted before task t3 even though t3 has smaller created_ms.
+        // Orphans tab sorted by created_ms then addr.
         assert_eq!(plan.tabs[1].panes.len(), 2);
-        assert_eq!(plan.tabs[1].panes[0].hc_id, "t4");
-        assert_eq!(plan.tabs[1].panes[1].hc_id, "t3");
-        assert!(plan.tabs[1].panes[1].is_task);
+        assert_eq!(plan.tabs[1].panes[0].hc_id, "t3");
+        assert_eq!(plan.tabs[1].panes[1].hc_id, "t4");
     }
 
     #[test]

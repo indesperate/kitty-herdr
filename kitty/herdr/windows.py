@@ -374,26 +374,6 @@ class WindowRegistry:
         tm = self.find_last_session_tm()
         return int(tm.os_window_id) if tm is not None else None
 
-    def _attention_os_window_id(self) -> int:
-        if (os_wid := self.find_last_session_os_window_id()) is not None:
-            return os_wid
-        tm = self.boss.active_tab_manager
-        return int(tm.os_window_id) if tm is not None else 0
-
-    def trigger_urgent_bell(self, addr: str) -> None:
-        win = self.find_window_by_hc_id(addr)
-        if win is not None:
-            if self.is_window_focused(win):
-                return
-            win.on_bell()
-            target_os_wid = int(win.os_window_id)
-        else:
-            target_os_wid = self._attention_os_window_id()
-        self.boss.ring_bell_if_allowed(target_os_wid)
-        if target_os_wid:
-            with suppress(ImportError, RuntimeError):
-                kitty_fdt().request_attention(target_os_wid)
-
     def anchor_window_in_tm(self, tm: Any, window_id: int | None = None) -> Any:
         if window_id is not None:
             win = self.boss.window_id_map.get(window_id)
@@ -424,7 +404,9 @@ class WindowRegistry:
 
     # --- Layout snapshot, CWD & window launch ---
 
-    def snapshot_tab_manager(self, tm: Any) -> SessionSnapshot:
+    def snapshot_tab_manager(
+        self, tm: Any, *, exclude_wids: set[int] | None = None
+    ) -> SessionSnapshot:
         tabs_data: list[TabSnap] = []
         active_tab = tm.active_tab
         active_tab_index = 0
@@ -437,12 +419,15 @@ class WindowRegistry:
             for w in tab:
                 if self.hub.is_float_window(w):
                     continue
+                wid = int(w.id)
+                if exclude_wids and wid in exclude_wids:
+                    continue
                 hc_id = self.hc_id(w)
                 if not hc_id:
                     continue
                 if active_window is not None and w.id == active_window.id:
                     active_hc_id = hc_id
-                windows_data.append({"hc_id": hc_id, "kitty_window_id": int(w.id)})
+                windows_data.append({"hc_id": hc_id, "kitty_window_id": wid})
 
             if not windows_data:
                 continue
@@ -522,7 +507,6 @@ class WindowRegistry:
         key: SessionKey,
         hc_id: str,
         *,
-        is_task: bool = True,
         cwd: str | None = None,
         location: str = "tab",
         src_win: Any = None,
@@ -548,7 +532,7 @@ class WindowRegistry:
             launch_args.append("--keep-focus")
 
         opts, _ = launch_mod.parse_launch_args(launch_args)
-        cmd = make_pane_cmd(find_hc_binary(), hc_id, is_task=is_task)
+        cmd = make_pane_cmd(find_hc_binary(), hc_id)
         win = launch_mod.launch(
             self.boss,
             opts,

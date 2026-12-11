@@ -9,14 +9,11 @@ from .common import (
     SessionKey,
     SessionSnapshot,
     addr_machine,
-    cancel_kitty_timer,
     listing_machine_states,
     listing_terms_by_addr,
     log_kitty_error,
-    schedule_kitty_timer,
     snapshot_layout_payload,
     term_is_live_with_pid,
-    term_is_task,
     term_session_name,
 )
 from .rpc import HerdrClient
@@ -27,12 +24,11 @@ if TYPE_CHECKING:
     from .store import WorkspaceStore
     from .windows import WindowRegistry
 
-_AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _DROPPED_SESSION_TTL_SECONDS = 60.0
 
 
 class RecoveryManager:
-    """Handles debounced layout autosaves, stream-loss detection, and pane recovery."""
+    """Handles event-driven layout saves, stream-loss detection, and pane recovery."""
 
     def __init__(
         self,
@@ -56,7 +52,6 @@ class RecoveryManager:
         self._on_pending_recovery_changed = on_pending_recovery_changed
         self._last_pending_recovery = False
         self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
-        self._autosave_timers: dict[int, int] = {}
         self._dropped_panes: dict[SessionKey, set[str]] = {}
         self._recently_dropped_sessions: dict[SessionKey, float] = {}
         self._resync_req_id: int | None = None
@@ -72,18 +67,12 @@ class RecoveryManager:
     def invalidate_saved_layout(self, key: SessionKey) -> None:
         self._last_saved_layout.pop(key, None)
 
-    def cancel_autosave_timer(self, tm: Any) -> None:
-        if tm is None:
-            return
-        tid = self._autosave_timers.pop(int(tm.os_window_id), None)
-        cancel_kitty_timer(tid)
-
-    def schedule_autosave(
+    def save_if_changed(
         self,
         tm: Any,
         *,
         key_hint: SessionKey | None = None,
-        reset: bool = True,
+        exclude_wids: set[int] | None = None,
     ) -> None:
         windows = self._windows
         if (
@@ -93,51 +82,29 @@ class RecoveryManager:
             or self._is_shutting_down()
         ):
             return
-        os_wid = int(tm.os_window_id)
-        if not reset and os_wid in self._autosave_timers:
-            return
         key = key_hint or windows.tm_session_key(tm)
         if key is None or key in self._dropped_panes:
             return
-
-        self.cancel_autosave_timer(tm)
-
-        def _fire(_timer_id: int | None) -> None:
-            self._autosave_timers.pop(os_wid, None)
-            live_tm = windows.boss.os_window_map.get(os_wid)
-            if (
-                self._is_shutting_down()
-                or windows.boss.is_quitting
-                or live_tm is None
-                or windows.is_detaching(live_tm)
-                or key in self._dropped_panes
-            ):
-                return
-            snap = windows.snapshot_tab_manager(live_tm)
-            if not snap["tabs"]:
-                return
-            layout_payload = snapshot_layout_payload(snap)
-            if self._last_saved_layout.get(key) == layout_payload:
-                return
-            full_snap: SessionSnapshot = {
-                **snap,
-                "updated_ms": int(time.time() * 1000),
-            }
-            self._last_saved_layout[key] = layout_payload
-            try:
-                self._store.save_snapshot_notify(key, full_snap)
-            except RECOVERABLE_ERRORS as exc:
-                self._last_saved_layout.pop(key, None)
-                log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
-
-        tid = schedule_kitty_timer(_AUTOSAVE_DEBOUNCE_SECONDS, _fire)
-        if tid is not None:
-            self._autosave_timers[os_wid] = tid
+        snap = windows.snapshot_tab_manager(tm, exclude_wids=exclude_wids)
+        if not snap["tabs"]:
+            return
+        layout_payload = snapshot_layout_payload(snap)
+        if self._last_saved_layout.get(key) == layout_payload:
+            return
+        full_snap: SessionSnapshot = {
+            **snap,
+            "updated_ms": int(time.time() * 1000),
+        }
+        self._last_saved_layout[key] = layout_payload
+        try:
+            self._store.save_snapshot_notify(key, full_snap)
+        except RECOVERABLE_ERRORS as exc:
+            self._last_saved_layout.pop(key, None)
+            log_kitty_error(f"herdr layout save failed for {key.display}: {exc}")
 
     def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
     ) -> None:
-        self.cancel_autosave_timer(tm)
         snap = self._windows.snapshot_tab_manager(tm)
         if not snap["tabs"]:
             return
@@ -152,7 +119,6 @@ class RecoveryManager:
     def save_snapshot_notify(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
     ) -> None:
-        self.cancel_autosave_timer(tm)
         snap = self._windows.snapshot_tab_manager(tm)
         if not snap["tabs"]:
             return
@@ -195,7 +161,6 @@ class RecoveryManager:
     def record_stream_drop(
         self, tm: Any, key: SessionKey, hc_id: str, *, has_other_windows: bool
     ) -> None:
-        self.cancel_autosave_timer(tm)
         self._dropped_panes.setdefault(key, set()).add(hc_id)
         if not has_other_windows:
             self._windows.mark_detaching(tm)
@@ -232,25 +197,18 @@ class RecoveryManager:
         key: SessionKey,
         hc_id: str,
         *,
-        is_task: bool | None = None,
         cwd: str | None = None,
         title: str | None = None,
         term: dict[str, Any] | None = None,
     ) -> Any:
-        if term is None and (is_task is None or not title):
+        if term is None and not title:
             with suppress(*RECOVERABLE_ERRORS):
                 info = self._client.terminal_info(hc_id, session=key.display)
                 if info is not None and isinstance(info.get("terminal"), dict):
                     term = info["terminal"]
-        eff_is_task = (
-            term_is_task(term)
-            if (is_task is None and term is not None)
-            else bool(is_task)
-        )
         return self._windows.launch_hc_window(
             key,
             hc_id,
-            is_task=eff_is_task,
             cwd=cwd,
             location="tab",
             src_win=self._windows.anchor_window_in_tm(tm),
@@ -334,7 +292,6 @@ class RecoveryManager:
                             tm,
                             key,
                             addr,
-                            is_task=term_is_task(info),
                             term=info,
                         )
             if not dropped_addrs:
@@ -355,9 +312,6 @@ class RecoveryManager:
         self._sync_pending_recovery()
 
     def shutdown(self) -> None:
-        for tid in list(self._autosave_timers.values()):
-            cancel_kitty_timer(tid)
-        self._autosave_timers.clear()
         if self._resync_req_id is not None:
             self._client.transport.cancel(self._resync_req_id)
             self._resync_req_id = None

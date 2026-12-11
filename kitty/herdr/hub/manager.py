@@ -12,11 +12,15 @@ from ..common import (
     RECOVERABLE_ERRORS,
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
+    USER_VAR_HC_PEEK,
+    USER_VAR_HC_TOAST,
     find_ui_binary,
     kitty_fdt,
     log_kitty_error,
+    make_pane_cmd,
     normalize_hub_view,
 )
+from ..rpc import find_hc_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -27,18 +31,28 @@ _FLOAT_SPEC = (
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
 _BAR_DOCK_SPEC = "edge=top size=1 focusable=no"
+_TOAST_FLOAT_SPEC = (
+    "size=44x3 anchor=bottom-right opacity=0.92 border-style=none "
+    "border-radius=8pt shadow=16px shadow-color=#000000@0.55 modal=no"
+)
 
 
 class HubWindowManager:
-    """Manages native Kitty float-os-window Hub and top dock bars."""
+    """Manages native Kitty float-os-window Hub, Peek, Toast, and top dock bars."""
 
     def __init__(
-        self, boss: Any, *, on_hidden: Callable[[Any], None] | None = None
+        self,
+        boss: Any,
+        *,
+        on_hidden: Callable[[Any], None] | None = None,
+        on_toast_hidden: Callable[[Any], None] | None = None,
     ) -> None:
         self.boss = boss
         self._on_hidden = on_hidden
+        self._on_toast_hidden = on_toast_hidden
         self._os_window_views: dict[int, str] = {}
         self._launching_bar_os_wids: set[int] = set()
+        self._launching_toast_os_wids: set[int] = set()
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -58,8 +72,19 @@ class HubWindowManager:
     def is_bar_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_BAR))
 
+    def is_peek_window(self, window: Any) -> bool:
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_PEEK))
+
+    def is_toast_window(self, window: Any) -> bool:
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_TOAST))
+
     def is_float_window(self, window: Any) -> bool:
-        return self.is_hub_window(window) or self.is_bar_window(window)
+        return (
+            self.is_hub_window(window)
+            or self.is_bar_window(window)
+            or self.is_peek_window(window)
+            or self.is_toast_window(window)
+        )
 
     def find_float_in_tm(self, tm: Any) -> Any:
         return next(
@@ -73,11 +98,29 @@ class HubWindowManager:
             None,
         )
 
+    def find_peek_in_tm(self, tm: Any) -> Any:
+        return next(
+            (w for w in self._iter_tm_floats(tm) if self.is_peek_window(w)),
+            None,
+        )
+
+    def find_toast_in_tm(self, tm: Any) -> Any:
+        return next(
+            (w for w in self._iter_tm_floats(tm) if self.is_toast_window(w)),
+            None,
+        )
+
     def note_bar_ready(self, os_wid: int) -> None:
         self._launching_bar_os_wids.discard(os_wid)
 
     def note_bar_closed(self, os_wid: int) -> None:
         self._launching_bar_os_wids.discard(os_wid)
+
+    def note_toast_ready(self, os_wid: int) -> None:
+        self._launching_toast_os_wids.discard(os_wid)
+
+    def note_toast_closed(self, os_wid: int) -> None:
+        self._launching_toast_os_wids.discard(os_wid)
 
     def ensure_bar_in_tm(self, tm: Any) -> Any:
         if tm is None:
@@ -120,6 +163,144 @@ class HubWindowManager:
         if win is None:
             self._launching_bar_os_wids.discard(os_wid)
         return win
+
+    def ensure_toast_in_tm(self, tm: Any) -> Any:
+        if tm is None:
+            return None
+        if (existing := self.find_toast_in_tm(tm)) is not None:
+            return existing
+        os_wid = int(tm.os_window_id)
+        if os_wid in self._launching_toast_os_wids:
+            return None
+        target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
+        if target_tab is None:
+            return None
+        self._launching_toast_os_wids.add(os_wid)
+        try:
+            launch_mod = importlib.import_module("kitty.launch")
+            ui_bin = find_ui_binary()
+            opts, _ = launch_mod.parse_launch_args(
+                [
+                    "--type=float-os-window",
+                    f"--float-spec={_TOAST_FLOAT_SPEC}",
+                    "--keep-focus",
+                    "--spacing=padding=0",
+                    "--spacing=margin=0",
+                    f"--var={USER_VAR_HC_TOAST}=1",
+                    f"--cwd={HOME}",
+                ]
+            )
+            win = launch_mod.launch(
+                self.boss,
+                opts,
+                [ui_bin, "toast"],
+                target_tab=target_tab,
+                force_target_tab=True,
+                use_launch_wrapper=False,
+            )
+        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
+            log_kitty_error(f"herdr toast launch failed: {exc}")
+            self._launching_toast_os_wids.discard(os_wid)
+            return None
+        if win is None:
+            self._launching_toast_os_wids.discard(os_wid)
+        return win
+
+    def show_toast_in_tm(self, tm: Any) -> Any:
+        if tm is None:
+            return None
+        os_wid = int(tm.os_window_id)
+        self.hide_all_toasts(except_os_wid=os_wid)
+        toast_win = self.find_toast_in_tm(tm)
+        if toast_win is None:
+            return self.ensure_toast_in_tm(tm)
+        prev_active = getattr(tm, "active_window", None)
+        tab, grp = self._synced_float_tab(toast_win)
+        if (
+            tab is not None
+            and grp is not None
+            and grp.floating is not None
+            and bool(grp.floating.hidden)
+        ):
+            tab.set_float_hidden(toast_win, False)
+            if (
+                prev_active is not None
+                and prev_active is not toast_win
+                and getattr(tm, "active_window", None) is toast_win
+            ):
+                self.boss.set_active_window(
+                    prev_active.id, switch_os_window_if_needed=False
+                )
+        return toast_win
+
+    def hide_toast_in_os_window(self, os_wid: int) -> bool:
+        tm = self.boss.os_window_map.get(os_wid)
+        toast_win = self.find_toast_in_tm(tm)
+        if toast_win is None:
+            return False
+        tab, grp = self._synced_float_tab(toast_win)
+        if tab is None or not self._group_is_visible(grp):
+            return False
+        hid = bool(tab.set_float_hidden(toast_win, True))
+        if hid and self._on_toast_hidden is not None:
+            self._on_toast_hidden(toast_win)
+        return hid
+
+    def hide_all_toasts(self, *, except_os_wid: int | None = None) -> bool:
+        hid = False
+        for tm in list(self.boss.all_tab_managers):
+            os_wid = int(tm.os_window_id)
+            if except_os_wid is not None and os_wid == except_os_wid:
+                continue
+            if self.hide_toast_in_os_window(os_wid):
+                hid = True
+        return hid
+
+    def open_peek_in_tm(self, tm: Any, hc_id: str) -> Any:
+        if tm is None or not hc_id:
+            return None
+        self.close_all_peeks()
+        self.hide_all_floats()
+        target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
+        if target_tab is None:
+            return None
+        os_wid = int(tm.os_window_id)
+        launch_mod = importlib.import_module("kitty.launch")
+        opts, _ = launch_mod.parse_launch_args(
+            [
+                "--type=float-os-window",
+                f"--float-spec={_FLOAT_SPEC}",
+                f"--var={USER_VAR_HC_PEEK}=1",
+                f"--cwd={HOME}",
+            ]
+        )
+        win = launch_mod.launch(
+            self.boss,
+            opts,
+            make_pane_cmd(find_hc_binary(), hc_id),
+            target_tab=target_tab,
+            force_target_tab=True,
+            use_launch_wrapper=False,
+        )
+        if win is not None:
+            self.boss.focus_os_window(os_wid)
+        return win
+
+    def close_peek_in_os_window(self, os_wid: int) -> bool:
+        tm = self.boss.os_window_map.get(os_wid)
+        closed = False
+        for win in list(self._iter_tm_floats(tm)):
+            if self.is_peek_window(win):
+                self.boss.mark_window_for_close(win)
+                closed = True
+        return closed
+
+    def close_all_peeks(self) -> bool:
+        closed = False
+        for tm in list(self.boss.all_tab_managers):
+            if self.close_peek_in_os_window(int(tm.os_window_id)):
+                closed = True
+        return closed
 
     def _float_group_readonly(self, win: Any) -> Any:
         if win is None:
@@ -191,6 +372,7 @@ class HubWindowManager:
         target_view = normalize_hub_view(view)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
+        self.close_all_peeks()
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
@@ -254,5 +436,6 @@ class HubWindowManager:
         return hid
 
     def focus_session_and_hide_hub(self, target_os_wid: int) -> None:
+        self.close_all_peeks()
         self.hide_all_floats()
         self.boss.focus_os_window(target_os_wid)

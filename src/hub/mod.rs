@@ -1,5 +1,4 @@
 pub mod model;
-pub mod peek;
 pub mod state;
 pub mod tiles;
 pub mod ui;
@@ -179,16 +178,11 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                             dirty = true;
                         }
                     }
-                    BossMessage::Peek(peek) => {
-                        if ctrl.apply_peek(peek) {
-                            dirty = true;
-                        }
-                    }
                     BossMessage::Hidden => {
                         ctrl.begin_hide();
                         next_anim = None;
                     }
-                    BossMessage::Bar(_) => {}
+                    BossMessage::Bar(_) | BossMessage::Toast(_) => {}
                 },
             }
             flush_actions(&mut host, &mut ctrl)?;

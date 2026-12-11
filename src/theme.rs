@@ -49,7 +49,6 @@ pub const ICON_CMD: &str = "\u{f120} ";
 pub const ICON_PLUS: &str = "\u{f457} ";
 pub const ICON_EDIT: &str = "\u{f044} ";
 pub const ICON_TRASH: &str = "\u{f1f8} ";
-pub const ICON_REFRESH: &str = "\u{f021} ";
 pub const ICON_SPLIT_R: &str = "\u{eb56} ";
 pub const ICON_SPLIT_D: &str = "\u{eb57} ";
 pub const ICON_CLOSE: &str = "\u{f00d} ";
@@ -336,9 +335,9 @@ pub fn pulse_yellow(frame: usize) -> Color {
 pub fn state_color(state: &str) -> Color {
     match state {
         "blocked" => YELLOW,
-        "error" | "failed" => RED,
-        "working" | "running" => CYAN,
-        "done" | "finished" => GREEN,
+        "error" => RED,
+        "working" => CYAN,
+        "done" => GREEN,
         "idle" => OV0,
         _ => OV1,
     }
@@ -346,10 +345,10 @@ pub fn state_color(state: &str) -> Color {
 
 pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
     match state {
-        "working" | "running" => (spinner_glyph(frame), CYAN),
+        "working" => (spinner_glyph(frame), CYAN),
         "blocked" => (ICON_WARN.to_owned(), pulse_yellow(frame)),
-        "error" | "failed" => (ICON_ERR.to_owned(), RED),
-        "done" | "finished" => (ICON_CHECK.to_owned(), GREEN),
+        "error" => (ICON_ERR.to_owned(), RED),
+        "done" => (ICON_CHECK.to_owned(), GREEN),
         _ => ("· ".to_owned(), OV0),
     }
 }

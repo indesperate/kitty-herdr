@@ -10,7 +10,9 @@ from .common import (
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
+    USER_VAR_HC_PEEK,
     USER_VAR_HC_SESSION,
+    USER_VAR_HC_TOAST,
     WRAPPER_BIN_NAMES,
     SessionKey,
     find_ui_binary,
@@ -55,6 +57,8 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         ctx.user_vars.get(USER_VAR_HC_ID)
         or ctx.user_vars.get(USER_VAR_HC_HUB)
         or ctx.user_vars.get(USER_VAR_HC_BAR)
+        or ctx.user_vars.get(USER_VAR_HC_PEEK)
+        or ctx.user_vars.get(USER_VAR_HC_TOAST)
     ):
         return None
     if ctx.argv and os.path.basename(ctx.argv[0]) in _SKIP_LAUNCH_BINS:
@@ -188,12 +192,12 @@ def handle_result(
                 view=cmd_args[1] if len(cmd_args) > 1 else None,
                 source_window_id=target_window_id,
             )
-        elif cmd == "run":
-            engine.sessions.run_task(target_window_id, cmd_args[1:])
+        elif cmd == "jump-attention":
+            engine.jump_to_attention(target_window_id)
         else:
             boss.show_error(
                 "launch_wrapper.py",
-                "Expected command: hub, hub-toggle, or run.",
+                "Expected command: hub, hub-toggle, or jump-attention.",
             )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))
@@ -203,8 +207,8 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_load(data)
 
 
-def on_resize(boss: Any, window: Any, data: dict[str, Any]) -> None:
-    get_engine(boss).on_resize(window, data)
+def on_resize(_boss: Any, _window: Any, _data: dict[str, Any]) -> None:
+    return
 
 
 def on_tab_bar_dirty(boss: Any, window: Any, data: dict[str, Any]) -> None:

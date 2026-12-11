@@ -25,9 +25,9 @@ from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
     encode_hub_hidden_dcs,
-    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
+    encode_toast_dcs,
 )
 from herdr.hub.manager import find_ui_binary
 
@@ -272,7 +272,8 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="tree", current_session="dev"
             ),
         )
-        time.sleep(0.08)
+        rendered = read_until_bytes(fd, b"vps", timeout=1.5)
+        assert b"vps" in rendered, f"expected machine rail to render: {rendered!r}"
 
         # Press 'a', type 'new-sx', press raw Backspace (0x7f), press Enter -> emits `create` for 'new-s'.
         os.write(fd, b"anew-sx\x7f\x1b[13u")
@@ -294,63 +295,32 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="inbox", current_session="dev"
             ),
         )
-        time.sleep(0.06)
+        rendered = read_until_bytes(fd, b"Approve?", timeout=1.5)
+        assert b"Approve?" in rendered, (
+            f"expected inbox entry to render: {rendered!r}"
+        )
 
-        # S5: Press 'p' to open zero-resize in-Hub vt100 Peek -> emits `peek_start`.
+        # Read-only machine rail: moving into rail ('h') and pressing a/r/x emits no machine CRUD.
+        os.write(fd, b"harxl")
+        time.sleep(0.05)
+
+        # Native float Peek: pressing 'p' on inbox row emits `{"action":"peek","hc_id":"t1"}` and hides Hub.
         os.write(fd, b"p")
         _, acts = read_osc_actions(fd, wait_count=1)
-        assert acts and acts[0] == {"action": "peek_start", "hc_id": "t1"}, (
-            f"expected peek_start: {acts!r}"
+        assert acts == [{"action": "peek", "hc_id": "t1"}], (
+            f"expected native peek action (and no machine CRUD): {acts!r}"
         )
 
-        # Stream reset (118x35, larger than Hub 100x24 -> 0 resize) + ANSI VT output.
-        os.write(
-            fd,
-            encode_hub_peek_dcs(
-                {
-                    "event": "peek",
-                    "hc_id": "t1",
-                    "op": "reset",
-                    "cols": 118,
-                    "rows": 35,
-                    "interactive": True,
-                }
-            ),
-        )
-        os.write(
-            fd,
-            encode_hub_peek_dcs(
-                {
-                    "event": "peek",
-                    "hc_id": "t1",
-                    "op": "data",
-                    "data_b64": base64.b64encode(
-                        b"\x1b[32mPEEK_LIVE_OK\x1b[0m\r\n"
-                    ).decode("ascii"),
-                }
-            ),
-        )
-        rendered = read_until_bytes(fd, b"PEEK_LIVE_OK", timeout=2.0)
-        assert b"PEEK_LIVE_OK" in rendered, f"Peek VT output missing: {rendered!r}"
-        assert b"LIVE" in rendered, f"Peek LIVE badge missing: {rendered!r}"
-        assert b"118" in rendered and b"35" in rendered, (
-            f"Peek target dims missing: {rendered!r}"
-        )
-
-        # Enter interactive typing (`i`), send `hi`, exit typing (`Ctrl+]`), close Peek (`Esc`).
-        os.write(fd, b"i")
+        # Re-show Hub via Hidden + shown=True snapshot, then Escape emits `back`.
+        os.write(fd, encode_hub_hidden_dcs())
         time.sleep(0.03)
-        os.write(fd, b"hi\x1d\x1b[27u")
-        _, acts = read_osc_actions(fd, wait_count=2)
-        in_acts = [a for a in acts if a.get("action") == "peek_input"]
-        assert in_acts, f"expected peek_input OSC: {acts!r}"
-        typed = b"".join(base64.b64decode(a["data_b64"]) for a in in_acts)
-        assert typed == b"hi", f"unexpected peek_input bytes: {typed!r}"
-        assert any(a == {"action": "peek_stop"} for a in acts), (
-            f"expected peek_stop OSC on Esc: {acts!r}"
+        os.write(
+            fd,
+            encode_hub_snapshot_dcs(
+                snap_json, shown=True, view="inbox", current_session="dev"
+            ),
         )
-
-        # Hub is back in Normal mode in 0ms; pressing Escape now emits `back`.
+        read_until_bytes(fd, b"Approve?", timeout=1.5)
         os.write(fd, b"\x1b[27u")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts and acts[0] == {"action": "back"}, (
@@ -367,13 +337,91 @@ def test_hub(bin_path: str) -> None:
             proc.wait(timeout=2.0)
 
 
+def test_toast(bin_path: str) -> None:
+    proc, fd = spawn_in_pty(
+        [bin_path, "toast"], rows=3, cols=44, xpx=440, ypx=60
+    )
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "toast_ready"}], (
+            f"unexpected toast ready: {acts!r}"
+        )
+        assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
+
+        # Drain the initial frame (which renders the row-2 hints) before pushing the toast payload.
+        initial = raw
+        if b"rmb hide" not in initial:
+            initial += read_until_bytes(fd, b"rmb hide", timeout=1.0)
+        assert b"ctrl+;" in initial and b"rmb hide" in initial, (
+            f"toast hints missing: {initial!r}"
+        )
+
+        # Send Boss toast DCS via real encode_toast_dcs and verify clean 3-row render.
+        os.write(
+            fd,
+            encode_toast_dcs(
+                {
+                    "addr": "vps/t7",
+                    "state": "blocked",
+                    "kind": "permission",
+                    "app": "claude",
+                    "session": "vps:dev",
+                    "title": "Need approval",
+                    "msg": "Run cargo test?",
+                    "extra_count": 2,
+                }
+            ),
+        )
+        rendered = read_until_bytes(fd, b"Run cargo test?", timeout=1.5)
+        assert b"claude" in rendered, f"toast app missing: {rendered!r}"
+        assert b"vps:dev" in rendered, f"toast session missing: {rendered!r}"
+        assert b"+2" in rendered, f"toast extra_count badge missing: {rendered!r}"
+        assert b"permission:" in rendered and b"Run cargo test?" in rendered, (
+            f"toast body missing: {rendered!r}"
+        )
+
+        # Hover enables pointer hand; left-click emits jump_attention; right-click emits dismiss_toast.
+        os.write(fd, b"\x1b[<35;100;30M")
+        hover_out = read_until_bytes(fd, b"\x1b]22;>pointer\x1b\\", timeout=1.0)
+        assert b"\x1b]22;>pointer\x1b\\" in hover_out, (
+            f"expected pointer hand OSC on hover: {hover_out!r}"
+        )
+
+        os.write(fd, b"\x1b[<0;100;30M\x1b[<0;100;30m")
+        os.write(fd, b"\x1b[<2;100;30M\x1b[<2;100;30m")
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert acts == [
+            {"action": "jump_attention", "addr": "vps/t7"},
+            {"action": "dismiss_toast"},
+        ], f"unexpected toast click actions: {acts!r}"
+
+        # Hidden clears hover and pops pointer hand cleanly without exiting.
+        os.write(fd, encode_hub_hidden_dcs())
+        hidden_out = read_until_bytes(fd, b"\x1b]22;<\x1b\\", timeout=1.0)
+        assert b"\x1b]22;<\x1b\\" in hidden_out, (
+            f"expected pointer pop OSC on hidden: {hidden_out!r}"
+        )
+        assert proc.poll() is None, "toast should remain alive after hidden DCS"
+
+        # Clean exit on Ctrl+C.
+        os.write(fd, b"\x03")
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=2.0)
+
+
 def main() -> None:
     bin_path = find_ui_binary()
     print(f"Testing native binary: {bin_path}")
     test_bar(bin_path)
     print("  bar PTY roundtrip (clicks + status_notice + 2B tab drag): OK")
     test_hub(bin_path)
-    print("  hub PTY roundtrip (zero-double-JSON + elapsed/unseen + S5 vt100 Peek): OK")
+    print("  hub PTY roundtrip (zero-double-JSON + elapsed/unseen + read-only rail + native Peek): OK")
+    test_toast(bin_path)
+    print("  toast PTY roundtrip (toast_ready + render + hover + jump/dismiss + hidden): OK")
 
 
 if __name__ == "__main__":

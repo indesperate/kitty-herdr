@@ -24,10 +24,7 @@ pub enum Dir {
 }
 
 fn is_active_state(s: &str) -> bool {
-    matches!(
-        s,
-        "blocked" | "error" | "working" | "running" | "done" | "failed"
-    )
+    matches!(s, "blocked" | "error" | "working" | "done")
 }
 
 fn balanced_tree(hc_ids: &[String], horizontal: bool) -> Option<SplitNode> {

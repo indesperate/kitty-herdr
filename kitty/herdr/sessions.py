@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 
 class SessionManager:
-    """Coordinates session, pane, task, machine, and startup-restore operations."""
+    """Coordinates session, pane, and startup-restore operations."""
 
     def __init__(
         self,
@@ -294,6 +294,7 @@ class SessionManager:
         )
 
     def focus_window(self, window_id: int) -> None:
+        self._hub.close_all_peeks()
         self._hub.hide_all_floats()
         boss = self._windows.boss
         os_wid = boss.set_active_window(window_id, switch_os_window_if_needed=False)
@@ -320,7 +321,6 @@ class SessionManager:
         key: SessionKey,
         hc_id: str,
         *,
-        is_task: bool,
         cwd: str | None,
         title: str | None,
         term: dict[str, Any] | None = None,
@@ -330,7 +330,7 @@ class SessionManager:
                 self.focus_window(int(w.id))
                 return
         new_win = self._recovery.reattach_pane_in_tm(
-            tm, key, hc_id, is_task=is_task, cwd=cwd, title=title, term=term
+            tm, key, hc_id, cwd=cwd, title=title, term=term
         )
         if new_win is not None:
             self.focus_window(int(new_win.id))
@@ -344,7 +344,6 @@ class SessionManager:
         hc_id: str,
         *,
         session: str = "",
-        is_task: bool = False,
         cwd: str | None = None,
         title: str | None = None,
         on_done: Callable[[], None],
@@ -376,7 +375,7 @@ class SessionManager:
             if title:
                 try:
                     self._finish_attach_in_tm(
-                        tm, key, hc_id, is_task=is_task, cwd=cwd, title=title
+                        tm, key, hc_id, cwd=cwd, title=title
                     )
                 except Exception as exc:  # noqa: BLE001
                     on_error(exc)
@@ -401,7 +400,6 @@ class SessionManager:
                         cur_tm,
                         key,
                         hc_id,
-                        is_task=is_task,
                         cwd=cwd,
                         title=title,
                         term=term,
@@ -428,11 +426,9 @@ class SessionManager:
         tm: Any,
         created: dict[str, Any],
         *,
-        is_task: bool,
         eff_cwd: str | None,
         location: str,
         src_win: Any,
-        line: str | None,
         hub_window_id: int | None,
     ) -> Any:
         created_addr = str(created["address"])
@@ -444,11 +440,9 @@ class SessionManager:
                 new_win = self._windows.launch_hc_window(
                     key,
                     created_addr,
-                    is_task=is_task,
                     cwd=eff_cwd,
                     location=location,
                     src_win=src_win,
-                    title=line[:40] if line else None,
                     term=created,
                     keep_focus=True,
                 )
@@ -461,7 +455,7 @@ class SessionManager:
             if new_win is not None:
                 if tm is not hub_tm:
                     boss.set_active_window(new_win.id, switch_os_window_if_needed=False)
-                self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
+                self._recovery.save_if_changed(tm, key_hint=key)
             if hub_win is not None and hub_tm is not None:
                 if (
                     prev_tab is not None
@@ -478,7 +472,6 @@ class SessionManager:
         self,
         key: SessionKey,
         *,
-        line: str | None = None,
         location: str = "tab",
         window_id: int | None = None,
         cwd: str | None = None,
@@ -494,7 +487,6 @@ class SessionManager:
                 self._client.spawn_detached_tab_async(
                     key.machine,
                     key.name,
-                    line=line,
                     cwd=cwd,
                     on_reply=lambda res: on_done(str((res or {}).get("address") or "")),
                     on_error=on_error,
@@ -514,7 +506,6 @@ class SessionManager:
             )
             or cwd
         )
-        is_task = line is not None
 
         def _on_created(raw: Any) -> None:
             created = raw if isinstance(raw, dict) else {}
@@ -534,11 +525,9 @@ class SessionManager:
                     key,
                     cur_tm,
                     created,
-                    is_task=is_task,
                     eff_cwd=eff_cwd,
                     location=location,
                     src_win=cur_src,
-                    line=line,
                     hub_window_id=hub_window_id,
                 )
             except Exception as exc:  # noqa: BLE001 — propagate to async caller
@@ -548,36 +537,12 @@ class SessionManager:
 
         self._client.terminal_run_async(
             on=key.machine,
-            line=line,
             cwd=eff_cwd,
             labels={LABEL_KITTY_SESSION: key.name},
             size=self._windows.screen_size(src_win),
-            keep=not is_task,
-            rm=not is_task,
+            keep=True,
+            rm=True,
             on_reply=_on_created,
-            on_error=on_error,
-        )
-
-    def run_task_in_session_async(
-        self,
-        line: str,
-        *,
-        key: SessionKey | None = None,
-        machine: str | None = None,
-        cwd: str | None = None,
-        hub_window_id: int | None = None,
-        on_done: Callable[[Any], None],
-        on_error: Callable[[Exception], None],
-    ) -> None:
-        cmd_line = line.strip()
-        if not cmd_line:
-            raise ValueError("Command cannot be empty.")
-        self.spawn_in_session_async(
-            key or self._pick_session_for_machine(machine),
-            line=cmd_line,
-            cwd=cwd,
-            hub_window_id=hub_window_id,
-            on_done=on_done,
             on_error=on_error,
         )
 
@@ -644,7 +609,6 @@ class SessionManager:
             if not remaining_by_tm[os_wid]:
                 closing_os_wids.add(os_wid)
                 self._windows.mark_detaching(tm)
-                self._recovery.cancel_autosave_timer(tm)
                 self._recovery.clear_session_recovery(key)
                 self._windows.forget_os_window(os_wid)
                 with suppress(*RECOVERABLE_ERRORS):
@@ -655,7 +619,9 @@ class SessionManager:
                 boss.mark_window_for_close(w)
         for os_wid, (tm, key) in affected_tms.items():
             if remaining_by_tm[os_wid]:
-                self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
+                self._recovery.save_if_changed(
+                    tm, key_hint=key, exclude_wids=closed_by_tm.get(os_wid)
+                )
         return migrated
 
     def remove_terminals_async(
@@ -706,8 +672,6 @@ class SessionManager:
             return
         open_tm = self._windows.find_open_session_tm(old_key)
         open_os_wid = int(open_tm.os_window_id) if open_tm is not None else None
-        if open_tm is not None:
-            self._recovery.cancel_autosave_timer(open_tm)
         open_keys = self._windows.open_session_keys()
 
         def _on_renamed(actual_key: SessionKey) -> None:
@@ -750,7 +714,6 @@ class SessionManager:
         )
         if open_tm is not None:
             self._windows.mark_detaching(open_tm)
-            self._recovery.cancel_autosave_timer(open_tm)
         self._recovery.clear_session_recovery(key)
         self._recovery.invalidate_saved_layout(key)
 
@@ -775,55 +738,3 @@ class SessionManager:
             on_error(exc)
 
         self._store.delete_async(key, on_reply=_on_deleted, on_error=_on_err)
-
-    def run_task(self, target_window_id: int, argv: list[str]) -> None:
-        location = "tab"
-        cmd_parts: list[str] = []
-        i = 0
-        while i < len(argv):
-            if not cmd_parts and argv[i] == "--location" and i + 1 < len(argv):
-                location = argv[i + 1]
-                i += 2
-                continue
-            cmd_parts.append(argv[i])
-            i += 1
-
-        src_win, tm = self._windows.resolve_source(target_window_id)
-        key = self._windows.tm_session_key(tm)
-        boss = self._windows.boss
-        if key is None:
-            boss.show_error(
-                "herdr-core run",
-                "Current Kitty OS window is not attached to a herdr-core session.",
-            )
-            return
-
-        src_wid = int(src_win.id) if src_win is not None else None
-
-        def _run_line(raw_line: str) -> None:
-            if not (cmd_line := (raw_line or "").strip()):
-                return
-            try:
-                self.spawn_in_session_async(
-                    key,
-                    line=cmd_line,
-                    location=location,
-                    window_id=src_wid,
-                    on_done=lambda _w: None,
-                    on_error=lambda exc: boss.show_error("herdr-core (run)", str(exc)),
-                )
-            except RECOVERABLE_ERRORS as exc:
-                boss.show_error("herdr-core (run)", str(exc))
-
-        if cmd_parts:
-            _run_line(" ".join(cmd_parts))
-            return
-
-        where = f" on {key.machine}" if key.machine else ""
-        boss.get_line(
-            f"Run command{where}:",
-            _run_line,
-            window=src_win,
-            prompt=f"{key.machine}$ " if key.machine else "$ ",
-            window_title=f"Run herdr-core command ({key.machine or 'local'})",
-        )

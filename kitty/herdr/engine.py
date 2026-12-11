@@ -12,6 +12,7 @@ from .common import (
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     SessionKey,
+    addr_machine,
     decode_hub_osc_value,
     iter_tm_windows,
     kitty_fdt,
@@ -26,6 +27,7 @@ from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
 from .store import WorkspaceStore
+from .toast import ToastController
 from .transport import DaemonTransport
 from .windows import WindowRegistry
 
@@ -100,7 +102,7 @@ class HerdrEngine:
             self.sessions,
             toggle_hub=self.toggle_hub,
             is_shutting_down=lambda: self._shutting_down,
-            on_layout_dirty=lambda tm: self._recovery.schedule_autosave(tm, reset=True),
+            on_layout_dirty=self._recovery.save_if_changed,
             on_bars_changed=self._on_bars_changed,
         )
         self._drop = RemoteDropController(
@@ -123,14 +125,19 @@ class HerdrEngine:
             has_live_bars=self._bar_bridge.has_live_bars,
             is_shutting_down=lambda: self._shutting_down,
         )
+        self._toast = ToastController(
+            self.windows,
+            self.hub,
+            jump_to_attention=self.jump_to_attention,
+            is_shutting_down=lambda: self._shutting_down,
+        )
         self.subscriber = subscriber or HcEventSubscriber(
             self.client,
-            on_bell=self._on_urgent_bell,
+            on_attention=self._toast.on_attention,
             on_restarted=self._recovery.on_terminal_restarted,
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
-            on_peek=self._hub_bridge.on_daemon_peek,
         )
 
     # --- Internal wiring callbacks ---
@@ -145,13 +152,8 @@ class HerdrEngine:
     def _on_window_bound(self, tm: Any, key: SessionKey) -> None:
         self.hub.ensure_bar_in_tm(tm)
         self._bar_bridge.schedule_push(tm)
-        self._recovery.schedule_autosave(tm, key_hint=key)
+        self._recovery.save_if_changed(tm, key_hint=key)
         self._hub_bridge.sync_kitty_state()
-
-    def _on_urgent_bell(self, addr: str) -> None:
-        if not self._shutting_down:
-            self.windows.flush_pending_tags()
-            self.windows.trigger_urgent_bell(addr)
 
     def _on_ui_dirty(self, bar_event: bool) -> None:
         if self._shutting_down:
@@ -173,8 +175,61 @@ class HerdrEngine:
         view: str | None = None,
         source_window_id: int | None = None,
     ) -> None:
+        self._toast.hide_all()
         self._hub_bridge.toggle_hub(
             toggle=toggle, view=view, source_window_id=source_window_id
+        )
+
+    def jump_to_attention(
+        self,
+        source_window_id: int | None = None,
+        target_addr: str | None = None,
+    ) -> None:
+        if self._shutting_down:
+            return
+        self._toast.hide_all()
+        self.hub.hide_all_floats()
+        self.hub.close_all_peeks()
+        self.windows.flush_pending_tags()
+
+        addr = str(target_addr or "").strip()
+        session = ""
+        if not addr:
+            src_win, _ = self.windows.resolve_source(source_window_id)
+            if src_win is not None and self.hub.is_float_window(src_win):
+                active = self.boss.active_window
+                src_win = (
+                    active
+                    if active is not None and not self.hub.is_float_window(active)
+                    else None
+                )
+            exclude_addr = (
+                (self.windows.hc_id(src_win) or "") if src_win is not None else ""
+            )
+            target = self.client.next_attention(exclude_addr=exclude_addr)
+            if not target:
+                return
+            addr = str(target.get("addr") or "").strip()
+            session = str(target.get("session") or "").strip()
+            if not addr:
+                return
+
+        if (win := self.windows.find_window_by_hc_id(addr)) is not None:
+            self.sessions.focus_window(int(win.id))
+            self.client.mark_seen(addr)
+            self._hub_bridge.sync_kitty_state()
+            return
+
+        if not session and (sess_name := self.subscriber.session_for_addr(addr)):
+            session = SessionKey(addr_machine(addr), sess_name).display
+        self.client.mark_seen(addr)
+        self.sessions.attach_hc_async(
+            addr,
+            session=session,
+            on_done=self._hub_bridge.sync_kitty_state,
+            on_error=lambda exc: self.boss.show_error(
+                "herdr-core (jump-attention)", str(exc) or type(exc).__name__
+            ),
         )
 
     # --- Boot & Kitty watcher hooks ---
@@ -217,7 +272,11 @@ class HerdrEngine:
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
-        if self.hub.is_bar_window(window):
+        if (
+            self.hub.is_bar_window(window)
+            or self.hub.is_toast_window(window)
+            or self.hub.is_peek_window(window)
+        ):
             return
         if self.hub.is_hub_window(window):
             if (
@@ -232,27 +291,24 @@ class HerdrEngine:
         tm = self.windows.window_tm(window)
         if tm is not None and tm.active_window is not window:
             return
-        # Clicking or focusing a pane behind a floating Hub dismisses it cleanly.
+        # Clicking or focusing a pane behind a floating Hub or Peek dismisses it cleanly.
         os_wid = int(window.os_window_id)
         if self.hub_host.is_keeping_open or self.hub_host.restore_pinned(os_wid):
             return
         self.hub.hide_in_os_window(os_wid)
+        self.hub.close_peek_in_os_window(os_wid)
         key, hc_id = self.windows.ensure_bound(window)
         if hc_id:
             self.client.mark_seen(hc_id)
+            self._toast.hide_if_addr(hc_id)
         if key is not None or self.windows.tm_session_key(tm) is not None:
             self.windows.note_last_session_os_window(os_wid)
         if tm is not None:
             self.hub.ensure_bar_in_tm(tm)
             self._bar_bridge.schedule_push(tm)
 
-    def on_resize(self, window: Any, _data: dict[str, Any]) -> None:
-        if self.hub.is_float_window(window):
-            return
-        if self.windows.hc_id(window):
-            self._recovery.schedule_autosave(
-                self.boss.os_window_map.get(window.os_window_id), reset=True
-            )
+    def on_resize(self, _window: Any, _data: dict[str, Any]) -> None:
+        return
 
     def on_tab_bar_dirty(self, window: Any, data: dict[str, Any]) -> None:
         tm = data.get("tab_manager") or self.windows.window_tm(window)
@@ -260,7 +316,6 @@ class HerdrEngine:
             self.hub.ensure_bar_in_tm(tm)
             self._bar_bridge.schedule_push(tm)
         if self.windows.tm_session_key(tm) is not None:
-            self._recovery.schedule_autosave(tm, reset=False)
             self._hub_bridge.sync_kitty_state()
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
@@ -275,16 +330,18 @@ class HerdrEngine:
                     tm.mark_tab_bar_dirty()
                 self._bar_bridge.schedule_push(tm)
                 if sess_key is not None and hc_id:
-                    self._recovery.schedule_autosave(tm, key_hint=sess_key)
+                    self._recovery.save_if_changed(tm, key_hint=sess_key)
                     self._hub_bridge.sync_kitty_state()
             if sess_key is not None and getattr(window, "is_focused", False):
                 self.windows.note_last_session_os_window(int(window.os_window_id))
                 if hc_id:
                     self.client.mark_seen(hc_id)
+                    self._toast.hide_if_addr(hc_id)
             return
         is_hub = self.hub.is_hub_window(window)
         is_bar = self.hub.is_bar_window(window)
-        if key != USER_VAR_HC_ACTION or not (is_hub or is_bar):
+        is_toast = self.hub.is_toast_window(window)
+        if key != USER_VAR_HC_ACTION or not (is_hub or is_bar or is_toast):
             return
         with suppress(AttributeError):
             window.user_vars.pop(USER_VAR_HC_ACTION, None)
@@ -294,11 +351,13 @@ class HerdrEngine:
         try:
             payload = decode_hub_osc_value(raw)
         except (TypeError, ValueError) as exc:
-            kind = "bar" if is_bar else "hub"
+            kind = "bar" if is_bar else ("toast" if is_toast else "hub")
             log_kitty_error(f"herdr invalid {kind} OSC payload: {exc}")
             return
         if is_bar:
             self._bar_bridge.handle_osc(window, payload)
+        elif is_toast:
+            self._toast.handle_osc(window, payload)
         else:
             self._hub_bridge.handle_hub_osc(window, payload)
 
@@ -306,6 +365,12 @@ class HerdrEngine:
         if self.hub.is_bar_window(window):
             self._bar_bridge.discard_ready_wid(int(window.id))
             self.hub.note_bar_closed(int(window.os_window_id))
+            return
+        if self.hub.is_toast_window(window):
+            self._toast.discard_ready_wid(int(window.id))
+            self.hub.note_toast_closed(int(window.os_window_id))
+            return
+        if self.hub.is_peek_window(window):
             return
         wid = int(window.id)
         win_key, hc_id = self.windows.ensure_bound(window)
@@ -362,10 +427,9 @@ class HerdrEngine:
                 self._recovery.discard_dropped_pane(key, hc_id)
 
             if other_hc_windows:
-                self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
+                self._recovery.save_if_changed(tm, key_hint=key, exclude_wids={wid})
                 self._bar_bridge.schedule_push(tm)
             else:
-                self._recovery.cancel_autosave_timer(tm)
                 self.windows.forget_os_window(int(window.os_window_id))
                 self._recovery.clear_session_recovery(key)
                 try:
@@ -401,6 +465,7 @@ class HerdrEngine:
             return
         self._shutting_down = True
         self._drop.shutdown()
+        self._toast.shutdown()
         self.windows.shutdown()
         self._recovery.shutdown()
         self._bar_bridge.shutdown()

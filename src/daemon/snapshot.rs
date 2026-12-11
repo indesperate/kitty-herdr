@@ -1,10 +1,11 @@
 use crate::daemon::events::is_attention_state;
 use crate::daemon::store::{
-    display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_is_task,
-    term_seen_ms, term_session_name,
+    display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_seen_ms,
+    term_session_name,
 };
 use crate::protocol::{
-    SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine, split_session_display,
+    SHELL_BIN_NAMES, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
+    split_session_display,
 };
 use crate::theme::short_cwd;
 use serde::Deserialize;
@@ -13,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const OSC_STATE_ORDER: [&str; 5] = ["blocked", "error", "done", "working", "idle"];
-const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct OpenWinInfo {
@@ -43,23 +43,6 @@ fn osc_bucket(urg: i32) -> i32 {
         1
     } else {
         2
-    }
-}
-
-fn task_bucket(task_state: &str) -> (i32, i32) {
-    match task_state {
-        "running" => (1, 1),
-        "failed" => (2, 2),
-        _ => (2, 1),
-    }
-}
-
-fn task_order(state: &str) -> i32 {
-    match state {
-        "running" => 0,
-        "failed" => 1,
-        "finished" => 2,
-        _ => 9,
     }
 }
 
@@ -244,7 +227,6 @@ fn build_osc_group(
                 cwd: cwd.to_owned(),
                 window_id,
                 hc_id: hc_id.to_owned(),
-                exit_code: None,
                 status_counts: Vec::new(),
                 status_since_ms: entry_since,
                 unseen: false,
@@ -287,7 +269,7 @@ fn build_osc_group(
 }
 
 fn session_cwd(panes: &[StatusEntry]) -> String {
-    type CwdRank = (i32, i32, usize, usize);
+    type CwdRank = (i32, usize, usize);
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut best: HashMap<String, (CwdRank, String)> = HashMap::new();
 
@@ -299,11 +281,6 @@ fn session_cwd(panes: &[StatusEntry]) -> String {
         *counts.entry(short.clone()).or_insert(0) += 1;
         let rank = (
             if pane.is_open() { 0 } else { 1 },
-            if pane.kind.as_deref() != Some("task") {
-                0
-            } else {
-                1
-            },
             pane.cwd.trim_end_matches('/').len(),
             idx,
         );
@@ -468,24 +445,13 @@ pub fn build_status_snapshot(
     let mut session_osc: HashMap<String, HashMap<&'static str, usize>> = HashMap::new();
     let mut inbox_groups: Vec<InboxGroup> = Vec::new();
     let mut session_panes: HashMap<String, Vec<StatusEntry>> = HashMap::new();
-    let mut sess_counts: HashMap<String, HashMap<&'static str, usize>> = HashMap::new();
+    let mut sess_live_counts: HashMap<String, usize> = HashMap::new();
 
     for (addr, term) in &terms_by_addr {
-        let t_state = term.get("state").and_then(Value::as_str).unwrap_or("");
-        let is_task = term_is_task(term);
+        if term.get("state").and_then(Value::as_str) != Some("live") {
+            continue;
+        }
         let cwd = term_cwd(term);
-        let exit_code = term.get("exit_code").and_then(Value::as_i64);
-        let task_state = if is_task {
-            if t_state == "live" {
-                "running"
-            } else if !matches!(exit_code, None | Some(0)) {
-                "failed"
-            } else {
-                "finished"
-            }
-        } else {
-            ""
-        };
         let open_info = win_by_hc_id.get(addr);
         let session = resolve_term_session(addr, &terms_by_addr, open_info);
 
@@ -505,11 +471,7 @@ pub fn build_status_snapshot(
             .max()
             .unwrap_or(0);
 
-        let hc_recs = if t_state == "live" {
-            hc_term_osc_records(term)
-        } else {
-            Vec::new()
-        };
+        let hc_recs = hc_term_osc_records(term);
         let mut primary_osc: Option<StatusEntry> = None;
         if !hc_recs.is_empty() {
             let key_prefix = open_wid
@@ -558,79 +520,8 @@ pub fn build_status_snapshot(
         }
 
         if !session.is_empty() {
-            let sc = sess_counts.entry(session.clone()).or_default();
-            if is_task && primary_osc.is_none() {
-                *sc.entry(task_state).or_insert(0) += 1;
-            } else if t_state == "live" {
-                *sc.entry("live").or_insert(0) += 1;
-            }
-        }
+            *sess_live_counts.entry(session.clone()).or_insert(0) += 1;
 
-        if is_task {
-            let title = if !cmd.is_empty() {
-                cmd.clone()
-            } else if !tab_title.is_empty() {
-                tab_title.to_owned()
-            } else {
-                addr.clone()
-            };
-            if primary_osc.is_none() {
-                let (b_ord, sub_ord) = task_bucket(task_state);
-                inbox_groups.push((
-                    b_ord,
-                    -sub_ord,
-                    session_sort_key(&session),
-                    if open_wid.is_some() { 0 } else { 1 },
-                    format!("task:{addr}"),
-                    vec![StatusEntry {
-                        key: format!("task:{addr}"),
-                        section: "task".to_owned(),
-                        state: task_state.to_owned(),
-                        title: title.clone(),
-                        session: session.clone(),
-                        tab_title: tab_title.to_owned(),
-                        cwd: cwd.clone(),
-                        window_id: open_wid,
-                        hc_id: addr.clone(),
-                        exit_code,
-                        ..Default::default()
-                    }],
-                ));
-            }
-            if !session.is_empty() {
-                let state = primary_osc
-                    .as_ref()
-                    .filter(|p| !p.state.is_empty())
-                    .map(|p| p.state.clone())
-                    .unwrap_or_else(|| task_state.to_owned());
-                let app = primary_osc
-                    .as_ref()
-                    .map(|p| p.app.clone())
-                    .unwrap_or_default();
-                let pane_since = primary_osc.as_ref().map(|p| p.status_since_ms).unwrap_or(0);
-                let pane_unseen = primary_osc.as_ref().is_some_and(|p| p.unseen);
-                session_panes
-                    .entry(session.clone())
-                    .or_default()
-                    .push(StatusEntry {
-                        key: format!("pane:{addr}"),
-                        section: "pane".to_owned(),
-                        state,
-                        kind: Some("task".to_owned()),
-                        app,
-                        title,
-                        session,
-                        tab_title: tab_title.to_owned(),
-                        cwd,
-                        window_id: open_wid,
-                        hc_id: addr.clone(),
-                        exit_code,
-                        status_since_ms: pane_since,
-                        unseen: pane_unseen,
-                        ..Default::default()
-                    });
-            }
-        } else if t_state == "live" && !session.is_empty() {
             let state = primary_osc
                 .as_ref()
                 .filter(|p| !p.state.is_empty())
@@ -673,19 +564,8 @@ pub fn build_status_snapshot(
 
     for panes in session_panes.values_mut() {
         panes.sort_by(|a, b| {
-            let ak = if a.kind.as_deref() != Some("task") {
-                0
-            } else {
-                1
-            };
-            let bk = if b.kind.as_deref() != Some("task") {
-                0
-            } else {
-                1
-            };
-            ak.cmp(&bk)
-                .then_with(|| (!a.is_open()).cmp(&(!b.is_open())))
-                .then_with(|| task_order(&a.state).cmp(&task_order(&b.state)))
+            (!a.is_open())
+                .cmp(&(!b.is_open()))
                 .then_with(|| a.tab_title.cmp(&b.tab_title))
                 .then_with(|| a.hc_id.cmp(&b.hc_id))
         });
@@ -704,22 +584,20 @@ pub fn build_status_snapshot(
         .collect();
 
     let mut all_session_names: HashSet<String> = open_sessions.clone();
-    all_session_names.extend(sess_counts.keys().cloned());
+    all_session_names.extend(sess_live_counts.keys().cloned());
 
     type SessionRank = (i32, i32, i32, isize, String);
     let mut ranked_sessions: Vec<(SessionRank, StatusEntry)> = Vec::new();
     for sname in all_session_names {
-        let sc = sess_counts.get(&sname);
         let osc = session_osc.get(&sname);
-        let get_sc = |k: &str| sc.and_then(|m| m.get(k)).copied().unwrap_or(0);
         let get_osc = |k: &str| osc.and_then(|m| m.get(k)).copied().unwrap_or(0);
 
         let is_open = open_sessions.contains(&sname);
-        let total_live = (get_sc("live") + get_sc("running")) as isize;
+        let total_live = sess_live_counts.get(&sname).copied().unwrap_or(0) as isize;
         let blocked = get_osc("blocked");
-        let errors = get_osc("error") + get_sc("failed");
-        let done = get_osc("done") + get_sc("finished");
-        let working = get_osc("working") + get_sc("running");
+        let errors = get_osc("error");
+        let done = get_osc("done");
+        let working = get_osc("working");
         let idle = get_osc("idle");
 
         let counts_by_state = [
@@ -790,21 +668,21 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
     let mut done = 0usize;
 
     for e in &snapshot.entries {
-        if !matches!(e.section.as_str(), "osc" | "task") {
+        if e.section != "osc" {
             continue;
         }
         if !e.hc_id.is_empty() {
             if !seen_hc.insert(e.hc_id.as_str()) {
                 continue;
             }
-        } else if e.section == "osc" && !e.record_id.is_empty() {
+        } else if !e.record_id.is_empty() {
             continue;
         }
         match e.state.as_str() {
-            "error" | "failed" => errors += 1,
+            "error" => errors += 1,
             "blocked" => blocked += 1,
-            "working" | "running" => working += 1,
-            "done" | "finished" => done += 1,
+            "working" => working += 1,
+            "done" => done += 1,
             _ => {}
         }
     }
@@ -817,7 +695,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn populates_status_since_ms_and_unseen_on_entries_and_panes() {
+    fn populates_status_since_ms_and_unseen_and_ignores_finished_terminals() {
         let listing = json!({
             "machines": [],
             "terminals": [
@@ -847,6 +725,13 @@ mod tests {
                     "labels": {"kitty_session": "dev"},
                     "status": {"state": "working", "app": "claude"},
                     "status_ms": 9000
+                },
+                {
+                    "address": "t_finished",
+                    "state": "finished",
+                    "rm": false,
+                    "exit_code": 1,
+                    "labels": {"kitty_session": "dev"}
                 }
             ]
         });
@@ -861,6 +746,9 @@ mod tests {
             None,
             None,
         );
+
+        assert!(snap.entries.iter().all(|e| e.section != "task"));
+        assert_eq!(snapshot_counts(&snap), [0, 1, 1, 1]);
 
         let by_hc: HashMap<&str, &StatusEntry> = snap
             .entries
@@ -882,6 +770,8 @@ mod tests {
             .iter()
             .map(|p| (p.hc_id.as_str(), p))
             .collect();
+        assert_eq!(panes_by_hc.len(), 3);
+        assert!(!panes_by_hc.contains_key("t_finished"));
         assert!(panes_by_hc["t_unseen"].unseen);
         assert_eq!(panes_by_hc["t_unseen"].status_since_ms, 5000);
         assert!(!panes_by_hc["t_seen"].unseen);
