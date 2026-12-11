@@ -139,12 +139,17 @@ def _paste_quoted_text(window: Any, quoted: str) -> None:
         write_to_child(wire)
 
 
-def _extract_drop_image(drop: dict[str, bytes]) -> tuple[str, bytes] | None:
-    if png := drop.get("image/png"):
-        return "image/png", png
-    for mime, raw in drop.items():
-        if raw and mime.strip().lower().startswith("image/"):
-            return mime, raw
+def _extract_image(
+    mimes: dict[str, str], read_mime: Callable[[str], Any]
+) -> tuple[str, bytes] | None:
+    ordered = ["image/png"] if "image/png" in mimes else []
+    ordered.extend(m for m in mimes if m.startswith("image/") and m != "image/png")
+    for low in ordered:
+        raw = b""
+        with suppress(Exception):
+            raw = bytes(read_mime(mimes[low]) or b"")
+        if raw:
+            return low, raw
     return None
 
 
@@ -211,9 +216,6 @@ class RemoteDropController:
             orig_on_drop(drop)
             return
         key, hc_id = self._windows.ensure_bound(window)
-        if key is None:
-            orig_on_drop(drop)
-            return
 
         if (raw_uris := drop.get("text/uri-list")) and (
             paths := parse_uri_list_paths(raw_uris)
@@ -221,12 +223,12 @@ class RemoteDropController:
             self._handle_paths(window, key, hc_id, paths)
             return
 
-        if key.machine is not None and hc_id:
-            has_plain = _has_plain_text_mime(k for k, v in drop.items() if v)
-            if not has_plain and (img := _extract_drop_image(drop)) is not None:
-                img_mime, img_bytes = img
-                self._upload_image_bytes(window, hc_id, img_bytes, img_mime)
-                return
+        mime_map = {str(k).strip().lower(): k for k, v in drop.items() if k and v}
+        if not _has_plain_text_mime(mime_map) and (
+            img := _extract_image(mime_map, drop.__getitem__)
+        ) is not None:
+            self._handle_image_bytes(window, key, hc_id, img[1], img[0])
+            return
 
         orig_on_drop(drop)
 
@@ -250,11 +252,6 @@ class RemoteDropController:
             return
 
         key, hc_id = self._windows.ensure_bound(win)
-        if key is None:
-            if orig is not None:
-                orig()
-            return
-
         clipboard = getattr(boss, "clipboard", None)
         get_mimes = getattr(clipboard, "get_available_mime_types_for_paste", None)
         get_data = getattr(clipboard, "get_mime_data", None)
@@ -279,15 +276,11 @@ class RemoteDropController:
                 self._handle_paths(win, key, hc_id, paths)
                 return
 
-        if key.machine is not None and hc_id:
-            has_plain = _has_plain_text_mime(mime_map)
-            if not has_plain and "image/png" in mime_map:
-                raw_png = b""
-                with suppress(Exception):
-                    raw_png = bytes(get_data(mime_map["image/png"]) or b"")
-                if raw_png:
-                    self._upload_image_bytes(win, hc_id, raw_png, "image/png")
-                    return
+        if not _has_plain_text_mime(mime_map) and (
+            img := _extract_image(mime_map, get_data)
+        ) is not None:
+            self._handle_image_bytes(win, key, hc_id, img[1], img[0])
+            return
 
         if orig is not None:
             orig()
@@ -295,50 +288,62 @@ class RemoteDropController:
     def _handle_paths(
         self,
         window: Any,
-        key: SessionKey,
+        key: SessionKey | None,
         hc_id: str | None,
         paths: list[str],
+        *,
+        unlink_after: bool = False,
+        label: str | None = None,
     ) -> None:
-        if key.machine is None:
-            quoted = validate_and_quote_local_paths(paths)
-            if quoted is None:
-                self._windows.boss.show_error(
-                    "herdr-core (file drop)",
-                    "Refused path containing control characters.",
-                )
-                return
-            _paste_quoted_text(window, quoted)
-            return
+        def _cleanup_temp() -> None:
+            if unlink_after:
+                for p in paths:
+                    with suppress(OSError):
+                        os.unlink(p)
 
-        if not hc_id:
-            self._windows.boss.show_error(
-                "herdr-core (file drop)",
-                "Remote pane is still connecting; try dropping again in a moment.",
-            )
-            return
-
-        if validate_and_quote_local_paths(paths) is None:
+        quoted = validate_and_quote_local_paths(paths)
+        if quoted is None:
+            _cleanup_temp()
             self._windows.boss.show_error(
                 "herdr-core (file drop)",
                 "Refused path containing control characters.",
             )
             return
 
-        label = "↑ Sending file…" if len(paths) == 1 else "↑ Sending files…"
+        if key is None or key.machine is None:
+            _paste_quoted_text(window, quoted)
+            return
+
+        if not hc_id:
+            _cleanup_temp()
+            self._windows.boss.show_error(
+                "herdr-core (file drop)",
+                "Remote pane is still connecting; try dropping again in a moment.",
+            )
+            return
+
+        upload_label = label or (
+            "↑ Sending file…" if len(paths) == 1 else "↑ Sending files…"
+        )
         self._start_remote_upload(
-            window, hc_id, paths, unlink_after=False, label=label
+            window, hc_id, paths, unlink_after=unlink_after, label=upload_label
         )
 
-    def _upload_image_bytes(
-        self, window: Any, hc_id: str, raw: bytes, mime: str
+    def _handle_image_bytes(
+        self,
+        window: Any,
+        key: SessionKey | None,
+        hc_id: str | None,
+        raw: bytes,
+        mime: str,
     ) -> None:
         try:
             tmp_path = _write_temp_image(raw, mime)
         except OSError as exc:
             self._windows.boss.show_error("herdr-core (file drop)", str(exc))
             return
-        self._start_remote_upload(
-            window, hc_id, [tmp_path], unlink_after=True, label="↑ Sending image…"
+        self._handle_paths(
+            window, key, hc_id, [tmp_path], unlink_after=True, label="↑ Sending image…"
         )
 
     def _sync_os_window_notice(self, os_wid: int) -> None:
