@@ -253,8 +253,21 @@ fn draw_tile(
     let th = r.height;
     let emph = is_current || tile.is_active;
     let hi = is_focused || is_hovered;
-    let bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
+    let is_alert = is_active_state(&tile.entry.state);
     let st_col = T::state_color(&tile.entry.state);
+    let bg = if is_alert {
+        if is_focused {
+            T::blend(st_col, 0.25)
+        } else if is_hovered {
+            T::blend(st_col, 0.20)
+        } else if emph {
+            T::blend(st_col, 0.16)
+        } else {
+            T::blend(st_col, 0.11)
+        }
+    } else {
+        T::surface_bg(is_focused, true, is_hovered, emph, false)
+    };
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
     let reserve_close = can_delete && tw >= TILE_DELETE_RESERVE_W;
@@ -287,8 +300,21 @@ fn draw_tile(
             );
             continue;
         }
-        let edge = if is_current && !is_focused {
-            T::span_styled("▎", Some(T::blend(st_col, 0.72)), Some(bg), false)
+        let edge = if is_alert {
+            T::span_styled(
+                "▎",
+                Some(if hi || emph {
+                    st_col
+                } else {
+                    T::blend(st_col, 0.78)
+                }),
+                Some(bg),
+                hi,
+            )
+        } else if is_focused {
+            T::span_styled("▎", Some(T::CYAN), Some(bg), true)
+        } else if is_current {
+            T::span_styled("▎", Some(T::blend(T::CYAN, 0.68)), Some(bg), false)
         } else {
             T::span_styled(" ", None, Some(bg), false)
         };
@@ -304,7 +330,7 @@ fn draw_tile(
             tile.entry.title.as_str()
         };
         let (icon, icon_col) = T::program_icon(prog_src);
-        let show_badge = is_active_state(&tile.entry.state)
+        let show_badge = is_alert
             && if include_close_slot {
                 tw >= TILE_DELETE_RESERVE_W
             } else {
@@ -312,12 +338,22 @@ fn draw_tile(
             };
         let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
-            let mut v = vec![T::span_styled(
-                format!(" {glyph}"),
-                Some(gcol),
-                Some(T::blend(st_col, 0.16)),
-                false,
-            )];
+            let pill_bg = T::blend(st_col, 0.24);
+            let show_word = tw >= if include_close_slot { 30 } else { 26 };
+            let unseen_dot = tile.entry.unseen
+                && matches!(tile.entry.state.as_str(), "blocked" | "error" | "done");
+            let badge_txt = if show_word {
+                if unseen_dot {
+                    format!(" {glyph}{} ● ", tile.entry.state)
+                } else {
+                    format!(" {glyph}{} ", tile.entry.state)
+                }
+            } else if unseen_dot && tw >= 20 {
+                format!(" {glyph}● ")
+            } else {
+                format!(" {glyph}")
+            };
+            let mut v = vec![T::span_styled(badge_txt, Some(gcol), Some(pill_bg), true)];
             if !include_close_slot {
                 v.push(T::span_styled(" ", None, Some(bg), false));
             }
@@ -356,9 +392,13 @@ fn draw_tile(
         if !title.is_empty() {
             left.push(T::span_styled(
                 title,
-                Some(if hi || emph { T::TEXT } else { T::SUB0 }),
+                Some(if is_alert || hi || emph {
+                    T::TEXT
+                } else {
+                    T::SUB0
+                }),
                 Some(bg),
-                hi || emph,
+                hi || emph || tile.entry.state == "blocked",
             ));
         }
         if !tail.is_empty() {
@@ -372,6 +412,30 @@ fn draw_tile(
     }
 
     can_delete.then_some((r.y + content_y, r.x + r.width - 3, r.x + r.width))
+}
+
+fn collect_ordered_leaves(node: &SplitNode, out: &mut Vec<String>) {
+    match node {
+        SplitNode::Leaf(id) => out.push(id.clone()),
+        SplitNode::Branch { one, two, .. } => {
+            collect_ordered_leaves(one, out);
+            collect_ordered_leaves(two, out);
+        }
+    }
+}
+
+/// Return pane `hc_id`s in the exact sequential tile order used by `render_tabs_tiles`.
+pub fn ordered_tile_hc_ids(
+    tabs: &[TabInfo],
+    panes_by_hc: &HashMap<String, StatusEntry>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for tab in tabs {
+        if let Some(tree) = normalize_tab_tree(tab, panes_by_hc) {
+            collect_ordered_leaves(&tree, &mut out);
+        }
+    }
+    out
 }
 
 pub struct TileRenderParams<'a> {

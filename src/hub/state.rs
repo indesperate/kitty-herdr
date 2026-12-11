@@ -1570,23 +1570,6 @@ impl HubController {
             return self.select_machine(&mkey, true);
         }
 
-        if !right
-            && let Some((sy, sx0, sx1, sess)) = self.hit_map.session_chip.clone()
-            && cy == sy
-            && cx >= sx0
-            && cx < sx1
-        {
-            if let Some(key) = self
-                .rows
-                .iter()
-                .find(|r| r.kind == "session" && r.entry.session == sess)
-                .map(|r| r.key.clone())
-            {
-                return self.select_row_key(&key);
-            }
-            return false;
-        }
-
         if cx >= self.hit_map.left_x0
             && cx < self.hit_map.left_x1
             && let Some(&ri) = self.hit_map.left_rows.get(&cy)
