@@ -47,7 +47,6 @@ class SessionManager:
         recovery: RecoveryManager,
         *,
         on_bar_dirty: Callable[[Any], None] | None = None,
-        on_detached_cache_invalidate: Callable[[str | None], None] | None = None,
     ) -> None:
         self._windows = windows
         self._client = client
@@ -56,7 +55,6 @@ class SessionManager:
         self._hub_host = hub_host
         self._recovery = recovery
         self._on_bar_dirty = on_bar_dirty
-        self._on_detached_cache_invalidate = on_detached_cache_invalidate
         self._startup_session_claimed = False
         self._pending_startup_restore: (
             tuple[str, int, SessionKey, str, dict[str, Any]] | None
@@ -65,10 +63,6 @@ class SessionManager:
     def _notify_bar(self, tm: Any) -> None:
         if self._on_bar_dirty is not None:
             self._on_bar_dirty(tm)
-
-    def _invalidate_detached(self, machine: str | None) -> None:
-        if self._on_detached_cache_invalidate is not None:
-            self._on_detached_cache_invalidate(machine)
 
     # --- Startup restore ---
 

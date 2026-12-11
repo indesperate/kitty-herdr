@@ -93,7 +93,6 @@ class HerdrEngine:
             self.hub_host,
             self._recovery,
             on_bar_dirty=self._schedule_bar_push,
-            on_detached_cache_invalidate=self._invalidate_detached_cache,
         )
         self._bar_bridge = BarBridge(
             self.windows,
@@ -134,10 +133,6 @@ class HerdrEngine:
             on_peek=self._hub_bridge.on_daemon_peek,
         )
 
-    @property
-    def shutting_down(self) -> bool:
-        return self._shutting_down
-
     # --- Internal wiring callbacks ---
 
     def _schedule_bar_push(self, tm: Any) -> None:
@@ -146,9 +141,6 @@ class HerdrEngine:
     def _on_bars_changed(self) -> None:
         if not self._shutting_down:
             self._hub_bridge.sync_kitty_state()
-
-    def _invalidate_detached_cache(self, machine: str | None) -> None:
-        self._hub_bridge.invalidate_detached_cache(machine)
 
     def _on_window_bound(self, tm: Any, key: SessionKey) -> None:
         self.hub.ensure_bar_in_tm(tm)
@@ -168,9 +160,6 @@ class HerdrEngine:
             bar_event and self._bar_bridge.has_live_bars()
         ):
             self._hub_bridge.push_hub_snapshot()
-
-    def _has_live_ui(self) -> bool:
-        return self.hub.is_any_hub_visible() or self._bar_bridge.has_live_bars()
 
     def _notify_hub_hidden(self, hub_win: Any) -> None:
         if hub_win is not None:

@@ -2075,26 +2075,6 @@ impl HubController {
             return false;
         }
 
-        if !right
-            && let Some(target) = self
-                .hit_map
-                .top_tabs
-                .iter()
-                .find(|(ty, x0, x1, _)| cy == *ty && cx >= *x0 && cx < *x1)
-                .map(|(_, _, _, t)| t.clone())
-        {
-            if target == "rail" {
-                if self.focus_col != FocusCol::Rail && self.hit_map.rail_x1 > self.hit_map.rail_x0 {
-                    self.focus_col = FocusCol::Rail;
-                    self.hover_btn = "";
-                    self.status_note.clear();
-                    return true;
-                }
-                return false;
-            }
-            return self.focus_section(&target);
-        }
-
         if !right {
             let btn = self.hit_button(cx, cy);
             if !btn.is_empty() {

@@ -22,13 +22,6 @@ class WorkspaceStore:
         )
         return res if isinstance(res, dict) else None  # type: ignore[return-value]
 
-    def get_all_snapshots(self, *, on: str | None = None) -> dict[str, SessionSnapshot]:
-        res = self.client.transport.request_sync(
-            "store_get_all_snapshots",
-            {"machine": on},
-        )
-        return res if isinstance(res, dict) else {}  # type: ignore[return-value]
-
     def save_snapshot(
         self,
         key: SessionKey,

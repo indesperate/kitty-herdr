@@ -81,12 +81,6 @@ class HubBridge:
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_hub_wids.discard(wid)
 
-    def invalidate_detached_cache(self, machine: str | None) -> None:
-        self._client.invalidate_detached_cache(machine)
-
-    def invalidate_all_detached_caches(self) -> None:
-        self._client.invalidate_detached_cache(all_machines=True)
-
     def _stop_peek(self) -> None:
         if self._peek_active:
             self._peek_active = False
@@ -616,9 +610,6 @@ class HubBridge:
             )
         except Exception as exc:  # noqa: BLE001
             log_kitty_error(f"herdr kitty state sync failed: {exc!r}")
-
-    def schedule_hub_push(self) -> None:
-        self.sync_kitty_state(force_push=False)
 
     def push_hub_snapshot(
         self,

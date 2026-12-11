@@ -111,8 +111,6 @@ struct BossRequest {
     #[serde(default)]
     pending: bool,
     #[serde(default)]
-    all: bool,
-    #[serde(default)]
     target_id: Option<u64>,
 }
 
@@ -841,12 +839,6 @@ async fn op_store_get(
         .unwrap_or(Value::Null))
 }
 
-async fn op_store_get_all(shared: &Shared, machine: Option<&str>) -> Result<Value, RpcError> {
-    let sessions = fetch_sessions_doc(shared, machine).await?;
-    let snaps = qualify_all_snapshots(&sessions, machine);
-    Ok(serde_json::to_value(snaps).unwrap_or(json!({})))
-}
-
 async fn op_store_drop_sync(
     shared: &Rc<Shared>,
     machine: Option<&str>,
@@ -1453,11 +1445,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             notify_ui_dirty(&shared, true);
             Ok(r)
         }
-        "terminal_rm" => {
-            let r = op_terminal_rm(&shared, &req.terminal).await?;
-            notify_ui_dirty(&shared, true);
-            Ok(r)
-        }
         "create_session" => {
             let r = op_create_session(
                 &shared,
@@ -1521,7 +1508,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
         }
         "claim_startup" => op_claim_startup(&shared).await,
         "store_get_snapshot" => op_store_get(&shared, req.machine.as_deref(), &req.name).await,
-        "store_get_all_snapshots" => op_store_get_all(&shared, req.machine.as_deref()).await,
         "store_rename" => {
             op_store_rename(
                 &shared,
@@ -1884,22 +1870,6 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
         }
         "peek_stop" => {
             stop_active_peek(shared);
-            return;
-        }
-        "invalidate_detached_cache" => {
-            if req.all {
-                shared.mirror.borrow_mut().invalidate_all();
-                shared.detached_cache.borrow_mut().invalidate_all();
-            } else {
-                shared
-                    .mirror
-                    .borrow_mut()
-                    .invalidate(req.machine.as_deref());
-                shared
-                    .detached_cache
-                    .borrow_mut()
-                    .invalidate(req.machine.as_deref());
-            }
             return;
         }
         "set_pending_recovery" => {

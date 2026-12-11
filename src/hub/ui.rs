@@ -155,25 +155,18 @@ fn machine_badge_spans(m: &MachineItem, max_lbl: usize) -> Vec<Span<'static>> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn icon_rule_spans(
     width: usize,
-    x0: u16,
     icon: &'static str,
     icon_col: Color,
     icon_bold: bool,
     rule_col: Color,
-    target: &str,
     extra: Vec<Span<'static>>,
-    hit_map: &mut HitMap,
 ) -> Vec<Span<'static>> {
     let iw = T::display_width(icon);
     if width < 3 + iw {
         return vec![T::span_fg("─".repeat(width), rule_col)];
     }
-    hit_map
-        .top_tabs
-        .push((0, x0 + 2, x0 + 2 + iw as u16, target.to_owned()));
     let mut segs = vec![
         T::span_fg("─ ", rule_col),
         T::span_styled(icon, Some(icon_col), None, icon_bold),
@@ -213,7 +206,6 @@ fn render_top_border(
     focused_pane: &str,
     counts: (usize, usize, usize, usize),
     frame: usize,
-    hit_map: &mut HitMap,
     rail_w: u16,
     left_w: u16,
     right_w: u16,
@@ -236,26 +228,20 @@ fn render_top_border(
         line.push(T::span_fg("╭", fc.outer_l));
         line.extend(icon_rule_spans(
             rail_w as usize,
-            1,
             T::ICON_REMOTE,
             mach_col,
             fc.f_rail,
             fc.h_rail,
-            "rail",
             Vec::new(),
-            hit_map,
         ));
         line.push(T::span_fg("┬", fc.sep_r));
         line.extend(icon_rule_spans(
             left_w as usize,
-            2 + rail_w,
             T::ICON_SESSIONS,
             sess_col,
             in_tree,
             fc.h_mid,
-            HUB_VIEW_TREE,
             Vec::new(),
-            hit_map,
         ));
         line.push(T::span_fg("┬", fc.sep_v));
         line.extend(status_rule_spans(right_w as usize, status, fc.h_right));
@@ -271,14 +257,11 @@ fn render_top_border(
         line.push(T::span_fg("╭", fc.outer_l));
         line.extend(icon_rule_spans(
             left_w as usize,
-            1,
             T::ICON_SESSIONS,
             sess_col,
             in_tree,
             fc.h_mid,
-            HUB_VIEW_TREE,
             extra,
-            hit_map,
         ));
         line.push(T::span_fg("┬", fc.sep_v));
         line.extend(status_rule_spans(right_w as usize, status, fc.h_right));
@@ -289,9 +272,6 @@ fn render_top_border(
         let mut left = vec![T::span_fg("─ ", fc.h_mid)];
         let iw = T::display_width(T::ICON_SESSIONS);
         if inner >= 3 + iw {
-            hit_map
-                .top_tabs
-                .push((0, 3, 3 + iw as u16, HUB_VIEW_TREE.to_owned()));
             left.push(T::span_styled(
                 T::ICON_SESSIONS,
                 Some(sess_col),
@@ -959,12 +939,6 @@ fn render_left_pane(
         };
         let div_y = area.y + cur_y;
         hit_map.inbox_div_y = Some(div_y);
-        hit_map.top_tabs.push((
-            div_y,
-            hit_map.left_x0 + 2,
-            hit_map.left_x0 + 2 + T::display_width(T::ICON_PROGRAMS) as u16,
-            HUB_VIEW_INBOX.to_owned(),
-        ));
         let mut div = vec![
             T::span_fg("─ ", T::DIVIDER),
             T::span_styled(T::ICON_PROGRAMS, Some(prog_col), None, !in_tree),
@@ -1876,7 +1850,7 @@ pub fn render_loading_frame(
 ) -> FrameLayout {
     let cols = area.width.max(8);
     let rows = area.height.max(HUB_MIN_ROWS);
-    let mut hit_map = HitMap::default();
+    let hit_map = HitMap::default();
     let fc = frame_colors(FocusCol::Middle, false, false, false);
     render_top_border(
         buf,
@@ -1884,7 +1858,6 @@ pub fn render_loading_frame(
         focused_pane,
         (0, 0, 0, 0),
         frame,
-        &mut hit_map,
         0,
         0,
         0,
@@ -2000,7 +1973,6 @@ fn render_frame_at(buf: &mut Buffer, area: Rect, ctrl: &HubController, now_ms: u
         ctrl.focused_pane,
         counts,
         ctrl.anim_frame,
-        &mut hit_map,
         rail_w,
         left_w,
         right_w,

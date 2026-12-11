@@ -88,11 +88,6 @@ class HerdrClient:
     ) -> dict[str, Any]:
         return self._call_dict("terminal.get", {"terminal": terminal}, timeout=timeout)
 
-    def terminal_label(self, terminal: str, labels: dict[str, str]) -> dict[str, Any]:
-        return self._call_dict(
-            "terminal.label", {"terminal": terminal, "labels": labels}
-        )
-
     def terminal_label_async(
         self,
         terminal: str,
@@ -245,12 +240,6 @@ class HerdrClient:
             on_error=on_error,
         )
 
-    def terminal_rm(self, terminal: str) -> None:
-        self.transport.request_sync("terminal_rm", {"terminal": terminal})
-
-    def machine_list(self, *, timeout: float | None = None) -> dict[str, Any]:
-        return self._call_dict("machine.list", {}, timeout=timeout)
-
     def machine_add_async(
         self,
         target: str,
@@ -271,11 +260,6 @@ class HerdrClient:
             timeout=timeout,
         )
 
-    def machine_rename(self, machine: str, new_name: str) -> dict[str, Any]:
-        return self._call_dict(
-            "machine.rename", {"machine": machine, "new_name": new_name}
-        )
-
     def machine_rename_async(
         self,
         machine: str,
@@ -290,9 +274,6 @@ class HerdrClient:
             on_reply=on_reply,
             on_error=on_error,
         )
-
-    def machine_rm(self, machine: str) -> dict[str, Any]:
-        return self._call_dict("machine.rm", {"machine": machine})
 
     def machine_rm_async(
         self,
@@ -508,14 +489,6 @@ class HerdrClient:
             on_reply=on_reply,
             on_error=on_error,
             timeout=eff_timeout,
-        )
-
-    def invalidate_detached_cache(
-        self, machine: str | None = None, *, all_machines: bool = False
-    ) -> None:
-        self.transport.notify(
-            "invalidate_detached_cache",
-            {"machine": machine, "all": all_machines},
         )
 
     def set_pending_recovery(self, pending: bool) -> None:

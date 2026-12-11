@@ -95,7 +95,6 @@ pub struct DeleteHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
-    pub top_tabs: Vec<(u16, u16, u16, String)>,
     pub rail_rows: HashMap<u16, String>,
     pub left_rows: HashMap<u16, usize>,
     pub session_chip: Option<(u16, u16, u16, String)>,
