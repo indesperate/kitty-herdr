@@ -1405,12 +1405,13 @@ fn render_right_details(
     }
 }
 
-fn fill_rect_bg(buf: &mut Buffer, rect: Rect, bg: Color) {
+/// Clear a rectangular region to Kitty's native `Color::Reset` background so floating
+/// modals erase dimmed cells beneath them while matching the existing Hub canvas.
+pub(crate) fn clear_rect(buf: &mut Buffer, rect: Rect) {
     let clipped = rect.intersection(buf.area);
-    let style = T::mk_style(None, Some(bg), false, None);
     for y in clipped.top()..clipped.bottom() {
         for x in clipped.left()..clipped.right() {
-            buf[(x, y)].set_symbol(" ").set_style(style);
+            buf[(x, y)].reset();
         }
     }
 }
@@ -1440,31 +1441,21 @@ fn draw_modal_frame(
     if rect.width < 4 || rect.height < 3 {
         return;
     }
-    fill_rect_bg(buf, rect, T::TILE_BG);
+    clear_rect(buf, rect);
     let inner = rect.width.saturating_sub(2) as usize;
 
-    let mut top = vec![T::span_styled("╭", Some(border_col), Some(T::TILE_BG), false)];
+    let mut top = vec![T::span_fg("╭", border_col)];
     if !header_spans.is_empty() && inner >= T::spans_width(&header_spans) + 3 {
-        top.push(T::span_styled("─ ", Some(border_col), Some(T::TILE_BG), false));
+        top.push(T::span_fg("─ ", border_col));
         top.extend(header_spans);
-        top.push(T::span_styled(" ", None, Some(T::TILE_BG), false));
+        top.push(Span::raw(" "));
         let fill = inner.saturating_sub(T::spans_width(&top).saturating_sub(1));
-        top.push(T::span_styled(
-            "─".repeat(fill),
-            Some(border_col),
-            Some(T::TILE_BG),
-            false,
-        ));
+        top.push(T::span_fg("─".repeat(fill), border_col));
     } else {
-        top.push(T::span_styled(
-            "─".repeat(inner),
-            Some(border_col),
-            Some(T::TILE_BG),
-            false,
-        ));
+        top.push(T::span_fg("─".repeat(inner), border_col));
     }
-    top.push(T::span_styled("╮", Some(border_col), Some(T::TILE_BG), false));
-    T::render_spans(buf, rect.x, rect.y, rect.width, top, Some(T::TILE_BG), None);
+    top.push(T::span_fg("╮", border_col));
+    T::render_spans(buf, rect.x, rect.y, rect.width, top, None, None);
 
     for y in rect.y + 1..rect.bottom().saturating_sub(1) {
         T::render_spans(
@@ -1472,8 +1463,8 @@ fn draw_modal_frame(
             rect.x,
             y,
             1,
-            vec![T::span_styled("│", Some(border_col), Some(T::TILE_BG), false)],
-            Some(T::TILE_BG),
+            vec![T::span_fg("│", border_col)],
+            None,
             None,
         );
         T::render_spans(
@@ -1481,24 +1472,19 @@ fn draw_modal_frame(
             rect.right() - 1,
             y,
             1,
-            vec![T::span_styled("│", Some(border_col), Some(T::TILE_BG), false)],
-            Some(T::TILE_BG),
+            vec![T::span_fg("│", border_col)],
+            None,
             None,
         );
     }
 
     let bot_y = rect.bottom() - 1;
     let bot = vec![
-        T::span_styled("╰", Some(border_col), Some(T::TILE_BG), false),
-        T::span_styled(
-            "─".repeat(inner),
-            Some(border_col),
-            Some(T::TILE_BG),
-            false,
-        ),
-        T::span_styled("╯", Some(border_col), Some(T::TILE_BG), false),
+        T::span_fg("╰", border_col),
+        T::span_fg("─".repeat(inner), border_col),
+        T::span_fg("╯", border_col),
     ];
-    T::render_spans(buf, rect.x, bot_y, rect.width, bot, Some(T::TILE_BG), None);
+    T::render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
 }
 
 fn render_prompt_modal(
@@ -1546,28 +1532,13 @@ fn render_prompt_modal(
     hit_map.modal_rect = Some(modal);
 
     let mut header = vec![
-        T::span_styled(icon, Some(accent), Some(T::TILE_BG), true),
-        T::span_styled(
-            format!("{}{lbl}", T::icon_gap(icon)),
-            Some(accent),
-            Some(T::TILE_BG),
-            true,
-        ),
+        T::span_styled(icon, Some(accent), None, true),
+        T::span_styled(format!("{}{lbl}", T::icon_gap(icon)), Some(accent), None, true),
     ];
     if mw >= 36 {
-        header.push(T::span_styled(" · ", Some(T::SURFACE2), Some(T::TILE_BG), false));
-        header.push(T::span_styled(
-            format!("{vi}{}", T::icon_gap(vi)),
-            Some(vc),
-            Some(T::TILE_BG),
-            false,
-        ));
-        header.push(T::span_styled(
-            T::truncate(host_lbl, 14),
-            Some(T::SUB1),
-            Some(T::TILE_BG),
-            false,
-        ));
+        header.push(T::span_fg(" · ", T::SURFACE2));
+        header.push(T::span_fg(format!("{vi}{}", T::icon_gap(vi)), vc));
+        header.push(T::span_fg(T::truncate(host_lbl, 14), T::SUB1));
     }
 
     draw_modal_frame(buf, modal, ring, header);
@@ -1587,7 +1558,7 @@ fn render_prompt_modal(
                 hint_y,
                 content_w,
                 vec![
-                    T::span_styled(T::ICON_ERR, Some(T::RED), Some(T::TILE_BG), false),
+                    T::span_fg(T::ICON_ERR, T::RED),
                     T::span_styled(
                         format!(
                             "{}{}",
@@ -1595,11 +1566,11 @@ fn render_prompt_modal(
                             T::truncate(&pr.error, err_max)
                         ),
                         Some(T::RED),
-                        Some(T::TILE_BG),
+                        None,
                         true,
                     ),
                 ],
-                Some(T::TILE_BG),
+                None,
                 None,
             );
         } else {
@@ -1608,30 +1579,25 @@ fn render_prompt_modal(
                 content_x,
                 hint_y,
                 content_w,
-                vec![T::span_styled(
-                    T::truncate(sub_hint, content_w as usize),
-                    Some(T::OV1),
-                    Some(T::TILE_BG),
-                    false,
-                )],
-                Some(T::TILE_BG),
+                vec![T::span_fg(T::truncate(sub_hint, content_w as usize), T::OV1)],
+                None,
                 None,
             );
         }
     }
 
-    // Recessed input field on T::BASE.
+    // Input field uses the same T::TILE_BG card surface as Hub rows/tiles.
     let tb = (content_w as usize).saturating_sub(2).max(1);
     let (before, after) = ctrl.split_prompt_at_cursor();
     let full = format!("{before}{after}");
 
-    let mut field = vec![T::span_styled(" ", None, Some(T::BASE), false)];
+    let mut field = vec![T::span_styled(" ", None, Some(T::TILE_BG), false)];
     let mut cur_off = 0usize;
     if full.is_empty() {
         field.push(T::span_styled(
             T::truncate(ph, tb),
             Some(T::OV0),
-            Some(T::BASE),
+            Some(T::TILE_BG),
             false,
         ));
     } else {
@@ -1655,9 +1621,17 @@ fn render_prompt_modal(
             vis.push(ch);
             vis_w += cw;
         }
-        field.push(T::span_styled(vis, Some(T::TEXT), Some(T::BASE), true));
+        field.push(T::span_styled(vis, Some(T::TEXT), Some(T::TILE_BG), true));
     }
-    T::render_spans(buf, content_x, field_y, content_w, field, Some(T::BASE), None);
+    T::render_spans(
+        buf,
+        content_x,
+        field_y,
+        content_w,
+        field,
+        Some(T::TILE_BG),
+        None,
+    );
 
     if btn_y + 1 < modal.bottom() {
         let b_ok = ActionBtn {
@@ -1683,15 +1657,10 @@ fn render_prompt_modal(
         let ok_x = content_x + pad as u16;
         let mut line = Vec::new();
         if pad > 0 {
-            line.push(T::span_styled(
-                " ".repeat(pad),
-                None,
-                Some(T::TILE_BG),
-                false,
-            ));
+            line.push(Span::raw(" ".repeat(pad)));
         }
         line.extend(ok_s);
-        line.push(T::span_styled(" ", None, Some(T::TILE_BG), false));
+        line.push(Span::raw(" "));
         line.extend(no_s);
         hit_map.buttons.push((btn_y, ok_x, ok_x + ok_w as u16, "↵"));
         hit_map.buttons.push((
@@ -1700,7 +1669,7 @@ fn render_prompt_modal(
             ok_x + ok_w as u16 + 1 + no_w as u16,
             "esc",
         ));
-        T::render_spans(buf, content_x, btn_y, content_w, line, Some(T::TILE_BG), None);
+        T::render_spans(buf, content_x, btn_y, content_w, line, None, None);
     }
 
     let cx = (content_x + 1 + cur_off as u16).min(content_x + content_w.saturating_sub(1));
@@ -1730,11 +1699,11 @@ fn render_confirm_modal(
     hit_map.modal_rect = Some(modal);
 
     let header = vec![
-        T::span_styled(T::ICON_WARN, Some(T::RED), Some(T::TILE_BG), true),
+        T::span_styled(T::ICON_WARN, Some(T::RED), None, true),
         T::span_styled(
             format!("{}{}", T::icon_gap(T::ICON_WARN), cf.label),
             Some(T::RED),
-            Some(T::TILE_BG),
+            None,
             true,
         ),
     ];
@@ -1752,8 +1721,8 @@ fn render_confirm_modal(
             content_x,
             target_y,
             content_w,
-            vec![T::span_styled(target, Some(T::TEXT), Some(T::TILE_BG), true)],
-            Some(T::TILE_BG),
+            vec![T::span_styled(target, Some(T::TEXT), None, true)],
+            None,
             None,
         );
     }
@@ -1783,15 +1752,10 @@ fn render_confirm_modal(
         let yx = content_x + pad as u16;
         let mut line = Vec::new();
         if pad > 0 {
-            line.push(T::span_styled(
-                " ".repeat(pad),
-                None,
-                Some(T::TILE_BG),
-                false,
-            ));
+            line.push(Span::raw(" ".repeat(pad)));
         }
         line.extend(ys);
-        line.push(T::span_styled(" ", None, Some(T::TILE_BG), false));
+        line.push(Span::raw(" "));
         line.extend(ns);
         hit_map.buttons.push((btn_y, yx, yx + yw as u16, "y"));
         hit_map.buttons.push((
@@ -1800,7 +1764,7 @@ fn render_confirm_modal(
             yx + yw as u16 + 1 + nw as u16,
             "n",
         ));
-        T::render_spans(buf, content_x, btn_y, content_w, line, Some(T::TILE_BG), None);
+        T::render_spans(buf, content_x, btn_y, content_w, line, None, None);
     }
 }
 

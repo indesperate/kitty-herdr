@@ -2633,8 +2633,11 @@ mod tests {
         let modal = layout.hit_map.modal_rect.expect("prompt modal_rect");
         assert!(modal.x > 10 && modal.y > 4);
         assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        assert_eq!(buf[(modal.x, modal.y)].bg, Color::Reset);
+        assert_eq!(buf[(modal.x + 1, modal.y + 1)].bg, Color::Reset);
         let cur = layout.cursor_xy.expect("prompt cursor");
         assert!(cur.0 > modal.x && cur.0 < modal.right() && cur.1 > modal.y && cur.1 < modal.bottom());
+        assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::TILE_BG);
         ctrl.commit_render(
             layout.hit_map,
             layout.rail_scroll,
@@ -2644,11 +2647,20 @@ mod tests {
         assert!(ctrl.handle_click(0, 0, false));
         assert_eq!(ctrl.mode, Mode::Normal);
 
-        // 3. Confirm opens as a floating centered modal; outside click cancels.
+        // 3. Confirm opens as a floating centered modal on Color::Reset; outside click cancels.
         assert!(ctrl.handle_char('x'));
         assert_eq!(ctrl.mode, Mode::ConfirmRm);
-        render_and_commit(&mut ctrl, 110, 24);
-        assert!(ctrl.hit_map.modal_rect.is_some());
+        let mut cf_buf = Buffer::empty(area);
+        let cf_layout = render_frame(&mut cf_buf, area, &ctrl);
+        let cf_modal = cf_layout.hit_map.modal_rect.expect("confirm modal_rect");
+        assert_eq!(cf_buf[(cf_modal.x, cf_modal.y)].bg, Color::Reset);
+        assert_eq!(cf_buf[(cf_modal.x + 2, cf_modal.y + 2)].bg, Color::Reset);
+        ctrl.commit_render(
+            cf_layout.hit_map,
+            cf_layout.rail_scroll,
+            cf_layout.tree_scroll,
+            cf_layout.agent_scroll,
+        );
         assert!(ctrl.handle_click(0, 0, false));
         assert_eq!(ctrl.mode, Mode::Normal);
 

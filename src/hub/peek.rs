@@ -346,7 +346,7 @@ fn render_peek_top_border(
 ) {
     let cols = modal.width;
     let inner = cols.saturating_sub(2) as usize;
-    let bg = Some(T::BASE);
+    let bg: Option<Color> = None;
     let prog_src = if !peek.entry.app.is_empty() {
         peek.entry.app.as_str()
     } else {
@@ -441,7 +441,7 @@ fn render_peek_body(
     peek: &PeekState,
     frame: usize,
 ) -> Option<(u16, u16)> {
-    let base_style = Style::default().fg(T::TEXT).bg(T::BASE);
+    let base_style = Style::default().fg(T::TEXT).bg(Color::Reset);
     for y in body.top()..body.bottom() {
         for x in body.left()..body.right() {
             buf[(x, y)].set_symbol(" ").set_style(base_style);
@@ -457,13 +457,13 @@ fn render_peek_body(
                     T::truncate(&peek.error, body.width.saturating_sub(6) as usize)
                 ),
                 Some(T::RED),
-                Some(T::BASE),
+                None,
                 true,
             ),
         ];
         let mw = T::spans_width(&msg);
         let pad = (body.width as usize).saturating_sub(mw) / 2;
-        let mut line = vec![T::span_styled(" ".repeat(pad), None, Some(T::BASE), false)];
+        let mut line = vec![Span::raw(" ".repeat(pad))];
         line.extend(msg);
         T::render_spans(
             buf,
@@ -471,7 +471,7 @@ fn render_peek_body(
             body.y + body.height / 2,
             body.width,
             line,
-            Some(T::BASE),
+            None,
             None,
         );
         return None;
@@ -480,16 +480,11 @@ fn render_peek_body(
     if !peek.connected {
         let msg = vec![
             T::span_fg(T::spinner_glyph(frame), T::CYAN),
-            T::span_styled(
-                format!("attaching to {}…", peek.entry.hc_id),
-                Some(T::SUB0),
-                Some(T::BASE),
-                false,
-            ),
+            T::span_fg(format!("attaching to {}…", peek.entry.hc_id), T::SUB0),
         ];
         let mw = T::spans_width(&msg);
         let pad = (body.width as usize).saturating_sub(mw) / 2;
-        let mut line = vec![T::span_styled(" ".repeat(pad), None, Some(T::BASE), false)];
+        let mut line = vec![Span::raw(" ".repeat(pad))];
         line.extend(msg);
         T::render_spans(
             buf,
@@ -497,7 +492,7 @@ fn render_peek_body(
             body.y + body.height / 2,
             body.width,
             line,
-            Some(T::BASE),
+            None,
             None,
         );
         return None;
@@ -540,8 +535,11 @@ fn render_peek_body(
             }
 
             let mut fg = map_vt_color(cell.fgcolor()).unwrap_or(T::TEXT);
-            let mut bg = map_vt_color(cell.bgcolor()).unwrap_or(T::BASE);
+            let mut bg = map_vt_color(cell.bgcolor()).unwrap_or(Color::Reset);
             if cell.inverse() {
+                if bg == Color::Reset {
+                    bg = T::BASE;
+                }
                 std::mem::swap(&mut fg, &mut bg);
             }
             let mut style = Style::default().fg(fg).bg(bg);
@@ -609,7 +607,7 @@ fn render_peek_action_bar(
     hit_map: &mut HitMap,
 ) {
     let iw = inner_w as usize;
-    let bg = Some(T::BASE);
+    let bg: Option<Color> = None;
     T::render_spans(
         buf,
         modal.x,
@@ -743,7 +741,7 @@ fn render_peek_bottom_border(
 ) {
     let cols = modal.width;
     let inner = cols.saturating_sub(2) as usize;
-    let bg = Some(T::BASE);
+    let bg: Option<Color> = None;
     let clean = T::ensure_pua_spacing(&note.split_whitespace().collect::<Vec<_>>().join(" "));
     if clean.is_empty() || inner < 6 {
         T::render_spans(
@@ -803,11 +801,12 @@ pub fn render_peek_modal(
     let mx = area.x + area.width.saturating_sub(mw) / 2;
     let my = area.y + area.height.saturating_sub(mh) / 2;
     let modal = Rect::new(mx, my, mw, mh);
+    crate::hub::ui::clear_rect(buf, modal);
 
     let inner_w = modal.width.saturating_sub(2).max(1);
     let body_h = modal.height.saturating_sub(4).max(1);
     let accent = peek_accent(peek);
-    let bg = Some(T::BASE);
+    let bg: Option<Color> = None;
 
     hit_map.modal_rect = Some(modal);
     hit_map.peek_view_h = body_h;
