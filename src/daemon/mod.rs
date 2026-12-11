@@ -1,9 +1,11 @@
 pub mod events;
+pub mod put;
 pub mod snapshot;
 pub mod store;
 pub mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker};
+use crate::daemon::put::{MAX_PUT_BYTES, read_local_file_for_put};
 use crate::daemon::snapshot::{
     OpenWinInfo, build_status_snapshot, snapshot_counts, tab_info_from_snap,
 };
@@ -17,7 +19,7 @@ use crate::daemon::transport::{
     DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
 use crate::protocol::{TabInfo, addr_machine};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +31,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::timeout;
+
+const DEFAULT_PUT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Serialize)]
+struct PutFileOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct BossRequest {
@@ -43,6 +55,8 @@ struct BossRequest {
     timeout_ms: Option<u64>,
     #[serde(default)]
     terminal: String,
+    #[serde(default)]
+    paths: Vec<String>,
     #[serde(default)]
     machine: Option<String>,
     #[serde(default)]
@@ -185,6 +199,118 @@ async fn op_terminal_kill(shared: &Shared, terminal: &str) -> Result<Value, RpcE
         }
         Err(err) => Err(err),
     }
+}
+
+async fn op_terminal_put_files(
+    shared: &Shared,
+    terminal: &str,
+    paths: Vec<String>,
+    budget: Duration,
+) -> Result<Value, RpcError> {
+    if terminal.is_empty() {
+        return Err(RpcError::value(
+            "terminal_put_files requires a terminal address",
+        ));
+    }
+    let deadline = Instant::now() + budget;
+    let mut results: Vec<PutFileOutcome> = Vec::with_capacity(paths.len());
+
+    for local_path in paths {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            results.push(PutFileOutcome {
+                path: None,
+                error: Some("herdr RPC terminal.put timed out".to_owned()),
+            });
+            break;
+        };
+        if rem.is_zero() {
+            results.push(PutFileOutcome {
+                path: None,
+                error: Some("herdr RPC terminal.put timed out".to_owned()),
+            });
+            break;
+        }
+
+        let path_buf = PathBuf::from(&local_path);
+        let read_res = match tokio::task::spawn_blocking(move || {
+            read_local_file_for_put(&path_buf, MAX_PUT_BYTES)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => Err(format!("{local_path}: failed to read file: {e}")),
+        };
+        let (name, data) = match read_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                results.push(PutFileOutcome {
+                    path: None,
+                    error: Some(err),
+                });
+                continue;
+            }
+        };
+
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            results.push(PutFileOutcome {
+                path: None,
+                error: Some(format!("{name}: herdr RPC terminal.put timed out")),
+            });
+            break;
+        };
+        // Leave a small margin before the outer op timeout so partial batch
+        // successes are still returned to Boss if a later upload times out.
+        let call_timeout = if rem > Duration::from_millis(200) {
+            rem - Duration::from_millis(100)
+        } else {
+            rem.max(Duration::from_millis(1))
+        };
+
+        match shared
+            .transport
+            .call(
+                "terminal.put",
+                json!({
+                    "terminal": terminal,
+                    "name": name,
+                    "data": data,
+                }),
+                call_timeout,
+            )
+            .await
+        {
+            Ok(val) => {
+                let remote_path = val
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(path) = remote_path {
+                    results.push(PutFileOutcome {
+                        path: Some(path),
+                        error: None,
+                    });
+                } else {
+                    results.push(PutFileOutcome {
+                        path: None,
+                        error: Some(format!("{name}: herdr-core returned no path")),
+                    });
+                }
+            }
+            Err(err) => {
+                let stop_batch = matches!(err.class, "timeout" | "connection");
+                results.push(PutFileOutcome {
+                    path: None,
+                    error: Some(format!("{name}: {}", err.display_message())),
+                });
+                if stop_batch {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(json!({ "results": results }))
 }
 
 async fn op_store_get(
@@ -483,6 +609,13 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
         }
         "terminal_kill" => op_terminal_kill(&shared, &req.terminal).await,
         "terminal_rm" => op_terminal_rm(&shared, &req.terminal).await,
+        "terminal_put_files" => {
+            let dur = req
+                .timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_PUT_TIMEOUT);
+            op_terminal_put_files(&shared, &req.terminal, req.paths, dur).await
+        }
         "store_get_snapshot" => op_store_get(&shared, req.machine.as_deref(), &req.name).await,
         "store_get_all_snapshots" => op_store_get_all(&shared, req.machine.as_deref()).await,
         "store_save_snapshot" => {
@@ -580,7 +713,13 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
     let op_timeout = req
         .timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_CALL_TIMEOUT);
+        .unwrap_or_else(|| {
+            if req.op == "terminal_put_files" {
+                DEFAULT_PUT_TIMEOUT
+            } else {
+                DEFAULT_CALL_TIMEOUT
+            }
+        });
     let op_name = req.op.clone();
     let shared_clone = Rc::clone(shared);
 
@@ -946,6 +1085,208 @@ mod tests {
             let save_reply = next_matching(&mut out_rx, |v| v["id"] == 3).await;
             assert_eq!(save_reply["ok"], true);
             assert_eq!(save_reply["result"], json!(true));
+
+            ev_handle.abort();
+            server.abort();
+            drop(shared);
+        }));
+    }
+
+    #[test]
+    fn terminal_put_files_uploads_files_and_reports_partial_errors() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let td = tempdir().unwrap();
+            let sock_path = td.path().join("hc.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let file_a = td.path().join("a.txt");
+            let file_b = td.path().join("b.bin");
+            let file_reject = td.path().join("reject.txt");
+            let file_nopath = td.path().join("nopath.txt");
+            let sub_dir = td.path().join("folder");
+            let file_missing = td.path().join("missing.txt");
+            std::fs::write(&file_a, b"hello remote").unwrap();
+            std::fs::write(&file_b, [0u8, 1, 255, 254]).unwrap();
+            std::fs::write(&file_reject, b"nope").unwrap();
+            std::fs::write(&file_nopath, b"empty path").unwrap();
+            std::fs::create_dir(&sub_dir).unwrap();
+
+            type UploadedFile = (String, String, Vec<u8>);
+            let uploaded: Rc<RefCell<Vec<UploadedFile>>> = Rc::new(RefCell::new(Vec::new()));
+            let uploaded_srv = Rc::clone(&uploaded);
+
+            let server = tokio::task::spawn_local(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut hello_line = String::new();
+                reader.read_line(&mut hello_line).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(
+                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true}}"#,
+                    )
+                    .await
+                    .unwrap();
+                reader.get_mut().write_all(b"\n").await.unwrap();
+
+                let leftover = reader.buffer().to_vec();
+                let mut parts = FramedParts::new(reader.into_inner(), FrameCodec);
+                parts.read_buf.extend_from_slice(&leftover);
+                let mut framed = Framed::from_parts(parts);
+
+                while let Some(Ok(frame)) = framed.next().await {
+                    if frame.channel != 0 || frame.kind != KIND_DATA {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let params = &req["params"];
+
+                    let reply = match method {
+                        "events.subscribe" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"channel": 7, "seq": 1, "terminals": []}
+                        }),
+                        "terminal.put" => {
+                            let terminal = params["terminal"].as_str().unwrap().to_owned();
+                            let name = params["name"].as_str().unwrap().to_owned();
+                            let raw = STANDARD.decode(params["data"].as_str().unwrap()).unwrap();
+                            uploaded_srv
+                                .borrow_mut()
+                                .push((terminal, name.clone(), raw.clone()));
+                            if name == "reject.txt" {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "disk full",
+                                        "data": {"kind": "io", "hint": "free space"}
+                                    }
+                                })
+                            } else if name == "nopath.txt" {
+                                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "path": format!("/tmp/remote/{name}"),
+                                        "bytes": raw.len()
+                                    }
+                                })
+                            }
+                        }
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    };
+                    framed
+                        .send(Frame {
+                            channel: 0,
+                            kind: KIND_DATA,
+                            payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                        })
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
+            let shared = Rc::new(Shared {
+                transport,
+                events: RefCell::new(EventTracker::default()),
+                detached_cache: RefCell::new(DetachedSnapsCache::default()),
+                out_tx,
+                in_flight: RefCell::new(HashMap::new()),
+            });
+            let ev_handle =
+                tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
+
+            // Empty terminal address rejected as value error
+            dispatch_line(
+                &shared,
+                r#"{"id":10,"op":"terminal_put_files","terminal":"","paths":[]}"#,
+            );
+            let bad_reply = next_matching(&mut out_rx, |v| v["id"] == 10).await;
+            assert_eq!(bad_reply["ok"], false);
+            assert_eq!(bad_reply["error"]["class"], "value");
+
+            // Batch upload with valid files, dir, missing file, RPC error, and empty-path reply
+            let req = json!({
+                "id": 11,
+                "op": "terminal_put_files",
+                "terminal": "vps/t9",
+                "paths": [
+                    file_a.to_str().unwrap(),
+                    sub_dir.to_str().unwrap(),
+                    file_reject.to_str().unwrap(),
+                    file_nopath.to_str().unwrap(),
+                    file_missing.to_str().unwrap(),
+                    file_b.to_str().unwrap(),
+                ],
+                "timeout_ms": 10000,
+            });
+            dispatch_line(&shared, &req.to_string());
+            let put_reply = next_matching(&mut out_rx, |v| v["id"] == 11).await;
+            assert_eq!(put_reply["ok"], true);
+            let results = put_reply["result"]["results"].as_array().unwrap();
+            assert_eq!(results.len(), 6);
+            assert_eq!(results[0]["path"], "/tmp/remote/a.txt");
+            assert!(
+                results[1]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("directories")
+            );
+            let reject_err = results[2]["error"].as_str().unwrap();
+            assert!(reject_err.contains("reject.txt"), "{reject_err}");
+            assert!(
+                reject_err.contains("disk full (free space)"),
+                "{reject_err}"
+            );
+            assert!(
+                results[3]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("returned no path")
+            );
+            assert!(
+                results[4]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing.txt")
+            );
+            assert_eq!(results[5]["path"], "/tmp/remote/b.bin");
+
+            let seen = uploaded.borrow();
+            assert_eq!(seen.len(), 4);
+            assert_eq!(
+                seen[0],
+                (
+                    "vps/t9".to_owned(),
+                    "a.txt".to_owned(),
+                    b"hello remote".to_vec()
+                )
+            );
+            assert_eq!(
+                seen[3],
+                (
+                    "vps/t9".to_owned(),
+                    "b.bin".to_owned(),
+                    vec![0u8, 1, 255, 254]
+                )
+            );
 
             ev_handle.abort();
             server.abort();

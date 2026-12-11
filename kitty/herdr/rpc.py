@@ -23,6 +23,7 @@ _EVENT_STATE_TIMEOUT = 2.0
 class HerdrClient:
     DEFAULT_TIMEOUT = 8.0
     REMOTE_CWD_TIMEOUT = 2.0
+    TERMINAL_PUT_TIMEOUT = 120.0
 
     def __init__(
         self,
@@ -153,6 +154,28 @@ class HerdrClient:
 
     def terminal_rm(self, terminal: str) -> None:
         self.transport.request_sync("terminal_rm", {"terminal": terminal})
+
+    def terminal_put_files_async(
+        self,
+        terminal: str,
+        paths: list[str],
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        eff_timeout = (
+            min(600.0, max(self.TERMINAL_PUT_TIMEOUT, 60.0 * max(1, len(paths))))
+            if timeout is None
+            else timeout
+        )
+        return self.transport.request_async(
+            "terminal_put_files",
+            {"terminal": terminal, "paths": paths},
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=eff_timeout,
+        )
 
     def machine_list(self, *, timeout: float | None = None) -> dict[str, Any]:
         return self._call_dict("machine.list", {}, timeout=timeout)

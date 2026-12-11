@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import gc
 import json
 import os
 import pty
@@ -14,14 +16,17 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN = REPO_ROOT / "target" / "release" / "kitty-herdr"
 sys.path.insert(0, str(REPO_ROOT / "kitty"))
 
 from herdr.common import SessionKey, encode_hub_snapshot_dcs  # noqa: E402
+from herdr.engine import HerdrEngine  # noqa: E402
 from herdr.rpc import HcEventSubscriber, HerdrClient  # noqa: E402
 from herdr.store import WorkspaceStore  # noqa: E402
 from herdr.transport import DaemonTransport  # noqa: E402
@@ -56,6 +61,7 @@ class MockHerdrCore:
         self.labeled: list[tuple[str, dict[str, Any]]] = []
         self.killed: list[str] = []
         self.removed: list[str] = []
+        self.puts: list[tuple[str, str, bytes]] = []
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
@@ -189,7 +195,10 @@ class MockHerdrCore:
                 ],
             }
             _send_frame(
-                conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode()
+                conn,
+                0,
+                0,
+                json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode(),
             )
             return
 
@@ -237,7 +246,11 @@ class MockHerdrCore:
                 0,
                 0,
                 json.dumps(
-                    {"jsonrpc": "2.0", "id": rid, "result": {"version": self.doc_version}}
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"version": self.doc_version},
+                    }
                 ).encode(),
             )
             return
@@ -245,7 +258,10 @@ class MockHerdrCore:
         if method == "terminal.label":
             self.labeled.append((params["terminal"], params["labels"]))
             _send_frame(
-                conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
+                conn,
+                0,
+                0,
+                json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
             )
             return
 
@@ -282,12 +298,57 @@ class MockHerdrCore:
         if method == "terminal.rm":
             self.removed.append(params["terminal"])
             _send_frame(
-                conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
+                conn,
+                0,
+                0,
+                json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
             )
             return
 
+        if method == "terminal.put":
+            raw = base64.b64decode(params["data"])
+            name = params["name"]
+            self.puts.append((params["terminal"], name, raw))
+            if name == "fail.txt":
+                _send_frame(
+                    conn,
+                    0,
+                    0,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "error": {
+                                "code": -32000,
+                                "message": "permission denied",
+                                "data": {"kind": "io"},
+                            },
+                        }
+                    ).encode(),
+                )
+            else:
+                _send_frame(
+                    conn,
+                    0,
+                    0,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "path": f"/tmp/herdr-put/{name}",
+                                "bytes": len(raw),
+                            },
+                        }
+                    ).encode(),
+                )
+            return
+
         _send_frame(
-            conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
+            conn,
+            0,
+            0,
+            json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
         )
 
 
@@ -406,10 +467,168 @@ def main() -> None:
             store.delete(SessionKey(None, "detached"))
             assert "t2" in srv.killed and "t2" in srv.removed
             assert "detached" not in srv.doc_val
+
+            # 6. Remote file drop via HerdrEngine + WindowRegistry -> daemon -> MockHerdrCore
+            _verify_remote_drop_e2e(Path(td), transport, client, srv)
         finally:
             transport.close()
             srv.close()
-    print("Python Boss -> kitty-herdr daemon -> mock herdr-core -> kitty-herdr hub E2E: OK")
+    print(
+        "Python Boss -> kitty-herdr daemon -> mock herdr-core -> kitty-herdr hub E2E: OK"
+    )
+
+
+class _StubBoss:
+    def __init__(self) -> None:
+        self.all_tab_managers: list[Any] = []
+        self.os_window_map: dict[int, Any] = {}
+        self.window_id_map: dict[int, Any] = {}
+        self.active_window: Any = None
+        self.active_tab_manager: Any = None
+        self.active_tab: Any = None
+        self.errors: list[tuple[str, str]] = []
+
+    def show_error(self, title: str, message: str) -> None:
+        self.errors.append((title, message))
+
+
+class _StubWindow:
+    def __init__(self, wid: int) -> None:
+        self.id = wid
+        self.os_window_id = 1
+        self.user_vars: dict[str, str] = {}
+        self.destroyed = False
+        self.default_drops: list[dict[str, bytes]] = []
+        self.pasted: list[tuple[str, bool, bool]] = []
+
+    def set_user_var(self, key: str, value: str) -> None:
+        self.user_vars[key] = value
+
+    def on_drop(self, drop: dict[str, bytes]) -> None:
+        self.default_drops.append(dict(drop))
+
+    def paste_with_actions(
+        self,
+        text: str,
+        *,
+        from_drop: bool = False,
+        is_uri_list: bool = False,
+    ) -> None:
+        self.pasted.append((text, from_drop, is_uri_list))
+
+
+def _verify_remote_drop_e2e(
+    td: Path,
+    transport: DaemonTransport,
+    client: HerdrClient,
+    srv: MockHerdrCore,
+) -> None:
+    boss = _StubBoss()
+    engine = HerdrEngine(boss, transport=transport, client=client)
+
+    hello_file = td / "hello world.txt"
+    bin_file = td / "bin.dat"
+    fail_file = td / "fail.txt"
+    sub_dir = td / "subdir"
+    hello_file.write_bytes(b"hello remote")
+    bin_file.write_bytes(b"\x00\x01\xff")
+    fail_file.write_bytes(b"boom")
+    sub_dir.mkdir()
+
+    # Local pane: falls through untouched to Window.on_drop
+    local_win = _StubWindow(101)
+    engine.windows.bind(local_win, SessionKey(None, "dev"), "t1")
+    local_payload = {
+        "text/uri-list": f"file://{quote(str(hello_file))}\r\n".encode(),
+    }
+    local_win.on_drop(local_payload)
+    assert len(local_win.default_drops) == 1
+    assert "text/uri-list" in local_payload
+    assert not srv.puts
+
+    # Remote pane: non-file drops fall through untouched
+    remote_win = _StubWindow(102)
+    engine.windows.bind(remote_win, SessionKey("vps", "dev"), "vps/t9")
+    # Re-binding must be idempotent (no double-wrap)
+    first_wrapper = remote_win.on_drop
+    engine.windows.bind(remote_win, SessionKey("vps", "dev"), "vps/t9")
+    engine.windows.ensure_bound(remote_win)
+    assert remote_win.on_drop is first_wrapper
+
+    plain_drop = {"text/plain": b"hello"}
+    remote_win.on_drop(plain_drop)
+    assert remote_win.default_drops[-1] == {"text/plain": b"hello"}
+
+    web_drop = {"text/uri-list": b"https://example.com\r\n"}
+    remote_win.on_drop(web_drop)
+    assert remote_win.default_drops[-1] == {"text/uri-list": b"https://example.com\r\n"}
+    assert "text/uri-list" in web_drop
+    assert not srv.puts
+
+    # Remote pane: mixed drop uploads local files via Rust daemon, preserves order, reports errors
+    uri_lines = [
+        "# comment line",
+        "https://example.com",
+        f"file://{quote(str(hello_file))}",
+        f"file://localhost{quote(str(bin_file))}",
+        "file://other-host/remote/x.txt",
+        f"file://{quote(str(sub_dir))}",
+        f"file://{quote(str(fail_file))}",
+    ]
+    mixed_drop = {"text/uri-list": ("\r\n".join(uri_lines) + "\r\n").encode("utf-8")}
+    prev_default = len(remote_win.default_drops)
+    remote_win.on_drop(mixed_drop)
+    assert len(remote_win.default_drops) == prev_default
+    assert "text/uri-list" not in mixed_drop
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not remote_win.pasted:
+        transport.poll()
+        time.sleep(0.01)
+
+    assert remote_win.pasted == [
+        (
+            "https://example.com\n"
+            "/tmp/herdr-put/hello world.txt\n"
+            "/tmp/herdr-put/bin.dat\n"
+            "/remote/x.txt",
+            True,
+            True,
+        )
+    ], f"unexpected pasted payload: {remote_win.pasted!r}"
+    assert srv.puts == [
+        ("vps/t9", "hello world.txt", b"hello remote"),
+        ("vps/t9", "bin.dat", b"\x00\x01\xff"),
+        ("vps/t9", "fail.txt", b"boom"),
+    ]
+    assert len(boss.errors) == 1
+    err_title, err_msg = boss.errors[0]
+    assert err_title == "herdr-core (drop)"
+    assert "directories" in err_msg and "permission denied" in err_msg, err_msg
+
+    # Destroyed window before reply: must not call paste_with_actions
+    closing_win = _StubWindow(103)
+    engine.windows.bind(closing_win, SessionKey("vps", "dev"), "vps/t9")
+    puts_before = len(srv.puts)
+    closing_win.on_drop(
+        {"text/uri-list": f"file://{quote(str(hello_file))}\r\n".encode()}
+    )
+    closing_win.destroyed = True
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and len(srv.puts) == puts_before:
+        transport.poll()
+        time.sleep(0.01)
+    # Give daemon reply a moment to arrive and be dispatched
+    for _ in range(10):
+        transport.poll()
+        time.sleep(0.01)
+    assert not closing_win.pasted
+
+    # Window wrapper must not prevent garbage collection of closed windows
+    win_ref = weakref.ref(closing_win)
+    del closing_win
+    gc.collect()
+    assert win_ref() is None
 
 
 if __name__ == "__main__":

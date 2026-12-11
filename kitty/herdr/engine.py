@@ -20,6 +20,7 @@ from .common import (
 from .hub import HubHostController, HubWindowManager
 from .hub_bridge import HubBridge
 from .recovery import RecoveryManager
+from .remote_drop import RemoteDropController
 from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
@@ -65,6 +66,13 @@ class HerdrEngine:
         )
         self._remote_file = RemoteFileController(self.windows, self.client)
         self.windows.set_open_url_handler(self._remote_file.handle_open_url)
+        self._remote_drop = RemoteDropController(
+            boss,
+            self.windows,
+            self.client,
+            is_shutting_down=lambda: self._shutting_down,
+        )
+        self.windows.set_drop_handler(self._remote_drop.handle_drop)
         self.hub_host = HubHostController(
             self.windows,
             self.hub,

@@ -46,20 +46,28 @@ class WindowRegistry:
         *,
         on_window_bound: Callable[[Any, SessionKey], None] | None = None,
         open_url_handler: Callable[..., bool] | None = None,
+        drop_handler: Callable[[Any, dict[str, bytes]], bool] | None = None,
     ) -> None:
         self.boss = boss
         self.hub = hub
         self.client = client
         self._on_window_bound = on_window_bound
         self._open_url_handler = open_url_handler
+        self._drop_handler = drop_handler
         self._pending_tags: dict[int, tuple[SessionKey, str, bool, str, str]] = {}
         self._pending_flush_timer: int | None = None
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._wrapped_drop_windows: weakref.WeakSet[Any] = weakref.WeakSet()
         self._window_cwds: dict[int, str] = {}
         self._last_session_os_wid: int | None = None
 
     def set_open_url_handler(self, handler: Callable[..., bool] | None) -> None:
         self._open_url_handler = handler
+
+    def set_drop_handler(
+        self, handler: Callable[[Any, dict[str, bytes]], bool] | None
+    ) -> None:
+        self._drop_handler = handler
 
     @property
     def last_session_os_wid(self) -> int | None:
@@ -140,13 +148,45 @@ class WindowRegistry:
         if getattr(window, "open_url_handler", None) is None:
             window.open_url_handler = self._open_url_handler
 
+    def _attach_drop_handler(self, window: Any) -> None:
+        if (
+            self._drop_handler is None
+            or window is None
+            or self.hub.is_float_window(window)
+            or window in self._wrapped_drop_windows
+        ):
+            return
+        if not callable(getattr(window, "on_drop", None)):
+            return
+        win_ref = weakref.ref(window)
+        orig_instance_fn = window.__dict__.get("on_drop")
+
+        def _wrapped_on_drop(drop: dict[str, bytes]) -> None:
+            win = win_ref()
+            if win is None:
+                return
+            handler = self._drop_handler
+            if handler is not None and handler(win, drop):
+                return
+            if callable(orig_instance_fn):
+                orig_instance_fn(drop)
+            else:
+                type(win).on_drop(win, drop)
+
+        window.on_drop = _wrapped_on_drop
+        self._wrapped_drop_windows.add(window)
+
+    def _attach_window_handlers(self, window: Any) -> None:
+        self._attach_open_url_handler(window)
+        self._attach_drop_handler(window)
+
     def bind(self, window: Any, key: SessionKey, address: str) -> None:
         uv = window.user_vars
         if uv.get(USER_VAR_HC_SESSION) != key.display:
             window.set_user_var(USER_VAR_HC_SESSION, key.display)
         if uv.get(USER_VAR_HC_ID) != address:
             window.set_user_var(USER_VAR_HC_ID, address)
-        self._attach_open_url_handler(window)
+        self._attach_window_handlers(window)
 
     def _apply_pending_tag(self, window: Any) -> tuple[SessionKey, str]:
         key, addr, is_os_window, default_title, initial_title = self._pending_tags.pop(
@@ -176,7 +216,7 @@ class WindowRegistry:
             with suppress(ValueError):
                 key = parse_session_spec(str(raw_sess))
         if key is not None:
-            self._attach_open_url_handler(window)
+            self._attach_window_handlers(window)
         return key, str(raw_id) if raw_id else None
 
     def register_pending_tag(
