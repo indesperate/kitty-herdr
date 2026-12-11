@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import pty
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from pathlib import Path
@@ -113,11 +115,23 @@ class FakeKittyPeerBoss:
 
     def add_timer(self, cb: Any, delay: float, repeats: bool = False) -> int:
         self._timer_seq += 1
-        self.timers[self._timer_seq] = (delay, cb)
+        self.timers[self._timer_seq] = (time.monotonic() + delay, cb)
         return self._timer_seq
 
     def remove_timer(self, tid: int) -> None:
         self.timers.pop(tid, None)
+
+    def pump_due_timers(self) -> int:
+        now = time.monotonic()
+        due = [
+            (tid, cb)
+            for tid, (fire_at, cb) in list(self.timers.items())
+            if fire_at <= now
+        ]
+        for tid, cb in due:
+            if self.timers.pop(tid, None) is not None:
+                cb(tid)
+        return len(due)
 
     def close(self) -> None:
         self._stop.set()
@@ -531,6 +545,11 @@ class MockHerdrCore:
 
 def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
     master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(
+        slave_fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", 40, 120, 960, 800),
+    )
     proc = subprocess.Popen(
         [str(BIN), "hub", "--view", "inbox"],
         stdin=slave_fd,
@@ -540,17 +559,25 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
     )
     os.close(slave_fd)
     try:
-        os.write(master_fd, dcs_bytes)
-        time.sleep(0.08)
-        os.write(master_fd, b"q")
+        ready_needle = b"SetUserVar=hc_act="
         out = bytearray()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ready_needle not in out:
+            r, _, _ = select.select([master_fd], [], [], 0.05)
+            if r:
+                out.extend(os.read(master_fd, 65536))
+        assert ready_needle in out, f"Hub never emitted ready OSC: {out!r}"
+
+        out.clear()
+        os.write(master_fd, dcs_bytes)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             r, _, _ = select.select([master_fd], [], [], 0.05)
             if r:
                 out.extend(os.read(master_fd, 65536))
-            if b"Approve tool" in out:
+            if b"Approve tool" in out and b"vps" in out:
                 break
+        os.write(master_fd, b"q")
         assert b"Approve tool" in out, f"Hub failed to render daemon snapshot: {out!r}"
         assert b"vps" in out, f"Hub failed to render machine rail: {out!r}"
     finally:
@@ -602,6 +629,111 @@ def _test_launch_pane(sock: Path, td: Path) -> None:
     assert f"\x1b]1337;SetUserVar=hc_session={sess_b64}\x07" in out, f"missing hc_session OSC: {out!r}"
     assert "\x1b]0;remote-shell\x07" in out, f"missing title OSC: {out!r}"
     assert "FAKE_HC:attach --history 2000 vps/t99" in out, f"missing hc attach exec: {out!r}"
+
+
+def _test_first_launch_boot_sequences(sock: Path) -> None:
+    # A. Real Kitty HerdrEngine path: DaemonTransport(boss=boss) runs request_sync
+    #    inside prefix_for_launch BEFORE on_load calls subscribe() + start().
+    boss_a = FakeKittyPeerBoss()
+    tr_a = DaemonTransport(boss=boss_a, socket_path=sock, daemon_bin=str(BIN))
+    cl_a = HerdrClient(tr_a)
+    try:
+        terms = cl_a.terminals_by_addr()
+        assert isinstance(terms, dict)
+        first_pid = tr_a._proc.pid if tr_a._proc is not None else None
+        assert first_pid is not None
+        assert tr_a._wake_peer_id is not None
+
+        events_a: list[dict[str, Any]] = []
+        tr_a.subscribe(events_a.append)
+        tr_a.start(
+            boss_a,
+            add_timer=boss_a.add_timer,
+            remove_timer=boss_a.remove_timer,
+        )
+        # Same daemon reused (zero wasted respawn on cold launch).
+        assert tr_a._proc is not None and tr_a._proc.pid == first_pid
+
+        snap_a: dict[str, Any] = {}
+        cl_a.build_hub_snapshot_async(
+            [], {}, {}, on_reply=lambda r: snap_a.update(r)
+        )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and (not snap_a or not events_a):
+            boss_a.pump_main_loop(0.05)
+            boss_a.pump_due_timers()
+        assert snap_a.get("snapshot_json"), "first-launch hub snapshot stalled (boss in __init__)"
+        assert events_a, "expected pre-subscribe daemon events to be preserved and delivered"
+        assert boss_a.wake_frames >= 1
+        assert not boss_a.timers, f"expected 0 idle timers, got {boss_a.timers}"
+    finally:
+        tr_a.close()
+        boss_a.close()
+
+    # B. Upgrade path: DaemonTransport() created without boss runs request_sync
+    #    first, then start(boss) recycles the daemon to attach --notify-sock.
+    boss_b = FakeKittyPeerBoss()
+    tr_b = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
+    cl_b = HerdrClient(tr_b)
+    try:
+        terms = cl_b.terminals_by_addr()
+        assert isinstance(terms, dict)
+        pre_pid = tr_b._proc.pid if tr_b._proc is not None else None
+        assert pre_pid is not None
+        assert tr_b._wake_peer_id is None
+
+        tr_b.start(
+            boss_b,
+            add_timer=boss_b.add_timer,
+            remove_timer=boss_b.remove_timer,
+        )
+        assert tr_b._proc is not None and tr_b._proc.pid != pre_pid
+        assert tr_b._wake_peer_id is not None
+
+        snap_b: dict[str, Any] = {}
+        cl_b.build_hub_snapshot_async(
+            [], {}, {}, on_reply=lambda r: snap_b.update(r)
+        )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not snap_b:
+            boss_b.pump_main_loop(0.05)
+            boss_b.pump_due_timers()
+        assert snap_b.get("snapshot_json"), "upgraded daemon hub snapshot stalled"
+        assert boss_b.wake_frames >= 1
+        assert not boss_b.timers, f"expected 0 idle timers, got {boss_b.timers}"
+    finally:
+        tr_b.close()
+        boss_b.close()
+
+    # C. Degradation path: inject_peer fails -> automatically arms fallback poll
+    #    timer so Hub never hangs waiting for the 8s RPC deadline.
+    class FailingPeerBoss(FakeKittyPeerBoss):
+        def inject_peer(self, fd: int) -> int:
+            raise RuntimeError("inject_peer unavailable")
+
+    boss_c = FailingPeerBoss()
+    tr_c = DaemonTransport(boss=boss_c, socket_path=sock, daemon_bin=str(BIN))
+    cl_c = HerdrClient(tr_c)
+    try:
+        tr_c.start(
+            boss_c,
+            add_timer=boss_c.add_timer,
+            remove_timer=boss_c.remove_timer,
+            fallback_poll_interval=0.02,
+        )
+        assert tr_c._wake_peer_id is None
+        snap_c: dict[str, Any] = {}
+        cl_c.build_hub_snapshot_async(
+            [], {}, {}, on_reply=lambda r: snap_c.update(r)
+        )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not snap_c:
+            boss_c.pump_due_timers()
+            time.sleep(0.01)
+        assert snap_c.get("snapshot_json"), "fallback poll did not deliver hub snapshot"
+    finally:
+        tr_c.close()
+        boss_c.close()
 
 
 def main() -> None:
@@ -798,6 +930,9 @@ def main() -> None:
             assert "t2" in srv.killed and "t2" in srv.removed
             assert "detached" not in srv.doc_val
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
+
+            # 9. First-launch sync-before-start & inject_peer fallback regressions
+            _test_first_launch_boot_sequences(sock)
         finally:
             transport.close()
             fake_boss.close()

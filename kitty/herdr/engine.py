@@ -54,7 +54,7 @@ class HerdrEngine:
 
         self.boss = boss
         self.transport = transport or (
-            client.transport if client is not None else DaemonTransport()
+            client.transport if client is not None else DaemonTransport(boss=boss)
         )
         self.client = client or HerdrClient(self.transport)
         self.store = store or WorkspaceStore(self.client)
