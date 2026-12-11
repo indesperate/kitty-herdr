@@ -1,6 +1,7 @@
+use crate::daemon::events::is_attention_state;
 use crate::daemon::store::{
     display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_is_task,
-    term_session_name,
+    term_seen_ms, term_session_name,
 };
 use crate::protocol::{
     SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine, split_session_display,
@@ -184,6 +185,8 @@ fn build_osc_group(
     window_id: Option<i64>,
     hc_id: &str,
     fallback_title: &str,
+    status_since_ms: u64,
+    seen_watermark: u64,
 ) -> (i32, i32, Vec<StatusEntry>) {
     let urg = records
         .iter()
@@ -203,40 +206,49 @@ fn build_osc_group(
 
     let mut entries: Vec<StatusEntry> = records
         .iter()
-        .map(|(rid, rec)| StatusEntry {
-            key: format!("osc:{key_prefix}:{rid}"),
-            section: "osc".to_owned(),
-            state: rec
-                .get("state")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("idle")
-                .to_owned(),
-            kind: rec
-                .get("kind")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            progress: rec.get("progress").and_then(Value::as_i64),
-            app: resolve_app(rid, &app_by_id),
-            record_id: rid.clone(),
-            title: rec
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            msg: rec
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            session: session.to_owned(),
-            tab_title: tab_title.to_owned(),
-            cwd: cwd.to_owned(),
-            window_id,
-            hc_id: hc_id.to_owned(),
-            exit_code: None,
-            status_counts: Vec::new(),
+        .map(|(rid, rec)| {
+            let entry_since = rec
+                .get("status_ms")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0)
+                .unwrap_or(status_since_ms);
+            StatusEntry {
+                key: format!("osc:{key_prefix}:{rid}"),
+                section: "osc".to_owned(),
+                state: rec
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("idle")
+                    .to_owned(),
+                kind: rec
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                progress: rec.get("progress").and_then(Value::as_i64),
+                app: resolve_app(rid, &app_by_id),
+                record_id: rid.clone(),
+                title: rec
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                msg: rec
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                session: session.to_owned(),
+                tab_title: tab_title.to_owned(),
+                cwd: cwd.to_owned(),
+                window_id,
+                hc_id: hc_id.to_owned(),
+                exit_code: None,
+                status_counts: Vec::new(),
+                status_since_ms: entry_since,
+                unseen: false,
+            }
         })
         .collect();
 
@@ -259,6 +271,9 @@ fn build_osc_group(
             entries[0].state = best_state;
             entries[0].kind = best_kind;
         }
+    }
+    for entry in &mut entries {
+        entry.unseen = is_attention_state(&entry.state) && entry.status_since_ms > seen_watermark;
     }
     if !fallback_title.is_empty()
         && let Some(first) = entries.first_mut()
@@ -435,12 +450,15 @@ pub fn tab_info_from_snap(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_status_snapshot(
     open_sessions: &HashSet<String>,
     win_by_hc_id: &HashMap<String, OpenWinInfo>,
     hc_listing: Option<&Value>,
     session_tabs: HashMap<String, Vec<TabInfo>>,
     error: String,
+    status_since_by_addr: Option<&HashMap<String, u64>>,
+    seen_watermarks: Option<&HashMap<String, u64>>,
 ) -> StatusSnapshot {
     let terms_by_addr = listing_terms_by_addr(hc_listing);
 
@@ -475,6 +493,18 @@ pub fn build_status_snapshot(
         let open_wid = open_info.map(|o| o.window_id);
         let cmd = format_cmd(term);
 
+        let status_since_ms = status_since_by_addr
+            .and_then(|m| m.get(addr).copied())
+            .filter(|&ms| ms > 0)
+            .or_else(|| term.get("status_ms").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let seen_watermark = seen_watermarks
+            .and_then(|m| m.get(addr).copied())
+            .into_iter()
+            .chain(term_seen_ms(term))
+            .max()
+            .unwrap_or(0);
+
         let hc_recs = if t_state == "live" {
             hc_term_osc_records(term)
         } else {
@@ -499,6 +529,8 @@ pub fn build_status_snapshot(
                 open_wid,
                 addr,
                 fallback,
+                status_since_ms,
+                seen_watermark,
             );
             if let Some(first) = grp.first() {
                 if !session.is_empty()
@@ -575,6 +607,8 @@ pub fn build_status_snapshot(
                     .as_ref()
                     .map(|p| p.app.clone())
                     .unwrap_or_default();
+                let pane_since = primary_osc.as_ref().map(|p| p.status_since_ms).unwrap_or(0);
+                let pane_unseen = primary_osc.as_ref().is_some_and(|p| p.unseen);
                 session_panes
                     .entry(session.clone())
                     .or_default()
@@ -591,6 +625,8 @@ pub fn build_status_snapshot(
                         window_id: open_wid,
                         hc_id: addr.clone(),
                         exit_code,
+                        status_since_ms: pane_since,
+                        unseen: pane_unseen,
                         ..Default::default()
                     });
             }
@@ -604,6 +640,8 @@ pub fn build_status_snapshot(
                 .as_ref()
                 .map(|p| p.app.clone())
                 .unwrap_or_default();
+            let pane_since = primary_osc.as_ref().map(|p| p.status_since_ms).unwrap_or(0);
+            let pane_unseen = primary_osc.as_ref().is_some_and(|p| p.unseen);
             let title = if !cmd.is_empty() {
                 cmd
             } else if let Some(wt) = open_info.filter(|o| !o.window_title.is_empty()) {
@@ -626,6 +664,8 @@ pub fn build_status_snapshot(
                     cwd,
                     window_id: open_wid,
                     hc_id: addr.clone(),
+                    status_since_ms: pane_since,
+                    unseen: pane_unseen,
                     ..Default::default()
                 });
         }
@@ -769,4 +809,82 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
         }
     }
     [errors, blocked, working, done]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn populates_status_since_ms_and_unseen_on_entries_and_panes() {
+        let listing = json!({
+            "machines": [],
+            "terminals": [
+                {
+                    "address": "t_unseen",
+                    "state": "live",
+                    "pid": 1,
+                    "rm": true,
+                    "labels": {"kitty_session": "dev", "herdr.seen": "4000"},
+                    "status": {"state": "done", "app": "claude"},
+                    "status_ms": 5000
+                },
+                {
+                    "address": "t_seen",
+                    "state": "live",
+                    "pid": 2,
+                    "rm": true,
+                    "labels": {"kitty_session": "dev", "herdr.seen": "5000"},
+                    "status": {"state": "blocked", "app": "claude"},
+                    "status_ms": 5000
+                },
+                {
+                    "address": "t_working",
+                    "state": "live",
+                    "pid": 3,
+                    "rm": true,
+                    "labels": {"kitty_session": "dev"},
+                    "status": {"state": "working", "app": "claude"},
+                    "status_ms": 9000
+                }
+            ]
+        });
+
+        let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
+        let snap = build_status_snapshot(
+            &open,
+            &HashMap::new(),
+            Some(&listing),
+            HashMap::new(),
+            String::new(),
+            None,
+            None,
+        );
+
+        let by_hc: HashMap<&str, &StatusEntry> = snap
+            .entries
+            .iter()
+            .filter(|e| e.section == "osc")
+            .map(|e| (e.hc_id.as_str(), e))
+            .collect();
+
+        assert_eq!(by_hc["t_unseen"].status_since_ms, 5000);
+        assert!(by_hc["t_unseen"].unseen);
+
+        assert_eq!(by_hc["t_seen"].status_since_ms, 5000);
+        assert!(!by_hc["t_seen"].unseen);
+
+        assert_eq!(by_hc["t_working"].status_since_ms, 9000);
+        assert!(!by_hc["t_working"].unseen);
+
+        let panes_by_hc: HashMap<&str, &StatusEntry> = snap.session_panes["dev"]
+            .iter()
+            .map(|p| (p.hc_id.as_str(), p))
+            .collect();
+        assert!(panes_by_hc["t_unseen"].unseen);
+        assert_eq!(panes_by_hc["t_unseen"].status_since_ms, 5000);
+        assert!(!panes_by_hc["t_seen"].unseen);
+        assert!(!panes_by_hc["t_working"].unseen);
+    }
 }

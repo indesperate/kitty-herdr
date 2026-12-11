@@ -74,6 +74,8 @@ pub struct BarState {
     pub done: usize,
     #[serde(default, deserialize_with = "null_to_default")]
     pub hub_open: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub status_notice: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,6 +142,10 @@ pub struct StatusEntry {
     pub exit_code: Option<i64>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub status_counts: Vec<(String, usize)>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub status_since_ms: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unseen: bool,
 }
 
 impl StatusEntry {

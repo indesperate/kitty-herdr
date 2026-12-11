@@ -14,6 +14,7 @@ from .common import (
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
     SessionKey,
+    find_ui_binary,
     kitty_fdt,
     make_attach_exec_prefix,
     parse_session_spec,
@@ -97,20 +98,55 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     if key is None:
         return None
 
-    hc_bin = find_hc_binary()
     real_cwd = engine.windows.resolve_cwd(
         src_win,
         target_machine=key.machine,
         fallback_cwd=ctx.cwd,
     )
+    size = engine.windows.screen_size(src_win)
 
+    if key.machine is not None:
+        # Remote panes run `terminal.run` inside the child PTY via `launch-pane`
+        # so SSH latency never blocks Kitty's GUI thread.
+        ui_bin = find_ui_binary()
+        default_title, initial_title = term_window_titles(
+            None, fallback_argv=ctx.argv or (), fallback=key.display
+        )
+        engine.windows.register_pending_tag(
+            int(ctx.window_id or 0),
+            key,
+            "",
+            is_os_window=is_os_window,
+            default_title=default_title,
+            initial_title=initial_title,
+        )
+        cmd = [
+            ui_bin,
+            "launch-pane",
+            "--machine",
+            key.machine,
+            "--session",
+            key.name,
+        ]
+        if engine.transport.socket_path:
+            cmd.extend(["--socket", engine.transport.socket_path])
+        if real_cwd:
+            cmd.extend(["--cwd", real_cwd])
+        if size is not None:
+            cmd.extend(["--cols", str(size[0]), "--rows", str(size[1])])
+        if ctx.is_default_shell:
+            cmd.append("--default-shell")
+        cmd.append("--")
+        return cmd
+
+    hc_bin = find_hc_binary()
     run_argv = None if ctx.is_default_shell else (list(ctx.argv) or None)
     created = engine.client.terminal_run(
-        on=key.machine,
+        on=None,
         argv=run_argv,
         cwd=real_cwd,
         labels={LABEL_KITTY_SESSION: key.name},
-        size=engine.windows.screen_size(src_win),
+        size=size,
         keep=run_argv is None,
         rm=True,
     )

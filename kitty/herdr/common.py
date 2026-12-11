@@ -40,7 +40,14 @@ RECOVERABLE_ERRORS = (
 )
 
 WRAPPER_BIN_NAMES = frozenset(
-    {"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task", "herdr-hc-peek"}
+    {
+        "hc",
+        "herdr-core",
+        "herdr-hc-wrap",
+        "herdr-hc-task",
+        "herdr-hc-peek",
+        "kitty-herdr",
+    }
 )
 WRAPPER_TITLES = WRAPPER_BIN_NAMES | {"sh"}
 SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
@@ -143,9 +150,12 @@ def find_ui_binary() -> str:
         expanded = os.path.expanduser(override)
         if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
             return expanded
-    if recorded := _recorded_bin_candidate():
-        if os.path.isfile(recorded) and os.access(recorded, os.X_OK):
-            return recorded
+    if (
+        (recorded := _recorded_bin_candidate())
+        and os.path.isfile(recorded)
+        and os.access(recorded, os.X_OK)
+    ):
+        return recorded
     with suppress(ImportError):
         if found := importlib.import_module("kitty.utils").which("kitty-herdr"):
             return str(found)
@@ -380,28 +390,56 @@ def normalize_hub_view(raw: str | None) -> str:
     return HUB_VIEW_TREE if raw == HUB_VIEW_TREE else HUB_VIEW_INBOX
 
 
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+_TRAILING_CURRENT_SESSION_RE = re.compile(
+    r'(?:,)?"current_session":"(?:[^"\\]|\\.)*"$'
+)
+
+
+def _escape_non_ascii_match(match: re.Match[str]) -> str:
+    cp = ord(match.group(0))
+    if cp <= 0xFFFF:
+        return f"\\u{cp:04x}"
+    cp -= 0x10000
+    return f"\\u{0xD800 + (cp >> 10):04x}\\u{0xDC00 + (cp & 0x3FF):04x}"
+
+
 def encode_hub_snapshot_dcs(
-    snapshot: dict[str, Any],
+    snapshot_json: str,
     *,
     shown: bool = False,
     view: str | None = None,
-    current_session: str | None = None,
+    current_session: str = "",
 ) -> bytes:
-    payload: dict[str, Any] = {
-        **snapshot,
-        "herdr": "snapshot",
-        "shown": shown,
-    }
+    raw = snapshot_json.strip()
+    if not (raw.startswith("{") and raw.endswith("}")):
+        raise ValueError("Hub snapshot JSON must be a JSON object string.")
+    body = raw[:-1]
+    if current_session:
+        if body.endswith(',"current_session":""'):
+            body = body[: -len(',"current_session":""')]
+        elif body == '{"current_session":""':
+            body = "{"
+        else:
+            body = _TRAILING_CURRENT_SESSION_RE.sub("", body)
+    if not body.isascii():
+        body = _NON_ASCII_RE.sub(_escape_non_ascii_match, body)
+
+    parts = [
+        '"herdr":"snapshot"',
+        '"shown":true' if shown else '"shown":false',
+    ]
     if view is not None:
-        payload["view"] = normalize_hub_view(view)
-    cur_sess = (
-        str(snapshot.get("current_session") or "")
-        if current_session is None
-        else current_session
-    )
-    if cur_sess:
-        payload["current_session"] = cur_sess
-    return encode_hub_dcs(payload)
+        parts.append(
+            f'"view":{json.dumps(normalize_hub_view(view), ensure_ascii=True)}'
+        )
+    if current_session:
+        parts.append(
+            f'"current_session":{json.dumps(current_session, ensure_ascii=True)}'
+        )
+    sep = "" if body == "{" else ","
+    frame = f"@kitty-cmd{body}{sep}{','.join(parts)}}}".encode("ascii")
+    return b"\x1bP" + frame + b"\x1b\\"
 
 
 def encode_hub_hidden_dcs() -> bytes:

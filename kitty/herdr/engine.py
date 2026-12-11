@@ -9,6 +9,7 @@ from .bar import BarBridge
 from .common import (
     RECOVERABLE_ERRORS,
     USER_VAR_HC_ACTION,
+    USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     SessionKey,
     decode_hub_osc_value,
@@ -17,10 +18,10 @@ from .common import (
     log_kitty_error,
     schedule_kitty_timer,
 )
+from .drop import RemoteDropController
 from .hub import HubHostController, HubWindowManager
 from .hub_bridge import HubBridge
 from .recovery import RecoveryManager
-from .remote_drop import RemoteDropController
 from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
@@ -66,13 +67,6 @@ class HerdrEngine:
         )
         self._remote_file = RemoteFileController(self.windows, self.client)
         self.windows.set_open_url_handler(self._remote_file.handle_open_url)
-        self._remote_drop = RemoteDropController(
-            boss,
-            self.windows,
-            self.client,
-            is_shutting_down=lambda: self._shutting_down,
-        )
-        self.windows.set_drop_handler(self._remote_drop.handle_drop)
         self.hub_host = HubHostController(
             self.windows,
             self.hub,
@@ -107,7 +101,16 @@ class HerdrEngine:
             self.sessions,
             toggle_hub=self.toggle_hub,
             is_shutting_down=lambda: self._shutting_down,
+            on_layout_dirty=lambda tm: self._recovery.schedule_autosave(tm, reset=True),
         )
+        self._drop = RemoteDropController(
+            self.windows,
+            self.hub,
+            self.client,
+            set_status_notice=self._bar_bridge.set_status_notice,
+            is_shutting_down=lambda: self._shutting_down,
+        )
+        self.windows.set_drop_handler(self._drop.handle_window_drop)
         self._hub_bridge = HubBridge(
             self.windows,
             self.hub,
@@ -181,14 +184,19 @@ class HerdrEngine:
     def on_load(self, _data: dict[str, Any]) -> None:
         if not self._started:
             self._started = True
+            self._drop.install_clipboard_hook()
             self.transport.subscribe(self.subscriber.handle_message)
+            add_timer = None
+            remove_timer = None
             with suppress(ImportError, RuntimeError):
                 fdt = kitty_fdt()
-                self.transport.start(
-                    fdt.add_timer,
-                    remove_timer=fdt.remove_timer,
-                    is_busy_ui=self.hub.is_any_hub_visible,
-                )
+                add_timer = fdt.add_timer
+                remove_timer = fdt.remove_timer
+            self.transport.start(
+                self.boss,
+                add_timer=add_timer,
+                remove_timer=remove_timer,
+            )
             schedule_kitty_timer(0.0, self._on_initial_boot)
 
     def _on_initial_boot(self, _timer_id: int | None = None) -> None:
@@ -234,7 +242,9 @@ class HerdrEngine:
             return
         self.hub.hide_in_os_window(os_wid)
         self.hub.close_peek_in_os_window(os_wid)
-        key, _ = self.windows.ensure_bound(window)
+        key, hc_id = self.windows.ensure_bound(window)
+        if hc_id:
+            self.client.mark_seen(hc_id)
         if key is not None or self.windows.tm_session_key(tm) is not None:
             self.windows.note_last_session_os_window(os_wid)
         if tm is not None:
@@ -259,11 +269,23 @@ class HerdrEngine:
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")
-        if key == USER_VAR_HC_SESSION and not self.hub.is_float_window(window):
-            self.windows.ensure_bound(window)
+        if key in (USER_VAR_HC_SESSION, USER_VAR_HC_ID) and not self.hub.is_float_window(
+            window
+        ):
+            sess_key, hc_id = self.windows.ensure_bound(window)
             if (tm := self.windows.window_tm(window)) is not None:
-                tm.mark_tab_bar_dirty()
+                self.hub.ensure_bar_in_tm(tm)
+                with suppress(AttributeError, RuntimeError):
+                    tm.mark_tab_bar_dirty()
                 self._bar_bridge.schedule_push(tm)
+                if sess_key is not None and hc_id:
+                    self._recovery.schedule_autosave(tm, key_hint=sess_key)
+                    if self._has_live_ui():
+                        self._hub_bridge.schedule_hub_push()
+            if sess_key is not None and getattr(window, "is_focused", False):
+                self.windows.note_last_session_os_window(int(window.os_window_id))
+                if hc_id:
+                    self.client.mark_seen(hc_id)
             return
         is_hub = self.hub.is_hub_window(window)
         is_bar = self.hub.is_bar_window(window)
@@ -388,6 +410,7 @@ class HerdrEngine:
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._drop.shutdown()
         self.windows.shutdown()
         self._recovery.shutdown()
         self._bar_bridge.shutdown()

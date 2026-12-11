@@ -16,8 +16,9 @@ pub const POINTER_PUSH_HAND: &str = "\x1b]22;>pointer\x1b\\";
 pub const POINTER_POP: &str = "\x1b]22;<\x1b\\";
 
 const LEAVE_INDICATOR: u16 = 1 << 8;
+const EXTRA_BTN_INDICATOR: u16 = 1 << 7;
+const WHEEL_INDICATOR: u16 = 1 << 6;
 const MOTION_INDICATOR: u16 = 1 << 5;
-const CLICK_MAX_AGE: Duration = Duration::from_millis(500);
 const ESC_FLUSH_TIMEOUT: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +26,15 @@ pub enum MouseBtn {
     Left,
     Middle,
     Right,
-    WheelUp,
-    WheelDown,
+}
+
+fn decode_mouse_btn(cb: u16) -> Option<MouseBtn> {
+    match cb & 3 {
+        0 => Some(MouseBtn::Left),
+        1 => Some(MouseBtn::Middle),
+        2 => Some(MouseBtn::Right),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,13 +87,37 @@ pub struct KeyEvent {
 pub enum TermEvent {
     Boss(Box<BossMessage>),
     Key(KeyEvent),
-    Text { text: String, bracketed_paste: bool },
+    Text {
+        text: String,
+        bracketed_paste: bool,
+    },
     Interrupt,
     Eot,
-    MouseMove { x: u16, y: u16 },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseDrag {
+        x: u16,
+        #[allow(dead_code)]
+        y: u16,
+        btn: MouseBtn,
+    },
+    MouseUp {
+        x: u16,
+        y: u16,
+        btn: MouseBtn,
+    },
     MouseLeave,
-    MouseClick { x: u16, y: u16, btn: MouseBtn },
-    MouseWheel { x: u16, up: bool },
+    MouseClick {
+        x: u16,
+        y: u16,
+        btn: MouseBtn,
+    },
+    MouseWheel {
+        x: u16,
+        up: bool,
+    },
     Resize,
     Quit,
 }
@@ -191,13 +223,6 @@ impl VtInput {
     }
 }
 
-struct LastPress {
-    btn: MouseBtn,
-    x: u16,
-    y: u16,
-    at: Instant,
-}
-
 struct InputPerformer {
     geom: ScreenGeom,
     events: VecDeque<TermEvent>,
@@ -205,7 +230,6 @@ struct InputPerformer {
     dcs_buf: Vec<u8>,
     in_bracketed_paste: bool,
     text_buf: String,
-    last_press: Option<LastPress>,
 }
 
 impl InputPerformer {
@@ -217,7 +241,6 @@ impl InputPerformer {
             dcs_buf: Vec::new(),
             in_bracketed_paste: false,
             text_buf: String::new(),
-            last_press: None,
         }
     }
 
@@ -246,56 +269,43 @@ impl InputPerformer {
             self.push_event(TermEvent::MouseLeave);
             return;
         }
-
-        let (cx, cy) = self.geom.pixel_to_cell(raw_x, raw_y);
-        let is_release = action == 'm';
-        let is_move = !is_release && (cb & MOTION_INDICATOR) != 0;
-
-        if is_move {
-            self.push_event(TermEvent::MouseMove { x: cx, y: cy });
+        if (cb & EXTRA_BTN_INDICATOR) != 0 {
             return;
         }
 
-        let btn = if cb >= 128 {
-            return;
-        } else if cb >= 64 {
-            match cb & 3 {
-                0 => MouseBtn::WheelUp,
-                1 => MouseBtn::WheelDown,
-                _ => return,
-            }
-        } else {
-            match cb & 3 {
-                0 => MouseBtn::Left,
-                1 => MouseBtn::Middle,
-                2 => MouseBtn::Right,
-                _ => return,
-            }
-        };
+        let (cx, cy) = self.geom.pixel_to_cell(raw_x, raw_y);
 
-        if !is_release {
-            match btn {
-                MouseBtn::WheelUp => {
-                    self.push_event(TermEvent::MouseWheel { x: cx, up: true });
-                }
-                MouseBtn::WheelDown => {
-                    self.push_event(TermEvent::MouseWheel { x: cx, up: false });
-                }
-                _ => {
-                    self.last_press = Some(LastPress {
-                        btn,
-                        x: cx,
-                        y: cy,
-                        at: Instant::now(),
-                    });
-                }
+        if action == 'm' {
+            if (cb & WHEEL_INDICATOR) == 0
+                && let Some(btn) = decode_mouse_btn(cb)
+            {
+                self.push_event(TermEvent::MouseUp { x: cx, y: cy, btn });
             }
-        } else if let Some(prev) = self.last_press.take()
-            && prev.btn == btn
-            && prev.at.elapsed() <= CLICK_MAX_AGE
-            && prev.x.abs_diff(cx) <= 1
-            && prev.y.abs_diff(cy) <= 1
-        {
+            return;
+        }
+
+        if (cb & MOTION_INDICATOR) != 0 {
+            if (cb & WHEEL_INDICATOR) != 0 {
+                return;
+            }
+            if (cb & 3) == 3 {
+                self.push_event(TermEvent::MouseMove { x: cx, y: cy });
+            } else if let Some(btn) = decode_mouse_btn(cb) {
+                self.push_event(TermEvent::MouseDrag { x: cx, y: cy, btn });
+            }
+            return;
+        }
+
+        if (cb & WHEEL_INDICATOR) != 0 {
+            match cb & 3 {
+                0 => self.push_event(TermEvent::MouseWheel { x: cx, up: true }),
+                1 => self.push_event(TermEvent::MouseWheel { x: cx, up: false }),
+                _ => {}
+            }
+            return;
+        }
+
+        if let Some(btn) = decode_mouse_btn(cb) {
             self.push_event(TermEvent::MouseClick { x: cx, y: cy, btn });
         }
     }
@@ -716,15 +726,15 @@ mod tests {
         let mut vt = VtInput::new(test_geom());
         // Move to pixel (105, 45) -> cell (10, 2)
         vt.feed(b"\x1b[<35;105;45M");
-        // Left press then release at cell (10, 2) -> click
+        // Left press then release at cell (10, 2) -> click + up
         vt.feed(b"\x1b[<0;105;45M\x1b[<0;105;45m");
-        // Wheel up
-        vt.feed(b"\x1b[<64;105;45M");
+        // Wheel up & down
+        vt.feed(b"\x1b[<64;105;45M\x1b[<65;105;45M");
         // Kitty leave indicator (256 | 32 = 288)
         vt.feed(b"\x1b[<288;0;0M");
 
         let events: Vec<_> = vt.drain_events().collect();
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 6);
         assert!(matches!(events[0], TermEvent::MouseMove { x: 10, y: 2 }));
         assert!(matches!(
             events[1],
@@ -736,9 +746,104 @@ mod tests {
         ));
         assert!(matches!(
             events[2],
+            TermEvent::MouseUp {
+                x: 10,
+                y: 2,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[3],
             TermEvent::MouseWheel { x: 10, up: true }
         ));
-        assert!(matches!(events[3], TermEvent::MouseLeave));
+        assert!(matches!(
+            events[4],
+            TermEvent::MouseWheel { x: 10, up: false }
+        ));
+        assert!(matches!(events[5], TermEvent::MouseLeave));
+    }
+
+    #[test]
+    fn parses_sgr_mouse_drag_and_release_buttons_and_modifiers() {
+        let mut vt = VtInput::new(test_geom());
+        // Left press (0), left drag (32), middle drag (33), right drag (34),
+        // hover move with Shift (4 | 32 | 3 = 39), left drag with Ctrl (16 | 32 | 0 = 48),
+        // middle release (1m), right release with Alt (8 | 2 = 10m),
+        // ignored extra button press (128M), extra button drag (160M), wheel release (64m), no-btn release (3m).
+        vt.feed(
+            b"\x1b[<0;55;25M\
+              \x1b[<32;155;25M\
+              \x1b[<33;205;25M\
+              \x1b[<34;255;25M\
+              \x1b[<39;305;25M\
+              \x1b[<48;355;25M\
+              \x1b[<1;205;25m\
+              \x1b[<10;255;25m\
+              \x1b[<128;55;25M\
+              \x1b[<160;55;25M\
+              \x1b[<64;55;25m\
+              \x1b[<3;55;25m",
+        );
+
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 8);
+        assert!(matches!(
+            events[0],
+            TermEvent::MouseClick {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::MouseDrag {
+                x: 15,
+                y: 1,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[2],
+            TermEvent::MouseDrag {
+                x: 20,
+                y: 1,
+                btn: MouseBtn::Middle
+            }
+        ));
+        assert!(matches!(
+            events[3],
+            TermEvent::MouseDrag {
+                x: 25,
+                y: 1,
+                btn: MouseBtn::Right
+            }
+        ));
+        assert!(matches!(events[4], TermEvent::MouseMove { x: 30, y: 1 }));
+        assert!(matches!(
+            events[5],
+            TermEvent::MouseDrag {
+                x: 35,
+                y: 1,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[6],
+            TermEvent::MouseUp {
+                x: 20,
+                y: 1,
+                btn: MouseBtn::Middle
+            }
+        ));
+        assert!(matches!(
+            events[7],
+            TermEvent::MouseUp {
+                x: 25,
+                y: 1,
+                btn: MouseBtn::Right
+            }
+        ));
     }
 
     #[test]

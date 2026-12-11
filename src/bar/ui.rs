@@ -34,7 +34,13 @@ pub fn is_animated(state: &BarState) -> bool {
             .any(|t| matches!(t.status.as_str(), "working" | "blocked"))
 }
 
-fn tab_status_span(tab: &BarTab, frame: usize, bg: Color, bold: bool) -> Option<Span<'static>> {
+fn tab_status_span(
+    tab: &BarTab,
+    frame: usize,
+    bg: Color,
+    bold: bool,
+    ul: Option<Color>,
+) -> Option<Span<'static>> {
     match tab.status.as_str() {
         "working" => {
             let ch = T::SPINNER_FRAMES[frame % T::SPINNER_FRAMES.len()];
@@ -43,7 +49,7 @@ fn tab_status_span(tab: &BarTab, frame: usize, bg: Color, bold: bool) -> Option<
             } else {
                 format!("{ch} {}", tab.status_text)
             };
-            Some(T::span_styled(txt, Some(T::CYAN), Some(bg), bold))
+            Some(T::span_full(txt, Some(T::CYAN), Some(bg), bold, ul))
         }
         "blocked" => {
             let col = T::pulse_yellow(frame);
@@ -57,7 +63,7 @@ fn tab_status_span(tab: &BarTab, frame: usize, bg: Color, bold: bool) -> Option<
                     tab.status_text
                 )
             };
-            Some(T::span_styled(txt, Some(col), Some(bg), bold))
+            Some(T::span_full(txt, Some(col), Some(bg), bold, ul))
         }
         "error" => {
             let txt = if tab.status_text.is_empty() {
@@ -70,7 +76,7 @@ fn tab_status_span(tab: &BarTab, frame: usize, bg: Color, bold: bool) -> Option<
                     tab.status_text
                 )
             };
-            Some(T::span_styled(txt, Some(T::RED), Some(bg), bold))
+            Some(T::span_full(txt, Some(T::RED), Some(bg), bold, ul))
         }
         "done" => {
             let txt = if tab.status_text.is_empty() {
@@ -83,10 +89,27 @@ fn tab_status_span(tab: &BarTab, frame: usize, bg: Color, bold: bool) -> Option<
                     tab.status_text
                 )
             };
-            Some(T::span_styled(txt, Some(T::GREEN), Some(bg), bold))
+            Some(T::span_full(txt, Some(T::GREEN), Some(bg), bold, ul))
         }
         _ => None,
     }
+}
+
+fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
+    let cleaned: String = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() || max_w < 4 {
+        return Vec::new();
+    }
+    let text = T::truncate(&cleaned, max_w.saturating_sub(2).max(1));
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![T::span_styled(
+        format!(" {text} "),
+        Some(T::BLUE),
+        Some(T::blend(T::BLUE, 0.22)),
+        true,
+    )]
 }
 
 fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span<'static>> {
@@ -339,6 +362,7 @@ fn fit_tab_body(
 const CLOSE_SLOT: &str = " \u{00d7} ";
 const CLOSE_SLOT_BLANK: &str = "   ";
 
+#[allow(clippy::too_many_arguments)]
 fn build_tab_pill(
     tab: &BarTab,
     index: usize,
@@ -346,12 +370,16 @@ fn build_tab_pill(
     closable: bool,
     tab_hovered: bool,
     close_hovered: bool,
+    dragging: bool,
     frame: usize,
 ) -> (Vec<Span<'static>>, usize, usize) {
     let idx_str = index.to_string();
     let cap_w = idx_str.len() + 2;
 
-    let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if tab.active {
+    let ul = dragging.then_some(T::CYAN);
+    let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if dragging {
+        (T::CYAN, T::BASE, T::blend(T::CYAN, 0.30), T::TEXT, true)
+    } else if tab.active {
         let accent = match tab.status.as_str() {
             "blocked" => T::YELLOW,
             "error" => T::RED,
@@ -385,11 +413,12 @@ fn build_tab_pill(
     if budget < cap_w + 3 {
         if budget >= cap_w {
             return (
-                vec![T::span_styled(
+                vec![T::span_full(
                     format!(" {idx_str} "),
                     Some(cap_fg),
                     Some(cap_bg),
                     true,
+                    ul,
                 )],
                 cap_w,
                 0,
@@ -398,7 +427,7 @@ fn build_tab_pill(
         let txt = T::truncate(&idx_str, budget.max(1));
         let w = T::display_width(&txt);
         return (
-            vec![T::span_styled(txt, Some(cap_fg), Some(cap_bg), true)],
+            vec![T::span_full(txt, Some(cap_fg), Some(cap_bg), true, ul)],
             w,
             0,
         );
@@ -410,7 +439,7 @@ fn build_tab_pill(
     } else {
         cleaned
     };
-    let status_span = tab_status_span(tab, frame, body_bg, title_bold);
+    let status_span = tab_status_span(tab, frame, body_bg, title_bold, ul);
     let mut suffixes: Vec<(&'static str, Color)> = Vec::new();
     if tab.zoomed {
         suffixes.push((T::ICON_ZOOM, if tab.active { T::MAUVE } else { T::OV1 }));
@@ -426,8 +455,8 @@ fn build_tab_pill(
         fit_tab_body(&title, status_span, &suffixes, body_budget);
 
     let mut segs = vec![
-        T::span_styled(format!(" {idx_str} "), Some(cap_fg), Some(cap_bg), true),
-        T::span_styled(" ", Some(title_fg), Some(body_bg), false),
+        T::span_full(format!(" {idx_str} "), Some(cap_fg), Some(cap_bg), true, ul),
+        T::span_full(" ", Some(title_fg), Some(body_bg), false, ul),
     ];
     let mut need_sep = false;
     if let Some(st) = kept_st {
@@ -436,46 +465,55 @@ fn build_tab_pill(
     }
     if !kept_title.is_empty() {
         if need_sep {
-            segs.push(T::span_styled(" ", Some(title_fg), Some(body_bg), false));
+            segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
         }
-        segs.push(T::span_styled(
+        segs.push(T::span_full(
             kept_title,
             Some(title_fg),
             Some(body_bg),
             title_bold,
+            ul,
         ));
         need_sep = true;
     }
     for (icon, col) in kept_sufs {
         if need_sep {
-            segs.push(T::span_styled(" ", Some(title_fg), Some(body_bg), false));
+            segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
         }
-        segs.push(T::span_styled(icon, Some(col), Some(body_bg), false));
+        segs.push(T::span_full(icon, Some(col), Some(body_bg), false, ul));
         need_sep = true;
     }
 
     let mut close_offset = 0usize;
     if has_close_slot {
         close_offset = T::spans_width(&segs);
-        if close_hovered {
-            segs.push(T::span_styled(
+        if !dragging && close_hovered {
+            segs.push(T::span_full(
                 CLOSE_SLOT,
                 Some(T::RED),
                 Some(body_bg),
                 true,
+                ul,
             ));
-        } else if tab_hovered {
-            segs.push(T::span_styled(
+        } else if !dragging && tab_hovered {
+            segs.push(T::span_full(
                 CLOSE_SLOT,
                 Some(T::OV1),
                 Some(body_bg),
                 false,
+                ul,
             ));
         } else {
-            segs.push(T::span_styled(CLOSE_SLOT_BLANK, None, Some(body_bg), false));
+            segs.push(T::span_full(
+                CLOSE_SLOT_BLANK,
+                None,
+                Some(body_bg),
+                false,
+                ul,
+            ));
         }
     } else {
-        segs.push(T::span_styled(" ", Some(title_fg), Some(body_bg), false));
+        segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
     }
 
     let total_w = T::spans_width(&segs);
@@ -499,7 +537,19 @@ fn allocate_tab_widths(
     let ideals: Vec<usize> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| build_tab_pill(t, i + 1, unconstrained, closable, false, false, frame).1)
+        .map(|(i, t)| {
+            build_tab_pill(
+                t,
+                i + 1,
+                unconstrained,
+                closable,
+                false,
+                false,
+                false,
+                frame,
+            )
+            .1
+        })
         .collect();
     if ideals.iter().sum::<usize>() <= usable {
         return ideals;
@@ -545,6 +595,7 @@ pub fn render_bar(
     area: Rect,
     state: &BarState,
     hover: BarHover,
+    dragging_tab_id: Option<i64>,
     frame: usize,
 ) -> Vec<BarHit> {
     let cols = area.width as usize;
@@ -553,18 +604,41 @@ pub fn render_bar(
         return Vec::new();
     }
 
+    let is_dragging_any = dragging_tab_id.is_some();
     let mut hits: Vec<BarHit> = Vec::new();
     let max_left = (cols / 3).clamp(10, 34);
-    let left_segs = build_session_pill(state, max_left, hover.kind == Some(HitKind::Session));
+    let left_segs = build_session_pill(
+        state,
+        max_left,
+        !is_dragging_any && hover.kind == Some(HitKind::Session),
+    );
     let left_w = T::spans_width(&left_segs);
 
-    let mut right_segs = build_alerts_pill(state, hover.kind == Some(HitKind::Alerts), frame);
-    let mut right_w = T::spans_width(&right_segs);
-    let show_right = !right_segs.is_empty() && cols >= 1 + left_w + 2 + right_w + 1 + 10;
-    if !show_right {
-        right_segs.clear();
-        right_w = 0;
+    let mut alerts_segs = build_alerts_pill(
+        state,
+        !is_dragging_any && hover.kind == Some(HitKind::Alerts),
+        frame,
+    );
+    let mut alerts_w = T::spans_width(&alerts_segs);
+    let show_alerts = !alerts_segs.is_empty() && cols >= 1 + left_w + 2 + alerts_w + 1 + 10;
+    if !show_alerts {
+        alerts_segs.clear();
+        alerts_w = 0;
     }
+
+    let notice_gap_budget = usize::from(show_alerts);
+    let notice_max_w = cols
+        .saturating_sub(1 + left_w + 2 + alerts_w + notice_gap_budget + 1 + 10)
+        .min(28);
+    let notice_segs = if notice_max_w >= 4 {
+        build_notice_pill(&state.status_notice, notice_max_w)
+    } else {
+        Vec::new()
+    };
+    let notice_w = T::spans_width(&notice_segs);
+    let right_gap = usize::from(notice_w > 0 && show_alerts);
+    let right_w = notice_w + right_gap + alerts_w;
+    let show_right = right_w > 0;
 
     let avail_start = if left_w > 0 { 1 + left_w + 2 } else { 1 };
     let avail_end = if show_right {
@@ -574,7 +648,7 @@ pub fn render_bar(
     };
     let center_avail = avail_end.saturating_sub(avail_start);
 
-    let plus_hovered = hover.kind == Some(HitKind::NewTab);
+    let plus_hovered = !is_dragging_any && hover.kind == Some(HitKind::NewTab);
     let plus_bg = if plus_hovered {
         T::blend(T::GREEN, 0.22)
     } else {
@@ -616,11 +690,22 @@ pub fn render_bar(
     if !tabs.is_empty() && tabs_avail >= tabs.len() {
         let tab_widths = allocate_tab_widths(tabs, tabs_avail, closable, gap_w, frame);
         for (i, (tab, tw)) in tabs.iter().zip(tab_widths).enumerate() {
-            let close_hov = hover.kind == Some(HitKind::Close) && hover.tab_id == tab.tab_id;
-            let tab_hov =
-                close_hov || (hover.kind == Some(HitKind::Tab) && hover.tab_id == tab.tab_id);
-            let (t_segs, actual_w, close_off) =
-                build_tab_pill(tab, i + 1, tw, closable, tab_hov, close_hov, frame);
+            let is_dragging = dragging_tab_id == Some(tab.tab_id);
+            let close_hov = !is_dragging_any
+                && hover.kind == Some(HitKind::Close)
+                && hover.tab_id == tab.tab_id;
+            let tab_hov = !is_dragging_any
+                && (close_hov || (hover.kind == Some(HitKind::Tab) && hover.tab_id == tab.tab_id));
+            let (t_segs, actual_w, close_off) = build_tab_pill(
+                tab,
+                i + 1,
+                tw,
+                closable,
+                tab_hov,
+                close_hov,
+                is_dragging,
+                frame,
+            );
             center_items.push(CenterItem {
                 segs: t_segs,
                 width: actual_w,
@@ -713,13 +798,23 @@ pub fn render_bar(
         let right_start = cols.saturating_sub(1 + right_w);
         if right_start > col {
             pad_to(right_start, &mut col, &mut line_segs);
-            hits.push(BarHit {
-                x0: col as u16,
-                x1: (col + right_w) as u16,
-                kind: HitKind::Alerts,
-                tab_id: 0,
-            });
-            line_segs.extend(right_segs);
+            if !notice_segs.is_empty() {
+                line_segs.extend(notice_segs);
+                col += notice_w;
+                if show_alerts {
+                    line_segs.push(Span::raw(" "));
+                    col += 1;
+                }
+            }
+            if show_alerts {
+                hits.push(BarHit {
+                    x0: col as u16,
+                    x1: (col + alerts_w) as u16,
+                    kind: HitKind::Alerts,
+                    tab_id: 0,
+                });
+                line_segs.extend(alerts_segs);
+            }
         }
     }
 
@@ -730,10 +825,10 @@ pub fn render_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
 
-    #[test]
-    fn renders_tabs_and_invariant_hover_widths() {
-        let state = BarState {
+    fn sample_bar_state() -> BarState {
+        BarState {
             session: "vps:dev".into(),
             tabs: vec![
                 BarTab {
@@ -760,10 +855,22 @@ mod tests {
             working: 1,
             done: 2,
             hub_open: false,
-        };
+            status_notice: String::new(),
+        }
+    }
+
+    fn row_text(buf: &Buffer, area: Rect) -> String {
+        (0..area.width)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn renders_tabs_and_invariant_hover_widths() {
+        let state = sample_bar_state();
         let area = Rect::new(0, 0, 120, 1);
         let mut buf1 = Buffer::empty(area);
-        let hits1 = render_bar(&mut buf1, area, &state, BarHover::default(), 0);
+        let hits1 = render_bar(&mut buf1, area, &state, BarHover::default(), None, 0);
         assert!(hits1.iter().any(|h| h.kind == HitKind::Session));
         assert!(
             hits1
@@ -787,9 +894,81 @@ mod tests {
                 kind: Some(HitKind::Close),
                 tab_id: 1,
             },
+            None,
             0,
         );
         // Hovering a tab or close button must not shift any hit coordinates.
         assert_eq!(hits1, hits2);
+    }
+
+    #[test]
+    fn renders_dragged_tab_style_without_shifting_hits_or_showing_close() {
+        let state = sample_bar_state();
+        let area = Rect::new(0, 0, 120, 1);
+        let mut normal_buf = Buffer::empty(area);
+        let normal_hits = render_bar(&mut normal_buf, area, &state, BarHover::default(), None, 0);
+
+        let mut drag_buf = Buffer::empty(area);
+        let drag_hits = render_bar(
+            &mut drag_buf,
+            area,
+            &state,
+            BarHover {
+                kind: Some(HitKind::Close),
+                tab_id: 1,
+            },
+            Some(1),
+            0,
+        );
+        assert_eq!(normal_hits, drag_hits);
+
+        let tab1 = drag_hits
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+            .unwrap();
+        let close1 = drag_hits
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
+            .unwrap();
+
+        // Cap uses inverted cyan accent + underline; body uses elevated cyan blend + underline.
+        let cap_cell = &drag_buf[(tab1.x0, 0)];
+        assert_eq!(cap_cell.bg, T::CYAN);
+        assert_eq!(cap_cell.fg, T::BASE);
+        assert!(cap_cell.modifier.contains(Modifier::UNDERLINED));
+
+        let body_cell = &drag_buf[(tab1.x0 + 4, 0)];
+        assert_eq!(body_cell.bg, T::blend(T::CYAN, 0.30));
+        assert!(body_cell.modifier.contains(Modifier::UNDERLINED));
+
+        // Close glyph is hidden while dragging even if hover still points at Close.
+        let close_text: String = (close1.x0..close1.x1)
+            .map(|x| drag_buf[(x, 0)].symbol())
+            .collect();
+        assert_eq!(close_text, "   ");
+        assert!(!close_text.contains('×'));
+    }
+
+    #[test]
+    fn renders_status_notice_pill_next_to_alerts() {
+        let mut state = sample_bar_state();
+        state.status_notice = "↑ Sending file…".into();
+        let area = Rect::new(0, 0, 120, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+
+        let line = row_text(&buf, area);
+        assert!(line.contains("↑ Sending file…"), "bar line was: {line:?}");
+
+        let alerts_hit = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+        let notice_col = (0..area.width)
+            .find(|&x| buf[(x, 0)].symbol() == "↑")
+            .expect("notice arrow rendered");
+        // Notice pill sits immediately to the left of the Alerts hit box, not inside it.
+        assert!(notice_col < alerts_hit.x0);
+        let notice_cell = &buf[(notice_col, 0)];
+        assert_eq!(notice_cell.fg, T::BLUE);
+        assert_eq!(notice_cell.bg, T::blend(T::BLUE, 0.22));
+        assert!(notice_cell.modifier.contains(Modifier::BOLD));
     }
 }

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .transport import DaemonTransport
     from .windows import WindowRegistry
 
-_HUB_DEBOUNCE_SECONDS = 0.05
+_HUB_THROTTLE_SECONDS = 0.05
 
 
 class HubBridge:
@@ -57,10 +57,11 @@ class HubBridge:
         self._on_bar_dirty = on_bar_dirty
         self._on_snapshot_counts = on_snapshot_counts
         self._is_shutting_down = is_shutting_down
-        self._hub_debounce_timer: int | None = None
+        self._hub_throttle_timer: int | None = None
+        self._hub_throttle_trailing = False
         self._last_hub_push_at = 0.0
         self._ready_hub_wids: set[int] = set()
-        self._hub_last_snapshot: dict[str, Any] | None = None
+        self._hub_last_snapshot: str | None = None
         self._hub_push_in_flight = False
         self._hub_push_pending = False
         self._hub_push_shown = False
@@ -101,9 +102,7 @@ class HubBridge:
         key = self._windows.tm_session_key(tm) if tm is not None else None
         return key.display if key is not None else ""
 
-    def _send_shown(
-        self, hub_wid: int, cached: dict[str, Any] | None, view: str
-    ) -> None:
+    def _send_shown(self, hub_wid: int, cached: str | None, view: str) -> None:
         # Replay the cached snapshot instantly; fall back to a fresh shown push.
         cur_sess = self._hub_session_for_wid(hub_wid)
         if cached is not None and self._write_to_hub_window(
@@ -117,7 +116,6 @@ class HubBridge:
             self.push_hub_snapshot(shown=True, view=view, target_wid=hub_wid)
 
     def notify_hub_shown(self, hub_win: Any, *, needs_shown: bool, view: str) -> None:
-        self._transport.kick()
         hub_wid = int(hub_win.id)
         is_ready = hub_wid in self._ready_hub_wids
         cached = self._hub_last_snapshot
@@ -354,14 +352,14 @@ class HubBridge:
 
     def broadcast_snapshot(
         self,
-        snapshot: dict[str, Any],
+        snapshot_json: str,
         counts: tuple[int, int, int, int],
         *,
         shown: bool = False,
         view: str | None = None,
         target_wid: int | None = None,
     ) -> None:
-        self._hub_last_snapshot = snapshot
+        self._hub_last_snapshot = snapshot_json
         targets = list(self._ready_hub_wids)
         self._on_snapshot_counts(counts)
         if not targets:
@@ -377,7 +375,7 @@ class HubBridge:
                 self._write_to_hub_window(
                     wid,
                     encode_hub_snapshot_dcs(
-                        snapshot,
+                        snapshot_json,
                         shown=True,
                         view=view,
                         current_session=self._hub_session_for_wid(wid),
@@ -385,7 +383,7 @@ class HubBridge:
                 )
             else:
                 if plain_frame is None:
-                    plain_frame = encode_hub_snapshot_dcs(snapshot, shown=False)
+                    plain_frame = encode_hub_snapshot_dcs(snapshot_json, shown=False)
                 self._write_to_hub_window(wid, plain_frame)
 
     def on_hub_ready(self, hub_win: Any) -> None:
@@ -487,16 +485,30 @@ class HubBridge:
             return
         self._reply_hub_action(hub_wid, req_id, err)
 
-    def schedule_hub_push(self) -> None:
-        if self._is_shutting_down() or self._hub_debounce_timer is not None:
+    def _arm_hub_cooldown(self) -> None:
+        if self._hub_throttle_timer is not None or self._is_shutting_down():
             return
+        self._hub_throttle_timer = schedule_kitty_timer(
+            _HUB_THROTTLE_SECONDS, self._on_hub_cooldown
+        )
 
-        def _fire(_timer_id: int | None) -> None:
-            self._hub_debounce_timer = None
-            if not self._is_shutting_down():
-                self.push_hub_snapshot()
+    def _on_hub_cooldown(self, _timer_id: int | None = None) -> None:
+        self._hub_throttle_timer = None
+        trailing = self._hub_throttle_trailing
+        self._hub_throttle_trailing = False
+        if not trailing or self._is_shutting_down():
+            return
+        self.push_hub_snapshot()
+        self._arm_hub_cooldown()
 
-        self._hub_debounce_timer = schedule_kitty_timer(_HUB_DEBOUNCE_SECONDS, _fire)
+    def schedule_hub_push(self) -> None:
+        if self._is_shutting_down():
+            return
+        if self._hub_throttle_timer is not None:
+            self._hub_throttle_trailing = True
+            return
+        self.push_hub_snapshot()
+        self._arm_hub_cooldown()
 
     def push_hub_snapshot(
         self,
@@ -537,9 +549,9 @@ class HubBridge:
             try:
                 if self._is_shutting_down() or not isinstance(res, dict):
                     return
-                snap = res.get("snapshot")
+                snap_json = res.get("snapshot_json")
                 raw_counts = res.get("counts") or (0, 0, 0, 0)
-                if isinstance(snap, dict):
+                if isinstance(snap_json, str) and snap_json:
                     counts = (
                         int(raw_counts[0]),
                         int(raw_counts[1]),
@@ -547,7 +559,7 @@ class HubBridge:
                         int(raw_counts[3]),
                     )
                     self.broadcast_snapshot(
-                        snap,
+                        snap_json,
                         counts,
                         shown=use_shown,
                         view=use_view,
@@ -573,8 +585,9 @@ class HubBridge:
             _on_error(exc)
 
     def shutdown(self) -> None:
-        cancel_kitty_timer(self._hub_debounce_timer)
-        self._hub_debounce_timer = None
+        cancel_kitty_timer(self._hub_throttle_timer)
+        self._hub_throttle_timer = None
+        self._hub_throttle_trailing = False
         if self._hub_push_req_id is not None:
             self._transport.cancel(self._hub_push_req_id)
             self._hub_push_req_id = None

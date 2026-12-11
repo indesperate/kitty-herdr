@@ -1,10 +1,13 @@
+use crate::daemon::transport::RpcError;
 use crate::protocol::addr_machine;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 pub const SESSIONS_DOC: &str = "kitty-sessions";
 pub const LABEL_KITTY_SESSION: &str = "kitty_session";
+pub const LABEL_HERDR_SEEN: &str = "herdr.seen";
 pub const CAS_RETRIES: usize = 4;
 pub const DETACHED_SNAPS_TTL: Duration = Duration::from_secs(10);
 
@@ -67,6 +70,19 @@ pub fn term_label_session(term: &Value) -> Option<&str> {
         .and_then(|l| l.get(LABEL_KITTY_SESSION))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+pub fn parse_seen_label(labels: &Value) -> Option<u64> {
+    let val = labels.get(LABEL_HERDR_SEEN)?;
+    if let Some(s) = val.as_str() {
+        s.trim().parse::<u64>().ok()
+    } else {
+        val.as_u64()
+    }
+}
+
+pub fn term_seen_ms(term: &Value) -> Option<u64> {
+    term.get("labels").and_then(parse_seen_label)
 }
 
 pub fn term_root_state(term: &Value) -> &str {
@@ -282,5 +298,463 @@ impl DetachedSnapsCache {
 
     pub fn invalidate_all(&mut self) {
         self.entries.clear();
+    }
+}
+
+#[derive(Debug)]
+pub enum SlotWaiter {
+    Save {
+        name: String,
+        tx: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    Drop {
+        tx: oneshot::Sender<Result<Value, RpcError>>,
+    },
+}
+
+impl SlotWaiter {
+    pub fn resolve_ok(self, changed_keys: &HashSet<String>) {
+        match self {
+            Self::Save { name, tx } => {
+                let _ = tx.send(Ok(Value::Bool(changed_keys.contains(&name))));
+            }
+            Self::Drop { tx } => {
+                let _ = tx.send(Ok(Value::Null));
+            }
+        }
+    }
+
+    pub fn resolve_err(self, err: &RpcError) {
+        match self {
+            Self::Save { tx, .. } | Self::Drop { tx } => {
+                let _ = tx.send(Err(err.clone()));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MachineSlot {
+    pub pending_saves: HashMap<String, (Value, bool)>,
+    pub pending_drops: HashSet<String>,
+    pub flushing: bool,
+    pub cached_doc: Option<(Map<String, Value>, i64)>,
+    pub connected_since: Option<Value>,
+    pub waiters: Vec<SlotWaiter>,
+    invalidation_gen: u64,
+    last_doc_event_version: Option<i64>,
+}
+
+impl MachineSlot {
+    pub fn has_pending(&self) -> bool {
+        !self.pending_saves.is_empty() || !self.pending_drops.is_empty() || !self.waiters.is_empty()
+    }
+}
+
+pub struct FlushBatch {
+    pub saves: HashMap<String, (Value, bool)>,
+    pub drops: HashSet<String>,
+    pub waiters: Vec<SlotWaiter>,
+}
+
+/// Apply a coalesced batch onto `base`, preserving all unrelated / unknown keys untouched.
+/// Returns `(next_doc, changed_save_keys, doc_changed)`.
+pub fn apply_batch(
+    base: &Map<String, Value>,
+    batch: &FlushBatch,
+) -> (Map<String, Value>, HashSet<String>, bool) {
+    let mut next = base.clone();
+    let mut changed_save_keys = HashSet::new();
+    let mut doc_changed = false;
+
+    for (name, (portable, touch)) in &batch.saves {
+        let should_write = match next.get(name) {
+            None => true,
+            Some(existing) if existing == portable => false,
+            Some(existing)
+                if !touch
+                    && snapshot_layout_payload(existing) == snapshot_layout_payload(portable) =>
+            {
+                false
+            }
+            Some(_) => true,
+        };
+        if should_write {
+            next.insert(name.clone(), portable.clone());
+            changed_save_keys.insert(name.clone());
+            doc_changed = true;
+        }
+    }
+
+    for name in &batch.drops {
+        if next.remove(name).is_some() {
+            doc_changed = true;
+        }
+    }
+
+    (next, changed_save_keys, doc_changed)
+}
+
+#[derive(Default)]
+pub struct MirrorSync {
+    slots: HashMap<Option<String>, MachineSlot>,
+    global_gen: u64,
+}
+
+impl MirrorSync {
+    fn machine_key(machine: Option<&str>) -> Option<String> {
+        machine.filter(|m| !m.is_empty()).map(str::to_owned)
+    }
+
+    /// Enqueue a session snapshot save into the machine's single coalescing slot.
+    /// Returns `true` if no flush is currently running for this machine and the caller should start one.
+    pub fn enqueue_save(
+        &mut self,
+        machine: Option<&str>,
+        name: &str,
+        snapshot: &Value,
+        touch: bool,
+        waiter: Option<oneshot::Sender<Result<Value, RpcError>>>,
+    ) -> bool {
+        let key = Self::machine_key(machine);
+        let portable = rewrite_snapshot_addresses(snapshot, key.as_deref(), false);
+        let slot = self.slots.entry(key).or_default();
+        slot.pending_drops.remove(name);
+        let merged_touch = slot
+            .pending_saves
+            .get(name)
+            .map(|(_, prev_touch)| *prev_touch || touch)
+            .unwrap_or(touch);
+        slot.pending_saves
+            .insert(name.to_owned(), (portable, merged_touch));
+        if let Some(tx) = waiter {
+            slot.waiters.push(SlotWaiter::Save {
+                name: name.to_owned(),
+                tx,
+            });
+        }
+        if !slot.flushing {
+            slot.flushing = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enqueue a session snapshot drop into the machine's single coalescing slot.
+    /// Returns `true` if no flush is currently running for this machine and the caller should start one.
+    pub fn enqueue_drop(
+        &mut self,
+        machine: Option<&str>,
+        name: &str,
+        waiter: Option<oneshot::Sender<Result<Value, RpcError>>>,
+    ) -> bool {
+        let key = Self::machine_key(machine);
+        let slot = self.slots.entry(key).or_default();
+        slot.pending_saves.remove(name);
+        slot.pending_drops.insert(name.to_owned());
+        if let Some(tx) = waiter {
+            slot.waiters.push(SlotWaiter::Drop { tx });
+        }
+        if !slot.flushing {
+            slot.flushing = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take the next pending batch for a machine's active flush loop.
+    /// Clears `slot.flushing` and returns `None` when nothing remains.
+    pub fn take_batch(&mut self, machine: Option<&str>) -> Option<FlushBatch> {
+        let key = Self::machine_key(machine);
+        let slot = self.slots.get_mut(&key)?;
+        if !slot.has_pending() {
+            slot.flushing = false;
+            return None;
+        }
+        Some(FlushBatch {
+            saves: std::mem::take(&mut slot.pending_saves),
+            drops: std::mem::take(&mut slot.pending_drops),
+            waiters: std::mem::take(&mut slot.waiters),
+        })
+    }
+
+    pub fn is_busy(&self, machine: Option<&str>) -> bool {
+        let key = Self::machine_key(machine);
+        self.slots
+            .get(&key)
+            .is_some_and(|s| s.flushing || s.has_pending())
+    }
+
+    pub fn invalidation_gen(&self, machine: Option<&str>) -> u64 {
+        let key = Self::machine_key(machine);
+        let slot_gen = self
+            .slots
+            .get(&key)
+            .map(|s| s.invalidation_gen)
+            .unwrap_or(0);
+        self.global_gen.wrapping_add(slot_gen)
+    }
+
+    pub fn cached_doc(&self, machine: Option<&str>) -> Option<(Map<String, Value>, i64)> {
+        let key = Self::machine_key(machine);
+        self.slots.get(&key)?.cached_doc.clone()
+    }
+
+    pub fn cached_sessions(&self, machine: Option<&str>) -> Option<&Map<String, Value>> {
+        let key = Self::machine_key(machine);
+        self.slots
+            .get(&key)?
+            .cached_doc
+            .as_ref()
+            .map(|(sessions, _)| sessions)
+    }
+
+    /// Store a freshly read or written document in the slot cache if no concurrent invalidation
+    /// superseded it. Recognizes our own `doc` event echo when `version` matches.
+    pub fn set_cached_doc(
+        &mut self,
+        machine: Option<&str>,
+        sessions: Map<String, Value>,
+        version: i64,
+        gen_before: u64,
+    ) {
+        let key = Self::machine_key(machine);
+        let global = self.global_gen;
+        let slot = self.slots.entry(key).or_default();
+        let cur_gen = global.wrapping_add(slot.invalidation_gen);
+        let is_own_echo =
+            cur_gen == gen_before.wrapping_add(1) && slot.last_doc_event_version == Some(version);
+        if cur_gen == gen_before || is_own_echo {
+            slot.cached_doc = Some((sessions, version));
+            slot.last_doc_event_version = None;
+        }
+    }
+
+    /// Handle a `doc` event for `kitty-sessions` on `machine`.
+    /// Ignores the event if it echoes our already-cached version.
+    pub fn on_doc_changed(&mut self, machine: Option<&str>, version: Option<i64>) {
+        let key = Self::machine_key(machine);
+        let slot = self.slots.entry(key).or_default();
+        if let Some(v) = version
+            && slot.cached_doc.as_ref().is_some_and(|(_, cv)| *cv == v)
+        {
+            return;
+        }
+        slot.cached_doc = None;
+        slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
+        slot.last_doc_event_version = version;
+    }
+
+    pub fn invalidate(&mut self, machine: Option<&str>) {
+        let key = Self::machine_key(machine);
+        let slot = self.slots.entry(key).or_default();
+        slot.cached_doc = None;
+        slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
+        slot.last_doc_event_version = None;
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.global_gen = self.global_gen.wrapping_add(1);
+        for slot in self.slots.values_mut() {
+            slot.cached_doc = None;
+            slot.last_doc_event_version = None;
+        }
+    }
+
+    /// Update tracked `connected_since` timestamps from `machine.list`.
+    /// Any machine whose `connected_since` changed (or disappeared) has its cached doc invalidated.
+    pub fn observe_machines(&mut self, machines: &[Value]) {
+        let mut seen = HashSet::new();
+        for m in machines {
+            let Some(name) = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            seen.insert(name.to_owned());
+            let new_cs = m.get("connected_since").filter(|v| !v.is_null()).cloned();
+            let key = Some(name.to_owned());
+            if new_cs.is_none() && !self.slots.contains_key(&key) {
+                continue;
+            }
+            let slot = self.slots.entry(key).or_default();
+            if slot.connected_since != new_cs {
+                if slot.connected_since.is_some() || slot.cached_doc.is_some() {
+                    slot.cached_doc = None;
+                    slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
+                    slot.last_doc_event_version = None;
+                }
+                slot.connected_since = new_cs;
+            }
+        }
+        for (key, slot) in &mut self.slots {
+            if let Some(name) = key
+                && !seen.contains(name)
+                && (slot.connected_since.is_some() || slot.cached_doc.is_some())
+            {
+                slot.cached_doc = None;
+                slot.connected_since = None;
+                slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
+                slot.last_doc_event_version = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snap(title: &str, hc_id: &str, updated_ms: i64) -> Value {
+        json!({
+            "active_tab_index": 0,
+            "updated_ms": updated_ms,
+            "tabs": [{
+                "title": title,
+                "layout": "splits",
+                "enabled_layouts": ["splits"],
+                "layout_state": null,
+                "active_hc_id": hc_id,
+                "windows": [{"hc_id": hc_id, "kitty_window_id": 1}]
+            }]
+        })
+    }
+
+    #[test]
+    fn coalesces_rapid_saves_and_drops_latest_wins() {
+        let mut sync = MirrorSync::default();
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+
+        // First enqueue starts flushing.
+        assert!(sync.enqueue_save(
+            Some("vps"),
+            "dev",
+            &sample_snap("first", "vps/t1", 100),
+            true,
+            Some(tx1),
+        ));
+        // Second enqueue on same machine coalesces; does NOT start a second flush.
+        assert!(!sync.enqueue_save(
+            Some("vps"),
+            "dev",
+            &sample_snap("second", "vps/t2", 200),
+            false,
+            Some(tx2),
+        ));
+        // Another session saved then dropped -> drop wins.
+        assert!(!sync.enqueue_save(
+            Some("vps"),
+            "tmp",
+            &sample_snap("tmp", "vps/t3", 300),
+            false,
+            None,
+        ));
+        assert!(!sync.enqueue_drop(Some("vps"), "tmp", None));
+
+        let batch = sync.take_batch(Some("vps")).expect("batch expected");
+        assert_eq!(batch.saves.len(), 1);
+        let (snap, merged_touch) = &batch.saves["dev"];
+        assert!(
+            *merged_touch,
+            "touch=true must survive coalescing with touch=false"
+        );
+        // Remote prefix stripped for portability.
+        assert_eq!(snap["tabs"][0]["active_hc_id"], "t2");
+        assert_eq!(snap["tabs"][0]["title"], "second");
+        assert!(batch.drops.contains("tmp"));
+        assert_eq!(batch.waiters.len(), 2);
+
+        // No more pending -> clears flushing flag.
+        assert!(sync.take_batch(Some("vps")).is_none());
+        assert!(!sync.is_busy(Some("vps")));
+    }
+
+    #[test]
+    fn apply_batch_preserves_unknown_keys_and_suppresses_noop_writes() {
+        let mut base = Map::new();
+        base.insert("_meta".to_owned(), json!({"schema": 2, "custom": [1, 2]}));
+        base.insert("dev".to_owned(), sample_snap("main", "t1", 100));
+        base.insert("old".to_owned(), sample_snap("old", "t9", 50));
+
+        // Same layout, only updated_ms differs, touch=false -> should NOT write.
+        let mut saves = HashMap::new();
+        saves.insert("dev".to_owned(), (sample_snap("main", "t1", 999), false));
+        let batch = FlushBatch {
+            saves,
+            drops: HashSet::new(),
+            waiters: Vec::new(),
+        };
+        let (next, changed_keys, doc_changed) = apply_batch(&base, &batch);
+        assert!(!doc_changed);
+        assert!(changed_keys.is_empty());
+        assert_eq!(next["_meta"], json!({"schema": 2, "custom": [1, 2]}));
+
+        // With touch=true + drop("old") -> writes both and preserves _meta.
+        let mut saves2 = HashMap::new();
+        saves2.insert("dev".to_owned(), (sample_snap("main", "t1", 999), true));
+        let mut drops2 = HashSet::new();
+        drops2.insert("old".to_owned());
+        let batch2 = FlushBatch {
+            saves: saves2,
+            drops: drops2,
+            waiters: Vec::new(),
+        };
+        let (next2, changed2, doc_changed2) = apply_batch(&base, &batch2);
+        assert!(doc_changed2);
+        assert!(changed2.contains("dev"));
+        assert_eq!(next2["dev"]["updated_ms"], 999);
+        assert!(!next2.contains_key("old"));
+        assert_eq!(next2["_meta"], json!({"schema": 2, "custom": [1, 2]}));
+    }
+
+    #[test]
+    fn connected_since_change_and_doc_events_invalidate_cache() {
+        let mut sync = MirrorSync::default();
+        sync.observe_machines(&[
+            json!({"name": "vps", "state": "connected", "connected_since": 1000}),
+        ]);
+        let gen1 = sync.invalidation_gen(Some("vps"));
+        let mut doc = Map::new();
+        doc.insert("dev".to_owned(), sample_snap("a", "t1", 1));
+        sync.set_cached_doc(Some("vps"), doc.clone(), 5, gen1);
+        assert!(sync.cached_sessions(Some("vps")).is_some());
+
+        // Same connected_since does NOT invalidate cache.
+        sync.observe_machines(&[
+            json!({"name": "vps", "state": "connected", "connected_since": 1000}),
+        ]);
+        assert!(sync.cached_sessions(Some("vps")).is_some());
+
+        // Own doc event echo with matching version does NOT invalidate cache.
+        sync.on_doc_changed(Some("vps"), Some(5));
+        assert!(sync.cached_sessions(Some("vps")).is_some());
+
+        // External doc event with newer version invalidates cache.
+        sync.on_doc_changed(Some("vps"), Some(6));
+        assert!(sync.cached_sessions(Some("vps")).is_none());
+
+        // Re-populate, then remote reconnect changes connected_since -> invalidates cache.
+        let gen2 = sync.invalidation_gen(Some("vps"));
+        sync.set_cached_doc(Some("vps"), doc.clone(), 6, gen2);
+        assert!(sync.cached_sessions(Some("vps")).is_some());
+        sync.observe_machines(&[
+            json!({"name": "vps", "state": "connected", "connected_since": 2000}),
+        ]);
+        assert!(sync.cached_sessions(Some("vps")).is_none());
+
+        // Own doc event arriving BEFORE set_cached_doc finishes still allows caching.
+        let gen3 = sync.invalidation_gen(Some("vps"));
+        sync.on_doc_changed(Some("vps"), Some(7));
+        sync.set_cached_doc(Some("vps"), doc, 7, gen3);
+        assert_eq!(sync.cached_doc(Some("vps")).map(|(_, v)| v), Some(7));
+
+        // invalidate_all clears all machines.
+        sync.invalidate_all();
+        assert!(sync.cached_sessions(Some("vps")).is_none());
     }
 }

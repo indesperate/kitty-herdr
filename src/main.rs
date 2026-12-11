@@ -4,6 +4,7 @@ mod bar;
 mod daemon;
 mod hub;
 mod install;
+mod launch_pane;
 mod protocol;
 mod terminal;
 mod theme;
@@ -38,7 +39,12 @@ enum Command {
         /// Override herdr-core Unix socket path (used for testing).
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
+        /// Optional Kitty peer-notify Unix socket for zero-polling Boss wakeups.
+        #[arg(long, value_name = "PATH")]
+        notify_sock: Option<PathBuf>,
     },
+    /// Launch a remote herdr-core terminal pane off Kitty's GUI thread and exec `hc attach`.
+    LaunchPane(launch_pane::LaunchPaneArgs),
     /// Install embedded Kitty config (kitty.conf, conf.d/) and Boss files (launch_wrapper.py, herdr/).
     Install {
         /// Target Kitty config directory (defaults to $XDG_CONFIG_HOME/kitty or ~/.config/kitty).
@@ -70,7 +76,11 @@ fn main() -> io::Result<()> {
             };
             hub::run(v)
         }
-        Command::Daemon { socket } => daemon::run(socket),
+        Command::Daemon {
+            socket,
+            notify_sock,
+        } => daemon::run(socket, notify_sock),
+        Command::LaunchPane(args) => launch_pane::run(args),
         Command::Install {
             kitty_dir,
             no_config,

@@ -1,15 +1,27 @@
 use crate::daemon::store::{
-    qualify_address, term_is_live_with_pid, term_is_task, term_label_session, term_root_state,
+    LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, parse_seen_label, qualify_address, term_cwd,
+    term_is_live_with_pid, term_is_task, term_label_session, term_root_state,
 };
 use crate::protocol::addr_machine;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RECENT_RESTART_TTL: Duration = Duration::from_secs(5);
 
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn is_urgent_state(state: &str) -> bool {
     matches!(state, "blocked" | "error")
+}
+
+pub fn is_attention_state(state: &str) -> bool {
+    matches!(state, "done" | "blocked" | "error")
 }
 
 fn is_bar_status_event(etype: &str) -> bool {
@@ -30,8 +42,10 @@ pub enum EventAction {
     DocChanged {
         name: String,
         machine: Option<String>,
+        version: Option<i64>,
     },
     DocsMissed,
+    RefreshMachines,
     AutoLabel {
         addr: String,
         session: String,
@@ -40,6 +54,15 @@ pub enum EventAction {
 
 #[derive(Default)]
 pub struct EventTracker {
+    terminals: HashMap<String, Value>,
+    seq: u64,
+    seeded: bool,
+    hello_core_id: Option<String>,
+    hello_core_name: Option<String>,
+    machines: Vec<Value>,
+    machines_loaded: bool,
+    seen_watermarks: HashMap<String, u64>,
+    status_since_ms: HashMap<String, u64>,
     task_addrs: HashSet<String>,
     session_by_addr: HashMap<String, String>,
     last_urgent: HashMap<String, String>,
@@ -49,8 +72,67 @@ pub struct EventTracker {
 }
 
 impl EventTracker {
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    pub fn machines_loaded(&self) -> bool {
+        self.machines_loaded
+    }
+
+    #[cfg(test)]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[cfg(test)]
+    pub fn terminal(&self, addr: &str) -> Option<&Value> {
+        self.terminals.get(addr)
+    }
+
+    pub fn seen_watermarks(&self) -> &HashMap<String, u64> {
+        &self.seen_watermarks
+    }
+
+    pub fn status_since_map(&self) -> &HashMap<String, u64> {
+        &self.status_since_ms
+    }
+
+    pub fn set_hello(&mut self, hello: &Value) {
+        let core = hello.get("core").and_then(Value::as_object);
+        self.hello_core_id = core
+            .and_then(|c| c.get("id"))
+            .or_else(|| hello.get("core_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.hello_core_name = core
+            .and_then(|c| c.get("name"))
+            .or_else(|| hello.get("core_name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    /// Replace the cached machine list. Returns `true` if the list changed.
+    pub fn set_machines(&mut self, machines: Vec<Value>) -> bool {
+        self.machines_loaded = true;
+        if self.machines == machines {
+            false
+        } else {
+            self.machines = machines;
+            true
+        }
+    }
+
     pub fn session_for_addr(&self, addr: &str) -> Option<&str> {
         self.session_by_addr.get(addr).map(String::as_str)
+    }
+
+    pub fn terminal_cwd(&self, addr: &str) -> Option<String> {
+        let term = self.terminals.get(addr)?;
+        let cwd = term_cwd(term);
+        if cwd.is_empty() { None } else { Some(cwd) }
     }
 
     pub fn is_lost_or_restarted(&mut self, addr: &str, now: Instant) -> bool {
@@ -66,7 +148,147 @@ impl EventTracker {
         false
     }
 
+    /// Normalize a terminal's `parent` address against the local core id/name and known machines:
+    /// - `<prefix>/<id>` where `prefix` matches `hello_core_id` or `hello_core_name` -> `<id>`
+    /// - `<prefix>/<id>` matching a machine by `name == prefix || id == prefix` -> `<machine_name>/<id>`
+    /// - `<prefix>/<id>` matching a unique machine by `host == prefix` -> `<machine_name>/<id>`
+    pub fn normalize_parent(&self, raw_parent: &str) -> String {
+        let Some((prefix, id)) = raw_parent.split_once('/') else {
+            return raw_parent.to_owned();
+        };
+        if prefix.is_empty() || id.is_empty() {
+            return raw_parent.to_owned();
+        }
+        if self.hello_core_id.as_deref() == Some(prefix)
+            || self.hello_core_name.as_deref() == Some(prefix)
+        {
+            return id.to_owned();
+        }
+        if let Some(mname) = self.machines.iter().find_map(|m| {
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let id_match = m.get("id").and_then(Value::as_str) == Some(prefix);
+            if name == prefix || id_match {
+                Some(name)
+            } else {
+                None
+            }
+        }) {
+            return format!("{mname}/{id}");
+        }
+        let mut host_match: Option<&str> = None;
+        let mut count = 0usize;
+        for m in &self.machines {
+            if m.get("host").and_then(Value::as_str) == Some(prefix)
+                && let Some(name) = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                count += 1;
+                host_match = Some(name);
+            }
+        }
+        if count == 1
+            && let Some(mname) = host_match
+        {
+            return format!("{mname}/{id}");
+        }
+        raw_parent.to_owned()
+    }
+
+    /// Build a `terminal.list`-compatible JSON object straight from RAM with normalized `parent`s.
+    pub fn live_listing(&self) -> Value {
+        let mut terminals = Vec::with_capacity(self.terminals.len());
+        for (addr, term) in &self.terminals {
+            let mut rec = term.clone();
+            if let Some(obj) = rec.as_object_mut() {
+                if !obj
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    obj.insert("address".to_owned(), Value::String(addr.clone()));
+                }
+                if let Some(raw_parent) = obj
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    let norm = self.normalize_parent(&raw_parent);
+                    if norm != raw_parent {
+                        obj.insert("parent".to_owned(), Value::String(norm));
+                    }
+                }
+                if let Some(&since_ms) = self.status_since_ms.get(addr)
+                    && since_ms > 0
+                {
+                    obj.insert("status_ms".to_owned(), json!(since_ms));
+                }
+            }
+            terminals.push(rec);
+        }
+        json!({
+            "terminals": terminals,
+            "machines": self.machines,
+        })
+    }
+
+    pub fn mark_seen(&mut self, addr: &str) -> Option<u64> {
+        self.mark_seen_at(addr, now_epoch_ms())
+    }
+
+    pub fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
+        let state = self.terminals.get(addr).map(term_root_state)?;
+        if !is_attention_state(state) {
+            return None;
+        }
+        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+        let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+        if since_ms <= wm {
+            return None;
+        }
+        let bumped = now_ms.max(since_ms);
+        self.seen_watermarks.insert(addr.to_owned(), bumped);
+        if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+            let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
+            if !labels.is_object() {
+                *labels = json!({});
+            }
+            if let Some(lobj) = labels.as_object_mut() {
+                lobj.insert(
+                    LABEL_HERDR_SEEN.to_owned(),
+                    Value::String(bumped.to_string()),
+                );
+            }
+        }
+        Some(bumped)
+    }
+
+    fn note_seen_from_labels(&mut self, addr: &str, labels: Option<&Value>) {
+        if let Some(ms) = labels.and_then(parse_seen_label) {
+            self.seen_watermarks
+                .entry(addr.to_owned())
+                .and_modify(|cur| *cur = (*cur).max(ms))
+                .or_insert(ms);
+        }
+    }
+
+    fn set_status_since(&mut self, addr: &str, ms: u64) {
+        if ms > 0 {
+            self.status_since_ms.insert(addr.to_owned(), ms);
+        } else {
+            self.status_since_ms.remove(addr);
+        }
+    }
+
     fn forget_addr(&mut self, addr: &str, include_recent: bool) {
+        self.terminals.remove(addr);
+        self.status_since_ms.remove(addr);
+        self.seen_watermarks.remove(addr);
         self.task_addrs.remove(addr);
         self.session_by_addr.remove(addr);
         self.last_urgent.remove(addr);
@@ -96,42 +318,79 @@ impl EventTracker {
         }
     }
 
-    fn seed_terminal(&mut self, term: &Value, track_urgent: bool) {
-        let Some(addr) = term
-            .get("address")
-            .and_then(Value::as_str)
-            .filter(|a| !a.is_empty())
-        else {
-            return;
+    fn store_full_record(
+        &mut self,
+        addr: &str,
+        rec: &Value,
+        track_urgent: bool,
+        fresh_fallback_ms: Option<u64>,
+    ) {
+        let prev_word = self
+            .terminals
+            .get(addr)
+            .map(term_root_state)
+            .unwrap_or("")
+            .to_owned();
+        let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+
+        let mut stored = rec.clone();
+        if let Some(obj) = stored.as_object_mut()
+            && !obj
+                .get("address")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        {
+            obj.insert("address".to_owned(), Value::String(addr.to_owned()));
+        }
+
+        let new_word = term_root_state(&stored);
+        let rec_ms = stored.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
+        let next_ms = if new_word.is_empty() {
+            0
+        } else if rec_ms > 0 {
+            rec_ms
+        } else if new_word == prev_word && prev_ms > 0 {
+            prev_ms
+        } else {
+            fresh_fallback_ms.unwrap_or(0)
         };
-        if term_is_task(term) {
+        self.set_status_since(addr, next_ms);
+
+        self.note_seen_from_labels(addr, stored.get("labels"));
+
+        if term_is_task(&stored) {
             self.task_addrs.insert(addr.to_owned());
         } else {
             self.task_addrs.remove(addr);
         }
-        if let Some(sess) = term_label_session(term) {
+        if let Some(sess) = term_label_session(&stored) {
             self.session_by_addr
                 .insert(addr.to_owned(), sess.to_owned());
         } else {
             self.session_by_addr.remove(addr);
         }
         if track_urgent {
-            let state = term_root_state(term);
-            if is_urgent_state(state) {
-                self.last_urgent.insert(addr.to_owned(), state.to_owned());
+            if is_urgent_state(new_word) {
+                self.last_urgent
+                    .insert(addr.to_owned(), new_word.to_owned());
             } else {
                 self.last_urgent.remove(addr);
             }
         }
+        self.terminals.insert(addr.to_owned(), stored);
     }
 
     fn seed_snapshot(
         &mut self,
         terminals: &[Value],
+        seq: u64,
         is_resync: bool,
         now: Instant,
         out: &mut Vec<EventAction>,
     ) {
+        self.seq = seq;
+        self.seeded = true;
+
         let mut live_addrs = HashSet::new();
         let mut present_addrs = HashSet::new();
         let mut restarted = Vec::new();
@@ -145,7 +404,7 @@ impl EventTracker {
                 continue;
             };
             present_addrs.insert(addr.to_owned());
-            self.seed_terminal(term, true);
+            self.store_full_record(addr, term, true, None);
             if term.get("state").and_then(Value::as_str) == Some("live") {
                 live_addrs.insert(addr.to_owned());
                 if term.get("pid").is_some_and(|p| !p.is_null()) && self.lost_at.contains_key(addr)
@@ -156,10 +415,13 @@ impl EventTracker {
         }
 
         let mut tracked: HashSet<String> = HashSet::new();
+        tracked.extend(self.terminals.keys().cloned());
         tracked.extend(self.session_by_addr.keys().cloned());
         tracked.extend(self.task_addrs.iter().cloned());
         tracked.extend(self.last_urgent.keys().cloned());
         tracked.extend(self.lost_at.keys().cloned());
+        tracked.extend(self.status_since_ms.keys().cloned());
+        tracked.extend(self.seen_watermarks.keys().cloned());
         for stale in tracked {
             if !present_addrs.contains(&stale) {
                 self.forget_addr(&stale, false);
@@ -180,10 +442,24 @@ impl EventTracker {
         is_reconnect: bool,
         now: Instant,
     ) -> Vec<EventAction> {
+        self.handle_message_at(msg, is_reconnect, now, now_epoch_ms())
+    }
+
+    pub fn handle_message_at(
+        &mut self,
+        msg: &Value,
+        is_reconnect: bool,
+        now: Instant,
+        now_ms: u64,
+    ) -> Vec<EventAction> {
         let mut out = Vec::new();
         if msg.get("result").is_some() && msg.get("id").and_then(Value::as_u64) == Some(1) {
-            let terms = msg
-                .get("result")
+            let res = msg.get("result");
+            let seq = res
+                .and_then(|r| r.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let terms = res
                 .and_then(|r| r.get("terminals"))
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
@@ -191,7 +467,8 @@ impl EventTracker {
             if is_reconnect {
                 out.push(EventAction::DocsMissed);
             }
-            self.seed_snapshot(terms, is_reconnect, now, &mut out);
+            self.seed_snapshot(terms, seq, is_reconnect, now, &mut out);
+            out.push(EventAction::RefreshMachines);
             if is_reconnect {
                 out.push(EventAction::UiDirty { bar: true });
             }
@@ -201,18 +478,30 @@ impl EventTracker {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params");
         if method == "missed" {
+            let seq = params
+                .and_then(|p| p.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(self.seq);
             let terms = params
                 .and_then(|p| p.get("terminals"))
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             out.push(EventAction::DocsMissed);
-            self.seed_snapshot(terms, true, now, &mut out);
+            self.seed_snapshot(terms, seq, true, now, &mut out);
+            out.push(EventAction::RefreshMachines);
             out.push(EventAction::UiDirty { bar: true });
             return out;
         }
         if method != "event" {
             return out;
+        }
+
+        if let Some(ev_seq) = params.and_then(|p| p.get("seq")).and_then(Value::as_u64) {
+            if ev_seq <= self.seq {
+                return out;
+            }
+            self.seq = ev_seq;
         }
 
         let etype = params
@@ -224,10 +513,8 @@ impl EventTracker {
             .and_then(Value::as_str)
             .unwrap_or("");
         let empty = Value::Object(Default::default());
-        let data = params
-            .and_then(|p| p.get("data"))
-            .filter(|v| v.is_object())
-            .unwrap_or(&empty);
+        let raw_data = params.and_then(|p| p.get("data"));
+        let data = raw_data.filter(|v| v.is_object()).unwrap_or(&empty);
 
         let mut recovered = false;
         match etype {
@@ -242,69 +529,248 @@ impl EventTracker {
                     .and_then(Value::as_str)
                     .filter(|m| !m.is_empty())
                     .map(str::to_owned);
+                let version = data.get("version").and_then(Value::as_i64);
                 if !doc_name.is_empty() {
                     out.push(EventAction::DocChanged {
                         name: doc_name,
                         machine,
+                        version,
                     });
                 }
             }
             "created" => {
-                self.seed_terminal(data, false);
-                if term_label_session(data).is_none()
-                    && let Some(raw_parent) = data
-                        .get("parent")
-                        .and_then(Value::as_str)
-                        .filter(|p| !p.is_empty())
-                {
-                    let parent_addr = qualify_address(raw_parent, addr_machine(addr));
-                    if let Some(parent_sess) = self.session_by_addr.get(&parent_addr).cloned() {
-                        self.session_by_addr
-                            .insert(addr.to_owned(), parent_sess.clone());
-                        out.push(EventAction::AutoLabel {
-                            addr: addr.to_owned(),
-                            session: parent_sess,
-                        });
+                let effective_addr = if !addr.is_empty() {
+                    addr
+                } else {
+                    data.get("address").and_then(Value::as_str).unwrap_or("")
+                };
+                if !effective_addr.is_empty() {
+                    self.store_full_record(effective_addr, data, false, Some(now_ms));
+                    if term_label_session(data).is_none()
+                        && let Some(raw_parent) = data
+                            .get("parent")
+                            .and_then(Value::as_str)
+                            .filter(|p| !p.is_empty())
+                    {
+                        let norm_parent = self.normalize_parent(raw_parent);
+                        let parent_addr =
+                            qualify_address(&norm_parent, addr_machine(effective_addr));
+                        if let Some(parent_sess) = self.session_by_addr.get(&parent_addr).cloned() {
+                            self.session_by_addr
+                                .insert(effective_addr.to_owned(), parent_sess.clone());
+                            out.push(EventAction::AutoLabel {
+                                addr: effective_addr.to_owned(),
+                                session: parent_sess,
+                            });
+                        }
+                    }
+                    self.check_urgent(effective_addr, data, &mut out);
+                    if addr_machine(effective_addr).is_some()
+                        && self.pending_recovery
+                        && term_is_live_with_pid(data)
+                    {
+                        self.note_restart(effective_addr, now, &mut out);
+                        recovered = true;
                     }
                 }
-                self.check_urgent(addr, data, &mut out);
-                if addr_machine(addr).is_some()
-                    && self.pending_recovery
-                    && term_is_live_with_pid(data)
-                {
-                    self.note_restart(addr, now, &mut out);
+            }
+            "restarted" => {
+                let effective_addr = if !addr.is_empty() {
+                    addr
+                } else {
+                    data.get("address").and_then(Value::as_str).unwrap_or("")
+                };
+                if !effective_addr.is_empty() {
+                    self.store_full_record(effective_addr, data, false, Some(now_ms));
+                    self.note_restart(effective_addr, now, &mut out);
                     recovered = true;
                 }
             }
             "labels" => {
-                if let Some(sess) = term_label_session(data) {
-                    self.session_by_addr
-                        .insert(addr.to_owned(), sess.to_owned());
-                } else {
-                    self.session_by_addr.remove(addr);
+                if !addr.is_empty() {
+                    if let Some(rec) = data.get("record").filter(|v| v.is_object()) {
+                        let prev_word = self
+                            .terminals
+                            .get(addr)
+                            .map(term_root_state)
+                            .unwrap_or("")
+                            .to_owned();
+                        let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+                        self.store_full_record(addr, rec, false, Some(now_ms));
+                        // Explicitly preserve status_since_ms if root status word is unchanged.
+                        let new_word = self.terminals.get(addr).map(term_root_state).unwrap_or("");
+                        if new_word == prev_word && !new_word.is_empty() && prev_ms > 0 {
+                            self.set_status_since(addr, prev_ms);
+                        }
+                        self.note_seen_from_labels(addr, data.get("labels"));
+                    } else {
+                        let labels_val = data
+                            .get("labels")
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        self.note_seen_from_labels(addr, Some(&labels_val));
+                        if let Some(sess) = labels_val
+                            .get(LABEL_KITTY_SESSION)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.session_by_addr
+                                .insert(addr.to_owned(), sess.to_owned());
+                        } else {
+                            self.session_by_addr.remove(addr);
+                        }
+                        if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
+                        {
+                            t.insert("labels".to_owned(), labels_val);
+                        }
+                    }
                 }
             }
             "status" => {
-                self.check_urgent(addr, data, &mut out);
-            }
-            "lost" => {
-                self.lost_at.insert(addr.to_owned(), now);
-            }
-            "restarted" => {
-                self.seed_terminal(data, false);
-                self.note_restart(addr, now, &mut out);
-                recovered = true;
-            }
-            "finished" => {
-                let was_task = self.task_addrs.contains(addr);
-                self.lost_at.remove(addr);
-                self.last_urgent.remove(addr);
-                let exit_code = data.get("exit_code").and_then(Value::as_i64);
-                if was_task && !matches!(exit_code, None | Some(0)) {
-                    out.push(EventAction::Bell(addr.to_owned()));
+                if !addr.is_empty() {
+                    let prev_word = self
+                        .terminals
+                        .get(addr)
+                        .map(term_root_state)
+                        .unwrap_or("")
+                        .to_owned();
+                    let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+                    let new_word = term_root_state(data);
+                    let data_ms = data.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
+                    let next_ms = if new_word.is_empty() {
+                        0
+                    } else if data_ms > 0 {
+                        data_ms
+                    } else if new_word != prev_word || prev_ms == 0 {
+                        now_ms
+                    } else {
+                        prev_ms
+                    };
+                    self.set_status_since(addr, next_ms);
+
+                    if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                        for field in ["status", "records", "reported"] {
+                            match data.get(field) {
+                                Some(v) if !v.is_null() => {
+                                    t.insert(field.to_owned(), v.clone());
+                                }
+                                _ => {
+                                    t.remove(field);
+                                }
+                            }
+                        }
+                        if next_ms > 0 {
+                            t.insert("status_ms".to_owned(), json!(next_ms));
+                        } else {
+                            t.remove("status_ms");
+                        }
+                    }
+                    self.check_urgent(addr, data, &mut out);
                 }
             }
-            "removed" => {
+            "turn" => {
+                if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                    if let Some(v) = data.get("turn") {
+                        if v.is_null() {
+                            t.remove("turn");
+                        } else {
+                            t.insert("turn".to_owned(), v.clone());
+                        }
+                    } else if let Some(raw) = raw_data {
+                        if raw.is_null() {
+                            t.remove("turn");
+                        } else {
+                            t.insert("turn".to_owned(), raw.clone());
+                        }
+                    }
+                }
+            }
+            "title" => {
+                if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
+                    && let Some(v) = data.get("title")
+                {
+                    if v.is_null() {
+                        t.remove("title");
+                    } else {
+                        t.insert("title".to_owned(), v.clone());
+                    }
+                }
+            }
+            "keep" => {
+                if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
+                    && let Some(v) = data.get("keep")
+                {
+                    t.insert("keep".to_owned(), v.clone());
+                }
+            }
+            "size" => {
+                if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                    if let Some(cols) = data.get("cols") {
+                        t.insert("cols".to_owned(), cols.clone());
+                    }
+                    if let Some(rows) = data.get("rows") {
+                        t.insert("rows".to_owned(), rows.clone());
+                    }
+                }
+            }
+            "foreground" => {
+                if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                    if raw_data.is_none_or(Value::is_null)
+                        || data.as_object().is_some_and(|o| o.is_empty())
+                    {
+                        t.remove("foreground");
+                    } else {
+                        t.insert("foreground".to_owned(), data.clone());
+                    }
+                }
+            }
+            "lost" => {
+                if !addr.is_empty() {
+                    if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                        t.insert("state".to_owned(), Value::String("live".to_owned()));
+                        t.insert("pid".to_owned(), Value::Null);
+                        t.remove("foreground");
+                        for field in ["reason", "exit_code", "signal", "finished_ms"] {
+                            match data.get(field) {
+                                Some(v) if !v.is_null() => {
+                                    t.insert(field.to_owned(), v.clone());
+                                }
+                                _ => {
+                                    t.remove(field);
+                                }
+                            }
+                        }
+                    }
+                    self.lost_at.insert(addr.to_owned(), now);
+                }
+            }
+            "finished" => {
+                if !addr.is_empty() {
+                    if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+                        t.insert("state".to_owned(), Value::String("finished".to_owned()));
+                        t.remove("foreground");
+                        for field in ["reason", "exit_code", "signal", "finished_ms"] {
+                            match data.get(field) {
+                                Some(v) if !v.is_null() => {
+                                    t.insert(field.to_owned(), v.clone());
+                                }
+                                _ => {
+                                    t.remove(field);
+                                }
+                            }
+                        }
+                    }
+                    let was_task = self.task_addrs.contains(addr);
+                    self.lost_at.remove(addr);
+                    self.last_urgent.remove(addr);
+                    let exit_code = data.get("exit_code").and_then(Value::as_i64);
+                    if was_task && !matches!(exit_code, None | Some(0)) {
+                        out.push(EventAction::Bell(addr.to_owned()));
+                    }
+                }
+            }
+            "removed" if !addr.is_empty() => {
                 self.forget_addr(addr, true);
             }
             _ => {}
@@ -322,5 +788,435 @@ impl EventTracker {
             bar: is_bar_status_event(etype),
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev_msg(seq: u64, etype: &str, terminal: &str, data: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "seq": seq,
+                "type": etype,
+                "terminal": terminal,
+                "data": data,
+            }
+        })
+    }
+
+    #[test]
+    fn applies_all_12_event_types_and_ignores_stale_seq() {
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+
+        // Initial subscribe seeds terminals + seq.
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 10,
+                "terminals": [{
+                    "address": "t1",
+                    "state": "live",
+                    "pid": 100,
+                    "rm": true,
+                    "cwd": "/home/me",
+                    "labels": {"kitty_session": "dev", "herdr.seen": "500"}
+                }]
+            }
+        });
+        let acts = tr.handle_message_at(&sub, false, now, 1000);
+        assert!(tr.is_seeded());
+        assert_eq!(tr.seq(), 10);
+        assert!(acts.contains(&EventAction::RefreshMachines));
+        assert_eq!(tr.seen_watermarks().get("t1"), Some(&500));
+
+        // Stale seq <= 10 is ignored.
+        let stale = ev_msg(10, "title", "t1", json!({"title": "stale"}));
+        assert!(tr.handle_message_at(&stale, false, now, 1001).is_empty());
+        assert!(tr.terminal("t1").unwrap().get("title").is_none());
+
+        // 1. created
+        tr.handle_message_at(
+            &ev_msg(
+                11,
+                "created",
+                "t2",
+                json!({
+                    "address": "t2",
+                    "state": "live",
+                    "pid": 200,
+                    "rm": false,
+                    "cwd": "/proj",
+                    "labels": {"kitty_session": "dev", "herdr.seen": "1000"}
+                }),
+            ),
+            false,
+            now,
+            1100,
+        );
+        assert_eq!(tr.terminal("t2").unwrap()["pid"], 200);
+        assert_eq!(tr.seen_watermarks().get("t2"), Some(&1000));
+
+        // 2. status (with status_ms and records/reported)
+        let st_acts = tr.handle_message_at(
+            &ev_msg(
+                12,
+                "status",
+                "t1",
+                json!({
+                    "status": {"state": "working", "app": "claude"},
+                    "records": {"sub": {"state": "working"}},
+                    "reported": {"ok": true},
+                    "status_ms": 2000
+                }),
+            ),
+            false,
+            now,
+            2500,
+        );
+        assert!(st_acts.contains(&EventAction::UiDirty { bar: true }));
+        assert_eq!(tr.status_since_map().get("t1"), Some(&2000));
+        assert_eq!(tr.terminal("t1").unwrap()["status"]["state"], "working");
+        assert_eq!(tr.terminal("t1").unwrap()["reported"]["ok"], true);
+
+        // status without status_ms changing root word -> uses now_ms; same root word preserves.
+        tr.handle_message_at(
+            &ev_msg(
+                13,
+                "status",
+                "t1",
+                json!({"status": {"state": "blocked", "app": "claude"}}),
+            ),
+            false,
+            now,
+            3000,
+        );
+        assert_eq!(tr.status_since_map().get("t1"), Some(&3000));
+        tr.handle_message_at(
+            &ev_msg(
+                14,
+                "status",
+                "t1",
+                json!({"status": {"state": "blocked", "app": "claude", "msg": "still waiting"}}),
+            ),
+            false,
+            now,
+            3500,
+        );
+        assert_eq!(tr.status_since_map().get("t1"), Some(&3000));
+
+        // 3. labels (with record preserving status_since_ms when root word unchanged, and without record)
+        tr.handle_message_at(
+            &ev_msg(
+                15,
+                "labels",
+                "t1",
+                json!({
+                    "labels": {"kitty_session": "work", "herdr.seen": "2500"},
+                    "record": {
+                        "address": "t1",
+                        "state": "live",
+                        "pid": 100,
+                        "rm": true,
+                        "cwd": "/home/me",
+                        "labels": {"kitty_session": "work", "herdr.seen": "2500"},
+                        "status": {"state": "blocked", "app": "claude"}
+                    }
+                }),
+            ),
+            false,
+            now,
+            4000,
+        );
+        assert_eq!(tr.session_for_addr("t1"), Some("work"));
+        assert_eq!(tr.seen_watermarks().get("t1"), Some(&2500));
+        assert_eq!(
+            tr.status_since_map().get("t1"),
+            Some(&3000),
+            "labels record replace must preserve status_since_ms when root status word unchanged"
+        );
+
+        tr.handle_message_at(
+            &ev_msg(
+                16,
+                "labels",
+                "t1",
+                json!({"labels": {"kitty_session": "dev2"}}),
+            ),
+            false,
+            now,
+            4100,
+        );
+        assert_eq!(tr.session_for_addr("t1"), Some("dev2"));
+        assert_eq!(
+            tr.terminal("t1").unwrap()["labels"]["kitty_session"],
+            "dev2"
+        );
+
+        // 4. turn
+        tr.handle_message_at(
+            &ev_msg(17, "turn", "t1", json!({"turn": 4})),
+            false,
+            now,
+            4200,
+        );
+        assert_eq!(tr.terminal("t1").unwrap()["turn"], 4);
+
+        // 5. title
+        tr.handle_message_at(
+            &ev_msg(18, "title", "t1", json!({"title": "nvim main.rs"})),
+            false,
+            now,
+            4300,
+        );
+        assert_eq!(tr.terminal("t1").unwrap()["title"], "nvim main.rs");
+
+        // 6. keep
+        tr.handle_message_at(
+            &ev_msg(19, "keep", "t1", json!({"keep": true})),
+            false,
+            now,
+            4400,
+        );
+        assert_eq!(tr.terminal("t1").unwrap()["keep"], true);
+
+        // 7. size
+        tr.handle_message_at(
+            &ev_msg(20, "size", "t1", json!({"cols": 120, "rows": 40})),
+            false,
+            now,
+            4500,
+        );
+        assert_eq!(tr.terminal("t1").unwrap()["cols"], 120);
+        assert_eq!(tr.terminal("t1").unwrap()["rows"], 40);
+
+        // 8. foreground + terminal_cwd preference
+        assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me"));
+        tr.handle_message_at(
+            &ev_msg(
+                21,
+                "foreground",
+                "t1",
+                json!({"name": "cargo", "argv": ["cargo", "test"], "cwd": "/home/me/app"}),
+            ),
+            false,
+            now,
+            4600,
+        );
+        assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me/app"));
+        assert_eq!(tr.terminal("t1").unwrap()["foreground"]["name"], "cargo");
+
+        // 9. lost -> state="live", pid=null, foreground removed, reason/finished_ms set
+        tr.handle_message_at(
+            &ev_msg(
+                22,
+                "lost",
+                "t1",
+                json!({"reason": "disconnect", "finished_ms": 4700}),
+            ),
+            false,
+            now,
+            4700,
+        );
+        let t1_lost = tr.terminal("t1").unwrap();
+        assert_eq!(t1_lost["state"], "live");
+        assert!(t1_lost["pid"].is_null());
+        assert!(t1_lost.get("foreground").is_none());
+        assert_eq!(t1_lost["reason"], "disconnect");
+        assert_eq!(t1_lost["finished_ms"], 4700);
+        assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me"));
+
+        // 10. restarted -> replaces full record + emits Restarted
+        let r_acts = tr.handle_message_at(
+            &ev_msg(
+                23,
+                "restarted",
+                "t1",
+                json!({
+                    "address": "t1",
+                    "state": "live",
+                    "pid": 999,
+                    "rm": true,
+                    "cwd": "/home/me",
+                    "labels": {"kitty_session": "dev2"}
+                }),
+            ),
+            false,
+            now,
+            4800,
+        );
+        assert!(r_acts.contains(&EventAction::Restarted("t1".to_owned())));
+        assert_eq!(tr.terminal("t1").unwrap()["pid"], 999);
+
+        // 11. finished -> state="finished", exit_code/signal/reason/finished_ms set, foreground removed
+        tr.handle_message_at(
+            &ev_msg(
+                24,
+                "foreground",
+                "t2",
+                json!({"name": "make", "cwd": "/proj/sub"}),
+            ),
+            false,
+            now,
+            4900,
+        );
+        let fin_acts = tr.handle_message_at(
+            &ev_msg(
+                25,
+                "finished",
+                "t2",
+                json!({
+                    "reason": "exit",
+                    "exit_code": 2,
+                    "signal": null,
+                    "finished_ms": 5000
+                }),
+            ),
+            false,
+            now,
+            5000,
+        );
+        assert!(fin_acts.contains(&EventAction::Bell("t2".to_owned())));
+        let t2_fin = tr.terminal("t2").unwrap();
+        assert_eq!(t2_fin["state"], "finished");
+        assert_eq!(t2_fin["exit_code"], 2);
+        assert_eq!(t2_fin["reason"], "exit");
+        assert_eq!(t2_fin["finished_ms"], 5000);
+        assert!(t2_fin.get("foreground").is_none());
+
+        // 12. doc -> emits DocChanged
+        let doc_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "seq": 26,
+                "type": "doc",
+                "machine": "vps",
+                "data": {"name": "kitty-sessions", "version": 9}
+            }
+        });
+        let doc_acts = tr.handle_message_at(&doc_msg, false, now, 5100);
+        assert!(doc_acts.contains(&EventAction::DocChanged {
+            name: "kitty-sessions".to_owned(),
+            machine: Some("vps".to_owned()),
+            version: Some(9),
+        }));
+
+        // 13. removed -> deletes terminal from RAM
+        tr.handle_message_at(&ev_msg(27, "removed", "t2", json!({})), false, now, 5200);
+        assert!(tr.terminal("t2").is_none());
+        assert!(!tr.seen_watermarks().contains_key("t2"));
+    }
+
+    #[test]
+    fn live_listing_normalizes_parent_for_local_and_remote_machines() {
+        let mut tr = EventTracker::default();
+        tr.set_hello(&json!({
+            "generation": 1,
+            "framed": true,
+            "core": {"id": "core-local-id", "name": "workstation"}
+        }));
+        tr.set_machines(vec![
+            json!({"name": "vps", "id": "m-vps-1", "host": "vps.example.com", "state": "connected"}),
+            json!({"name": "gpu-a", "id": "m-gpu-a", "host": "shared.internal", "state": "connected"}),
+            json!({"name": "gpu-b", "id": "m-gpu-b", "host": "shared.internal", "state": "connected"}),
+            json!({"name": "solo", "id": "m-solo", "host": "solo.internal", "state": "connected"}),
+        ]);
+
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 1,
+                "terminals": [
+                    {"address": "t1", "state": "live", "parent": "core-local-id/t0"},
+                    {"address": "t2", "state": "live", "parent": "workstation/t0"},
+                    {"address": "vps/t3", "state": "live", "parent": "m-vps-1/t1"},
+                    {"address": "vps/t4", "state": "live", "parent": "vps/t1"},
+                    {"address": "solo/t5", "state": "live", "parent": "solo.internal/t9"},
+                    {"address": "gpu-a/t6", "state": "live", "parent": "shared.internal/t8"},
+                ]
+            }
+        });
+        tr.handle_message_at(&sub, false, Instant::now(), 1000);
+
+        let listing = tr.live_listing();
+        let by_addr: HashMap<String, &Value> = listing["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["address"].as_str().unwrap().to_owned(), t))
+            .collect();
+
+        assert_eq!(by_addr["t1"]["parent"], "t0");
+        assert_eq!(by_addr["t2"]["parent"], "t0");
+        assert_eq!(by_addr["vps/t3"]["parent"], "vps/t1");
+        assert_eq!(by_addr["vps/t4"]["parent"], "vps/t1");
+        assert_eq!(by_addr["solo/t5"]["parent"], "solo/t9");
+        // Ambiguous host shared by gpu-a and gpu-b is left untouched.
+        assert_eq!(by_addr["gpu-a/t6"]["parent"], "shared.internal/t8");
+        assert_eq!(listing["machines"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn mark_seen_only_fires_for_unseen_attention_states() {
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 5,
+                "terminals": [
+                    {
+                        "address": "t_done",
+                        "state": "live",
+                        "status": {"state": "done"},
+                        "status_ms": 5000,
+                        "labels": {"herdr.seen": "4000"}
+                    },
+                    {
+                        "address": "t_work",
+                        "state": "live",
+                        "status": {"state": "working"},
+                        "status_ms": 5000,
+                        "labels": {}
+                    }
+                ]
+            }
+        });
+        tr.handle_message_at(&sub, false, now, 6000);
+
+        // working is not an attention state -> None.
+        assert_eq!(tr.mark_seen_at("t_work", 6000), None);
+        // done with status_since_ms (5000) > seen (4000) -> bumps to max(now_ms, status_since_ms).
+        assert_eq!(tr.mark_seen_at("t_done", 6000), Some(6000));
+        assert_eq!(tr.seen_watermarks().get("t_done"), Some(&6000));
+        assert_eq!(
+            tr.terminal("t_done").unwrap()["labels"]["herdr.seen"],
+            "6000"
+        );
+        // Already seen -> None.
+        assert_eq!(tr.mark_seen_at("t_done", 7000), None);
+
+        // New error status at 8000 makes it unseen again; clock skew now_ms < status_since_ms clamps to status_since_ms.
+        tr.handle_message_at(
+            &ev_msg(
+                6,
+                "status",
+                "t_done",
+                json!({"status": {"state": "error"}, "status_ms": 8000}),
+            ),
+            false,
+            now,
+            7500,
+        );
+        assert_eq!(tr.mark_seen_at("t_done", 7500), Some(8000));
+        assert_eq!(tr.mark_seen_at("t_done", 8000), None);
     }
 }

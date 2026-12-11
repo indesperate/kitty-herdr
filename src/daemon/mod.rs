@@ -5,21 +5,21 @@ pub mod store;
 pub mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker};
-use crate::daemon::put::{MAX_PUT_BYTES, read_local_file_for_put};
+use crate::daemon::put::{PUT_FILE_TIMEOUT, put_files};
 use crate::daemon::snapshot::{
     OpenWinInfo, build_status_snapshot, snapshot_counts, tab_info_from_snap,
 };
 use crate::daemon::store::{
-    CAS_RETRIES, DetachedSnapsCache, LABEL_KITTY_SESSION, SESSIONS_DOC, display_session,
-    listing_machine_states, listing_terms_by_addr, parse_sessions_doc, qualify_all_snapshots,
-    rewrite_snapshot_addresses, session_addresses, snapshot_layout_payload, term_is_restorable,
-    term_session_name, validate_session_name,
+    CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, MirrorSync,
+    SESSIONS_DOC, apply_batch, display_session, listing_machine_states, listing_terms_by_addr,
+    parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses,
+    term_is_restorable, term_session_name, validate_session_name,
 };
 use crate::daemon::transport::{
     DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
 use crate::protocol::{TabInfo, addr_machine};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -27,20 +27,13 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::timeout;
 
-const DEFAULT_PUT_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[derive(Debug, Serialize)]
-struct PutFileOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
+const BOSS_WAKE_FRAME: &[u8] = b"\x1bP@kitty-cmd{\"w\":1}\x1b\\";
 
 #[derive(Debug, Deserialize)]
 struct BossRequest {
@@ -55,8 +48,6 @@ struct BossRequest {
     timeout_ms: Option<u64>,
     #[serde(default)]
     terminal: String,
-    #[serde(default)]
-    paths: Vec<String>,
     #[serde(default)]
     machine: Option<String>,
     #[serde(default)]
@@ -78,6 +69,10 @@ struct BossRequest {
     #[serde(default)]
     addr: String,
     #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    unlink_after: bool,
+    #[serde(default)]
     pending: bool,
     #[serde(default)]
     all: bool,
@@ -88,9 +83,11 @@ struct BossRequest {
 struct Shared {
     transport: TransportHandle,
     events: RefCell<EventTracker>,
+    mirror: RefCell<MirrorSync>,
     detached_cache: RefCell<DetachedSnapsCache>,
     out_tx: mpsc::UnboundedSender<Value>,
     in_flight: RefCell<HashMap<u64, JoinHandle<()>>>,
+    flush_tasks: RefCell<HashMap<Option<String>, JoinHandle<()>>>,
 }
 
 impl Shared {
@@ -148,6 +145,7 @@ impl Shared {
                 .await
             {
                 Ok(_) => {
+                    self.mirror.borrow_mut().invalidate(machine);
                     self.detached_cache.borrow_mut().invalidate(machine);
                     return Ok(true);
                 }
@@ -156,18 +154,187 @@ impl Shared {
                         && err.kind == "conflict"
                         && attempt + 1 < CAS_RETRIES =>
                 {
+                    self.mirror.borrow_mut().invalidate(machine);
                     continue;
                 }
                 Err(err) if err.class == "rpc" && err.kind == "conflict" => {
+                    self.mirror.borrow_mut().invalidate(machine);
                     return Err(RpcError::runtime(format!(
                         "Failed to update {SESSIONS_DOC:?} (on={}) after {CAS_RETRIES} retries",
                         machine.unwrap_or("local")
                     )));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.mirror.borrow_mut().invalidate(machine);
+                    return Err(err);
+                }
             }
         }
         unreachable!()
+    }
+}
+
+fn norm_machine_key(machine: Option<&str>) -> Option<String> {
+    machine.filter(|m| !m.is_empty()).map(str::to_owned)
+}
+
+fn extract_machines(val: &Value) -> Vec<Value> {
+    val.get("machines")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn apply_machines(shared: &Shared, machines: Vec<Value>) {
+    shared.mirror.borrow_mut().observe_machines(&machines);
+    let changed = shared.events.borrow_mut().set_machines(machines);
+    if changed {
+        let _ = shared
+            .out_tx
+            .send(json!({"event": "ui_dirty", "bar": false}));
+    }
+}
+
+async fn refresh_machines_now(shared: &Shared) {
+    if let Ok(val) = shared.rpc("machine.list", json!({})).await {
+        apply_machines(shared, extract_machines(&val));
+    }
+}
+
+fn spawn_refresh_machines(shared: Rc<Shared>) {
+    tokio::task::spawn_local(async move {
+        refresh_machines_now(&shared).await;
+    });
+}
+
+fn spawn_mirror_flush(shared: Rc<Shared>, machine: Option<String>) {
+    let key = machine.clone();
+    let shared_clone = Rc::clone(&shared);
+    let handle = tokio::task::spawn_local(async move {
+        loop {
+            let Some(batch) = shared_clone
+                .mirror
+                .borrow_mut()
+                .take_batch(machine.as_deref())
+            else {
+                break;
+            };
+            flush_one_batch(&shared_clone, machine.as_deref(), batch).await;
+        }
+        shared_clone.flush_tasks.borrow_mut().remove(&machine);
+    });
+    shared.flush_tasks.borrow_mut().insert(key, handle);
+}
+
+async fn flush_one_batch(shared: &Shared, machine: Option<&str>, batch: FlushBatch) {
+    let mut last_err: Option<RpcError> = None;
+    for attempt in 0..CAS_RETRIES {
+        let cached = shared.mirror.borrow().cached_doc(machine);
+        let (base_sessions, version, gen_before) = match cached {
+            Some((s, v)) => (s, v, shared.mirror.borrow().invalidation_gen(machine)),
+            None => {
+                let gen_before = shared.mirror.borrow().invalidation_gen(machine);
+                match shared
+                    .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}))
+                    .await
+                {
+                    Ok(doc) => {
+                        let (s, v) = parse_sessions_doc(&doc);
+                        (s, v, gen_before)
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        };
+
+        let (next_sessions, changed_keys, doc_changed) = apply_batch(&base_sessions, &batch);
+        if !doc_changed {
+            shared
+                .mirror
+                .borrow_mut()
+                .set_cached_doc(machine, base_sessions, version, gen_before);
+            for w in batch.waiters {
+                w.resolve_ok(&changed_keys);
+            }
+            return;
+        }
+
+        let doc_val = if next_sessions.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(next_sessions.clone())
+        };
+        let set_gen_before = shared.mirror.borrow().invalidation_gen(machine);
+        match shared
+            .rpc(
+                "doc.set",
+                json!({
+                    "name": SESSIONS_DOC,
+                    "value": doc_val,
+                    "version": version,
+                    "on": machine,
+                }),
+            )
+            .await
+        {
+            Ok(reply) => {
+                let new_ver = reply
+                    .get("version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(version + 1);
+                let qualified = qualify_all_snapshots(&next_sessions, machine);
+                shared
+                    .detached_cache
+                    .borrow_mut()
+                    .put(machine, qualified, Instant::now());
+                shared.mirror.borrow_mut().set_cached_doc(
+                    machine,
+                    next_sessions,
+                    new_ver,
+                    set_gen_before,
+                );
+                for w in batch.waiters {
+                    w.resolve_ok(&changed_keys);
+                }
+                return;
+            }
+            Err(err)
+                if err.class == "rpc" && err.kind == "conflict" && attempt + 1 < CAS_RETRIES =>
+            {
+                shared.mirror.borrow_mut().invalidate(machine);
+                continue;
+            }
+            Err(err) if err.class == "rpc" && err.kind == "conflict" => {
+                shared.mirror.borrow_mut().invalidate(machine);
+                last_err = Some(RpcError::runtime(format!(
+                    "Failed to update {SESSIONS_DOC:?} (on={}) after {CAS_RETRIES} retries",
+                    machine.unwrap_or("local")
+                )));
+                break;
+            }
+            Err(err) => {
+                shared.mirror.borrow_mut().invalidate(machine);
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let err = last_err.unwrap_or_else(|| RpcError::runtime("mirror flush failed"));
+    if batch.waiters.is_empty() {
+        shared.send_log(format!(
+            "herdr mirror flush ({}) failed: {}",
+            machine.unwrap_or("local"),
+            err.display_message()
+        ));
+    } else {
+        for w in batch.waiters {
+            w.resolve_err(&err);
+        }
     }
 }
 
@@ -201,116 +368,27 @@ async fn op_terminal_kill(shared: &Shared, terminal: &str) -> Result<Value, RpcE
     }
 }
 
-async fn op_terminal_put_files(
+async fn fetch_sessions_doc(
     shared: &Shared,
-    terminal: &str,
-    paths: Vec<String>,
-    budget: Duration,
-) -> Result<Value, RpcError> {
-    if terminal.is_empty() {
-        return Err(RpcError::value(
-            "terminal_put_files requires a terminal address",
-        ));
+    machine: Option<&str>,
+) -> Result<Map<String, Value>, RpcError> {
+    if !shared.mirror.borrow().is_busy(machine)
+        && let Some(cached) = shared.mirror.borrow().cached_sessions(machine).cloned()
+    {
+        return Ok(cached);
     }
-    let deadline = Instant::now() + budget;
-    let mut results: Vec<PutFileOutcome> = Vec::with_capacity(paths.len());
-
-    for local_path in paths {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            results.push(PutFileOutcome {
-                path: None,
-                error: Some("herdr RPC terminal.put timed out".to_owned()),
-            });
-            break;
-        };
-        if rem.is_zero() {
-            results.push(PutFileOutcome {
-                path: None,
-                error: Some("herdr RPC terminal.put timed out".to_owned()),
-            });
-            break;
-        }
-
-        let path_buf = PathBuf::from(&local_path);
-        let read_res = match tokio::task::spawn_blocking(move || {
-            read_local_file_for_put(&path_buf, MAX_PUT_BYTES)
-        })
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => Err(format!("{local_path}: failed to read file: {e}")),
-        };
-        let (name, data) = match read_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                results.push(PutFileOutcome {
-                    path: None,
-                    error: Some(err),
-                });
-                continue;
-            }
-        };
-
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            results.push(PutFileOutcome {
-                path: None,
-                error: Some(format!("{name}: herdr RPC terminal.put timed out")),
-            });
-            break;
-        };
-        // Leave a small margin before the outer op timeout so partial batch
-        // successes are still returned to Boss if a later upload times out.
-        let call_timeout = if rem > Duration::from_millis(200) {
-            rem - Duration::from_millis(100)
-        } else {
-            rem.max(Duration::from_millis(1))
-        };
-
-        match shared
-            .transport
-            .call(
-                "terminal.put",
-                json!({
-                    "terminal": terminal,
-                    "name": name,
-                    "data": data,
-                }),
-                call_timeout,
-            )
-            .await
-        {
-            Ok(val) => {
-                let remote_path = val
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if let Some(path) = remote_path {
-                    results.push(PutFileOutcome {
-                        path: Some(path),
-                        error: None,
-                    });
-                } else {
-                    results.push(PutFileOutcome {
-                        path: None,
-                        error: Some(format!("{name}: herdr-core returned no path")),
-                    });
-                }
-            }
-            Err(err) => {
-                let stop_batch = matches!(err.class, "timeout" | "connection");
-                results.push(PutFileOutcome {
-                    path: None,
-                    error: Some(format!("{name}: {}", err.display_message())),
-                });
-                if stop_batch {
-                    break;
-                }
-            }
-        }
+    let gen_before = shared.mirror.borrow().invalidation_gen(machine);
+    let doc = shared
+        .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}))
+        .await?;
+    let (sessions, version) = parse_sessions_doc(&doc);
+    if !shared.mirror.borrow().is_busy(machine) {
+        shared
+            .mirror
+            .borrow_mut()
+            .set_cached_doc(machine, sessions.clone(), version, gen_before);
     }
-
-    Ok(json!({ "results": results }))
+    Ok(sessions)
 }
 
 async fn op_store_get(
@@ -318,10 +396,7 @@ async fn op_store_get(
     machine: Option<&str>,
     name: &str,
 ) -> Result<Value, RpcError> {
-    let doc = shared
-        .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}))
-        .await?;
-    let (sessions, _) = parse_sessions_doc(&doc);
+    let sessions = fetch_sessions_doc(shared, machine).await?;
     Ok(sessions
         .get(name)
         .map(|s| rewrite_snapshot_addresses(s, machine, true))
@@ -329,49 +404,37 @@ async fn op_store_get(
 }
 
 async fn op_store_get_all(shared: &Shared, machine: Option<&str>) -> Result<Value, RpcError> {
-    let doc = shared
-        .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}))
-        .await?;
-    let (sessions, _) = parse_sessions_doc(&doc);
+    let sessions = fetch_sessions_doc(shared, machine).await?;
     let snaps = qualify_all_snapshots(&sessions, machine);
     Ok(serde_json::to_value(snaps).unwrap_or(json!({})))
 }
 
-async fn op_store_save(
-    shared: &Shared,
+async fn op_store_drop_sync(
+    shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
-    snapshot: &Value,
-    touch: bool,
 ) -> Result<Value, RpcError> {
-    let portable = rewrite_snapshot_addresses(snapshot, machine, false);
-    let written = shared
-        .mutate_sessions_doc(machine, |sessions| {
-            if let Some(existing) = sessions.get(name) {
-                if existing == &portable {
-                    return false;
-                }
-                if !touch && snapshot_layout_payload(existing) == snapshot_layout_payload(&portable)
-                {
-                    return false;
-                }
-            }
-            sessions.insert(name.to_owned(), portable.clone());
-            true
-        })
-        .await?;
-    Ok(Value::Bool(written))
+    let (tx, rx) = oneshot::channel();
+    let key = norm_machine_key(machine);
+    let start = shared
+        .mirror
+        .borrow_mut()
+        .enqueue_drop(key.as_deref(), name, Some(tx));
+    if start {
+        spawn_mirror_flush(Rc::clone(shared), key);
+    }
+    rx.await
+        .unwrap_or_else(|_| Err(RpcError::connection("mirror flush cancelled")))
 }
 
-async fn op_store_drop(
-    shared: &Shared,
-    machine: Option<&str>,
-    name: &str,
-) -> Result<Value, RpcError> {
-    shared
-        .mutate_sessions_doc(machine, |sessions| sessions.remove(name).is_some())
-        .await?;
-    Ok(Value::Null)
+async fn current_listing(shared: &Shared) -> Result<Value, RpcError> {
+    if shared.events.borrow().is_seeded() {
+        if !shared.events.borrow().machines_loaded() {
+            refresh_machines_now(shared).await;
+        }
+        return Ok(shared.events.borrow().live_listing());
+    }
+    shared.rpc("terminal.list", json!({"all": true})).await
 }
 
 async fn op_store_rename(
@@ -392,7 +455,7 @@ async fn op_store_rename(
         )));
     }
 
-    let listing = shared.rpc("terminal.list", json!({"all": true})).await?;
+    let listing = current_listing(shared).await?;
     let terms = listing_terms_by_addr(Some(&listing));
     if !session_addresses(machine, &clean_new, &terms).is_empty() {
         return Err(RpcError::value(format!(
@@ -427,12 +490,12 @@ async fn op_store_rename(
 }
 
 async fn op_store_delete(
-    shared: &Shared,
+    shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
 ) -> Result<Value, RpcError> {
     let snap = op_store_get(shared, machine, name).await?;
-    let listing = shared.rpc("terminal.list", json!({"all": true})).await?;
+    let listing = current_listing(shared).await?;
     let terms = listing_terms_by_addr(Some(&listing));
 
     let mut handled = HashSet::new();
@@ -470,7 +533,7 @@ async fn op_store_delete(
             op_terminal_rm(shared, &addr).await?;
         }
     }
-    op_store_drop(shared, machine, name).await?;
+    op_store_drop_sync(shared, machine, name).await?;
     Ok(Value::Null)
 }
 
@@ -480,15 +543,23 @@ async fn op_build_hub_snapshot(
     win_by_hc_id: HashMap<String, OpenWinInfo>,
     open_snaps: HashMap<String, Value>,
 ) -> Result<Value, RpcError> {
-    let listing = match shared.rpc("terminal.list", json!({"all": true})).await {
+    let listing = match current_listing(shared).await {
         Ok(l) => l,
         Err(err) => {
             let err_str = format!("hc: {}", err.display_message());
             let session_tabs = build_session_tabs(&open_snaps, None);
-            let snap =
-                build_status_snapshot(&open_sessions, &win_by_hc_id, None, session_tabs, err_str);
+            let snap = build_status_snapshot(
+                &open_sessions,
+                &win_by_hc_id,
+                None,
+                session_tabs,
+                err_str,
+                None,
+                None,
+            );
             let counts = snapshot_counts(&snap);
-            return Ok(json!({"snapshot": snap, "counts": counts}));
+            let snapshot_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+            return Ok(json!({"snapshot_json": snapshot_json, "counts": counts}));
         }
     };
 
@@ -521,20 +592,35 @@ async fn op_build_hub_snapshot(
 
     let mut all_snaps = open_snaps;
     for m in detached_machines {
-        let cached = shared
+        let from_mirror = shared
+            .mirror
+            .borrow()
+            .cached_sessions(m.as_deref())
+            .map(|sessions| qualify_all_snapshots(sessions, m.as_deref()));
+        let snaps = if let Some(s) = from_mirror {
+            s
+        } else if let Some(s) = shared
             .detached_cache
             .borrow()
             .get(m.as_deref(), Instant::now())
-            .cloned();
-        let snaps = match cached {
-            Some(s) => s,
-            None => match shared
+            .cloned()
+        {
+            s
+        } else {
+            let gen_before = shared.mirror.borrow().invalidation_gen(m.as_deref());
+            match shared
                 .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": m}))
                 .await
             {
                 Ok(doc_val) => {
-                    let (sessions, _) = parse_sessions_doc(&doc_val);
+                    let (sessions, version) = parse_sessions_doc(&doc_val);
                     let qualified = qualify_all_snapshots(&sessions, m.as_deref());
+                    shared.mirror.borrow_mut().set_cached_doc(
+                        m.as_deref(),
+                        sessions,
+                        version,
+                        gen_before,
+                    );
                     shared.detached_cache.borrow_mut().put(
                         m.as_deref(),
                         qualified.clone(),
@@ -548,7 +634,7 @@ async fn op_build_hub_snapshot(
                     .get_stale(m.as_deref())
                     .cloned()
                     .unwrap_or_default(),
-            },
+            }
         };
         for (name, snap) in snaps {
             let disp = display_session(m.as_deref(), &name);
@@ -562,15 +648,20 @@ async fn op_build_hub_snapshot(
         .map(|(addr, _)| addr.clone())
         .collect();
     let session_tabs = build_session_tabs(&all_snaps, Some(&restorable));
+    let ev = shared.events.borrow();
     let snap = build_status_snapshot(
         &open_sessions,
         &win_by_hc_id,
         Some(&listing),
         session_tabs,
         String::new(),
+        Some(ev.status_since_map()),
+        Some(ev.seen_watermarks()),
     );
+    drop(ev);
     let counts = snapshot_counts(&snap);
-    Ok(json!({"snapshot": snap, "counts": counts}))
+    let snapshot_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+    Ok(json!({"snapshot_json": snapshot_json, "counts": counts}))
 }
 
 fn build_session_tabs(
@@ -596,6 +687,7 @@ fn build_session_tabs(
 async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcError> {
     match req.op.as_str() {
         "rpc" => {
+            let method = req.method;
             let params = if req.params.is_null() {
                 json!({})
             } else {
@@ -605,30 +697,20 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                 .timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_CALL_TIMEOUT);
-            shared.transport.call(&req.method, params, dur).await
+            let res = shared.transport.call(&method, params, dur).await;
+            if let Ok(ref val) = res {
+                if method == "machine.list" {
+                    apply_machines(&shared, extract_machines(val));
+                } else if method.starts_with("machine.") {
+                    spawn_refresh_machines(Rc::clone(&shared));
+                }
+            }
+            res
         }
         "terminal_kill" => op_terminal_kill(&shared, &req.terminal).await,
         "terminal_rm" => op_terminal_rm(&shared, &req.terminal).await,
-        "terminal_put_files" => {
-            let dur = req
-                .timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(DEFAULT_PUT_TIMEOUT);
-            op_terminal_put_files(&shared, &req.terminal, req.paths, dur).await
-        }
         "store_get_snapshot" => op_store_get(&shared, req.machine.as_deref(), &req.name).await,
         "store_get_all_snapshots" => op_store_get_all(&shared, req.machine.as_deref()).await,
-        "store_save_snapshot" => {
-            op_store_save(
-                &shared,
-                req.machine.as_deref(),
-                &req.name,
-                &req.snapshot,
-                req.touch,
-            )
-            .await
-        }
-        "store_drop_snapshot" => op_store_drop(&shared, req.machine.as_deref(), &req.name).await,
         "store_rename" => {
             op_store_rename(
                 &shared,
@@ -649,6 +731,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             )
             .await
         }
+        "put_files" => put_files(&shared.transport, &req.addr, &req.paths, req.unlink_after).await,
         other => Err(RpcError::value(format!("Unknown daemon op {other:?}"))),
     }
 }
@@ -668,8 +751,13 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
     match req.op.as_str() {
         "invalidate_detached_cache" => {
             if req.all {
+                shared.mirror.borrow_mut().invalidate_all();
                 shared.detached_cache.borrow_mut().invalidate_all();
             } else {
+                shared
+                    .mirror
+                    .borrow_mut()
+                    .invalidate(req.machine.as_deref());
                 shared
                     .detached_cache
                     .borrow_mut()
@@ -681,11 +769,107 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
             shared.events.borrow_mut().pending_recovery = req.pending;
             return;
         }
+        "mark_seen" => {
+            let bumped = shared.events.borrow_mut().mark_seen(&req.addr);
+            if let Some(ms) = bumped {
+                shared.transport.call_fire_and_forget(
+                    "terminal.label",
+                    json!({
+                        "terminal": req.addr,
+                        "labels": { LABEL_HERDR_SEEN: ms.to_string() },
+                    }),
+                );
+                let _ = shared
+                    .out_tx
+                    .send(json!({"event": "ui_dirty", "bar": true}));
+            }
+            if let Some(boss_id) = req.id {
+                shared.send_reply(boss_id, Ok(json!(bumped)));
+            }
+            return;
+        }
         "cancel" => {
             if let Some(target) = req.target_id.or(req.id)
                 && let Some(handle) = shared.in_flight.borrow_mut().remove(&target)
             {
                 handle.abort();
+            }
+            return;
+        }
+        "store_save_snapshot" => {
+            let key = norm_machine_key(req.machine.as_deref());
+            let (tx, maybe_rx) = match req.id {
+                Some(_) => {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                }
+                None => (None, None),
+            };
+            let start = shared.mirror.borrow_mut().enqueue_save(
+                key.as_deref(),
+                &req.name,
+                &req.snapshot,
+                req.touch,
+                tx,
+            );
+            if start {
+                spawn_mirror_flush(Rc::clone(shared), key);
+            }
+            if let (Some(boss_id), Some(rx)) = (req.id, maybe_rx) {
+                let op_timeout = req
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_CALL_TIMEOUT);
+                let shared_clone = Rc::clone(shared);
+                let handle = tokio::task::spawn_local(async move {
+                    let res = match timeout(op_timeout, rx).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) => Err(RpcError::connection("mirror flush cancelled")),
+                        Err(_) => Err(RpcError::timeout(
+                            "herdr daemon store_save_snapshot timed out",
+                        )),
+                    };
+                    shared_clone.in_flight.borrow_mut().remove(&boss_id);
+                    shared_clone.send_reply(boss_id, res);
+                });
+                shared.in_flight.borrow_mut().insert(boss_id, handle);
+            }
+            return;
+        }
+        "store_drop_snapshot" => {
+            let key = norm_machine_key(req.machine.as_deref());
+            let (tx, maybe_rx) = match req.id {
+                Some(_) => {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                }
+                None => (None, None),
+            };
+            let start = shared
+                .mirror
+                .borrow_mut()
+                .enqueue_drop(key.as_deref(), &req.name, tx);
+            if start {
+                spawn_mirror_flush(Rc::clone(shared), key);
+            }
+            if let (Some(boss_id), Some(rx)) = (req.id, maybe_rx) {
+                let op_timeout = req
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_CALL_TIMEOUT);
+                let shared_clone = Rc::clone(shared);
+                let handle = tokio::task::spawn_local(async move {
+                    let res = match timeout(op_timeout, rx).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) => Err(RpcError::connection("mirror flush cancelled")),
+                        Err(_) => Err(RpcError::timeout(
+                            "herdr daemon store_drop_snapshot timed out",
+                        )),
+                    };
+                    shared_clone.in_flight.borrow_mut().remove(&boss_id);
+                    shared_clone.send_reply(boss_id, res);
+                });
+                shared.in_flight.borrow_mut().insert(boss_id, handle);
             }
             return;
         }
@@ -700,26 +884,27 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
         let mut ev = shared.events.borrow_mut();
         let session = ev.session_for_addr(&req.addr).map(str::to_owned);
         let lost_or_restarted = ev.is_lost_or_restarted(&req.addr, Instant::now());
+        let cwd = ev.terminal_cwd(&req.addr);
         shared.send_reply(
             boss_id,
             Ok(json!({
                 "session": session,
                 "lost_or_restarted": lost_or_restarted,
+                "cwd": cwd,
             })),
         );
         return;
     }
 
+    let default_timeout = if req.op == "put_files" {
+        PUT_FILE_TIMEOUT.saturating_mul(req.paths.len().max(1) as u32)
+    } else {
+        DEFAULT_CALL_TIMEOUT
+    };
     let op_timeout = req
         .timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or_else(|| {
-            if req.op == "terminal_put_files" {
-                DEFAULT_PUT_TIMEOUT
-            } else {
-                DEFAULT_CALL_TIMEOUT
-            }
-        });
+        .unwrap_or(default_timeout);
     let op_name = req.op.clone();
     let shared_clone = Rc::clone(shared);
 
@@ -743,6 +928,17 @@ async fn run_event_processor(
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             TransportEvent::Log(msg) => shared.send_log(msg),
+            TransportEvent::Connected {
+                hello,
+                is_reconnect,
+            } => {
+                shared.events.borrow_mut().set_hello(&hello);
+                if is_reconnect {
+                    shared.mirror.borrow_mut().invalidate_all();
+                    shared.detached_cache.borrow_mut().invalidate_all();
+                }
+                spawn_refresh_machines(Rc::clone(&shared));
+            }
             TransportEvent::Event { msg, is_reconnect } => {
                 let actions =
                     shared
@@ -765,8 +961,16 @@ async fn run_event_processor(
                         EventAction::UiDirty { bar } => {
                             let _ = shared.out_tx.send(json!({"event": "ui_dirty", "bar": bar}));
                         }
-                        EventAction::DocChanged { name, machine } => {
+                        EventAction::DocChanged {
+                            name,
+                            machine,
+                            version,
+                        } => {
                             if name == SESSIONS_DOC {
+                                shared
+                                    .mirror
+                                    .borrow_mut()
+                                    .on_doc_changed(machine.as_deref(), version);
                                 shared
                                     .detached_cache
                                     .borrow_mut()
@@ -774,7 +978,11 @@ async fn run_event_processor(
                             }
                         }
                         EventAction::DocsMissed => {
+                            shared.mirror.borrow_mut().invalidate_all();
                             shared.detached_cache.borrow_mut().invalidate_all();
+                        }
+                        EventAction::RefreshMachines => {
+                            spawn_refresh_machines(Rc::clone(&shared));
                         }
                         EventAction::AutoLabel { addr, session } => {
                             shared.transport.call_fire_and_forget(
@@ -792,33 +1000,86 @@ async fn run_event_processor(
     }
 }
 
-pub fn run(socket_path: Option<PathBuf>) -> io::Result<()> {
+fn append_ndjson(buf: &mut Vec<u8>, msg: &Value) {
+    let start = buf.len();
+    if serde_json::to_writer(&mut *buf, msg).is_ok() {
+        buf.push(b'\n');
+    } else {
+        buf.truncate(start);
+    }
+}
+
+async fn run_stdout_writer<W: AsyncWrite + Unpin>(
+    mut out_rx: mpsc::UnboundedReceiver<Value>,
+    mut writer: W,
+    mut notify_stream: Option<UnixStream>,
+) {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut wake_off: usize = 0;
+
+    while let Some(first) = out_rx.recv().await {
+        buf.clear();
+        append_ndjson(&mut buf, &first);
+        while let Ok(next) = out_rx.try_recv() {
+            append_ndjson(&mut buf, &next);
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        if writer.write_all(&buf).await.is_err() || writer.flush().await.is_err() {
+            break;
+        }
+        if let Some(stream) = notify_stream.as_ref() {
+            let slice = &BOSS_WAKE_FRAME[wake_off..];
+            match stream.try_write(slice) {
+                Ok(0) => {
+                    notify_stream = None;
+                    wake_off = 0;
+                }
+                Ok(n) if n >= slice.len() => {
+                    wake_off = 0;
+                }
+                Ok(n) => {
+                    wake_off += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    notify_stream = None;
+                    wake_off = 0;
+                }
+            }
+        }
+    }
+}
+
+pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let local = LocalSet::new();
 
     rt.block_on(local.run_until(async move {
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-        let writer_handle = tokio::task::spawn_local(async move {
-            let mut stdout = tokio::io::stdout();
-            while let Some(msg) = out_rx.recv().await {
-                if let Ok(mut line) = serde_json::to_vec(&msg) {
-                    line.push(b'\n');
-                    if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        let notify_stream = match notify_sock {
+            Some(path) => UnixStream::connect(&path).await.ok(),
+            None => None,
+        };
+
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
+        let writer_handle = tokio::task::spawn_local(run_stdout_writer(
+            out_rx,
+            tokio::io::stdout(),
+            notify_stream,
+        ));
 
         let (transport, ev_rx) = spawn_transport(socket_path, true);
         let shared = Rc::new(Shared {
             transport,
             events: RefCell::new(EventTracker::default()),
+            mirror: RefCell::new(MirrorSync::default()),
             detached_cache: RefCell::new(DetachedSnapsCache::default()),
             out_tx,
             in_flight: RefCell::new(HashMap::new()),
+            flush_tasks: RefCell::new(HashMap::new()),
         });
 
         let ev_handle = tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
@@ -833,6 +1094,9 @@ pub fn run(socket_path: Option<PathBuf>) -> io::Result<()> {
         for (_, h) in shared.in_flight.borrow_mut().drain() {
             h.abort();
         }
+        for (_, h) in shared.flush_tasks.borrow_mut().drain() {
+            h.abort();
+        }
         drop(shared);
         let _ = writer_handle.await;
         Ok(())
@@ -843,9 +1107,13 @@ pub fn run(socket_path: Option<PathBuf>) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::daemon::transport::{Frame, FrameCodec, KIND_DATA};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
+    use std::cell::Cell;
+    use std::fs;
     use tempfile::tempdir;
+    use tokio::io::AsyncReadExt;
     use tokio::net::UnixListener;
     use tokio_util::codec::{Framed, FramedParts};
 
@@ -866,7 +1134,99 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_framed_rpc_events_store_cas_and_snapshot() {
+    fn stdout_writer_batches_ndjson_and_emits_single_boss_wake_frame() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let td = tempdir().unwrap();
+            let wake_path = td.path().join("wake.sock");
+            let listener = UnixListener::bind(&wake_path).unwrap();
+
+            let (client_res, server_res) =
+                tokio::join!(UnixStream::connect(&wake_path), listener.accept());
+            let notify_client = client_res.unwrap();
+            let (mut notify_server, _) = server_res.unwrap();
+
+            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (mut stdout_rx, stdout_tx) = tokio::io::duplex(4096);
+
+            let writer =
+                tokio::task::spawn_local(run_stdout_writer(out_rx, stdout_tx, Some(notify_client)));
+
+            // Queue 3 messages before yielding so writer drains them in a single batch.
+            out_tx.send(json!({"id": 1, "ok": true})).unwrap();
+            out_tx.send(json!({"id": 2, "ok": true})).unwrap();
+            out_tx
+                .send(json!({"event": "ui_dirty", "bar": true}))
+                .unwrap();
+            drop(out_tx);
+
+            writer.await.unwrap();
+
+            let mut out_bytes = Vec::new();
+            stdout_rx.read_to_end(&mut out_bytes).await.unwrap();
+            let lines: Vec<&str> = std::str::from_utf8(&out_bytes).unwrap().lines().collect();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(serde_json::from_str::<Value>(lines[0]).unwrap()["id"], 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(lines[2]).unwrap()["bar"],
+                true
+            );
+
+            let mut wake_bytes = Vec::new();
+            notify_server.read_to_end(&mut wake_bytes).await.unwrap();
+            assert_eq!(wake_bytes, BOSS_WAKE_FRAME);
+        }));
+    }
+
+    #[test]
+    fn stdout_writer_drops_broken_notify_socket_and_keeps_flushing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let td = tempdir().unwrap();
+            let wake_path = td.path().join("wake_eof.sock");
+            let listener = UnixListener::bind(&wake_path).unwrap();
+
+            let (client_res, server_res) =
+                tokio::join!(UnixStream::connect(&wake_path), listener.accept());
+            let notify_client = client_res.unwrap();
+            let (notify_server, _) = server_res.unwrap();
+            // Immediately close peer so try_write hits EPIPE/ECONNRESET.
+            drop(notify_server);
+
+            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (mut stdout_rx, stdout_tx) = tokio::io::duplex(4096);
+
+            let writer =
+                tokio::task::spawn_local(run_stdout_writer(out_rx, stdout_tx, Some(notify_client)));
+
+            out_tx.send(json!({"id": 10, "ok": true})).unwrap();
+            tokio::task::yield_now().await;
+            out_tx.send(json!({"id": 11, "ok": true})).unwrap();
+            drop(out_tx);
+
+            writer.await.unwrap();
+
+            let mut out_bytes = Vec::new();
+            stdout_rx.read_to_end(&mut out_bytes).await.unwrap();
+            let lines: Vec<&str> = std::str::from_utf8(&out_bytes).unwrap().lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert_eq!(serde_json::from_str::<Value>(lines[0]).unwrap()["id"], 10);
+            assert_eq!(serde_json::from_str::<Value>(lines[1]).unwrap()["id"], 11);
+        }));
+    }
+
+    #[test]
+    fn end_to_end_live_mirror_zero_list_rpc_mirror_sync_mark_seen_and_put_files() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -878,6 +1238,16 @@ mod tests {
             let sock_path = td.path().join("hc.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
 
+            let terminal_list_calls = Rc::new(Cell::new(0usize));
+            let doc_set_calls = Rc::new(Cell::new(0usize));
+            let label_seen_calls = Rc::new(RefCell::new(Vec::<(String, Value)>::new()));
+            let put_calls = Rc::new(RefCell::new(Vec::<(String, String, String)>::new()));
+
+            let tl_srv = Rc::clone(&terminal_list_calls);
+            let ds_srv = Rc::clone(&doc_set_calls);
+            let ls_srv = Rc::clone(&label_seen_calls);
+            let put_srv = Rc::clone(&put_calls);
+
             let server = tokio::task::spawn_local(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(stream);
@@ -888,7 +1258,7 @@ mod tests {
                 reader
                     .get_mut()
                     .write_all(
-                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true}}"#,
+                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true,"core":{"id":"core-1","name":"laptop"}}}"#,
                     )
                     .await
                     .unwrap();
@@ -901,6 +1271,7 @@ mod tests {
 
                 let mut doc_version: i64 = 1;
                 let mut doc_val: Value = json!({
+                    "_unknown_key": {"keep": true},
                     "detached": {
                         "active_tab_index": 0,
                         "tabs": [{
@@ -931,13 +1302,27 @@ mod tests {
                             "result": {
                                 "channel": 7,
                                 "seq": 10,
-                                "terminals": [{
-                                    "address": "t1",
-                                    "state": "live",
-                                    "pid": 123,
-                                    "rm": true,
-                                    "labels": {"kitty_session": "dev"}
-                                }]
+                                "terminals": [
+                                    {
+                                        "address": "t1",
+                                        "state": "live",
+                                        "pid": 123,
+                                        "rm": true,
+                                        "cwd": "/tmp/work",
+                                        "argv": ["nvim"],
+                                        "labels": {"kitty_session": "dev"}
+                                    },
+                                    {
+                                        "address": "t2",
+                                        "state": "live",
+                                        "pid": 456,
+                                        "rm": true,
+                                        "cwd": "/tmp/other",
+                                        "argv": ["fish"],
+                                        "parent": "core-1/t0",
+                                        "labels": {"kitty_session": "detached"}
+                                    }
+                                ]
                             }
                         });
                         framed
@@ -955,7 +1340,10 @@ mod tests {
                                 "seq": 11,
                                 "type": "status",
                                 "terminal": "t1",
-                                "data": {"status": {"state": "blocked", "app": "claude"}}
+                                "data": {
+                                    "status": {"state": "blocked", "app": "claude", "title": "Need approval"},
+                                    "status_ms": 5000
+                                }
                             }
                         });
                         let mut line = serde_json::to_vec(&ev).unwrap();
@@ -972,40 +1360,48 @@ mod tests {
                     }
 
                     let reply = match method {
-                        "terminal.list" => json!({
+                        "machine.list" => json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "machines": [{"name": "vps", "state": "connected"}],
-                                "terminals": [
-                                    {
-                                        "address": "t1",
-                                        "state": "live",
-                                        "pid": 123,
-                                        "rm": true,
-                                        "cwd": "/tmp/work",
-                                        "argv": ["nvim"],
-                                        "labels": {"kitty_session": "dev"},
-                                        "status": {"state": "blocked", "app": "claude", "title": "Need approval"}
-                                    },
-                                    {
-                                        "address": "t2",
-                                        "state": "live",
-                                        "pid": 456,
-                                        "rm": true,
-                                        "cwd": "/tmp/other",
-                                        "argv": ["fish"],
-                                        "labels": {"kitty_session": "detached"}
-                                    }
-                                ]
+                                "machines": [{
+                                    "name": "vps",
+                                    "id": "m-vps",
+                                    "host": "vps.local",
+                                    "state": "connected",
+                                    "connected_since": 100
+                                }]
                             }
                         }),
+                        "terminal.list" => {
+                            tl_srv.set(tl_srv.get() + 1);
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"machines": [], "terminals": []}})
+                        }
+                        "terminal.label" => {
+                            ls_srv.borrow_mut().push((
+                                params["terminal"].as_str().unwrap_or("").to_owned(),
+                                params["labels"].clone(),
+                            ));
+                            json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                        }
+                        "terminal.put" => {
+                            let term = params["terminal"].as_str().unwrap().to_owned();
+                            let name = params["name"].as_str().unwrap().to_owned();
+                            let data = params["data"].as_str().unwrap().to_owned();
+                            put_srv.borrow_mut().push((term, name.clone(), data));
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"path": format!("/tmp/remote put/{name}")}
+                            })
+                        }
                         "doc.get" => json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {"version": doc_version, "value": doc_val}
                         }),
                         "doc.set" => {
+                            ds_srv.set(ds_srv.get() + 1);
                             if conflict_once {
                                 conflict_once = false;
                                 doc_version += 1;
@@ -1022,6 +1418,8 @@ mod tests {
                                 assert_eq!(params["version"].as_i64(), Some(doc_version));
                                 doc_version += 1;
                                 doc_val = params["value"].clone();
+                                // Verify unknown key preserved across CAS write!
+                                assert_eq!(doc_val["_unknown_key"], json!({"keep": true}));
                                 json!({"jsonrpc": "2.0", "id": id, "result": {"version": doc_version}})
                             }
                         }
@@ -1043,9 +1441,11 @@ mod tests {
             let shared = Rc::new(Shared {
                 transport,
                 events: RefCell::new(EventTracker::default()),
+                mirror: RefCell::new(MirrorSync::default()),
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
+                flush_tasks: RefCell::new(HashMap::new()),
             });
             let ev_handle =
                 tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
@@ -1054,239 +1454,88 @@ mod tests {
             let bell = next_matching(&mut out_rx, |v| v["event"] == "bell").await;
             assert_eq!(bell["addr"], "t1");
 
-            // Instant in-memory event_state query
+            // Instant in-memory event_state query includes cwd!
             dispatch_line(&shared, r#"{"id":1,"op":"event_state","addr":"t1"}"#);
             let ev_reply = next_matching(&mut out_rx, |v| v["id"] == 1).await;
             assert_eq!(ev_reply["result"]["session"], "dev");
             assert_eq!(ev_reply["result"]["lost_or_restarted"], false);
+            assert_eq!(ev_reply["result"]["cwd"], "/tmp/work");
 
-            // Build Hub snapshot
+            // Build Hub snapshot straight from RAM: 0 terminal.list RPCs, pre-serialized snapshot_json!
             dispatch_line(
                 &shared,
                 r#"{"id":2,"op":"build_hub_snapshot","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{}}"#,
             );
             let snap_reply = next_matching(&mut out_rx, |v| v["id"] == 2).await;
             assert_eq!(snap_reply["ok"], true);
+            assert_eq!(terminal_list_calls.get(), 0, "must perform 0 terminal.list RPCs");
+            assert!(snap_reply["result"].get("snapshot").is_none());
             assert_eq!(snap_reply["result"]["counts"], json!([0, 1, 0, 0]));
-            assert_eq!(
-                snap_reply["result"]["snapshot"]["session_tabs"]["detached"][0]["title"],
-                "editor"
-            );
-            assert_eq!(
-                snap_reply["result"]["snapshot"]["machines"],
-                json!([["vps", "connected"]])
-            );
+            let parsed_snap: Value =
+                serde_json::from_str(snap_reply["result"]["snapshot_json"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed_snap["session_tabs"]["detached"][0]["title"], "editor");
+            assert_eq!(parsed_snap["machines"], json!([["vps", "connected"]]));
+            let t1_entry = parsed_snap["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["hc_id"] == "t1")
+                .unwrap();
+            assert_eq!(t1_entry["status_since_ms"], 5000);
+            assert_eq!(t1_entry["unseen"], true);
 
-            // Store save with CAS conflict retry
+            // Fire-and-forget mark_seen clears unseen and triggers terminal.label + ui_dirty{bar:true}
+            dispatch_line(&shared, r#"{"op":"mark_seen","addr":"t1"}"#);
+            let dirty = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty" && v["bar"] == true).await;
+            assert_eq!(dirty["bar"], true);
+
+            // Rapid coalesced MirrorSync saves: fire-and-forget + sync coalesce into ONE CAS write (with 1 conflict retry -> 2 doc.set total).
             dispatch_line(
                 &shared,
-                r#"{"id":3,"op":"store_save_snapshot","machine":null,"name":"dev","snapshot":{"active_tab_index":0,"tabs":[{"title":"t","layout":"splits","enabled_layouts":["splits","stack"],"layout_state":null,"active_hc_id":"t1","windows":[{"hc_id":"t1","kitty_window_id":5}]}]},"touch":true}"#,
+                r#"{"op":"store_save_snapshot","machine":null,"name":"dev","snapshot":{"active_tab_index":0,"tabs":[{"title":"stale","layout":"splits","enabled_layouts":["splits"],"layout_state":null,"active_hc_id":"t1","windows":[{"hc_id":"t1","kitty_window_id":5}]}]},"touch":true}"#,
+            );
+            dispatch_line(
+                &shared,
+                r#"{"id":3,"op":"store_save_snapshot","machine":null,"name":"dev","snapshot":{"active_tab_index":0,"tabs":[{"title":"latest","layout":"splits","enabled_layouts":["splits"],"layout_state":null,"active_hc_id":"t1","windows":[{"hc_id":"t1","kitty_window_id":5}]}]},"touch":true}"#,
             );
             let save_reply = next_matching(&mut out_rx, |v| v["id"] == 3).await;
             assert_eq!(save_reply["ok"], true);
             assert_eq!(save_reply["result"], json!(true));
-
-            ev_handle.abort();
-            server.abort();
-            drop(shared);
-        }));
-    }
-
-    #[test]
-    fn terminal_put_files_uploads_files_and_reports_partial_errors() {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = LocalSet::new();
-
-        rt.block_on(local.run_until(async {
-            let td = tempdir().unwrap();
-            let sock_path = td.path().join("hc.sock");
-            let listener = UnixListener::bind(&sock_path).unwrap();
-
-            let file_a = td.path().join("a.txt");
-            let file_b = td.path().join("b.bin");
-            let file_reject = td.path().join("reject.txt");
-            let file_nopath = td.path().join("nopath.txt");
-            let sub_dir = td.path().join("folder");
-            let file_missing = td.path().join("missing.txt");
-            std::fs::write(&file_a, b"hello remote").unwrap();
-            std::fs::write(&file_b, [0u8, 1, 255, 254]).unwrap();
-            std::fs::write(&file_reject, b"nope").unwrap();
-            std::fs::write(&file_nopath, b"empty path").unwrap();
-            std::fs::create_dir(&sub_dir).unwrap();
-
-            type UploadedFile = (String, String, Vec<u8>);
-            let uploaded: Rc<RefCell<Vec<UploadedFile>>> = Rc::new(RefCell::new(Vec::new()));
-            let uploaded_srv = Rc::clone(&uploaded);
-
-            let server = tokio::task::spawn_local(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut hello_line = String::new();
-                reader.read_line(&mut hello_line).await.unwrap();
-                reader
-                    .get_mut()
-                    .write_all(
-                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true}}"#,
-                    )
-                    .await
-                    .unwrap();
-                reader.get_mut().write_all(b"\n").await.unwrap();
-
-                let leftover = reader.buffer().to_vec();
-                let mut parts = FramedParts::new(reader.into_inner(), FrameCodec);
-                parts.read_buf.extend_from_slice(&leftover);
-                let mut framed = Framed::from_parts(parts);
-
-                while let Some(Ok(frame)) = framed.next().await {
-                    if frame.channel != 0 || frame.kind != KIND_DATA {
-                        continue;
-                    }
-                    let req: Value = serde_json::from_slice(&frame.payload).unwrap();
-                    let id = req["id"].as_u64().unwrap();
-                    let method = req["method"].as_str().unwrap();
-                    let params = &req["params"];
-
-                    let reply = match method {
-                        "events.subscribe" => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {"channel": 7, "seq": 1, "terminals": []}
-                        }),
-                        "terminal.put" => {
-                            let terminal = params["terminal"].as_str().unwrap().to_owned();
-                            let name = params["name"].as_str().unwrap().to_owned();
-                            let raw = STANDARD.decode(params["data"].as_str().unwrap()).unwrap();
-                            uploaded_srv
-                                .borrow_mut()
-                                .push((terminal, name.clone(), raw.clone()));
-                            if name == "reject.txt" {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32000,
-                                        "message": "disk full",
-                                        "data": {"kind": "io", "hint": "free space"}
-                                    }
-                                })
-                            } else if name == "nopath.txt" {
-                                json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                            } else {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "path": format!("/tmp/remote/{name}"),
-                                        "bytes": raw.len()
-                                    }
-                                })
-                            }
-                        }
-                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-                    };
-                    framed
-                        .send(Frame {
-                            channel: 0,
-                            kind: KIND_DATA,
-                            payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
-                        })
-                        .await
-                        .unwrap();
-                }
-            });
-
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-            let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
-            let shared = Rc::new(Shared {
-                transport,
-                events: RefCell::new(EventTracker::default()),
-                detached_cache: RefCell::new(DetachedSnapsCache::default()),
-                out_tx,
-                in_flight: RefCell::new(HashMap::new()),
-            });
-            let ev_handle =
-                tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
-
-            // Empty terminal address rejected as value error
-            dispatch_line(
-                &shared,
-                r#"{"id":10,"op":"terminal_put_files","terminal":"","paths":[]}"#,
+            assert_eq!(doc_set_calls.get(), 2, "1 conflict + 1 retry for coalesced batch");
+            assert!(!label_seen_calls.borrow().is_empty());
+            assert!(
+                label_seen_calls.borrow()[0].1.get(LABEL_HERDR_SEEN).is_some(),
+                "mark_seen must call terminal.label with herdr.seen"
             );
-            let bad_reply = next_matching(&mut out_rx, |v| v["id"] == 10).await;
-            assert_eq!(bad_reply["ok"], false);
-            assert_eq!(bad_reply["error"]["class"], "value");
 
-            // Batch upload with valid files, dir, missing file, RPC error, and empty-path reply
-            let req = json!({
-                "id": 11,
-                "op": "terminal_put_files",
-                "terminal": "vps/t9",
-                "paths": [
-                    file_a.to_str().unwrap(),
-                    sub_dir.to_str().unwrap(),
-                    file_reject.to_str().unwrap(),
-                    file_nopath.to_str().unwrap(),
-                    file_missing.to_str().unwrap(),
-                    file_b.to_str().unwrap(),
-                ],
-                "timeout_ms": 10000,
+            // put_files: valid temp file (unlinked after) + refused directory.
+            let ok_file = td.path().join("shot.png");
+            fs::write(&ok_file, b"PNGDATA").unwrap();
+            let dir_path = td.path().join("folder");
+            fs::create_dir(&dir_path).unwrap();
+            let put_req = json!({
+                "id": 4,
+                "op": "put_files",
+                "addr": "vps/t1",
+                "paths": [ok_file.to_string_lossy(), dir_path.to_string_lossy()],
+                "unlink_after": true,
             });
-            dispatch_line(&shared, &req.to_string());
-            let put_reply = next_matching(&mut out_rx, |v| v["id"] == 11).await;
+            dispatch_line(&shared, &serde_json::to_string(&put_req).unwrap());
+            let put_reply = next_matching(&mut out_rx, |v| v["id"] == 4).await;
             assert_eq!(put_reply["ok"], true);
-            let results = put_reply["result"]["results"].as_array().unwrap();
-            assert_eq!(results.len(), 6);
-            assert_eq!(results[0]["path"], "/tmp/remote/a.txt");
-            assert!(
-                results[1]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("directories")
-            );
-            let reject_err = results[2]["error"].as_str().unwrap();
-            assert!(reject_err.contains("reject.txt"), "{reject_err}");
-            assert!(
-                reject_err.contains("disk full (free space)"),
-                "{reject_err}"
-            );
-            assert!(
-                results[3]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("returned no path")
-            );
-            assert!(
-                results[4]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("missing.txt")
-            );
-            assert_eq!(results[5]["path"], "/tmp/remote/b.bin");
-
-            let seen = uploaded.borrow();
-            assert_eq!(seen.len(), 4);
             assert_eq!(
-                seen[0],
-                (
-                    "vps/t9".to_owned(),
-                    "a.txt".to_owned(),
-                    b"hello remote".to_vec()
-                )
+                put_reply["result"]["paths"],
+                json!(["/tmp/remote put/shot.png"])
             );
             assert_eq!(
-                seen[3],
-                (
-                    "vps/t9".to_owned(),
-                    "b.bin".to_owned(),
-                    vec![0u8, 1, 255, 254]
-                )
+                put_reply["result"]["quoted"],
+                "'/tmp/remote put/shot.png' "
             );
+            assert_eq!(put_reply["result"]["refused"].as_array().unwrap().len(), 1);
+            assert!(!ok_file.exists(), "unlink_after must delete uploaded temp file");
+            assert_eq!(put_calls.borrow().len(), 1);
+            assert_eq!(put_calls.borrow()[0].2, B64.encode(b"PNGDATA"));
 
             ev_handle.abort();
             server.abort();

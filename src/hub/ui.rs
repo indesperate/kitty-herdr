@@ -1,14 +1,17 @@
 use crate::hub::model::{
     ConfirmState, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem,
     Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS, actions_for, build_machine_items,
-    find_session_entry, frame_colors, highest_status, host_visual, snapshot_counts, sub_agents_for,
-    tabs_and_panes_for_row,
+    find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
+    snapshot_counts, sub_agents_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, render_tabs_tiles};
-use crate::protocol::{HUB_VIEW_INBOX, HUB_VIEW_TREE, split_session_display};
+use crate::protocol::{
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, StatusEntry, StatusSnapshot, split_session_display,
+};
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct FrameLayout {
     pub hit_map: HitMap,
@@ -16,6 +19,76 @@ pub struct FrameLayout {
     pub tree_scroll: usize,
     pub agent_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn is_elapsed_state(state: &str) -> bool {
+    matches!(
+        state,
+        "working" | "running" | "blocked" | "error" | "failed" | "done" | "finished"
+    )
+}
+
+fn is_unseen_attention(entry: &StatusEntry) -> bool {
+    entry.unseen
+        && matches!(
+            entry.state.as_str(),
+            "done" | "finished" | "blocked" | "error" | "failed"
+        )
+}
+
+fn attention_color(state: &str, frame: usize) -> Color {
+    if state == "blocked" {
+        T::pulse_yellow(frame)
+    } else {
+        T::state_color(state)
+    }
+}
+
+/// Format elapsed time since `status_since_ms` as compact `"12s"`, `"3m"`, `"1h"`, `"2d"`.
+pub(crate) fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String> {
+    if status_since_ms == 0 {
+        return None;
+    }
+    let secs = now_ms.saturating_sub(status_since_ms) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else if secs < 86_400 {
+        Some(format!("{}h", secs / 3600))
+    } else {
+        Some(format!("{}d", secs / 86_400))
+    }
+}
+
+/// Suggest a gentle redraw interval when Hub is visible with active elapsed timestamps.
+pub(crate) fn elapsed_refresh_interval(snapshot: &StatusSnapshot) -> Option<Duration> {
+    let now_ms = now_epoch_ms();
+    let mut min_secs: Option<u64> = None;
+    for e in &snapshot.entries {
+        if e.status_since_ms > 0 && is_elapsed_state(&e.state) {
+            let secs = now_ms.saturating_sub(e.status_since_ms) / 1000;
+            min_secs = Some(min_secs.map_or(secs, |cur| cur.min(secs)));
+        }
+    }
+    match min_secs {
+        None => None,
+        Some(s) if s < 60 => Some(Duration::from_secs(1)),
+        Some(_) => Some(Duration::from_secs(15)),
+    }
+}
+
+fn session_has_unseen(session: &str, snapshot: &StatusSnapshot) -> bool {
+    !session.is_empty()
+        && primary_inbox_entries(snapshot)
+            .into_iter()
+            .any(|e| e.session == session && is_unseen_attention(e))
 }
 
 fn global_status_spans(
@@ -536,6 +609,7 @@ fn render_left_pane(
     buf: &mut Buffer,
     area: Rect,
     ctrl: &HubController,
+    now_ms: u64,
     hit_map: &mut HitMap,
 ) -> (usize, usize) {
     let sess_pairs: Vec<(usize, &LeftRow)> = ctrl
@@ -615,8 +689,23 @@ fn render_left_pane(
                     .filter(|(_, cnt)| *cnt > 0)
                     .map(|(st, _)| st.as_str()),
             );
+            let has_unseen = session_has_unseen(&e.session, &ctrl.snapshot);
             let badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
-                .map(|seg| vec![seg, T::span_full(" ", None, Some(bg), false, seam)])
+                .map(|seg| {
+                    let mut b = Vec::new();
+                    if has_unseen && (area.width as usize) >= 22 {
+                        b.push(T::span_full(
+                            " ●",
+                            Some(attention_color(sess_st, ctrl.anim_frame)),
+                            Some(bg),
+                            true,
+                            seam,
+                        ));
+                    }
+                    b.push(seg);
+                    b.push(T::span_full(" ", None, Some(bg), false, seam));
+                    b
+                })
                 .unwrap_or_default();
             let (_, short) = split_session_display(&e.session);
             let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
@@ -649,6 +738,10 @@ fn render_left_pane(
             let bg = T::surface_bg(is_sel, left_active, is_hov, e.is_open(), false);
             let gutter = T::box_gutter(r.digit, is_sel, is_hov, left_active && !in_tree, bg, seam);
             let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
+            let unseen = is_unseen_attention(e);
+            let elapsed = is_elapsed_state(&e.state)
+                .then(|| format_elapsed(e.status_since_ms, now_ms))
+                .flatten();
             let prog_src = if !e.app.is_empty() {
                 e.app.as_str()
             } else {
@@ -671,7 +764,7 @@ fn render_left_pane(
                 format!("{g} "),
                 Some(gc),
                 Some(bg),
-                false,
+                unseen,
                 seam,
             ));
             prefix.push(T::span_full(
@@ -681,6 +774,32 @@ fn render_left_pane(
                 false,
                 seam,
             ));
+
+            let inner_w = (area.width as usize).saturating_sub(2).max(4);
+            let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1);
+            let want_label = T::display_width(label).min(6);
+            let dot_col = attention_color(&e.state, ctrl.anim_frame);
+            let badge = match (unseen, elapsed.as_deref()) {
+                (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
+                    T::span_full("● ", Some(dot_col), Some(bg), true, seam),
+                    T::span_full(format!("{dur} "), Some(T::SUB0), Some(bg), false, seam),
+                ],
+                (true, _) if rem >= want_label.min(4) + 2 => {
+                    vec![T::span_full("● ", Some(dot_col), Some(bg), true, seam)]
+                }
+                (false, Some(dur)) if rem >= want_label + 1 + dur.len() => {
+                    vec![T::span_full(
+                        format!("{dur} "),
+                        Some(T::OV1),
+                        Some(bg),
+                        false,
+                        seam,
+                    )]
+                }
+                _ => Vec::new(),
+            };
+
+            let emph = e.is_open() || is_sel || unseen;
             draw_surface_card(
                 buf,
                 area.x,
@@ -689,13 +808,9 @@ fn render_left_pane(
                 card_h,
                 prefix,
                 label,
-                if e.is_open() || is_sel {
-                    T::TEXT
-                } else {
-                    T::OV1
-                },
-                e.is_open() || is_sel,
-                Vec::new(),
+                if emph { T::TEXT } else { T::OV1 },
+                emph,
+                badge,
                 bg,
                 seam,
                 1,
@@ -850,7 +965,12 @@ struct StatusLine {
     fill_bg: Option<Color>,
 }
 
-fn build_status_lines(row: &LeftRow, ctrl: &HubController, inner_w: usize) -> Vec<StatusLine> {
+fn build_status_lines(
+    row: &LeftRow,
+    ctrl: &HubController,
+    inner_w: usize,
+    now_ms: u64,
+) -> Vec<StatusLine> {
     let e = &row.entry;
     let mut out = Vec::new();
     if row.kind == "session" {
@@ -892,6 +1012,10 @@ fn build_status_lines(row: &LeftRow, ctrl: &HubController, inner_w: usize) -> Ve
     } else {
         String::new()
     };
+    let unseen = is_unseen_attention(e);
+    let elapsed = is_elapsed_state(&e.state)
+        .then(|| format_elapsed(e.status_since_ms, now_ms))
+        .flatten();
     let mut st_segs = vec![Span::raw(" ")];
     st_segs.extend(T::chip_spans(&g, &e.state, scol, &exit_v, "", None));
     if let Some(kind) = e.kind.as_deref()
@@ -900,6 +1024,24 @@ fn build_status_lines(row: &LeftRow, ctrl: &HubController, inner_w: usize) -> Ve
     {
         st_segs.push(Span::raw(" "));
         st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW, "", "", None));
+    }
+    if unseen && T::spans_width(&st_segs) + 2 <= inner_w {
+        st_segs.push(T::span_styled(
+            " ●",
+            Some(attention_color(&e.state, ctrl.anim_frame)),
+            None,
+            true,
+        ));
+    }
+    if let Some(ref dur) = elapsed
+        && T::spans_width(&st_segs) + 1 + T::display_width(dur) <= inner_w
+    {
+        st_segs.push(T::span_styled(
+            format!(" {dur}"),
+            Some(if unseen { scol } else { T::OV1 }),
+            None,
+            unseen,
+        ));
     }
     out.push(StatusLine {
         spans: st_segs,
@@ -1007,12 +1149,27 @@ fn build_status_lines(row: &LeftRow, ctrl: &HubController, inner_w: usize) -> Ve
                 "",
                 None,
             );
-            let mb = inner_w.saturating_sub(4 + T::spans_width(&chip));
             let mut segs = vec![
                 Span::raw(" "),
                 T::span_fg(if i + 1 == shown.len() { "╰ " } else { "├ " }, T::SURFACE2),
             ];
             segs.extend(chip);
+            let sub_unseen = is_unseen_attention(sub);
+            if sub_unseen && T::spans_width(&segs) + 2 <= inner_w {
+                segs.push(T::span_styled(
+                    " ●",
+                    Some(attention_color(&sub.state, ctrl.anim_frame)),
+                    None,
+                    true,
+                ));
+            }
+            if is_elapsed_state(&sub.state)
+                && let Some(dur) = format_elapsed(sub.status_since_ms, now_ms)
+                && T::spans_width(&segs) + 1 + T::display_width(&dur) <= inner_w
+            {
+                segs.push(T::span_fg(format!(" {dur}"), T::OV1));
+            }
+            let mb = inner_w.saturating_sub(1 + T::spans_width(&segs));
             if !sub.msg.is_empty() && mb >= 3 {
                 segs.push(T::span_fg(
                     format!(" {}", T::truncate(&sub.msg, mb)),
@@ -1034,6 +1191,7 @@ fn render_right_details(
     area: Rect,
     row: Option<&LeftRow>,
     ctrl: &HubController,
+    now_ms: u64,
     hit_map: &mut HitMap,
 ) {
     let Some(row) = row else {
@@ -1133,7 +1291,7 @@ fn render_right_details(
         None,
     );
 
-    let status_lines = build_status_lines(row, ctrl, inner_w);
+    let status_lines = build_status_lines(row, ctrl, inner_w, now_ms);
     let (tabs, panes_by_hc) = tabs_and_panes_for_row(row, &ctrl.snapshot);
     let detail_focus = ctrl.focus_col == FocusCol::Right;
 
@@ -1652,6 +1810,10 @@ pub fn render_loading_frame(
 }
 
 pub fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> FrameLayout {
+    render_frame_at(buf, area, ctrl, now_epoch_ms())
+}
+
+fn render_frame_at(buf: &mut Buffer, area: Rect, ctrl: &HubController, now_ms: u64) -> FrameLayout {
     let cols = area.width.max(8);
     let term_rows = area.height.max(HUB_MIN_ROWS);
     let inner = cols.saturating_sub(2).max(1);
@@ -1742,6 +1904,7 @@ pub fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> Frame
         buf,
         Rect::new(hit_map.left_x0, 1, left_w, body_h),
         ctrl,
+        now_ms,
         &mut hit_map,
     );
     let cur = ctrl.current_row();
@@ -1751,6 +1914,7 @@ pub fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> Frame
             Rect::new(right_x0, 1, right_w, body_h),
             cur,
             ctrl,
+            now_ms,
             &mut hit_map,
         );
     }
@@ -1840,5 +2004,227 @@ pub fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> Frame
         tree_scroll: t_scr,
         agent_scroll: a_scr,
         cursor_xy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{SnapshotMessage, TabInfo};
+    use ratatui::style::Modifier;
+    use std::collections::HashMap;
+
+    fn buf_text(buf: &Buffer, area: Rect) -> String {
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn format_elapsed_units() {
+        let now = 1_000_000_000u64;
+        assert_eq!(format_elapsed(0, now), None);
+        assert_eq!(format_elapsed(now + 5_000, now), Some("0s".into()));
+        assert_eq!(format_elapsed(now - 12_000, now), Some("12s".into()));
+        assert_eq!(format_elapsed(now - 59_999, now), Some("59s".into()));
+        assert_eq!(format_elapsed(now - 60_000, now), Some("1m".into()));
+        assert_eq!(format_elapsed(now - 180_000, now), Some("3m".into()));
+        assert_eq!(format_elapsed(now - 3_600_000, now), Some("1h".into()));
+        assert_eq!(format_elapsed(now - 172_800_000, now), Some("2d".into()));
+    }
+
+    #[test]
+    fn renders_elapsed_and_unseen_indicators_in_inbox_and_detail() {
+        let now_ms = 1_700_000_000_000u64;
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "dev".to_owned(),
+            vec![StatusEntry {
+                key: "pane:t1".into(),
+                section: "pane".into(),
+                state: "done".into(),
+                app: "claude".into(),
+                title: "claude".into(),
+                session: "dev".into(),
+                window_id: Some(1),
+                hc_id: "t1".into(),
+                status_since_ms: now_ms - 180_000,
+                unseen: true,
+                ..Default::default()
+            }],
+        );
+        let mut session_tabs = HashMap::new();
+        session_tabs.insert(
+            "dev".to_owned(),
+            vec![TabInfo {
+                title: "main".into(),
+                panes: vec!["t1".into()],
+                active_hc_id: "t1".into(),
+                splits: None,
+            }],
+        );
+
+        let snap = SnapshotMessage {
+            entries: vec![
+                StatusEntry {
+                    key: "session:dev".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    title: "dev".into(),
+                    session: "dev".into(),
+                    status_counts: vec![("done".into(), 1), ("working".into(), 1)],
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t1:".into(),
+                    section: "osc".into(),
+                    state: "done".into(),
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    msg: "all tests passed".into(),
+                    session: "dev".into(),
+                    window_id: Some(1),
+                    hc_id: "t1".into(),
+                    status_since_ms: now_ms - 180_000, // 3m
+                    unseen: true,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t1:sub/1".into(),
+                    section: "osc".into(),
+                    state: "working".into(),
+                    app: "claude".into(),
+                    record_id: "sub/1".into(),
+                    title: "indexer".into(),
+                    session: "dev".into(),
+                    window_id: Some(1),
+                    hc_id: "t1".into(),
+                    status_since_ms: now_ms - 12_000, // 12s
+                    unseen: false,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t2:".into(),
+                    section: "osc".into(),
+                    state: "error".into(),
+                    app: "codex".into(),
+                    title: "codex".into(),
+                    session: "dev".into(),
+                    window_id: Some(2),
+                    hc_id: "t2".into(),
+                    status_since_ms: now_ms - 3_600_000, // 1h
+                    unseen: true,
+                    ..Default::default()
+                },
+            ],
+            session_panes,
+            session_tabs,
+            machines: Vec::new(),
+            error: String::new(),
+            shown: true,
+            view: Some(HUB_VIEW_INBOX.into()),
+            current_session: "dev".into(),
+        };
+
+        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
+        ctrl.apply_snapshot(snap);
+
+        let area = Rect::new(0, 0, 120, 26);
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms);
+
+        let text = buf_text(&buf, area);
+        assert!(text.contains("3m"), "expected 3m elapsed in:\n{text}");
+        assert!(
+            text.contains("12s"),
+            "expected 12s sub-agent elapsed in:\n{text}"
+        );
+        assert!(text.contains("1h"), "expected 1h elapsed in:\n{text}");
+
+        // Verify the unseen green dot renders bold in the detail pane for the selected done entry.
+        let mut found_green_unseen_dot = false;
+        for y in 1..area.height - 2 {
+            for x in layout.hit_map.left_x1 + 1..area.width - 1 {
+                let cell = &buf[(x, y)];
+                if cell.symbol() == "●"
+                    && cell.fg == T::GREEN
+                    && cell.modifier.contains(Modifier::BOLD)
+                {
+                    found_green_unseen_dot = true;
+                }
+            }
+        }
+        assert!(
+            found_green_unseen_dot,
+            "expected bold green unseen dot in detail pane:\n{text}"
+        );
+
+        // Narrow viewport degrades gracefully without panicking.
+        let narrow = Rect::new(0, 0, 38, 16);
+        let mut narrow_buf = Buffer::empty(narrow);
+        let _ = render_frame_at(&mut narrow_buf, narrow, &ctrl, now_ms);
+    }
+
+    #[test]
+    fn idle_entry_suppresses_elapsed_and_unseen_dot() {
+        let now_ms = 1_700_000_000_000u64;
+        let snap = SnapshotMessage {
+            entries: vec![StatusEntry {
+                key: "osc:t9:".into(),
+                section: "osc".into(),
+                state: "idle".into(),
+                app: "bash".into(),
+                title: "bash".into(),
+                session: "dev".into(),
+                window_id: Some(9),
+                hc_id: "t9".into(),
+                status_since_ms: now_ms - 45_000,
+                unseen: true,
+                ..Default::default()
+            }],
+            session_panes: HashMap::new(),
+            session_tabs: HashMap::new(),
+            machines: Vec::new(),
+            error: String::new(),
+            shown: true,
+            view: Some(HUB_VIEW_INBOX.into()),
+            current_session: "dev".into(),
+        };
+        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
+        ctrl.apply_snapshot(snap);
+
+        let area = Rect::new(0, 0, 100, 20);
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms);
+        let text = buf_text(&buf, area);
+        assert!(
+            !text.contains("45s"),
+            "idle entry must not show elapsed:\n{text}"
+        );
+        // Check both the inbox card in the left column and the detail status line (not footer session chip).
+        let left_area = Rect::new(
+            layout.hit_map.left_x0,
+            1,
+            layout.hit_map.left_x1 - layout.hit_map.left_x0,
+            area.height - 4,
+        );
+        let left_text = buf_text(&buf, left_area);
+        assert!(
+            !left_text.contains('●'),
+            "idle inbox card must not show unseen dot:\n{left_text}"
+        );
+        let idle_line = text
+            .lines()
+            .find(|l| l.contains("idle"))
+            .expect("detail pane renders idle status chip");
+        assert!(
+            !idle_line.contains('●'),
+            "idle status line must not show unseen dot:\n{idle_line}"
+        );
     }
 }

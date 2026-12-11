@@ -23,7 +23,6 @@ _EVENT_STATE_TIMEOUT = 2.0
 class HerdrClient:
     DEFAULT_TIMEOUT = 8.0
     REMOTE_CWD_TIMEOUT = 2.0
-    TERMINAL_PUT_TIMEOUT = 120.0
 
     def __init__(
         self,
@@ -155,28 +154,6 @@ class HerdrClient:
     def terminal_rm(self, terminal: str) -> None:
         self.transport.request_sync("terminal_rm", {"terminal": terminal})
 
-    def terminal_put_files_async(
-        self,
-        terminal: str,
-        paths: list[str],
-        *,
-        on_reply: Callable[[Any], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
-    ) -> int:
-        eff_timeout = (
-            min(600.0, max(self.TERMINAL_PUT_TIMEOUT, 60.0 * max(1, len(paths))))
-            if timeout is None
-            else timeout
-        )
-        return self.transport.request_async(
-            "terminal_put_files",
-            {"terminal": terminal, "paths": paths},
-            on_reply=on_reply,
-            on_error=on_error,
-            timeout=eff_timeout,
-        )
-
     def machine_list(self, *, timeout: float | None = None) -> dict[str, Any]:
         return self._call_dict("machine.list", {}, timeout=timeout)
 
@@ -234,6 +211,35 @@ class HerdrClient:
         )
         return res if isinstance(res, dict) else {}
 
+    def mark_seen(self, addr: str) -> None:
+        if addr:
+            self.transport.notify("mark_seen", {"addr": addr})
+
+    def put_files_async(
+        self,
+        addr: str,
+        paths: list[str],
+        *,
+        unlink_after: bool = False,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        eff_timeout = (
+            max(125.0, 120.0 * max(1, len(paths)) + 5.0) if timeout is None else timeout
+        )
+        return self.transport.request_async(
+            "put_files",
+            {
+                "addr": addr,
+                "paths": list(paths),
+                "unlink_after": bool(unlink_after),
+            },
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=eff_timeout,
+        )
+
     def invalidate_detached_cache(
         self, machine: str | None = None, *, all_machines: bool = False
     ) -> None:
@@ -289,6 +295,5 @@ class HcEventSubscriber:
         elif ev == "ui_dirty":
             if self._on_ui_dirty is not None:
                 self._on_ui_dirty(bool(msg.get("bar")))
-        elif ev == "log":
-            if text := str(msg.get("message") or ""):
-                log_kitty_error(text)
+        elif ev == "log" and (text := str(msg.get("message") or "")):
+            log_kitty_error(text)

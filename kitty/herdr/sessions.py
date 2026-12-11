@@ -172,7 +172,6 @@ class SessionManager:
         )
         addr = str(created["address"])
         snap = make_initial_snapshot(addr, updated_ms=int(time.time() * 1000))
-        self._recovery.cancel_pending_saves((key,))
         self._store.save_snapshot(key, snap, touch=True)
         self._invalidate_detached(key.machine)
         return addr
@@ -304,7 +303,6 @@ class SessionManager:
             "tabs": tabs,
             "updated_ms": int(time.time() * 1000),
         }
-        self._recovery.cancel_pending_saves((key,))
         self._store.save_snapshot(key, updated, touch=True)
         self._invalidate_detached(key.machine)
         return addr
@@ -500,7 +498,6 @@ class SessionManager:
         if open_tm is not None:
             self._recovery.cancel_autosave_timer(open_tm)
         open_keys = self._windows.open_session_keys()
-        self._recovery.cancel_pending_saves((old_key, new_key))
         self._store.rename(old_key, new_key.name, open_sessions=open_keys)
         self._recovery.clear_session_recovery(old_key)
         self._recovery.invalidate_saved_layout(old_key)
@@ -535,7 +532,6 @@ class SessionManager:
         self._recovery.invalidate_saved_layout(key)
         self._invalidate_detached(key.machine)
         try:
-            self._recovery.cancel_pending_saves((key,))
             self._store.delete(key)
         except BaseException:
             if open_tm is not None:

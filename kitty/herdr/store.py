@@ -1,12 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
 from .common import SessionKey, SessionSnapshot
 from .rpc import HerdrClient
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 class WorkspaceStore:
@@ -50,16 +45,14 @@ class WorkspaceStore:
             )
         )
 
-    def save_snapshot_async(
+    def save_snapshot_notify(
         self,
         key: SessionKey,
         snapshot: SessionSnapshot,
         *,
         touch: bool = False,
-        on_done: Callable[[bool], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
-    ) -> int:
-        return self.client.transport.request_async(
+    ) -> None:
+        self.client.transport.notify(
             "store_save_snapshot",
             {
                 "machine": key.machine,
@@ -67,8 +60,6 @@ class WorkspaceStore:
                 "snapshot": snapshot,
                 "touch": touch,
             },
-            on_reply=(lambda res: on_done(bool(res))) if on_done is not None else None,
-            on_error=on_error,
         )
 
     def drop_snapshot(self, key: SessionKey) -> None:

@@ -204,10 +204,12 @@ pub fn resolve_socket_path() -> Result<PathBuf, String> {
     if matches!(session, "." | "..") || session.chars().any(is_bad_session_char) {
         return Err(format!("Invalid HC_SESSION {session:?}"));
     }
-    if let Ok(hc_sock) = env::var("HC_SOCKET") {
-        let trimmed = hc_sock.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+    for var in ["HC_SOCKET", "HERDR_SOCKET"] {
+        if let Ok(hc_sock) = env::var(var) {
+            let trimmed = hc_sock.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
         }
     }
     if let Some(cfg_home) = dirs::config_dir()
@@ -229,6 +231,10 @@ pub fn resolve_socket_path() -> Result<PathBuf, String> {
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if run_user.is_dir() {
         return Ok(run_user.join("herdr-core").join(format!("{session}.sock")));
+    }
+    let tmp_sock = PathBuf::from(format!("/tmp/herdr-core-{uid}")).join(format!("{session}.sock"));
+    if tmp_sock.exists() {
+        return Ok(tmp_sock);
     }
     let state_home = dirs::state_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
@@ -263,6 +269,7 @@ pub fn is_read_only_method(method: &str) -> bool {
 
 #[derive(Debug)]
 pub enum TransportEvent {
+    Connected { hello: Value, is_reconnect: bool },
     Event { msg: Value, is_reconnect: bool },
     Log(String),
 }
@@ -398,8 +405,8 @@ async fn run_transport_actor(
             }
         };
 
-        let framed = match perform_hello(stream).await {
-            Ok(f) => f,
+        let (framed, hello) = match perform_hello(stream).await {
+            Ok(res) => res,
             Err(err) => {
                 let _ = ev_tx.send(TransportEvent::Log(format!(
                     "herdr-core handshake failed: {}",
@@ -414,6 +421,10 @@ async fn run_transport_actor(
         };
 
         backoff = BACKOFF_INITIAL;
+        let _ = ev_tx.send(TransportEvent::Connected {
+            hello,
+            is_reconnect: subscribed_once,
+        });
         let keep_running = run_framed_session(
             framed,
             &mut cmd_rx,
@@ -492,7 +503,9 @@ fn fail_queued(queued: &mut Vec<PendingRpc>, err: &RpcError) {
     }
 }
 
-async fn perform_hello(stream: UnixStream) -> Result<Framed<UnixStream, FrameCodec>, RpcError> {
+async fn perform_hello(
+    stream: UnixStream,
+) -> Result<(Framed<UnixStream, FrameCodec>, Value), RpcError> {
     let mut reader = BufReader::new(stream);
     let mut hello = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -550,12 +563,13 @@ async fn perform_hello(stream: UnixStream) -> Result<Framed<UnixStream, FrameCod
                 "upgrade herdr-core to a version with framed transport support",
             ));
         }
+        let hello_result = obj.get("result").cloned().unwrap_or_else(|| json!({}));
 
         let leftover = reader.buffer().to_vec();
         let stream = reader.into_inner();
         let mut parts = FramedParts::new(stream, FrameCodec);
         parts.read_buf.extend_from_slice(&leftover);
-        Ok(Framed::from_parts(parts))
+        Ok((Framed::from_parts(parts), hello_result))
     })
     .await
     .map_err(|_| RpcError::timeout("herdr-core hello handshake timed out"))?

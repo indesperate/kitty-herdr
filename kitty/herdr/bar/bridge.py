@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from ..sessions import SessionManager
     from ..windows import WindowRegistry
 
-_BAR_DEBOUNCE_SECONDS = 0.02
+_BAR_THROTTLE_SECONDS = 0.02
 _BAR_STATUS_STATES = frozenset({"blocked", "error", "done", "working"})
 
 
@@ -119,18 +119,21 @@ class BarBridge:
         *,
         toggle_hub: _ToggleHubFn,
         is_shutting_down: Callable[[], bool],
+        on_layout_dirty: Callable[[Any], None] | None = None,
     ) -> None:
         self._windows = windows
         self._hub = hub
         self._sessions = sessions
         self._toggle_hub = toggle_hub
         self._is_shutting_down = is_shutting_down
+        self._on_layout_dirty = on_layout_dirty
         self._ready_wids: set[int] = set()
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._debounce_timer: int | None = None
-        self._pending_os_wids: set[int] = set()
-        self._pending_all = False
+        self._status_notices: dict[int, str] = {}
+        self._cooldown_timer: int | None = None
+        self._trailing_os_wids: set[int] = set()
+        self._trailing_all = False
 
     def has_live_bars(self) -> bool:
         return bool(self._ready_wids)
@@ -138,6 +141,21 @@ class BarBridge:
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_wids.discard(wid)
         self._last_sent.pop(wid, None)
+
+    def set_status_notice(self, os_wid: int, text: str) -> None:
+        clean = str(text or "")
+        prev = self._status_notices.get(os_wid, "")
+        if clean == prev:
+            return
+        if clean:
+            self._status_notices[os_wid] = clean
+        else:
+            self._status_notices.pop(os_wid, None)
+        if (
+            not self._is_shutting_down()
+            and (tm := self._windows.boss.os_window_map.get(os_wid)) is not None
+        ):
+            self.push_for_tm(tm)
 
     def on_snapshot_counts(self, counts: tuple[int, int, int, int]) -> None:
         changed = counts != self._global_counts
@@ -178,6 +196,7 @@ class BarBridge:
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
+        os_wid = int(tm.os_window_id)
         return {
             "session": key.display if key is not None else "",
             "tabs": tabs,
@@ -186,6 +205,7 @@ class BarBridge:
             "working": working,
             "done": done,
             "hub_open": hub_open,
+            "status_notice": self._status_notices.get(os_wid, ""),
         }
 
     def push_for_tm(self, tm: Any) -> None:
@@ -209,32 +229,43 @@ class BarBridge:
         for tm in list(self._windows.boss.all_tab_managers):
             self.push_for_tm(tm)
 
-    def schedule_push(self, tm: Any = None) -> None:
-        if self._is_shutting_down():
+    def _arm_cooldown(self) -> None:
+        if self._cooldown_timer is not None or self._is_shutting_down():
             return
-        if tm is None:
-            self._pending_all = True
-        else:
-            self._pending_os_wids.add(int(tm.os_window_id))
-        if self._debounce_timer is not None:
-            return
+        self._cooldown_timer = schedule_kitty_timer(
+            _BAR_THROTTLE_SECONDS, self._on_cooldown
+        )
 
-        def _fire(_timer_id: int | None) -> None:
-            self._debounce_timer = None
-            push_all = self._pending_all
-            os_wids = list(self._pending_os_wids)
-            self._pending_all = False
-            self._pending_os_wids.clear()
-            if self._is_shutting_down():
-                return
-            if push_all:
-                self.push_all()
-                return
+    def _on_cooldown(self, _timer_id: int | None = None) -> None:
+        self._cooldown_timer = None
+        push_all = self._trailing_all
+        os_wids = list(self._trailing_os_wids)
+        self._trailing_all = False
+        self._trailing_os_wids.clear()
+        if self._is_shutting_down() or (not push_all and not os_wids):
+            return
+        if push_all:
+            self.push_all()
+        else:
             for os_wid in os_wids:
                 if (target := self._windows.boss.os_window_map.get(os_wid)) is not None:
                     self.push_for_tm(target)
+        self._arm_cooldown()
 
-        self._debounce_timer = schedule_kitty_timer(_BAR_DEBOUNCE_SECONDS, _fire)
+    def schedule_push(self, tm: Any = None) -> None:
+        if self._is_shutting_down():
+            return
+        if self._cooldown_timer is not None:
+            if tm is None:
+                self._trailing_all = True
+            else:
+                self._trailing_os_wids.add(int(tm.os_window_id))
+            return
+        if tm is None:
+            self.push_all()
+        else:
+            self.push_for_tm(tm)
+        self._arm_cooldown()
 
     def on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
@@ -276,6 +307,35 @@ class BarBridge:
                 tm.set_active_tab(target)
                 boss.focus_os_window(os_wid)
                 self.schedule_push(tm)
+            return
+
+        if action == "move_tab":
+            tab_id = int(payload.get("tab_id") or 0)
+            tabs = list(tm.tabs)
+            if len(tabs) > 1:
+                cur_idx = next(
+                    (i for i, t in enumerate(tabs) if int(t.id) == tab_id), None
+                )
+                if cur_idx is not None:
+                    raw_to = int(payload.get("to_index") or 0)
+                    target_idx = max(0, min(len(tabs) - 1, raw_to))
+                    if target_idx != cur_idx:
+                        active_tab = getattr(tm, "active_tab", None)
+                        step = 1 if cur_idx < target_idx else -1
+                        for i in range(cur_idx, target_idx, step):
+                            tm.swap_tabs(i, i + step)
+                        if active_tab is not None:
+                            with suppress(ValueError):
+                                new_active_idx = list(tm.tabs).index(active_tab)
+                                if hasattr(tm, "_set_active_tab"):
+                                    tm._set_active_tab(new_active_idx)
+                                else:
+                                    tm.set_active_tab(active_tab)
+                        with suppress(AttributeError, RuntimeError):
+                            tm.mark_tab_bar_dirty()
+                        if self._on_layout_dirty is not None:
+                            self._on_layout_dirty(tm)
+                    self.push_for_tm(tm)
             return
 
         if action == "cycle_tab":
@@ -329,9 +389,10 @@ class BarBridge:
             return
 
     def shutdown(self) -> None:
-        cancel_kitty_timer(self._debounce_timer)
-        self._debounce_timer = None
-        self._pending_os_wids.clear()
-        self._pending_all = False
+        cancel_kitty_timer(self._cooldown_timer)
+        self._cooldown_timer = None
+        self._trailing_os_wids.clear()
+        self._trailing_all = False
+        self._status_notices.clear()
         self._ready_wids.clear()
         self._last_sent.clear()

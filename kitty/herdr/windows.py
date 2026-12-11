@@ -46,7 +46,8 @@ class WindowRegistry:
         *,
         on_window_bound: Callable[[Any, SessionKey], None] | None = None,
         open_url_handler: Callable[..., bool] | None = None,
-        drop_handler: Callable[[Any, dict[str, bytes]], bool] | None = None,
+        drop_handler: Callable[[Any, dict[str, bytes], Callable[[dict[str, bytes]], None]], None]
+        | None = None,
     ) -> None:
         self.boss = boss
         self.hub = hub
@@ -57,7 +58,6 @@ class WindowRegistry:
         self._pending_tags: dict[int, tuple[SessionKey, str, bool, str, str]] = {}
         self._pending_flush_timer: int | None = None
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._wrapped_drop_windows: weakref.WeakSet[Any] = weakref.WeakSet()
         self._window_cwds: dict[int, str] = {}
         self._last_session_os_wid: int | None = None
 
@@ -65,7 +65,11 @@ class WindowRegistry:
         self._open_url_handler = handler
 
     def set_drop_handler(
-        self, handler: Callable[[Any, dict[str, bytes]], bool] | None
+        self,
+        handler: Callable[
+            [Any, dict[str, bytes], Callable[[dict[str, bytes]], None]], None
+        ]
+        | None,
     ) -> None:
         self._drop_handler = handler
 
@@ -153,30 +157,34 @@ class WindowRegistry:
             self._drop_handler is None
             or window is None
             or self.hub.is_float_window(window)
-            or window in self._wrapped_drop_windows
         ):
             return
-        if not callable(getattr(window, "on_drop", None)):
+        if getattr(window, "_herdr_drop_wrapped", False):
             return
+        orig_on_drop = getattr(window, "on_drop", None)
+        if not callable(orig_on_drop):
+            return
+        handler = self._drop_handler
         win_ref = weakref.ref(window)
-        orig_instance_fn = window.__dict__.get("on_drop")
+        if getattr(orig_on_drop, "__self__", None) is window:
+            orig_func = orig_on_drop.__func__
+
+            def _delegate(drop: dict[str, bytes]) -> None:
+                w = win_ref()
+                if w is not None:
+                    orig_func(w, drop)
+        else:
+            _delegate = orig_on_drop
 
         def _wrapped_on_drop(drop: dict[str, bytes]) -> None:
-            win = win_ref()
-            if win is None:
-                return
-            handler = self._drop_handler
-            if handler is not None and handler(win, drop):
-                return
-            if callable(orig_instance_fn):
-                orig_instance_fn(drop)
-            else:
-                type(win).on_drop(win, drop)
+            w = win_ref()
+            if w is not None:
+                handler(w, drop, _delegate)
 
         window.on_drop = _wrapped_on_drop
-        self._wrapped_drop_windows.add(window)
+        window._herdr_drop_wrapped = True
 
-    def _attach_window_handlers(self, window: Any) -> None:
+    def _attach_window_hooks(self, window: Any) -> None:
         self._attach_open_url_handler(window)
         self._attach_drop_handler(window)
 
@@ -184,11 +192,11 @@ class WindowRegistry:
         uv = window.user_vars
         if uv.get(USER_VAR_HC_SESSION) != key.display:
             window.set_user_var(USER_VAR_HC_SESSION, key.display)
-        if uv.get(USER_VAR_HC_ID) != address:
+        if address and uv.get(USER_VAR_HC_ID) != address:
             window.set_user_var(USER_VAR_HC_ID, address)
-        self._attach_window_handlers(window)
+        self._attach_window_hooks(window)
 
-    def _apply_pending_tag(self, window: Any) -> tuple[SessionKey, str]:
+    def _apply_pending_tag(self, window: Any) -> tuple[SessionKey, str | None]:
         key, addr, is_os_window, default_title, initial_title = self._pending_tags.pop(
             int(window.id)
         )
@@ -201,7 +209,8 @@ class WindowRegistry:
         tm = self.boss.os_window_map.get(window.os_window_id)
         if tm is not None and self._on_window_bound is not None:
             self._on_window_bound(tm, key)
-        return key, addr
+        raw_id = addr or window.user_vars.get(USER_VAR_HC_ID)
+        return key, str(raw_id) if raw_id else None
 
     def ensure_bound(self, window: Any) -> tuple[SessionKey | None, str | None]:
         if window is None:
@@ -215,8 +224,8 @@ class WindowRegistry:
         if raw_sess:
             with suppress(ValueError):
                 key = parse_session_spec(str(raw_sess))
-        if key is not None:
-            self._attach_window_handlers(window)
+        if key is not None or raw_id:
+            self._attach_window_hooks(window)
         return key, str(raw_id) if raw_id else None
 
     def register_pending_tag(
@@ -455,6 +464,12 @@ class WindowRegistry:
 
         return {"active_tab_index": active_tab_index, "tabs": tabs_data}
 
+    def _event_state_cwd(self, hc_id: str) -> str | None:
+        with suppress(*RECOVERABLE_ERRORS):
+            raw = self.client.event_state(hc_id).get("cwd")
+            return str(raw) if raw else None
+        return None
+
     def _hc_terminal_cwd(self, hc_id: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
             info = self.client.terminal_get(
@@ -480,7 +495,10 @@ class WindowRegistry:
                 if (
                     (hc_id := self.hc_id(window))
                     and addr_machine(hc_id) is None
-                    and (hc_cwd := self._hc_terminal_cwd(hc_id))
+                    and (
+                        hc_cwd := self._event_state_cwd(hc_id)
+                        or self._hc_terminal_cwd(hc_id)
+                    )
                     and os.path.isdir(hc_cwd)
                 ):
                     return hc_cwd
@@ -492,7 +510,7 @@ class WindowRegistry:
 
         hc_id = self.hc_id(window) if window is not None else None
         if hc_id and addr_machine(hc_id) == target_machine:
-            return self._hc_terminal_cwd(hc_id)
+            return self._event_state_cwd(hc_id) or self._hc_terminal_cwd(hc_id)
         return None
 
     def launch_hc_window(

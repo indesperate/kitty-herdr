@@ -6,12 +6,14 @@ import json
 import os
 import select
 import shutil
+import socket
 import subprocess
+import tempfile
 import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from .common import find_ui_binary, log_kitty_error
 
@@ -19,9 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
-BUSY_POLL_INTERVAL = 0.016
-IDLE_POLL_INTERVAL = 0.200
 DEFAULT_CALL_TIMEOUT = 8.0
+_NOTIFY_ACCEPT_TIMEOUT = 2.0
 
 
 class HerdrRPCError(RuntimeError):
@@ -30,70 +31,6 @@ class HerdrRPCError(RuntimeError):
         self.rpc_message = message
         self.hint = hint
         super().__init__(f"{message} ({hint})" if hint else message)
-
-
-class FdWatch(Protocol):
-    def start(
-        self, callback: Callable[[], None], interval_fn: Callable[[], float]
-    ) -> None: ...
-    def kick(self) -> None: ...
-    def stop(self) -> None: ...
-
-
-class TimerFdWatch:
-    """FdWatch backed by Kitty's add_timer / remove_timer."""
-
-    def __init__(
-        self,
-        add_timer: Callable[[Callable[[int | None], None], float, bool], int],
-        remove_timer: Callable[[int], None] | None = None,
-    ) -> None:
-        self._add, self._remove = add_timer, remove_timer
-        self._cb: Callable[[], None] | None = None
-        self._interval: Callable[[], float] | None = None
-        self._tid: int | None = None
-        self._delay = float("inf")
-        self._firing = False
-
-    def start(
-        self, callback: Callable[[], None], interval_fn: Callable[[], float]
-    ) -> None:
-        self._cb, self._interval = callback, interval_fn
-        self._arm(interval_fn())
-
-    def kick(self) -> None:
-        if self._firing or self._interval is None:
-            return
-        d = self._interval()
-        if self._tid is None or d < self._delay:
-            self._arm(d)
-
-    def stop(self) -> None:
-        self._cb = self._interval = None
-        self._disarm()
-
-    def _disarm(self) -> None:
-        tid, self._tid, self._delay = self._tid, None, float("inf")
-        if tid is not None and self._remove is not None:
-            with suppress(ImportError, RuntimeError):
-                self._remove(tid)
-
-    def _arm(self, delay: float) -> None:
-        self._disarm()
-        if self._cb is not None:
-            self._delay = delay
-            with suppress(ImportError, RuntimeError):
-                self._tid = int(self._add(self._fire, delay, False))
-
-    def _fire(self, _tid: int | None = None) -> None:
-        self._tid, self._delay, self._firing = None, float("inf"), True
-        try:
-            if self._cb is not None:
-                self._cb()
-        finally:
-            self._firing = False
-            if self._interval is not None:
-                self._arm(self._interval())
 
 
 def find_hc_binary() -> str:
@@ -131,6 +68,13 @@ def _decode_daemon_error(raw: Any) -> Exception:
     return RuntimeError(msg)
 
 
+def _notify_socket_base_dir() -> str:
+    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK | os.X_OK):
+        return xdg
+    return tempfile.gettempdir()
+
+
 @dataclass(slots=True)
 class _PendingOp:
     req_id: int
@@ -140,7 +84,14 @@ class _PendingOp:
 
 
 class DaemonTransport:
-    """Thin Boss-side NDJSON pipe client for the `kitty-herdr daemon` sidecar."""
+    """Event-driven Boss-side NDJSON pipe client for `kitty-herdr daemon`.
+
+    When started with Kitty's Boss (`child_monitor.inject_peer` +
+    `peer_message_received`), wakeup notifications arrive over a short-lived
+    Unix socket injected into Kitty's C `KittyPeerMon` thread with zero idle
+    timer polling. A single-shot deadline timer is armed ONLY while async calls
+    are in flight or deferred callbacks are queued.
+    """
 
     def __init__(
         self,
@@ -154,6 +105,20 @@ class DaemonTransport:
         self._daemon_bin = daemon_bin
         self._env = dict(env) if env is not None else None
 
+        self._boss: Any = None
+        self._orig_peer_msg_received: Callable[..., Any] | None = None
+        self._wake_peer_id: int | None = None
+        self._stale_peer_ids: set[int] = set()
+
+        self._add_timer: (
+            Callable[[Callable[[int | None], None], float, bool], int] | None
+        ) = None
+        self._remove_timer: Callable[[int], None] | None = None
+        self._deadline_timer: int | None = None
+        self._deadline_target = float("inf")
+        self._fallback_poll_interval: float | None = None
+        self._fallback_timer: int | None = None
+
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_fd: int | None = None
         self._rx = bytearray()
@@ -164,32 +129,137 @@ class DaemonTransport:
         self._deferred_replies: deque[tuple[Callable[[Any], None], Any]] = deque()
         self._deferred_events: deque[dict[str, Any]] = deque()
         self._event_handler: Callable[[dict[str, Any]], Any] | None = None
-        self._watch: FdWatch | None = None
-        self._is_busy_ui: Callable[[], bool] | None = None
         self._closed = False
         self._pending_recovery = False
+
+    @property
+    def socket_path(self) -> str | None:
+        return self._socket_path
 
     def _check_thread(self) -> None:
         if _thread.get_ident() != self._tid:
             raise RuntimeError("DaemonTransport must only run on its owning thread")
 
-    def is_busy(self) -> bool:
-        self._check_thread()
-        return bool(
-            self._pending
-            or self._deferred_replies
-            or self._deferred_events
-            or (self._is_busy_ui is not None and self._is_busy_ui())
+    def _can_use_peer_wakeup(self) -> bool:
+        boss = self._boss
+        if boss is None:
+            return False
+        cm = getattr(boss, "child_monitor", None)
+        return callable(getattr(cm, "inject_peer", None)) and callable(
+            getattr(boss, "peer_message_received", None)
         )
 
-    def poll_interval(self) -> float:
-        self._check_thread()
-        return BUSY_POLL_INTERVAL if self.is_busy() else IDLE_POLL_INTERVAL
+    def _install_peer_hook(self) -> None:
+        if self._orig_peer_msg_received is not None or self._boss is None:
+            return
+        orig = self._boss.peer_message_received
+        self._orig_peer_msg_received = orig
 
-    def kick(self) -> None:
-        self._check_thread()
-        if self._watch is not None:
-            self._watch.kick()
+        def _peer_message_received(
+            msg_bytes: bytes, peer_id: int, is_remote_control: bool
+        ) -> Any:
+            if peer_id == self._wake_peer_id:
+                if msg_bytes == b"peer_death":
+                    self._handle_wake_peer_death()
+                    return False
+                self.drain()
+                return None
+            if peer_id in self._stale_peer_ids:
+                if msg_bytes == b"peer_death":
+                    self._stale_peer_ids.discard(peer_id)
+                    return False
+                return None
+            return orig(msg_bytes, peer_id, is_remote_control)
+
+        self._boss.peer_message_received = _peer_message_received
+
+    def _uninstall_peer_hook(self) -> None:
+        if self._boss is not None and self._orig_peer_msg_received is not None:
+            self._boss.peer_message_received = self._orig_peer_msg_received
+        self._orig_peer_msg_received = None
+
+    def _handle_wake_peer_death(self) -> None:
+        self._wake_peer_id = None
+        if self._closed:
+            return
+        if self._proc is not None:
+            self._drain_rx()
+            if self._proc is not None:
+                self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
+        self._dispatch()
+        self._sync_deadline_timer()
+
+    def _cancel_deadline_timer(self) -> None:
+        tid = self._deadline_timer
+        self._deadline_timer = None
+        self._deadline_target = float("inf")
+        if tid is not None and self._remove_timer is not None:
+            with suppress(ImportError, RuntimeError):
+                self._remove_timer(tid)
+
+    def _on_deadline_timer(self, _tid: int | None = None) -> None:
+        self._deadline_timer = None
+        self._deadline_target = float("inf")
+        self.drain()
+
+    def _sync_deadline_timer(self) -> None:
+        if self._closed or self._add_timer is None:
+            self._cancel_deadline_timer()
+            return
+        if self._deferred_replies or self._deferred_events:
+            target = 0.0
+        else:
+            earliest = float("inf")
+            for req_id, op in self._pending.items():
+                if req_id != self._sync_req_id and op.deadline < earliest:
+                    earliest = op.deadline
+            if earliest == float("inf"):
+                self._cancel_deadline_timer()
+                return
+            target = earliest
+
+        if (
+            self._deadline_timer is not None
+            and abs(self._deadline_target - target) <= 0.005
+        ):
+            return
+        self._cancel_deadline_timer()
+        delay = 0.0 if target == 0.0 else max(0.0, target - time.monotonic())
+        with suppress(ImportError, RuntimeError):
+            self._deadline_timer = int(
+                self._add_timer(self._on_deadline_timer, delay, False)
+            )
+            self._deadline_target = target
+
+    def _cancel_fallback_timer(self) -> None:
+        tid = self._fallback_timer
+        self._fallback_timer = None
+        if tid is not None and self._remove_timer is not None:
+            with suppress(ImportError, RuntimeError):
+                self._remove_timer(tid)
+
+    def _arm_fallback_timer(self) -> None:
+        interval = self._fallback_poll_interval
+        if (
+            self._closed
+            or self._add_timer is None
+            or interval is None
+            or interval <= 0
+            or self._fallback_timer is not None
+        ):
+            return
+        with suppress(ImportError, RuntimeError):
+            self._fallback_timer = int(
+                self._add_timer(self._on_fallback_timer, interval, False)
+            )
+
+    def _on_fallback_timer(self, _tid: int | None = None) -> None:
+        self._fallback_timer = None
+        if self._closed:
+            return
+        self.drain()
+        if not self._closed and self._wake_peer_id is None:
+            self._arm_fallback_timer()
 
     def subscribe(self, on_event: Callable[[dict[str, Any]], Any]) -> None:
         self._check_thread()
@@ -197,26 +267,72 @@ class DaemonTransport:
 
     def start(
         self,
+        boss: Any = None,
+        *,
         add_timer: Callable[[Callable[[int | None], None], float, bool], int]
         | None = None,
-        *,
         remove_timer: Callable[[int], None] | None = None,
-        watch: FdWatch | None = None,
-        is_busy_ui: Callable[[], bool] | None = None,
+        fallback_poll_interval: float | None = None,
     ) -> None:
         self._check_thread()
         self._closed = False
-        self._is_busy_ui = is_busy_ui or self._is_busy_ui
+        if boss is not None and boss is not self._boss:
+            self._uninstall_peer_hook()
+            self._boss = boss
+        if add_timer is not None:
+            self._add_timer = add_timer
+        if remove_timer is not None:
+            self._remove_timer = remove_timer
+        if fallback_poll_interval is not None:
+            self._fallback_poll_interval = fallback_poll_interval
+
+        if self._can_use_peer_wakeup():
+            self._install_peer_hook()
         with suppress(OSError):
             self._ensure_proc()
-        new_watch = watch or (
-            TimerFdWatch(add_timer, remove_timer) if add_timer is not None else None
-        )
-        if new_watch is not None:
-            if self._watch is not None:
-                self._watch.stop()
-            self._watch = new_watch
-            self._watch.start(self.poll, self.poll_interval)
+        if (
+            not self._can_use_peer_wakeup()
+            and self._fallback_poll_interval is not None
+            and self._fallback_poll_interval > 0
+        ):
+            self._arm_fallback_timer()
+        self._sync_deadline_timer()
+
+    def _bind_notify_listener(self) -> tuple[socket.socket, str, str]:
+        notify_dir = tempfile.mkdtemp(prefix="kh-", dir=_notify_socket_base_dir())
+        notify_path = os.path.join(notify_dir, "w.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(notify_path)
+            os.chmod(notify_path, 0o600)
+            srv.listen(1)
+            srv.settimeout(_NOTIFY_ACCEPT_TIMEOUT)
+        except OSError:
+            with suppress(OSError):
+                srv.close()
+            with suppress(OSError):
+                os.unlink(notify_path)
+            with suppress(OSError):
+                os.rmdir(notify_dir)
+            raise
+        return srv, notify_path, notify_dir
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+        with suppress(OSError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        with suppress(OSError):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if proc.poll() is None:
+            with suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=0.3)
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
+            with suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=0.3)
 
     def _ensure_proc(self) -> subprocess.Popen[bytes]:
         if self._closed:
@@ -224,17 +340,71 @@ class DaemonTransport:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
+
         cmd = [self._daemon_bin or find_ui_binary(), "daemon"]
         if self._socket_path:
             cmd.extend(["--socket", self._socket_path])
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            env=self._env,
-        )
+
+        use_peer = self._can_use_peer_wakeup()
+        notify_srv: socket.socket | None = None
+        notify_path = ""
+        notify_dir = ""
+        if use_peer:
+            notify_srv, notify_path, notify_dir = self._bind_notify_listener()
+            cmd.extend(["--notify-sock", notify_path])
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                env=self._env,
+            )
+        except OSError:
+            if notify_srv is not None:
+                with suppress(OSError):
+                    os.unlink(notify_path)
+                with suppress(OSError):
+                    os.rmdir(notify_dir)
+                with suppress(OSError):
+                    notify_srv.close()
+            raise
+
+        if notify_srv is not None:
+            conn: socket.socket | None = None
+            try:
+                conn, _ = notify_srv.accept()
+            except OSError as exc:
+                self._terminate_proc(proc)
+                msg = f"kitty-herdr daemon failed to connect wakeup socket: {exc}"
+                log_kitty_error(msg)
+                raise ConnectionError(msg) from exc
+            finally:
+                with suppress(OSError):
+                    os.unlink(notify_path)
+                with suppress(OSError):
+                    os.rmdir(notify_dir)
+                with suppress(OSError):
+                    notify_srv.close()
+
+            assert conn is not None
+            conn.setblocking(False)
+            self._install_peer_hook()
+            wake_fd = conn.detach()
+            try:
+                peer_id = int(self._boss.child_monitor.inject_peer(wake_fd))
+            except Exception as exc:
+                with suppress(OSError):
+                    os.close(wake_fd)
+                self._terminate_proc(proc)
+                raise ConnectionError(f"kitty inject_peer failed: {exc}") from exc
+            if peer_id > 0:
+                self._wake_peer_id = peer_id
+            else:
+                log_kitty_error("kitty inject_peer returned 0 (peer table full)")
+
         assert proc.stdin is not None and proc.stdout is not None
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
@@ -246,23 +416,13 @@ class DaemonTransport:
         return proc
 
     def _drop_proc(self, error: Exception) -> None:
+        if self._wake_peer_id is not None:
+            self._stale_peer_ids.add(self._wake_peer_id)
+            self._wake_peer_id = None
         proc, self._proc, self._stdout_fd = self._proc, None, None
         self._rx.clear()
         if proc is not None:
-            with suppress(OSError):
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            with suppress(OSError):
-                if proc.stdout is not None:
-                    proc.stdout.close()
-            if proc.poll() is None:
-                with suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.3)
-            if proc.poll() is None:
-                with suppress(OSError):
-                    proc.terminate()
-                with suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.3)
+            self._terminate_proc(proc)
         for req_id in list(self._pending):
             op = self._pending.pop(req_id)
             if req_id == self._sync_req_id:
@@ -283,6 +443,7 @@ class DaemonTransport:
         except OSError as exc:
             err = ConnectionError(f"kitty-herdr daemon write failed: {exc}")
             self._drop_proc(err)
+            self._sync_deadline_timer()
             raise err from exc
 
     def notify(self, op: str, payload: dict[str, Any] | None = None) -> None:
@@ -291,7 +452,7 @@ class DaemonTransport:
             self._pending_recovery = bool(payload.get("pending"))
         if self._closed:
             return
-        if self._proc is None or self._proc.poll() is not None:
+        if op == "cancel" and (self._proc is None or self._proc.poll() is not None):
             return
         with suppress(OSError):
             self._send_raw({"op": op, **(payload or {})})
@@ -300,6 +461,7 @@ class DaemonTransport:
         self._check_thread()
         self._pending.pop(req_id, None)
         self.notify("cancel", {"target_id": req_id})
+        self._sync_deadline_timer()
 
     def request_async(
         self,
@@ -332,8 +494,9 @@ class DaemonTransport:
             self._send_raw(msg)
         except Exception:
             self._pending.pop(req_id, None)
+            self._sync_deadline_timer()
             raise
-        self.kick()
+        self._sync_deadline_timer()
         return req_id
 
     def request_sync(
@@ -385,23 +548,25 @@ class DaemonTransport:
             self._sync_req_id, self._sync_result = prev_sync, prev_res
             if req_id is not None:
                 self._pending.pop(req_id, None)
-            if self._deferred_replies or self._deferred_events:
-                self.kick()
+            self._sync_deadline_timer()
         if not ok:
             raise value
         return value
 
-    def poll(self) -> None:
+    def drain(self) -> None:
         self._check_thread()
         if self._closed:
             return
         if self._proc is None or self._proc.poll() is not None:
             if self._proc is not None:
-                self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
+                self._drain_rx()
+                if self._proc is not None:
+                    self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
         else:
             self._drain_rx()
         self._expire_pending(time.monotonic())
         self._dispatch()
+        self._sync_deadline_timer()
 
     def _drain_rx(self) -> None:
         fd = self._stdout_fd
@@ -489,9 +654,11 @@ class DaemonTransport:
     def close(self) -> None:
         self._check_thread()
         self._closed = True
-        if self._watch is not None:
-            self._watch.stop()
-            self._watch = None
+        self._cancel_deadline_timer()
+        self._cancel_fallback_timer()
+        self._uninstall_peer_hook()
+        self._boss = None
+        self._stale_peer_ids.clear()
         self._drop_proc(ConnectionError("kitty-herdr daemon transport closed"))
         self._deferred_replies.clear()
         self._deferred_events.clear()

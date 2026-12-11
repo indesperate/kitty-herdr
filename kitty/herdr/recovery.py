@@ -23,14 +23,13 @@ from .common import (
 from .rpc import HerdrClient, HerdrRPCError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
 
     from .store import WorkspaceStore
     from .windows import WindowRegistry
 
 _AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _DROPPED_SESSION_TTL_SECONDS = 60.0
-_SHUTDOWN_SAVE_TIMEOUT_SECONDS = 2.0
 
 
 class RecoveryManager:
@@ -57,8 +56,6 @@ class RecoveryManager:
         self._is_shutting_down = is_shutting_down
         self._on_pending_recovery_changed = on_pending_recovery_changed
         self._last_pending_recovery = False
-        self._active_save_reqs: dict[SessionKey, int] = {}
-        self._pending_saves: dict[SessionKey, SessionSnapshot] = {}
         self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
         self._autosave_timers: dict[int, int] = {}
         self._dropped_panes: dict[SessionKey, set[str]] = {}
@@ -137,51 +134,15 @@ class RecoveryManager:
                 "updated_ms": int(time.time() * 1000),
             }
             self._last_saved_layout[key] = layout_payload
-            self._pending_saves[key] = full_snap
-            self._kick_save(key)
+            try:
+                self._store.save_snapshot_notify(key, full_snap)
+            except RECOVERABLE_ERRORS as exc:
+                self._last_saved_layout.pop(key, None)
+                log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
 
         tid = schedule_kitty_timer(_AUTOSAVE_DEBOUNCE_SECONDS, _fire)
         if tid is not None:
             self._autosave_timers[os_wid] = tid
-
-    def _kick_save(self, key: SessionKey) -> None:
-        if key in self._active_save_reqs or self._is_shutting_down():
-            return
-        snap = self._pending_saves.pop(key, None)
-        if snap is None:
-            return
-
-        def _on_done(_written: bool) -> None:
-            self._active_save_reqs.pop(key, None)
-            if key in self._pending_saves and not self._is_shutting_down():
-                self._kick_save(key)
-
-        def _on_error(exc: Exception) -> None:
-            self._active_save_reqs.pop(key, None)
-            if key not in self._pending_saves:
-                self._last_saved_layout.pop(key, None)
-            log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
-            if key in self._pending_saves and not self._is_shutting_down():
-                self._kick_save(key)
-
-        try:
-            req_id = self._store.save_snapshot_async(
-                key,
-                snap,
-                on_done=_on_done,
-                on_error=_on_error,
-            )
-        except RECOVERABLE_ERRORS as exc:
-            self._last_saved_layout.pop(key, None)
-            log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
-            return
-        self._active_save_reqs[key] = req_id
-
-    def cancel_pending_saves(self, keys: Iterable[SessionKey]) -> None:
-        for key in keys:
-            self._pending_saves.pop(key, None)
-            if (req_id := self._active_save_reqs.pop(key, None)) is not None:
-                self._client.transport.cancel(req_id)
 
     def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
@@ -195,13 +156,11 @@ class RecoveryManager:
             **snap,
             "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
         }
-        self.cancel_pending_saves((key,))
         self._store.save_snapshot(key, full_snap, touch=True)
         self._last_saved_layout[key] = layout_payload
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
-        self.cancel_pending_saves((key,))
         self._store.drop_snapshot(key)
 
     def has_pending_recovery(self) -> bool:
@@ -408,14 +367,3 @@ class RecoveryManager:
             self._client.transport.cancel(self._resync_req_id)
             self._resync_req_id = None
         self._resync_pending = False
-        for req_id in list(self._active_save_reqs.values()):
-            self._client.transport.cancel(req_id)
-        self._active_save_reqs.clear()
-        while self._pending_saves:
-            key, snap = self._pending_saves.popitem()
-            with suppress(*RECOVERABLE_ERRORS):
-                self._store.save_snapshot(
-                    key,
-                    snap,
-                    timeout=_SHUTDOWN_SAVE_TIMEOUT_SECONDS,
-                )

@@ -62,7 +62,16 @@ pub fn run(initial_view: &str) -> io::Result<()> {
 
         flush_actions(&mut host, &mut ctrl)?;
 
-        let timeout = next_anim.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let mut elapsed_tick = false;
+        let timeout = if let Some(deadline) = next_anim {
+            Some(deadline.saturating_duration_since(Instant::now()))
+        } else if !ctrl.hiding && !ctrl.closing && ctrl.has_snapshot {
+            let t = ui::elapsed_refresh_interval(&ctrl.snapshot);
+            elapsed_tick = t.is_some();
+            t
+        } else {
+            None
+        };
         let events = host.poll_events(timeout)?;
 
         if let Some(deadline) = next_anim
@@ -75,6 +84,8 @@ pub fn run(initial_view: &str) -> io::Result<()> {
             } else {
                 next_anim = None;
             }
+        } else if elapsed_tick && events.is_empty() && !ctrl.hiding {
+            dirty = true;
         }
 
         for ev in events {
@@ -116,6 +127,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                         dirty = true;
                     }
                 }
+                TermEvent::MouseDrag { .. } | TermEvent::MouseUp { .. } => {}
                 TermEvent::MouseLeave => {
                     if ctrl.hover_rail.is_some()
                         || !ctrl.hover_left.is_empty()

@@ -1,41 +1,128 @@
 #!/usr/bin/env python3
-"""End-to-end test: Python Boss DaemonTransport/HerdrClient/WorkspaceStore -> kitty-herdr daemon -> mock herdr-core."""
+"""End-to-end test: Python Boss -> kitty-herdr daemon / launch-pane -> mock herdr-core -> hub."""
 
 from __future__ import annotations
 
 import base64
-import gc
 import json
 import os
 import pty
+import queue
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import weakref
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN = REPO_ROOT / "target" / "release" / "kitty-herdr"
 sys.path.insert(0, str(REPO_ROOT / "kitty"))
 
-from herdr.common import SessionKey, encode_hub_snapshot_dcs  # noqa: E402
-from herdr.engine import HerdrEngine  # noqa: E402
-from herdr.rpc import HcEventSubscriber, HerdrClient  # noqa: E402
-from herdr.store import WorkspaceStore  # noqa: E402
-from herdr.transport import DaemonTransport  # noqa: E402
+from herdr.common import SessionKey, encode_hub_snapshot_dcs
+from herdr.drop import (
+    parse_uri_list_paths,
+    validate_and_quote_local_paths,
+)
+from herdr.rpc import HcEventSubscriber, HerdrClient
+from herdr.store import WorkspaceStore
+from herdr.transport import DaemonTransport
 
 FRAME_HDR = struct.Struct("<IBI")
 
 
 def _send_frame(conn: socket.socket, ch: int, kind: int, payload: bytes) -> None:
     conn.sendall(FRAME_HDR.pack(ch, kind, len(payload)) + payload)
+
+
+class FakeKittyPeerBoss:
+    """Simulates Kitty's C KittyPeerMon (child_monitor.inject_peer) + main-loop dispatch."""
+
+    def __init__(self) -> None:
+        self._peer_seq = 0
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._main_q: queue.Queue[tuple[bytes, int, bool]] = queue.Queue()
+        self.wake_frames = 0
+        self.timers: dict[int, tuple[float, Any]] = {}
+        self._timer_seq = 0
+        self.child_monitor = self
+
+    def inject_peer(self, fd: int) -> int:
+        self._peer_seq += 1
+        peer_id = self._peer_seq
+        t = threading.Thread(
+            target=self._pump_peer, args=(fd, peer_id), daemon=True
+        )
+        self._threads.append(t)
+        t.start()
+        return peer_id
+
+    def _pump_peer(self, fd: int, peer_id: int) -> None:
+        sock = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+        os.close(fd)
+        sock.settimeout(0.05)
+        buf = bytearray()
+        prefix = b"\x1bP@kitty-cmd{"
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = sock.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    self._main_q.put((b"peer_death", peer_id, True))
+                    return
+                buf.extend(chunk)
+                while buf.startswith(prefix):
+                    end = buf.find(b"\x1b\\", len(prefix))
+                    if end < 0:
+                        break
+                    frame = bytes(buf[: end + 2])
+                    del buf[: end + 2]
+                    self.wake_frames += 1
+                    self._main_q.put((frame, peer_id, True))
+        finally:
+            sock.close()
+
+    def pump_main_loop(self, timeout: float = 0.05) -> None:
+        """Deliver queued KittyPeerMon messages on the owning main thread."""
+        try:
+            item = self._main_q.get(timeout=timeout)
+        except queue.Empty:
+            return
+        self.peer_message_received(*item)
+        while True:
+            try:
+                item = self._main_q.get_nowait()
+            except queue.Empty:
+                break
+            self.peer_message_received(*item)
+
+    def peer_message_received(
+        self, msg_bytes: bytes, peer_id: int, is_remote_control: bool
+    ) -> Any:
+        return None
+
+    def add_timer(self, cb: Any, delay: float, repeats: bool = False) -> int:
+        self._timer_seq += 1
+        self.timers[self._timer_seq] = (delay, cb)
+        return self._timer_seq
+
+    def remove_timer(self, tid: int) -> None:
+        self.timers.pop(tid, None)
+
+    def close(self) -> None:
+        self._stop.set()
+        for t in self._threads:
+            t.join(timeout=1.0)
 
 
 class MockHerdrCore:
@@ -58,14 +145,18 @@ class MockHerdrCore:
             }
         }
         self.conflict_once = True
+        self.terminal_list_calls = 0
+        self.terminal_get_calls = 0
+        self.doc_set_calls = 0
         self.labeled: list[tuple[str, dict[str, Any]]] = []
         self.killed: list[str] = []
         self.removed: list[str] = []
         self.puts: list[tuple[str, str, bytes]] = []
+        self.runs: list[dict[str, Any]] = []
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
-        self._srv.listen(4)
+        self._srv.listen(8)
         self._srv.settimeout(0.2)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -83,55 +174,125 @@ class MockHerdrCore:
                 continue
             except OSError:
                 break
-            with conn:
-                self._serve_conn(conn)
+            t = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True)
+            t.start()
 
     def _serve_conn(self, conn: socket.socket) -> None:
-        conn.settimeout(0.2)
-        buf = bytearray()
-        # 1. Read hello line
-        while not self._stop.is_set() and b"\n" not in buf:
-            try:
-                chunk = conn.recv(4096)
-            except TimeoutError:
-                continue
-            if not chunk:
-                return
-            buf.extend(chunk)
-        nl = buf.index(b"\n")
-        hello = json.loads(buf[:nl].decode("utf-8"))
-        del buf[: nl + 1]
-        assert hello["method"] == "hello"
-        conn.sendall(
-            b'{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true}}\n'
-        )
-
-        # 2. Framed requests
-        while not self._stop.is_set():
-            try:
-                chunk = conn.recv(8192)
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            if not chunk:
-                return
-            buf.extend(chunk)
-            while len(buf) >= FRAME_HDR.size:
-                ch, kind, length = FRAME_HDR.unpack_from(buf, 0)
-                if len(buf) < FRAME_HDR.size + length:
-                    break
-                payload = bytes(buf[FRAME_HDR.size : FRAME_HDR.size + length])
-                del buf[: FRAME_HDR.size + length]
-                if ch != 0 or kind != 0:
+        with conn:
+            conn.settimeout(0.2)
+            buf = bytearray()
+            while not self._stop.is_set() and b"\n" not in buf:
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
                     continue
-                req = json.loads(payload.decode("utf-8"))
-                self._handle_rpc(conn, req)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            if b"\n" not in buf:
+                return
+            nl = buf.index(b"\n")
+            hello = json.loads(buf[:nl].decode("utf-8"))
+            del buf[: nl + 1]
+            assert hello["method"] == "hello"
+            framed = bool((hello.get("params") or {}).get("framed", False))
+            hello_reply = {
+                "jsonrpc": "2.0",
+                "id": hello.get("id", 0),
+                "result": {
+                    "generation": 1,
+                    "framed": framed,
+                    "core": {"id": "local-core-id", "name": "workstation"},
+                    "features": ["size_control", "put_chunks"],
+                },
+            }
+            conn.sendall((json.dumps(hello_reply) + "\n").encode("utf-8"))
+
+            if not framed:
+                # Plain line-delimited JSON-RPC (used by `kitty-herdr launch-pane`).
+                while not self._stop.is_set():
+                    while b"\n" not in buf:
+                        try:
+                            chunk = conn.recv(8192)
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            return
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+                    nl = buf.index(b"\n")
+                    req = json.loads(buf[:nl].decode("utf-8"))
+                    del buf[: nl + 1]
+                    reply = self._dispatch_plain(req)
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                return
+
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(8192)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf.extend(chunk)
+                while len(buf) >= FRAME_HDR.size:
+                    ch, kind, length = FRAME_HDR.unpack_from(buf, 0)
+                    if len(buf) < FRAME_HDR.size + length:
+                        break
+                    payload = bytes(buf[FRAME_HDR.size : FRAME_HDR.size + length])
+                    del buf[: FRAME_HDR.size + length]
+                    if ch != 0 or kind != 0:
+                        continue
+                    req = json.loads(payload.decode("utf-8"))
+                    self._handle_rpc(conn, req)
+
+    def _dispatch_plain(self, req: dict[str, Any]) -> dict[str, Any]:
+        rid = req["id"]
+        method = req["method"]
+        params = req.get("params") or {}
+        if method == "terminal.run":
+            self.runs.append(params)
+            on = params.get("on")
+            addr = f"{on}/t99" if on else "t99"
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "address": addr,
+                    "title": "remote-shell",
+                    "argv": params.get("argv") or ["fish"],
+                },
+            }
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
 
     def _handle_rpc(self, conn: socket.socket, req: dict[str, Any]) -> None:
         rid = req["id"]
         method = req["method"]
         params = req.get("params") or {}
+
+        if method == "machine.list":
+            reply = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "machines": [
+                        {
+                            "name": "vps",
+                            "id": "vps-core-id",
+                            "host": "vps-host.lan",
+                            "state": "connected",
+                            "connected_since": 1700000000,
+                        }
+                    ]
+                },
+            }
+            _send_frame(conn, 0, 0, json.dumps(reply).encode("utf-8"))
+            return
 
         if method == "events.subscribe":
             reply = {
@@ -146,59 +307,109 @@ class MockHerdrCore:
                             "state": "live",
                             "pid": 101,
                             "rm": True,
+                            "cwd": "/tmp/work",
+                            "argv": ["nvim"],
                             "labels": {"kitty_session": "dev"},
-                        }
+                        },
+                        {
+                            "address": "t2",
+                            "state": "live",
+                            "pid": 202,
+                            "rm": True,
+                            "cwd": "/tmp/other",
+                            "argv": ["fish"],
+                            "labels": {"kitty_session": "detached"},
+                        },
+                        {
+                            "address": "t4",
+                            "state": "live",
+                            "pid": 404,
+                            "rm": False,
+                            "parent": "local-core-id/t1",
+                            "cwd": "/tmp/work",
+                            "argv": ["cargo", "test"],
+                            "labels": {},
+                        },
+                        {
+                            "address": "vps/t1",
+                            "state": "live",
+                            "pid": 501,
+                            "rm": True,
+                            "cwd": "/srv/init",
+                            "argv": ["bash"],
+                            "labels": {"kitty_session": "api"},
+                        },
+                        {
+                            "address": "vps/t3",
+                            "state": "live",
+                            "pid": 503,
+                            "rm": False,
+                            "parent": "vps-host.lan/t1",
+                            "cwd": "/srv/init",
+                            "argv": ["claude"],
+                            "labels": {},
+                        },
                     ],
                 },
             }
             _send_frame(conn, 0, 0, json.dumps(reply).encode("utf-8"))
-            ev = {
-                "jsonrpc": "2.0",
-                "method": "event",
-                "params": {
-                    "seq": 11,
-                    "type": "status",
-                    "terminal": "t1",
-                    "data": {"status": {"state": "blocked", "app": "claude"}},
+            events = [
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "seq": 11,
+                        "type": "status",
+                        "terminal": "t1",
+                        "data": {
+                            "status": {
+                                "state": "blocked",
+                                "app": "claude",
+                                "title": "Approve tool",
+                            },
+                            "status_ms": 1700001000000,
+                        },
+                    },
                 },
-            }
-            _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "seq": 12,
+                        "type": "foreground",
+                        "terminal": "vps/t3",
+                        "data": {
+                            "pid": 600,
+                            "name": "claude",
+                            "argv": ["claude"],
+                            "cwd": "/srv/remote/app",
+                        },
+                    },
+                },
+            ]
+            for ev in events:
+                _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
             return
 
         if method == "terminal.list":
-            res: dict[str, Any] = {
-                "machines": [{"name": "vps", "state": "connected"}],
-                "terminals": [
-                    {
-                        "address": "t1",
-                        "state": "live",
-                        "pid": 101,
-                        "rm": True,
-                        "cwd": "/tmp/work",
-                        "argv": ["nvim"],
-                        "labels": {"kitty_session": "dev"},
-                        "status": {
-                            "state": "blocked",
-                            "app": "claude",
-                            "title": "Approve tool",
-                        },
-                    },
-                    {
-                        "address": "t2",
-                        "state": "live",
-                        "pid": 202,
-                        "rm": True,
-                        "cwd": "/tmp/other",
-                        "argv": ["fish"],
-                        "labels": {"kitty_session": "detached"},
-                    },
-                ],
-            }
+            self.terminal_list_calls += 1
             _send_frame(
                 conn,
                 0,
                 0,
-                json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode(),
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": rid, "result": {"machines": [], "terminals": []}}
+                ).encode(),
+            )
+            return
+
+        if method == "terminal.get":
+            self.terminal_get_calls += 1
+            _send_frame(
+                conn,
+                0,
+                0,
+                json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
             )
             return
 
@@ -218,6 +429,7 @@ class MockHerdrCore:
             return
 
         if method == "doc.set":
+            self.doc_set_calls += 1
             if self.conflict_once:
                 self.conflict_once = False
                 self.doc_version += 1
@@ -238,7 +450,9 @@ class MockHerdrCore:
                     ).encode(),
                 )
                 return
-            assert params["version"] == self.doc_version
+            assert params["version"] == self.doc_version, (
+                f"CAS mismatch: got {params['version']}, expected {self.doc_version}"
+            )
             self.doc_version += 1
             self.doc_val = params["value"] or {}
             _send_frame(
@@ -246,11 +460,7 @@ class MockHerdrCore:
                 0,
                 0,
                 json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "result": {"version": self.doc_version},
-                    }
+                    {"jsonrpc": "2.0", "id": rid, "result": {"version": self.doc_version}}
                 ).encode(),
             )
             return
@@ -258,10 +468,22 @@ class MockHerdrCore:
         if method == "terminal.label":
             self.labeled.append((params["terminal"], params["labels"]))
             _send_frame(
+                conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
+            )
+            return
+
+        if method == "terminal.put":
+            raw = base64.b64decode(params["data"])
+            name = params["name"]
+            self.puts.append((params["terminal"], name, raw))
+            remote_path = f"/tmp/hc-files/{name}"
+            _send_frame(
                 conn,
                 0,
                 0,
-                json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": rid, "result": {"path": remote_path}}
+                ).encode(),
             )
             return
 
@@ -298,57 +520,12 @@ class MockHerdrCore:
         if method == "terminal.rm":
             self.removed.append(params["terminal"])
             _send_frame(
-                conn,
-                0,
-                0,
-                json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
+                conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
             )
             return
 
-        if method == "terminal.put":
-            raw = base64.b64decode(params["data"])
-            name = params["name"]
-            self.puts.append((params["terminal"], name, raw))
-            if name == "fail.txt":
-                _send_frame(
-                    conn,
-                    0,
-                    0,
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": rid,
-                            "error": {
-                                "code": -32000,
-                                "message": "permission denied",
-                                "data": {"kind": "io"},
-                            },
-                        }
-                    ).encode(),
-                )
-            else:
-                _send_frame(
-                    conn,
-                    0,
-                    0,
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": rid,
-                            "result": {
-                                "path": f"/tmp/herdr-put/{name}",
-                                "bytes": len(raw),
-                            },
-                        }
-                    ).encode(),
-                )
-            return
-
         _send_frame(
-            conn,
-            0,
-            0,
-            json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode(),
+            conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
         )
 
 
@@ -382,11 +559,58 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
         os.close(master_fd)
 
 
+def _test_launch_pane(sock: Path, td: Path) -> None:
+    fake_bin = td / "bin"
+    fake_bin.mkdir()
+    hc_script = fake_bin / "hc"
+    hc_script.write_text('#!/bin/sh\necho "FAKE_HC:$*"\n', encoding="utf-8")
+    hc_script.chmod(hc_script.stat().st_mode | stat.S_IEXEC)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [
+            str(BIN),
+            "launch-pane",
+            "--machine",
+            "vps",
+            "--session",
+            "api",
+            "--cwd",
+            "/srv/remote/app",
+            "--cols",
+            "120",
+            "--rows",
+            "40",
+            "--default-shell",
+            "--socket",
+            str(sock),
+            "--",
+            "/usr/bin/login",
+            "-fp",
+            "user",
+        ],
+        env=env,
+        capture_output=True,
+        timeout=5.0,
+        check=True,
+    )
+    out = proc.stdout.decode("utf-8", "replace")
+    id_b64 = base64.b64encode(b"vps/t99").decode("ascii")
+    sess_b64 = base64.b64encode(b"vps:api").decode("ascii")
+    assert f"\x1b]1337;SetUserVar=hc_id={id_b64}\x07" in out, f"missing hc_id OSC: {out!r}"
+    assert f"\x1b]1337;SetUserVar=hc_session={sess_b64}\x07" in out, f"missing hc_session OSC: {out!r}"
+    assert "\x1b]0;remote-shell\x07" in out, f"missing title OSC: {out!r}"
+    assert "FAKE_HC:attach --history 2000 vps/t99" in out, f"missing hc attach exec: {out!r}"
+
+
 def main() -> None:
     assert BIN.is_file(), f"Build release binary first: {BIN}"
-    with tempfile.TemporaryDirectory(prefix="kitty-herdr-daemon-e2e.") as td:
-        sock = Path(td) / "hc.sock"
+    with tempfile.TemporaryDirectory(prefix="kitty-herdr-daemon-e2e.") as td_str:
+        td = Path(td_str)
+        sock = td / "hc.sock"
         srv = MockHerdrCore(sock)
+        fake_boss = FakeKittyPeerBoss()
         bells: list[str] = []
         dirty: list[bool] = []
         transport = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
@@ -398,21 +622,33 @@ def main() -> None:
             on_ui_dirty=dirty.append,
         )
         transport.subscribe(sub.handle_message)
-        transport.start()
+        # Start with KittyPeerMon wakeup (ZERO polling!).
+        transport.start(
+            fake_boss,
+            add_timer=fake_boss.add_timer,
+            remove_timer=fake_boss.remove_timer,
+        )
         try:
-            # 1. Wait for pushed urgent bell event
+            # 1. Zero-poll wakeup delivers urgent bell & ui_dirty automatically!
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not bells:
-                transport.poll()
-                time.sleep(0.01)
+                fake_boss.pump_main_loop(0.05)
             assert bells == ["t1"], f"expected ['t1'], got {bells}"
             assert True in dirty
+            assert fake_boss.wake_frames >= 1, "expected KittyPeerMon wakeup frame"
+            assert not fake_boss.timers, f"expected 0 idle timers, got {fake_boss.timers}"
 
-            # 2. Event state query
-            assert sub.session_for_addr("t1") == "dev"
-            assert not sub.is_lost_or_restarted("t1")
+            # 2. In-RAM EventLines event_state + remote CWD (ZERO terminal.get RPCs!)
+            st_local = client.event_state("t1")
+            assert st_local["session"] == "dev"
+            assert not st_local["lost_or_restarted"]
+            assert st_local["cwd"] == "/tmp/work"
 
-            # 3. CAS save with conflict retry + get
+            st_remote = client.event_state("vps/t3")
+            assert st_remote["cwd"] == "/srv/remote/app"
+            assert srv.terminal_get_calls == 0, "expected 0 terminal.get RPCs"
+
+            # 3. MirrorSync CAS save with conflict retry + coalescing + get
             snap = {
                 "active_tab_index": 0,
                 "tabs": [
@@ -431,7 +667,7 @@ def main() -> None:
             got = store.get_snapshot(SessionKey(None, "dev"))
             assert got is not None and got["tabs"][0]["title"] == "main"
 
-            # 4. Async Hub snapshot build -> feed directly into real kitty-herdr hub PTY!
+            # 4. Async Hub snapshot build -> 0 terminal.list RPCs + live_for parent fix + pre-encoded snapshot_json!
             snap_res: dict[str, Any] = {}
             snap_err: list[Exception] = []
             client.build_hub_snapshot_async(
@@ -450,15 +686,109 @@ def main() -> None:
             )
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not snap_res and not snap_err:
-                transport.poll()
-                time.sleep(0.01)
+                fake_boss.pump_main_loop(0.05)
             assert not snap_err, f"build_hub_snapshot failed: {snap_err}"
-            assert snap_res["counts"] == [0, 1, 0, 0]
-            assert snap_res["snapshot"]["session_tabs"]["detached"][0]["title"] == "editor"
-            dcs = encode_hub_snapshot_dcs(snap_res["snapshot"], shown=True, view="inbox")
+            assert srv.terminal_list_calls == 0, (
+                f"expected 0 terminal.list RPCs with EventLines, got {srv.terminal_list_calls}"
+            )
+            assert snap_res["counts"] == [0, 1, 2, 0], (
+                f"expected [0, 1, 2, 0], got {snap_res['counts']!r}"
+            )
+            assert isinstance(snap_res["snapshot_json"], str)
+            parsed_snap = json.loads(snap_res["snapshot_json"])
+            assert parsed_snap["session_tabs"]["detached"][0]["title"] == "editor"
+            # Verify local core_id parent normalization (t4 -> t1 -> session "dev")
+            dev_panes = {p["hc_id"] for p in parsed_snap["session_panes"]["dev"]}
+            assert "t4" in dev_panes, f"t4 missing normalized local parent: {dev_panes}"
+            # Verify remote host parent normalization (vps/t3 -> vps/t1 -> session "vps:api")
+            api_panes = {p["hc_id"] for p in parsed_snap["session_panes"]["vps:api"]}
+            assert "vps/t3" in api_panes, f"vps/t3 missing normalized host parent: {api_panes}"
+            # Verify status_since_ms & unseen on blocked t1
+            osc_t1 = next(e for e in parsed_snap["entries"] if e["hc_id"] == "t1")
+            assert osc_t1["status_since_ms"] == 1700001000000
+            assert osc_t1["unseen"] is True
+
+            dcs = encode_hub_snapshot_dcs(
+                snap_res["snapshot_json"], shown=True, view="inbox", current_session="dev"
+            )
             _verify_hub_consumes_snapshot_dcs(dcs)
 
-            # 5. Store rename + terminal_kill (finished -> rm) + store delete
+            # 5. mark_seen clears unseen and writes labels["herdr.seen"]
+            client.mark_seen("t1")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                addr == "t1" and "herdr.seen" in lbls for addr, lbls in srv.labeled
+            ):
+                fake_boss.pump_main_loop(0.05)
+            assert any(addr == "t1" and "herdr.seen" in lbls for addr, lbls in srv.labeled)
+
+            snap_res2: dict[str, Any] = {}
+            client.build_hub_snapshot_async(
+                ["dev"],
+                {"t1": {"window_id": 5, "tab_title": "code", "window_title": "nvim", "session": "dev"}},
+                {},
+                on_reply=lambda r: snap_res2.update(r),
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not snap_res2:
+                fake_boss.pump_main_loop(0.05)
+            osc_t1_after = next(
+                e for e in json.loads(snap_res2["snapshot_json"])["entries"] if e["hc_id"] == "t1"
+            )
+            assert osc_t1_after["unseen"] is False
+
+            # 6. 2A Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
+            ok_file = td / "my shot's.png"
+            ok_file.write_bytes(b"\x89PNGfake-image-data")
+            sub_dir = td / "folder"
+            sub_dir.mkdir()
+            put_res: dict[str, Any] = {}
+            put_err: list[Exception] = []
+            client.put_files_async(
+                "vps/t3",
+                [str(ok_file), str(sub_dir)],
+                unlink_after=False,
+                on_reply=lambda r: put_res.update(r),
+                on_error=put_err.append,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not put_res and not put_err:
+                fake_boss.pump_main_loop(0.05)
+            assert not put_err, f"put_files failed: {put_err}"
+            assert put_res["paths"] == ["/tmp/hc-files/my shot's.png"]
+            assert put_res["quoted"] == "'/tmp/hc-files/my shot'\\''s.png' "
+            assert len(put_res["refused"]) == 1 and put_res["refused"][0]["name"] == "folder"
+            assert ok_file.exists()
+            assert srv.puts == [("vps/t3", "my shot's.png", b"\x89PNGfake-image-data")]
+
+            tmp_img = td / "clip.png"
+            tmp_img.write_bytes(b"\x89PNGclip")
+            put_res2: dict[str, Any] = {}
+            client.put_files_async(
+                "vps/t3",
+                [str(tmp_img)],
+                unlink_after=True,
+                on_reply=lambda r: put_res2.update(r),
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not put_res2:
+                fake_boss.pump_main_loop(0.05)
+            assert put_res2["paths"] == ["/tmp/hc-files/clip.png"]
+            assert not tmp_img.exists(), "expected unlink_after=True to remove temp file"
+
+            # Verify local URI parsing & control-char rejection helper
+            assert parse_uri_list_paths(b"file:///tmp/a%20b.png\r\n") == ["/tmp/a b.png"]
+            assert validate_and_quote_local_paths(["/tmp/a b.png"]) == "'/tmp/a b.png' "
+            assert validate_and_quote_local_paths(["/tmp/bad\nname"]) is None
+
+            # 7. Non-blocking remote `kitty-herdr launch-pane`
+            _test_launch_pane(sock, td)
+            assert srv.runs and srv.runs[0]["on"] == "vps"
+            assert srv.runs[0]["argv"] == []
+            assert srv.runs[0]["keep"] is True
+            assert srv.runs[0]["cwd"] == "/srv/remote/app"
+
+            # 8. Store rename + terminal_kill (finished -> rm) + store delete
             renamed = store.rename(SessionKey(None, "dev"), "work")
             assert renamed == SessionKey(None, "work")
             assert ("t1", {"kitty_session": "work"}) in srv.labeled
@@ -467,168 +797,15 @@ def main() -> None:
             store.delete(SessionKey(None, "detached"))
             assert "t2" in srv.killed and "t2" in srv.removed
             assert "detached" not in srv.doc_val
-
-            # 6. Remote file drop via HerdrEngine + WindowRegistry -> daemon -> MockHerdrCore
-            _verify_remote_drop_e2e(Path(td), transport, client, srv)
+            assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
         finally:
             transport.close()
+            fake_boss.close()
             srv.close()
     print(
-        "Python Boss -> kitty-herdr daemon -> mock herdr-core -> kitty-herdr hub E2E: OK"
+        "Python Boss (KittyPeerMon 0-poll) -> daemon (EventLines/MirrorSync/put_files) "
+        "-> launch-pane -> hub E2E: OK"
     )
-
-
-class _StubBoss:
-    def __init__(self) -> None:
-        self.all_tab_managers: list[Any] = []
-        self.os_window_map: dict[int, Any] = {}
-        self.window_id_map: dict[int, Any] = {}
-        self.active_window: Any = None
-        self.active_tab_manager: Any = None
-        self.active_tab: Any = None
-        self.errors: list[tuple[str, str]] = []
-
-    def show_error(self, title: str, message: str) -> None:
-        self.errors.append((title, message))
-
-
-class _StubWindow:
-    def __init__(self, wid: int) -> None:
-        self.id = wid
-        self.os_window_id = 1
-        self.user_vars: dict[str, str] = {}
-        self.destroyed = False
-        self.default_drops: list[dict[str, bytes]] = []
-        self.pasted: list[tuple[str, bool, bool]] = []
-
-    def set_user_var(self, key: str, value: str) -> None:
-        self.user_vars[key] = value
-
-    def on_drop(self, drop: dict[str, bytes]) -> None:
-        self.default_drops.append(dict(drop))
-
-    def paste_with_actions(
-        self,
-        text: str,
-        *,
-        from_drop: bool = False,
-        is_uri_list: bool = False,
-    ) -> None:
-        self.pasted.append((text, from_drop, is_uri_list))
-
-
-def _verify_remote_drop_e2e(
-    td: Path,
-    transport: DaemonTransport,
-    client: HerdrClient,
-    srv: MockHerdrCore,
-) -> None:
-    boss = _StubBoss()
-    engine = HerdrEngine(boss, transport=transport, client=client)
-
-    hello_file = td / "hello world.txt"
-    bin_file = td / "bin.dat"
-    fail_file = td / "fail.txt"
-    sub_dir = td / "subdir"
-    hello_file.write_bytes(b"hello remote")
-    bin_file.write_bytes(b"\x00\x01\xff")
-    fail_file.write_bytes(b"boom")
-    sub_dir.mkdir()
-
-    # Local pane: falls through untouched to Window.on_drop
-    local_win = _StubWindow(101)
-    engine.windows.bind(local_win, SessionKey(None, "dev"), "t1")
-    local_payload = {
-        "text/uri-list": f"file://{quote(str(hello_file))}\r\n".encode(),
-    }
-    local_win.on_drop(local_payload)
-    assert len(local_win.default_drops) == 1
-    assert "text/uri-list" in local_payload
-    assert not srv.puts
-
-    # Remote pane: non-file drops fall through untouched
-    remote_win = _StubWindow(102)
-    engine.windows.bind(remote_win, SessionKey("vps", "dev"), "vps/t9")
-    # Re-binding must be idempotent (no double-wrap)
-    first_wrapper = remote_win.on_drop
-    engine.windows.bind(remote_win, SessionKey("vps", "dev"), "vps/t9")
-    engine.windows.ensure_bound(remote_win)
-    assert remote_win.on_drop is first_wrapper
-
-    plain_drop = {"text/plain": b"hello"}
-    remote_win.on_drop(plain_drop)
-    assert remote_win.default_drops[-1] == {"text/plain": b"hello"}
-
-    web_drop = {"text/uri-list": b"https://example.com\r\n"}
-    remote_win.on_drop(web_drop)
-    assert remote_win.default_drops[-1] == {"text/uri-list": b"https://example.com\r\n"}
-    assert "text/uri-list" in web_drop
-    assert not srv.puts
-
-    # Remote pane: mixed drop uploads local files via Rust daemon, preserves order, reports errors
-    uri_lines = [
-        "# comment line",
-        "https://example.com",
-        f"file://{quote(str(hello_file))}",
-        f"file://localhost{quote(str(bin_file))}",
-        "file://other-host/remote/x.txt",
-        f"file://{quote(str(sub_dir))}",
-        f"file://{quote(str(fail_file))}",
-    ]
-    mixed_drop = {"text/uri-list": ("\r\n".join(uri_lines) + "\r\n").encode("utf-8")}
-    prev_default = len(remote_win.default_drops)
-    remote_win.on_drop(mixed_drop)
-    assert len(remote_win.default_drops) == prev_default
-    assert "text/uri-list" not in mixed_drop
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and not remote_win.pasted:
-        transport.poll()
-        time.sleep(0.01)
-
-    assert remote_win.pasted == [
-        (
-            "https://example.com\n"
-            "/tmp/herdr-put/hello world.txt\n"
-            "/tmp/herdr-put/bin.dat\n"
-            "/remote/x.txt",
-            True,
-            True,
-        )
-    ], f"unexpected pasted payload: {remote_win.pasted!r}"
-    assert srv.puts == [
-        ("vps/t9", "hello world.txt", b"hello remote"),
-        ("vps/t9", "bin.dat", b"\x00\x01\xff"),
-        ("vps/t9", "fail.txt", b"boom"),
-    ]
-    assert len(boss.errors) == 1
-    err_title, err_msg = boss.errors[0]
-    assert err_title == "herdr-core (drop)"
-    assert "directories" in err_msg and "permission denied" in err_msg, err_msg
-
-    # Destroyed window before reply: must not call paste_with_actions
-    closing_win = _StubWindow(103)
-    engine.windows.bind(closing_win, SessionKey("vps", "dev"), "vps/t9")
-    puts_before = len(srv.puts)
-    closing_win.on_drop(
-        {"text/uri-list": f"file://{quote(str(hello_file))}\r\n".encode()}
-    )
-    closing_win.destroyed = True
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and len(srv.puts) == puts_before:
-        transport.poll()
-        time.sleep(0.01)
-    # Give daemon reply a moment to arrive and be dispatched
-    for _ in range(10):
-        transport.poll()
-        time.sleep(0.01)
-    assert not closing_win.pasted
-
-    # Window wrapper must not prevent garbage collection of closed windows
-    win_ref = weakref.ref(closing_win)
-    del closing_win
-    gc.collect()
-    assert win_ref() is None
 
 
 if __name__ == "__main__":
