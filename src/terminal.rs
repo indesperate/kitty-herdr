@@ -1,6 +1,21 @@
 use crate::protocol::{BossMessage, encode_hub_osc};
-use crossterm::terminal::{self, WindowSize};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use crate::theme::MOD_UNDERCURL;
+use crossterm::{
+    cursor::MoveTo,
+    queue,
+    style::{
+        Attribute as CtAttr, Color as CtColor, Colors as CtColors, Print, SetAttribute,
+        SetBackgroundColor, SetColors, SetForegroundColor, SetUnderlineColor,
+    },
+    terminal::{self, WindowSize},
+};
+use ratatui::{
+    Terminal,
+    backend::{Backend, ClearType, CrosstermBackend, WindowSize as BackendWindowSize},
+    buffer::Cell,
+    layout::{Position, Size},
+    style::{Color, Modifier},
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::Value;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
@@ -414,6 +429,17 @@ impl InputPerformer {
 
 impl Perform for InputPerformer {
     fn print(&mut self, c: char) {
+        // `vte` dispatches DEL (0x7f) through `print` rather than `execute`; Kitty sends
+        // raw 0x7f for unmodified Backspace even with `CSI > 5 u` enabled.
+        if c == '\x7f' {
+            if !self.in_bracketed_paste {
+                self.push_event(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Backspace,
+                    mods: Modifiers::default(),
+                }));
+            }
+            return;
+        }
         self.text_buf.push(c);
     }
 
@@ -502,9 +528,219 @@ impl Perform for InputPerformer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UlMode {
+    None,
+    Solid,
+    Curly,
+}
+
+fn to_ct_color(c: Color) -> CtColor {
+    match c {
+        Color::Reset => CtColor::Reset,
+        Color::Black => CtColor::Black,
+        Color::Red => CtColor::DarkRed,
+        Color::Green => CtColor::DarkGreen,
+        Color::Yellow => CtColor::DarkYellow,
+        Color::Blue => CtColor::DarkBlue,
+        Color::Magenta => CtColor::DarkMagenta,
+        Color::Cyan => CtColor::DarkCyan,
+        Color::Gray => CtColor::Grey,
+        Color::DarkGray => CtColor::DarkGrey,
+        Color::LightRed => CtColor::Red,
+        Color::LightGreen => CtColor::Green,
+        Color::LightYellow => CtColor::Yellow,
+        Color::LightBlue => CtColor::Blue,
+        Color::LightMagenta => CtColor::Magenta,
+        Color::LightCyan => CtColor::Cyan,
+        Color::White => CtColor::White,
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        Color::Indexed(i) => CtColor::AnsiValue(i),
+    }
+}
+
+fn queue_base_modifier_diff<W: Write>(w: &mut W, from: Modifier, to: Modifier) -> io::Result<()> {
+    let removed = from - to;
+    if removed.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CtAttr::NoReverse))?;
+    }
+    let reset_intensity = removed.intersects(Modifier::BOLD | Modifier::DIM);
+    if reset_intensity {
+        queue!(w, SetAttribute(CtAttr::NormalIntensity))?;
+        if to.contains(Modifier::DIM) {
+            queue!(w, SetAttribute(CtAttr::Dim))?;
+        }
+        if to.contains(Modifier::BOLD) {
+            queue!(w, SetAttribute(CtAttr::Bold))?;
+        }
+    }
+    if removed.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CtAttr::NoItalic))?;
+    }
+    if removed.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CtAttr::NotCrossedOut))?;
+    }
+    if removed.contains(Modifier::HIDDEN) {
+        queue!(w, SetAttribute(CtAttr::NoHidden))?;
+    }
+    if removed.contains(Modifier::SLOW_BLINK) {
+        queue!(w, SetAttribute(CtAttr::NoBlink))?;
+    }
+
+    let added = to - from;
+    if added.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CtAttr::Reverse))?;
+    }
+    if added.contains(Modifier::BOLD) && !reset_intensity {
+        queue!(w, SetAttribute(CtAttr::Bold))?;
+    }
+    if added.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CtAttr::Italic))?;
+    }
+    if added.contains(Modifier::DIM) && !reset_intensity {
+        queue!(w, SetAttribute(CtAttr::Dim))?;
+    }
+    if added.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CtAttr::CrossedOut))?;
+    }
+    if added.contains(Modifier::HIDDEN) {
+        queue!(w, SetAttribute(CtAttr::Hidden))?;
+    }
+    if added.contains(Modifier::SLOW_BLINK) {
+        queue!(w, SetAttribute(CtAttr::SlowBlink))?;
+    }
+    Ok(())
+}
+
+/// Ratatui backend wrapping `CrosstermBackend` with native Kitty SGR `4:3m` curly undercurl support.
+pub struct KittyBackend<W: Write> {
+    inner: CrosstermBackend<W>,
+}
+
+impl<W: Write> KittyBackend<W> {
+    pub const fn new(writer: W) -> Self {
+        Self {
+            inner: CrosstermBackend::new(writer),
+        }
+    }
+}
+
+impl<W: Write> Backend for KittyBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut fg = Color::Reset;
+        let mut bg = Color::Reset;
+        let mut underline_color = Color::Reset;
+        let mut base_mod = Modifier::empty();
+        let mut ul_mode = UlMode::None;
+        let mut last_pos: Option<Position> = None;
+
+        for (x, y, cell) in content {
+            if !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
+                queue!(&mut self.inner, MoveTo(x, y))?;
+            }
+            last_pos = Some(Position { x, y });
+
+            let next_base = cell.modifier - MOD_UNDERCURL;
+            if next_base != base_mod {
+                queue_base_modifier_diff(&mut self.inner, base_mod, next_base)?;
+                base_mod = next_base;
+            }
+
+            let next_ul = if cell.modifier.contains(MOD_UNDERCURL) {
+                UlMode::Curly
+            } else if cell.modifier.contains(Modifier::UNDERLINED) {
+                UlMode::Solid
+            } else {
+                UlMode::None
+            };
+            if next_ul != ul_mode {
+                let attr = match next_ul {
+                    UlMode::None => CtAttr::NoUnderline,
+                    UlMode::Solid => CtAttr::Underlined,
+                    UlMode::Curly => CtAttr::Undercurled,
+                };
+                queue!(&mut self.inner, SetAttribute(attr))?;
+                ul_mode = next_ul;
+            }
+
+            if cell.fg != fg || cell.bg != bg {
+                queue!(
+                    &mut self.inner,
+                    SetColors(CtColors::new(to_ct_color(cell.fg), to_ct_color(cell.bg)))
+                )?;
+                fg = cell.fg;
+                bg = cell.bg;
+            }
+
+            if cell.underline_color != underline_color {
+                queue!(
+                    &mut self.inner,
+                    SetUnderlineColor(to_ct_color(cell.underline_color))
+                )?;
+                underline_color = cell.underline_color;
+            }
+
+            queue!(&mut self.inner, Print(cell.symbol()))?;
+        }
+
+        queue!(
+            &mut self.inner,
+            SetForegroundColor(CtColor::Reset),
+            SetBackgroundColor(CtColor::Reset),
+            SetUnderlineColor(CtColor::Reset),
+            SetAttribute(CtAttr::Reset),
+        )
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<BackendWindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Backend::flush(&mut self.inner)
+    }
+}
+
 /// Manages raw TTY lifecycle, Kitty mouse/keyboard/OSC modes, signals, and Ratatui terminal.
 pub struct TuiHost {
-    pub terminal: Terminal<CrosstermBackend<Stdout>>,
+    pub terminal: Terminal<KittyBackend<Stdout>>,
     pub geom: ScreenGeom,
     input: VtInput,
     winch_rx: UnixStream,
@@ -526,7 +762,7 @@ impl TuiHost {
         }
         out.flush()?;
 
-        let backend = CrosstermBackend::new(out);
+        let backend = KittyBackend::new(out);
         let terminal = Terminal::new(backend)?;
         let geom = ScreenGeom::query();
 
@@ -887,5 +1123,76 @@ mod tests {
                 bracketed_paste: true
             } if text == "hello world"
         ));
+    }
+
+    #[test]
+    fn parses_raw_del_backspace_and_preserves_order() {
+        let mut vt = VtInput::new(test_geom());
+        // Kitty sends raw 0x7f for unmodified Backspace even with CSI > 5 u active.
+        vt.feed(b"abc\x7fd\x1b[127;5u\x1b[200~x\x7fy\x1b[201~");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 5, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            TermEvent::Text { text, bracketed_paste: false } if text == "abc"
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::Key(KeyEvent {
+                code: KeyCode::Backspace,
+                mods,
+            }) if !mods.ctrl && !mods.alt && !mods.shift
+        ));
+        assert!(matches!(
+            &events[2],
+            TermEvent::Text { text, bracketed_paste: false } if text == "d"
+        ));
+        assert!(matches!(
+            events[3],
+            TermEvent::Key(KeyEvent {
+                code: KeyCode::Backspace,
+                mods,
+            }) if mods.ctrl
+        ));
+        assert!(matches!(
+            &events[4],
+            TermEvent::Text { text, bracketed_paste: true } if text == "xy"
+        ));
+    }
+
+    #[test]
+    fn kitty_backend_emits_sgr_curly_and_solid_rgb_underlines() {
+        let mut c_curly = Cell::new("E");
+        c_curly.modifier = MOD_UNDERCURL;
+        c_curly.underline_color = Color::Rgb(0xf3, 0x8b, 0xa8);
+
+        let mut c_solid = Cell::new("W");
+        c_solid.modifier = Modifier::UNDERLINED;
+        c_solid.underline_color = Color::Rgb(0x94, 0xe2, 0xd5);
+
+        let c_plain = Cell::new("P");
+
+        let mut raw = Vec::<u8>::new();
+        {
+            let mut backend = KittyBackend::new(&mut raw);
+            backend
+                .draw(
+                    [(0u16, 0u16, &c_curly), (1, 0, &c_solid), (2, 0, &c_plain)]
+                        .into_iter(),
+                )
+                .unwrap();
+            backend.flush().unwrap();
+        }
+        let out = String::from_utf8(raw).unwrap();
+
+        // Curly undercurl SGR 4:3m + RGB underline color, then transition to straight SGR 4m, then NoUnderline 24m.
+        assert!(out.contains("\x1b[4:3m"), "missing SGR 4:3m in {out:?}");
+        assert!(
+            out.contains("\x1b[58;2;243;139;168m") || out.contains("\x1b[58:2::243:139:168m"),
+            "missing red underline color in {out:?}"
+        );
+        assert!(out.contains("\x1b[4m"), "missing transition to SGR 4m in {out:?}");
+        assert!(out.contains("\x1b[24m"), "missing NoUnderline SGR 24m in {out:?}");
+        assert!(!out.contains("\x1b[6m"), "must never leak RapidBlink SGR 6m: {out:?}");
     }
 }

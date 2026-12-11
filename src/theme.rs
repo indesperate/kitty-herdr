@@ -299,6 +299,27 @@ pub fn render_spans(
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
+/// Cell modifier combination translated by `KittyBackend` into SGR `4:3m` curly undercurl.
+pub const MOD_UNDERCURL: Modifier = Modifier::UNDERLINED.union(Modifier::RAPID_BLINK);
+
+pub fn lerp_rgb(a: Color, b: Color, t: f64) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return if t >= 0.5 { b } else { a };
+    };
+    let t = t.clamp(0.0, 1.0);
+    Color::Rgb(
+        (ar as f64 + (br as f64 - ar as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (ag as f64 + (bg as f64 - ag as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (ab as f64 + (bb as f64 - ab as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    )
+}
+
 pub fn spinner_glyph(frame: usize) -> String {
     format!("{} ", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()])
 }
@@ -309,6 +330,22 @@ pub fn pulse_yellow(frame: usize) -> Color {
     } else {
         blend(YELLOW, 0.55)
     }
+}
+
+/// Smooth 24-bit cosine breathing between dimmed amber and full `YELLOW`.
+pub fn cosine_yellow(frame: usize) -> Color {
+    let phase = ((frame % 20) as f64 / 20.0) * std::f64::consts::TAU;
+    let t = 0.5 + 0.5 * phase.cos();
+    lerp_rgb(blend(YELLOW, 0.56), YELLOW, t)
+}
+
+/// Subtle 24-bit travelling highlight along an active `working` tab underline.
+pub fn shimmer_cyan(frame: usize, cell_idx: usize, span_len: usize) -> Color {
+    let period = span_len.max(4) + 6;
+    let head = (frame as f64 * 0.75) % period as f64;
+    let dist = (head - cell_idx as f64).abs();
+    let wave = (1.0 - dist / 2.8).clamp(0.0, 1.0);
+    lerp_rgb(CYAN, Color::Rgb(0xe8, 0xff, 0xfb), wave * 0.65)
 }
 
 pub fn state_color(state: &str) -> Color {
@@ -332,8 +369,7 @@ pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
     }
 }
 
-pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
-    let mut prog = String::new();
+fn extract_prog_token(app_or_title: &str) -> String {
     for tok in app_or_title.split_whitespace() {
         let base = Path::new(tok)
             .file_name()
@@ -342,10 +378,14 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
             .trim_start_matches('-')
             .to_lowercase();
         if !CMD_WRAPPERS.contains(&base.as_str()) && !base.contains('=') {
-            prog = base;
-            break;
+            return base;
         }
     }
+    String::new()
+}
+
+pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
+    let prog = extract_prog_token(app_or_title);
     if prog.is_empty() {
         return (ICON_TERM, OV1);
     }
@@ -360,6 +400,33 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
         }
     }
     (ICON_TERM, OV1)
+}
+
+/// Return a colored icon only for notable non-shell tools (agents, editors, VCS),
+/// omitting generic terminal/shell icons so tab labels stay uncluttered.
+pub fn notable_program_icon(app_or_title: &str) -> Option<(&'static str, Color)> {
+    const SHELLS: &[&str] = &["fish", "bash", "sh", "zsh", "dash", "ash"];
+    let prog = extract_prog_token(app_or_title);
+    if prog.is_empty() || SHELLS.contains(&prog.as_str()) {
+        return None;
+    }
+    for (names, spec) in PROG_MATCHES {
+        if names.iter().any(|n| SHELLS.contains(n)) {
+            continue;
+        }
+        if names.contains(&prog.as_str()) {
+            return Some(*spec);
+        }
+    }
+    for (names, spec) in PROG_MATCHES {
+        if names.iter().any(|n| SHELLS.contains(n)) {
+            continue;
+        }
+        if names.iter().any(|n| n.len() > 2 && prog.contains(n)) {
+            return Some(*spec);
+        }
+    }
+    None
 }
 
 pub fn surface_bg(
@@ -694,5 +761,23 @@ mod tests {
         );
         assert_eq!(short_cwd("/home/alice/work/foo/bar", 10, true), "~/w/f/bar");
         assert_eq!(short_cwd("/", 10, false), "/");
+    }
+
+    #[test]
+    fn notable_program_icon_skips_shells_and_unknown_titles() {
+        assert!(notable_program_icon("claude --resume foo").is_some());
+        assert!(notable_program_icon("nvim src/bar/ui.rs").is_some());
+        assert!(notable_program_icon("lazygit").is_some());
+        assert!(notable_program_icon("fish").is_none());
+        assert!(notable_program_icon("-zsh").is_none());
+        assert!(notable_program_icon("bash").is_none());
+        assert!(notable_program_icon("workspace-logs").is_none());
+    }
+
+    #[test]
+    fn cosine_and_shimmer_produce_smooth_24bit_rgb() {
+        assert_eq!(cosine_yellow(0), YELLOW);
+        assert_eq!(cosine_yellow(10), blend(YELLOW, 0.56));
+        assert_ne!(shimmer_cyan(0, 0, 10), shimmer_cyan(0, 6, 10));
     }
 }

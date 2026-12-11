@@ -1707,8 +1707,16 @@ impl HubController {
         let req = match ev.code {
             KeyCode::Escape => return self.cancel_mode(),
             KeyCode::Enter => return self.submit_prompt(),
-            KeyCode::Backspace => Some(InputRequest::DeletePrevChar),
-            KeyCode::Delete => Some(InputRequest::DeleteNextChar),
+            KeyCode::Backspace => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::DeletePrevWord
+            } else {
+                InputRequest::DeletePrevChar
+            }),
+            KeyCode::Delete => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::DeleteNextWord
+            } else {
+                InputRequest::DeleteNextChar
+            }),
             KeyCode::Left => Some(if ev.mods.ctrl || ev.mods.alt {
                 InputRequest::GoToPrevWord
             } else {
@@ -1721,6 +1729,7 @@ impl HubController {
             }),
             KeyCode::Home => Some(InputRequest::GoToStart),
             KeyCode::End => Some(InputRequest::GoToEnd),
+            KeyCode::Char('h' | 'H') if ev.mods.ctrl => Some(InputRequest::DeletePrevChar),
             KeyCode::Char('u' | 'U') if ev.mods.ctrl => Some(InputRequest::DeleteLine),
             KeyCode::Char('w' | 'W') if ev.mods.ctrl => Some(InputRequest::DeletePrevWord),
             KeyCode::Char('a' | 'A') if ev.mods.ctrl => Some(InputRequest::GoToStart),
@@ -2360,6 +2369,30 @@ mod tests {
                 .error
                 .contains("already exists")
         );
+
+        // Backspace deletes last char; Ctrl+H deletes another; Ctrl+Backspace deletes word.
+        assert!(ctrl.handle_key(KeyEvent {
+            code: KeyCode::Backspace,
+            mods: Modifiers::default(),
+        }));
+        assert_eq!(ctrl.prompt_input.value(), "de");
+        assert!(ctrl.handle_key(KeyEvent {
+            code: KeyCode::Char('h'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert_eq!(ctrl.prompt_input.value(), "d");
+        assert!(ctrl.handle_text("raft-old", false));
+        assert!(ctrl.handle_key(KeyEvent {
+            code: KeyCode::Backspace,
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert_eq!(ctrl.prompt_input.value(), "draft-");
 
         // Ctrl+U clears line, type valid name, submit -> emits `create`.
         assert!(ctrl.handle_key(KeyEvent {
