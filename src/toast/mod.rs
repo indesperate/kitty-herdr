@@ -249,17 +249,6 @@ fn build_body_spans(
     spans
 }
 
-fn build_footer_spans(hovered: bool) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-    let key_fg = if hovered { T::CYAN } else { T::OV1 };
-    let hint_fg = if hovered { T::SUB0 } else { T::OV0 };
-    let left = vec![
-        T::span_styled("ctrl+;", Some(key_fg), None, hovered),
-        T::span_fg(" · click", hint_fg),
-    ];
-    let right = vec![T::span_fg("rmb hide", hint_fg)];
-    (left, right)
-}
-
 pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered: bool) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -291,7 +280,6 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
     let inner_bg = hovered.then(|| T::blend(accent, 0.14));
     let inner_w = area.width.saturating_sub(2) as usize;
     let (header_left, header_right) = build_header_spans(state, inner_w, accent, icon);
-    let (footer_left, footer_right) = build_footer_spans(hovered);
 
     T::draw_glass_frame(
         buf,
@@ -299,8 +287,8 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
         border_col,
         header_left,
         header_right,
-        footer_left,
-        footer_right,
+        Vec::new(),
+        Vec::new(),
         inner_bg,
     );
 
@@ -387,9 +375,11 @@ mod tests {
         assert!(r1.contains("permission"), "row1 missing kind chip: {r1:?}");
         assert!(r1.contains("Run cargo"), "row1 missing msg: {r1:?}");
 
-        assert!(r2.starts_with("╰─ ") && r2.ends_with('╯'), "row2: {r2:?}");
-        assert!(r2.contains("ctrl+;"), "row2 missing shortcut hint: {r2:?}");
-        assert!(r2.contains("rmb hide"), "row2 missing rmb hint: {r2:?}");
+        assert!(r2.starts_with("╰─") && r2.ends_with('╯'), "row2: {r2:?}");
+        assert!(
+            !r2.contains("ctrl+;") && !r2.contains("rmb hide"),
+            "row2 should omit footer hints: {r2:?}"
+        );
 
         // Translucent Kitty canvas (`Color::Reset`) when idle, matching Hub & Bar.
         assert_eq!(buf[(0, 0)].fg, T::YELLOW);

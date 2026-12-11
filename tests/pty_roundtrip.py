@@ -348,12 +348,15 @@ def test_toast(bin_path: str) -> None:
         )
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
-        # Drain the initial frame (which renders the row-2 hints) before pushing the toast payload.
+        # Drain the initial frame (clean bottom border with no hints) before pushing the toast payload.
         initial = raw
-        if b"rmb hide" not in initial:
-            initial += read_until_bytes(fd, b"rmb hide", timeout=1.0)
-        assert b"ctrl+;" in initial and b"rmb hide" in initial, (
-            f"toast hints missing: {initial!r}"
+        if "╯".encode() not in initial:
+            initial += read_until_bytes(fd, "╯".encode(), timeout=1.0)
+        assert "╰".encode() in initial and "╯".encode() in initial, (
+            f"toast bottom border missing: {initial!r}"
+        )
+        assert b"ctrl+;" not in initial and b"rmb hide" not in initial, (
+            f"toast footer hints should be omitted: {initial!r}"
         )
 
         # Send Boss toast DCS via real encode_toast_dcs and verify glass-framed 3-row render.
