@@ -676,7 +676,7 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
             "error" => errors += 1,
             "blocked" => blocked += 1,
             "working" => working += 1,
-            "done" => done += 1,
+            "done" if e.unseen => done += 1,
             _ => {}
         }
     }
@@ -721,6 +721,15 @@ mod tests {
                     "status_ms": 9000
                 },
                 {
+                    "address": "t_seen_done",
+                    "state": "live",
+                    "pid": 4,
+                    "rm": true,
+                    "labels": {"kitty_session": "dev", "herdr.seen": "6000"},
+                    "status": {"state": "done", "app": "claude"},
+                    "status_ms": 5000
+                },
+                {
                     "address": "t_finished",
                     "state": "finished",
                     "rm": false,
@@ -742,6 +751,7 @@ mod tests {
         );
 
         assert!(snap.entries.iter().all(|e| e.section != "task"));
+        // t_unseen (unseen done) counts toward Bar done badge; t_seen_done does not.
         assert_eq!(snapshot_counts(&snap), [0, 1, 1, 1]);
 
         let by_hc: HashMap<&str, &StatusEntry> = snap
@@ -754,6 +764,9 @@ mod tests {
         assert_eq!(by_hc["t_unseen"].status_since_ms, 5000);
         assert!(by_hc["t_unseen"].unseen);
 
+        assert_eq!(by_hc["t_seen_done"].status_since_ms, 5000);
+        assert!(!by_hc["t_seen_done"].unseen);
+
         assert_eq!(by_hc["t_seen"].status_since_ms, 5000);
         assert!(!by_hc["t_seen"].unseen);
 
@@ -764,10 +777,11 @@ mod tests {
             .iter()
             .map(|p| (p.hc_id.as_str(), p))
             .collect();
-        assert_eq!(panes_by_hc.len(), 3);
+        assert_eq!(panes_by_hc.len(), 4);
         assert!(!panes_by_hc.contains_key("t_finished"));
         assert!(panes_by_hc["t_unseen"].unseen);
         assert_eq!(panes_by_hc["t_unseen"].status_since_ms, 5000);
+        assert!(!panes_by_hc["t_seen_done"].unseen);
         assert!(!panes_by_hc["t_seen"].unseen);
         assert!(!panes_by_hc["t_working"].unseen);
     }

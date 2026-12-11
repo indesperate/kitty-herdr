@@ -210,7 +210,7 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
 }
 
 fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<'static>> {
-    let live_total = state.errors + state.blocked + state.working;
+    let live_total = state.errors + state.blocked + state.working + state.done;
     if live_total == 0 {
         let bg = if hovered {
             T::blend(T::CYAN, 0.22)
@@ -229,8 +229,10 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         T::RED
     } else if state.blocked > 0 {
         T::YELLOW
-    } else {
+    } else if state.working > 0 {
         T::CYAN
+    } else {
+        T::GREEN
     };
     let (cap_bg, body_bg) = if hovered {
         (T::blend(T::CYAN, 0.32), T::blend(T::CYAN, 0.16))
@@ -278,6 +280,17 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
             T::span_styled(T::spinner_glyph(frame), Some(T::CYAN), Some(body_bg), false),
             T::span_styled(
                 state.working.to_string(),
+                Some(num_fg),
+                Some(body_bg),
+                hovered,
+            ),
+        ]);
+    }
+    if state.done > 0 {
+        items.push(vec![
+            T::span_styled(T::ICON_CHECK, Some(T::GREEN), Some(body_bg), true),
+            T::span_styled(
+                format!("{}{}", T::icon_gap(T::ICON_CHECK), state.done),
                 Some(num_fg),
                 Some(body_bg),
                 hovered,
@@ -981,8 +994,8 @@ mod tests {
     }
 
     #[test]
-    fn refined_pills_prune_local_and_done_and_calm_inactive_caps() {
-        let state = BarState {
+    fn refined_pills_show_unseen_done_and_collapse_when_all_zero() {
+        let mut state = BarState {
             session: "dev".into(),
             tabs: vec![
                 BarTab {
@@ -1016,11 +1029,12 @@ mod tests {
         let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
         let line = row_text(&buf, area);
 
-        // Local session omits redundant `local` and static `●`; done-only alerts collapse to compact inbox chip.
+        // Local session omits redundant `local` and static `●`; unseen done renders green check pill.
         assert!(!line.contains("local"), "bar line was: {line:?}");
         assert!(!line.contains('●'), "bar line was: {line:?}");
-        assert!(!line.contains('4'), "done count should be omitted: {line:?}");
         assert!(line.contains("dev"), "session name missing: {line:?}");
+        assert!(line.contains('\u{f00c}'), "done check icon missing: {line:?}");
+        assert!(line.contains('4'), "unseen done count missing: {line:?}");
 
         let sess = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
         assert_eq!(buf[(sess.x0, 0)].bg, T::SURFACE0);
@@ -1047,9 +1061,19 @@ mod tests {
         assert_eq!(buf[(close2.x0, 0)].symbol(), "×");
         assert_eq!(buf[(close2.x0, 0)].fg, T::SURFACE1);
 
-        // Alerts pill stays clickable on the right with compact 4-cell width.
+        // Done-only alerts pill uses GREEN cap accent.
         let alerts = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
-        assert_eq!(alerts.x1 - alerts.x0, 4);
-        assert_eq!(buf[(alerts.x0, 0)].bg, T::TILE_BG);
+        assert_eq!(buf[(alerts.x0, 0)].fg, T::GREEN);
+
+        // When all counts (including unseen done) are 0, alerts pill collapses to compact 4-cell chip.
+        state.done = 0;
+        let mut buf_empty = Buffer::empty(area);
+        let hits_empty = render_bar(&mut buf_empty, area, &state, BarHover::default(), None, 0);
+        let alerts_empty = hits_empty
+            .iter()
+            .find(|h| h.kind == HitKind::Alerts)
+            .unwrap();
+        assert_eq!(alerts_empty.x1 - alerts_empty.x0, 4);
+        assert_eq!(buf_empty[(alerts_empty.x0, 0)].bg, T::TILE_BG);
     }
 }

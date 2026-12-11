@@ -44,6 +44,43 @@ pub fn is_attention_state(state: &str) -> bool {
     matches!(state, "done" | "blocked" | "error")
 }
 
+/// OSC 7501 states that persist past process exit / shell prompt until seen by the user
+/// (matching Kitty's `kitty/program_status.py:UNSEEN_STATES`).
+fn is_unseen_outcome_state(state: &str) -> bool {
+    matches!(state, "done" | "error")
+}
+
+/// Filter a terminal JSON object's `status` and `records` down to sticky OSC 7501
+/// outcome states (`done` | `error`), dropping transient states (`working`, `blocked`,
+/// `idle`). Returns `true` if at least one `done` or `error` record remains.
+fn retain_outcome_records(term: &mut serde_json::Map<String, Value>) -> bool {
+    let keep_root = term
+        .get("status")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("state"))
+        .and_then(Value::as_str)
+        .is_some_and(is_unseen_outcome_state);
+    if !keep_root {
+        term.remove("status");
+    }
+
+    let mut keep_any_rec = false;
+    if let Some(records) = term.get_mut("records").and_then(Value::as_object_mut) {
+        records.retain(|_, v| {
+            v.as_object()
+                .and_then(|o| o.get("state"))
+                .and_then(Value::as_str)
+                .is_some_and(is_unseen_outcome_state)
+        });
+        keep_any_rec = !records.is_empty();
+    }
+    if !keep_any_rec {
+        term.remove("records");
+    }
+
+    keep_root || keep_any_rec
+}
+
 fn attention_priority(state: &str) -> u8 {
     match state {
         "blocked" => 3,
@@ -114,7 +151,7 @@ pub struct EventTracker {
     status_since_ms: HashMap<String, u64>,
     session_by_addr: HashMap<String, String>,
     last_attention: HashMap<String, (String, u64)>,
-    latched_attention: HashMap<String, (String, u64)>,
+    retained_on_reset: HashSet<String>,
     lost_at: HashMap<String, Instant>,
     recently_restarted: HashMap<String, Instant>,
     pub pending_recovery: bool,
@@ -222,17 +259,11 @@ impl EventTracker {
             return None;
         }
         let state = term_effective_state(term);
-        if is_attention_state(state) {
-            let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
-            return Some((state, since_ms));
+        if !is_attention_state(state) {
+            return None;
         }
-        if let Some((latched_state, latched_ms)) = self.latched_attention.get(addr) {
-            let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
-            if *latched_ms > wm {
-                return Some((latched_state.as_str(), *latched_ms));
-            }
-        }
-        None
+        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+        Some((state, since_ms))
     }
 
     fn unseen_attention_state<'a>(&'a self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
@@ -439,22 +470,33 @@ impl EventTracker {
         self.mark_seen_at(addr, now_epoch_ms())
     }
 
+    fn clear_retained_status(&mut self, addr: &str) -> bool {
+        if !self.retained_on_reset.remove(addr) {
+            return false;
+        }
+        if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+            for field in ["status", "records", "reported", "status_ms"] {
+                obj.remove(field);
+            }
+        }
+        self.set_status_since(addr, 0);
+        self.last_attention.remove(addr);
+        true
+    }
+
     pub fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
         let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
-        let live_since = self
+        let state = self
             .terminals
             .get(addr)
             .map(term_effective_state)
-            .filter(|state| is_attention_state(state))
-            .map(|_| self.status_since_ms.get(addr).copied().unwrap_or(0));
-        let latched_since = self.latched_attention.remove(addr).map(|(_, ms)| ms);
-        let since_ms = match (live_since, latched_since) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
-        };
+            .unwrap_or("");
+        if !is_attention_state(state) {
+            return None;
+        }
+        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
         if since_ms <= wm {
+            self.clear_retained_status(addr);
             return None;
         }
         let bumped = now_ms.max(since_ms);
@@ -471,6 +513,7 @@ impl EventTracker {
                 );
             }
         }
+        self.clear_retained_status(addr);
         Some(bumped)
     }
 
@@ -480,12 +523,10 @@ impl EventTracker {
                 .entry(addr.to_owned())
                 .and_modify(|cur| *cur = (*cur).max(ms))
                 .or_insert(ms);
-            if self
-                .latched_attention
-                .get(addr)
-                .is_some_and(|(_, latched_ms)| *latched_ms <= ms)
+            if self.retained_on_reset.contains(addr)
+                && self.status_since_ms.get(addr).copied().unwrap_or(0) <= ms
             {
-                self.latched_attention.remove(addr);
+                self.clear_retained_status(addr);
             }
         }
     }
@@ -504,7 +545,7 @@ impl EventTracker {
         self.seen_watermarks.remove(addr);
         self.session_by_addr.remove(addr);
         self.last_attention.remove(addr);
-        self.latched_attention.remove(addr);
+        self.retained_on_reset.remove(addr);
         self.lost_at.remove(addr);
         if include_recent {
             self.recently_restarted.remove(addr);
@@ -669,9 +710,52 @@ impl EventTracker {
             obj.insert("address".to_owned(), Value::String(addr.to_owned()));
         }
 
+        if let Some(ms) = stored.get("labels").and_then(parse_seen_label) {
+            self.seen_watermarks
+                .entry(addr.to_owned())
+                .and_modify(|cur| *cur = (*cur).max(ms))
+                .or_insert(ms);
+        }
+
+        let is_live = stored.get("state").and_then(Value::as_str) == Some("live");
+        let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+        let incoming_empty = term_effective_state(&stored).is_empty();
+
+        // Keep retained unseen done/error across label updates or resyncs while the
+        // terminal is still live and unseen.
+        let preserved_retained = is_live
+            && incoming_empty
+            && self.retained_on_reset.contains(addr)
+            && prev_ms > wm
+            && self.terminals.get(addr).is_some_and(|prev| {
+                let Some(src) = prev.as_object() else {
+                    return false;
+                };
+                let Some(dst) = stored.as_object_mut() else {
+                    return false;
+                };
+                let mut copied = false;
+                for field in ["status", "records"] {
+                    if let Some(val) = src.get(field) {
+                        dst.insert(field.to_owned(), val.clone());
+                        copied = true;
+                    }
+                }
+                if copied {
+                    dst.insert("status_ms".to_owned(), json!(prev_ms));
+                }
+                copied
+            });
+
+        if !preserved_retained {
+            self.retained_on_reset.remove(addr);
+        }
+
         let new_word = term_effective_state(&stored);
         let rec_ms = stored.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
-        let next_ms = if new_word.is_empty() {
+        let next_ms = if preserved_retained {
+            prev_ms
+        } else if new_word.is_empty() {
             0
         } else if rec_ms > 0 {
             rec_ms
@@ -682,8 +766,6 @@ impl EventTracker {
         };
         self.set_status_since(addr, next_ms);
 
-        self.note_seen_from_labels(addr, stored.get("labels"));
-
         if let Some(sess) = term_label_session(&stored) {
             self.session_by_addr
                 .insert(addr.to_owned(), sess.to_owned());
@@ -691,10 +773,6 @@ impl EventTracker {
             self.session_by_addr.remove(addr);
         }
 
-        let is_live = stored.get("state").and_then(Value::as_str) == Some("live");
-        if !is_live || !new_word.is_empty() {
-            self.latched_attention.remove(addr);
-        }
         if !is_live || !is_attention_state(new_word) {
             self.last_attention.remove(addr);
         } else if seed_attention {
@@ -743,7 +821,7 @@ impl EventTracker {
         tracked.extend(self.terminals.keys().cloned());
         tracked.extend(self.session_by_addr.keys().cloned());
         tracked.extend(self.last_attention.keys().cloned());
-        tracked.extend(self.latched_attention.keys().cloned());
+        tracked.extend(self.retained_on_reset.iter().cloned());
         tracked.extend(self.lost_at.keys().cloned());
         tracked.extend(self.status_since_ms.keys().cloned());
         tracked.extend(self.seen_watermarks.keys().cloned());
@@ -969,58 +1047,80 @@ impl EventTracker {
                     let new_sig = effective_status_sig(data);
                     let new_word = new_sig.as_ref().map_or("", |s| s.state.as_str());
                     let data_ms = data.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
-                    // herdr-core resets status to null ~500ms after a wrapped CLI (`oscrun`)
-                    // exits back to the root shell; latch unseen attention until visited or
-                    // superseded by a new non-empty status.
-                    if new_word.is_empty() {
-                        if is_live && is_attention_state(prev_word) && prev_ms > wm {
-                            self.latched_attention
-                                .insert(addr.to_owned(), (prev_word.to_owned(), prev_ms));
-                        } else if !prev_word.is_empty() {
-                            self.latched_attention.remove(addr);
-                        }
-                    } else {
-                        self.latched_attention.remove(addr);
-                    }
-                    // herdr-core only bumps status_ms when the root state word changes; keyed
-                    // record transitions and same-state re-reports arrive with null or stale ms.
-                    let next_ms = if new_word.is_empty() {
-                        0
-                    } else if new_word != prev_word {
-                        if data_ms > 0 && (prev_ms == 0 || data_ms != prev_ms) {
-                            data_ms
-                        } else {
-                            now_ms
-                        }
-                    } else if data_ms > prev_ms {
-                        data_ms
-                    } else if prev_ms == 0 {
-                        if data_ms > 0 { data_ms } else { now_ms }
-                    } else if prev_ms <= wm && new_sig != prev_sig && now_ms > wm {
-                        now_ms
-                    } else {
-                        prev_ms
-                    };
-                    self.set_status_since(addr, next_ms);
 
-                    if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
-                        for field in ["status", "records", "reported"] {
-                            match data.get(field) {
-                                Some(v) if !v.is_null() => {
-                                    t.insert(field.to_owned(), v.clone());
-                                }
-                                _ => {
-                                    t.remove(field);
+                    // herdr-core's 500ms watch_foreground calls status::reset(t) whenever
+                    // a wrapped CLI (`oscrun`) exits back to the root shell. Match Kitty's
+                    // OSC 7501 semantics (`kitty/program_status.py`): drop transient states
+                    // (`working`, `blocked`, `idle`), but retain unseen `done`/`error`
+                    // records on the terminal until visited (`mark_seen`) or superseded.
+                    let retained_outcome = if new_word.is_empty() && is_live && prev_ms > wm {
+                        self.terminals
+                            .get_mut(addr)
+                            .and_then(Value::as_object_mut)
+                            .is_some_and(retain_outcome_records)
+                    } else {
+                        false
+                    };
+
+                    if retained_outcome {
+                        self.retained_on_reset.insert(addr.to_owned());
+                        self.set_status_since(addr, prev_ms);
+                        if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
+                        {
+                            t.insert("status_ms".to_owned(), json!(prev_ms));
+                        }
+                        if let Some(surviving) = self
+                            .terminals
+                            .get(addr)
+                            .map(term_effective_state)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.last_attention
+                                .insert(addr.to_owned(), (surviving.to_owned(), prev_ms));
+                        }
+                    } else {
+                        self.retained_on_reset.remove(addr);
+                        // herdr-core only bumps status_ms when the root state word changes; keyed
+                        // record transitions and same-state re-reports arrive with null or stale ms.
+                        let next_ms = if new_word.is_empty() {
+                            0
+                        } else if new_word != prev_word {
+                            if data_ms > 0 && (prev_ms == 0 || data_ms != prev_ms) {
+                                data_ms
+                            } else {
+                                now_ms
+                            }
+                        } else if data_ms > prev_ms {
+                            data_ms
+                        } else if prev_ms == 0 {
+                            if data_ms > 0 { data_ms } else { now_ms }
+                        } else if prev_ms <= wm && new_sig != prev_sig && now_ms > wm {
+                            now_ms
+                        } else {
+                            prev_ms
+                        };
+                        self.set_status_since(addr, next_ms);
+
+                        if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
+                        {
+                            for field in ["status", "records", "reported"] {
+                                match data.get(field) {
+                                    Some(v) if !v.is_null() => {
+                                        t.insert(field.to_owned(), v.clone());
+                                    }
+                                    _ => {
+                                        t.remove(field);
+                                    }
                                 }
                             }
+                            if next_ms > 0 {
+                                t.insert("status_ms".to_owned(), json!(next_ms));
+                            } else {
+                                t.remove("status_ms");
+                            }
                         }
-                        if next_ms > 0 {
-                            t.insert("status_ms".to_owned(), json!(next_ms));
-                        } else {
-                            t.remove("status_ms");
-                        }
+                        self.check_attention(addr, &mut out);
                     }
-                    self.check_attention(addr, &mut out);
                 }
             }
             "turn" => {
@@ -1117,7 +1217,7 @@ impl EventTracker {
                     }
                     self.lost_at.remove(addr);
                     self.last_attention.remove(addr);
-                    self.latched_attention.remove(addr);
+                    self.clear_retained_status(addr);
                 }
             }
             "removed" if !addr.is_empty() => {
@@ -1932,7 +2032,8 @@ mod tests {
         }));
 
         // 4. Shell-return status reset (`herdr-core` watch_foreground clears status to null ~500ms
-        //    after `oscrun` exits back to fish/bash) latches unseen attention until visited/marked seen.
+        //    after `oscrun` exits back to fish/bash) retains unseen `done`/`error` directly on the
+        //    terminal record so Hub, Bar, and `ctrl+;` all keep seeing it until visited.
         tr.handle_message_at(
             &ev_msg(
                 6,
@@ -1946,6 +2047,14 @@ mod tests {
         );
         assert_eq!(tr.unseen_attention_count(), 1);
         assert_eq!(
+            tr.terminal("t1")
+                .and_then(|t| t.get("status"))
+                .and_then(|s| s.get("msg"))
+                .and_then(Value::as_str),
+            Some("second run"),
+            "retained unseen done record must remain on terminal for Hub & Bar snapshots"
+        );
+        assert_eq!(
             tr.pick_next_attention(Some("t2")),
             Some(AttentionTarget {
                 addr: "t1".to_owned(),
@@ -1956,45 +2065,89 @@ mod tests {
         );
         assert_eq!(tr.pick_next_attention(Some("t1")), None);
 
-        // Visiting/marking seen clears the latched attention cleanly.
-        assert_eq!(tr.mark_seen_at("t1", 9000), Some(9000));
-        assert_eq!(tr.unseen_attention_count(), 0);
-        assert_eq!(tr.pick_next_attention(None), None);
-
-        // 5. Clearing from `working` (e.g. Ctrl+C) or clearing an already-seen attention state
-        //    must NOT latch.
+        // Unrelated label update (full record with null status) preserves retained unseen outcome.
         tr.handle_message_at(
             &ev_msg(
                 7,
-                "status",
+                "labels",
                 "t1",
-                json!({"status": {"state": "working", "app": "sleep"}, "status_ms": 10000}),
+                json!({
+                    "labels": {"kitty_session": "dev", "herdr.seen": "5000", "tag": "x"},
+                    "record": {
+                        "address": "t1",
+                        "state": "live",
+                        "pid": 1,
+                        "status": null,
+                        "records": null,
+                        "labels": {"kitty_session": "dev", "herdr.seen": "5000", "tag": "x"}
+                    }
+                }),
             ),
             false,
             now,
-            10000,
+            8500,
         );
-        tr.handle_message_at(
-            &ev_msg(
-                8,
-                "status",
-                "t1",
-                json!({"status": null, "records": {}, "reported": true, "status_ms": 11000}),
-            ),
-            false,
-            now,
-            11000,
+        assert_eq!(
+            tr.terminal("t1")
+                .and_then(|t| t.get("status"))
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+            Some("done"),
+            "unrelated label update must not wipe retained unseen done"
         );
+
+        // Visiting/marking seen clears the retained status from the terminal (Hub, Bar, & ctrl+;).
+        assert_eq!(tr.mark_seen_at("t1", 9000), Some(9000));
         assert_eq!(tr.unseen_attention_count(), 0);
         assert_eq!(tr.pick_next_attention(None), None);
+        assert!(
+            tr.terminal("t1").and_then(|t| t.get("status")).is_none(),
+            "mark_seen must clear retained outcome record from terminal"
+        );
 
-        // New `working` status supersedes a latched unseen `error` cleanly.
+        // 5. Clearing transient states (`working`, `blocked`) on shell-return reset must NOT retain.
+        for (seq, st, ts) in [(8, "working", 10000u64), (10, "blocked", 11200u64)] {
+            tr.handle_message_at(
+                &ev_msg(
+                    seq,
+                    "status",
+                    "t1",
+                    json!({"status": {"state": st, "app": "sleep"}, "status_ms": ts}),
+                ),
+                false,
+                now,
+                ts,
+            );
+            tr.handle_message_at(
+                &ev_msg(
+                    seq + 1,
+                    "status",
+                    "t1",
+                    json!({"status": null, "records": {}, "reported": true, "status_ms": ts + 500}),
+                ),
+                false,
+                now,
+                ts + 500,
+            );
+            assert_eq!(tr.unseen_attention_count(), 0);
+            assert_eq!(tr.pick_next_attention(None), None);
+            assert!(tr.terminal("t1").and_then(|t| t.get("status")).is_none());
+        }
+
+        // 6. Mixed root `working` + keyed `error` drops transient `working` and retains only `error`.
         tr.handle_message_at(
             &ev_msg(
-                9,
+                12,
                 "status",
                 "t1",
-                json!({"status": {"state": "error", "app": "false"}, "status_ms": 12000}),
+                json!({
+                    "status": {"state": "working", "app": "shell"},
+                    "records": {
+                        "build": {"state": "error", "app": "cargo", "msg": "exit 1"},
+                        "lint": {"state": "working", "app": "ruff"}
+                    },
+                    "status_ms": 12000
+                }),
             ),
             false,
             now,
@@ -2002,7 +2155,7 @@ mod tests {
         );
         tr.handle_message_at(
             &ev_msg(
-                10,
+                13,
                 "status",
                 "t1",
                 json!({"status": null, "records": {}, "reported": true, "status_ms": 12500}),
@@ -2011,13 +2164,23 @@ mod tests {
             now,
             12500,
         );
+        assert!(tr.terminal("t1").and_then(|t| t.get("status")).is_none());
+        let recs = tr
+            .terminal("t1")
+            .and_then(|t| t.get("records"))
+            .and_then(Value::as_object)
+            .expect("retained error record");
+        assert_eq!(recs.len(), 1);
+        assert!(recs.contains_key("build"));
         assert_eq!(
             tr.pick_next_attention(None).map(|t| t.state),
             Some("error".to_owned())
         );
+
+        // New `working` status supersedes a retained unseen `error` cleanly.
         tr.handle_message_at(
             &ev_msg(
-                11,
+                14,
                 "status",
                 "t1",
                 json!({"status": {"state": "working", "app": "sleep"}, "status_ms": 13000}),
@@ -2027,5 +2190,6 @@ mod tests {
             13000,
         );
         assert_eq!(tr.pick_next_attention(None), None);
+        assert!(tr.terminal("t1").and_then(|t| t.get("records")).is_none());
     }
 }
