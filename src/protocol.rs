@@ -105,6 +105,8 @@ pub struct ReplyMessage {
     pub id: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

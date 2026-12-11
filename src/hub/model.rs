@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const SPLIT_MIN_COLS: usize = 64;
+pub const RAIL_MIN_COLS: usize = 76;
 pub const HUB_MIN_ROWS: u16 = 4;
 pub const MACHINE_LOCAL: &str = "";
 
@@ -23,6 +24,7 @@ const NOUNS: [&str; 16] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusCol {
+    Rail,
     Middle,
     Right,
 }
@@ -39,6 +41,8 @@ pub enum Mode {
 pub enum PromptKind {
     New,
     Rename,
+    AddMachine,
+    RenameMachine,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +80,7 @@ pub struct ConfirmState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
+    Machine(String),
     LeftRow(String),
     Tile(String),
 }
@@ -88,39 +93,27 @@ pub struct DeleteHit {
     pub target: DeleteTarget,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostHitKind {
-    Prev,
-    Next,
-    Machine(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostPillHit {
-    pub y: u16,
-    pub x0: u16,
-    pub x1: u16,
-    pub kind: HostHitKind,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
-    pub host_pills: Vec<HostPillHit>,
+    pub rail_rows: HashMap<u16, String>,
     pub left_rows: HashMap<u16, usize>,
     pub session_chip: Option<(u16, u16, u16, String)>,
     pub tiles: Vec<Tile>,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
     pub delete_hits: Vec<DeleteHit>,
+    pub rail_x0: u16,
+    pub rail_x1: u16,
     pub left_x0: u16,
     pub left_x1: u16,
     pub right_x0: u16,
     pub right_x1: u16,
-    pub body_y0: u16,
     pub body_y1: u16,
-    pub left_panel: Rect,
-    pub right_panel: Rect,
-    pub modal_rect: Option<Rect>,
     pub inbox_div_y: Option<u16>,
+    pub selected_rail_rect: Option<Rect>,
+    pub selected_left_rect: Option<Rect>,
+    pub sep_y: u16,
+    pub bar_y: u16,
+    pub bot_y: u16,
     pub peek_view_h: u16,
 }
 
@@ -131,12 +124,49 @@ impl HitMap {
             .find(|h| cy == h.y && cx >= h.x0 && cx < h.x1)
             .map(|h| &h.target)
     }
+}
 
-    pub fn hit_host(&self, cx: u16, cy: u16) -> Option<&HostHitKind> {
-        self.host_pills
-            .iter()
-            .find(|h| cy == h.y && cx >= h.x0 && cx < h.x1)
-            .map(|h| &h.kind)
+#[derive(Debug, Clone, Copy)]
+pub struct FrameColors {
+    pub outer_l: Color,
+    pub sep_r: Color,
+    pub sep_v: Color,
+    pub outer_r: Color,
+    pub h_rail: Color,
+    pub h_mid: Color,
+    pub h_right: Color,
+    pub f_rail: bool,
+    pub f_mid: bool,
+}
+
+pub fn frame_colors(
+    active_col: FocusCol,
+    show_rail: bool,
+    show_right: bool,
+    in_normal: bool,
+) -> FrameColors {
+    let f_rail = in_normal && show_rail && active_col == FocusCol::Rail;
+    let f_mid = in_normal && active_col == FocusCol::Middle;
+    let f_right = in_normal && show_right && active_col == FocusCol::Right;
+    let (fc, bc) = (T::CYAN, T::BORDER);
+    FrameColors {
+        outer_l: if if show_rail { f_rail } else { f_mid } {
+            fc
+        } else {
+            bc
+        },
+        sep_r: if f_rail || f_mid { fc } else { bc },
+        sep_v: if f_mid || f_right { fc } else { bc },
+        outer_r: if if show_right { f_right } else { f_mid } {
+            fc
+        } else {
+            bc
+        },
+        h_rail: if f_rail { fc } else { bc },
+        h_mid: if f_mid { fc } else { bc },
+        h_right: if f_right { fc } else { bc },
+        f_rail,
+        f_mid,
     }
 }
 
@@ -167,6 +197,22 @@ pub fn random_session_name() -> String {
 pub fn validate_session_name(raw: &str) -> Result<String, ()> {
     let name = raw.trim();
     if name.is_empty() || name.contains([':', '\n', '\r']) {
+        return Err(());
+    }
+    Ok(name.to_owned())
+}
+
+pub fn validate_machine_name(raw: &str) -> Result<String, ()> {
+    let name = raw.trim();
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || name == "local" {
+        return Err(());
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    if !first_ok || !rest_ok {
         return Err(());
     }
     Ok(name.to_owned())
@@ -494,10 +540,39 @@ pub fn actions_for(
     row: Option<&LeftRow>,
     focus_col: FocusCol,
     snapshot: &StatusSnapshot,
+    active_machine: &str,
 ) -> Vec<ActionBtn> {
+    if focus_col == FocusCol::Rail {
+        let mut btns = vec![ActionBtn {
+            key: "a",
+            icon: T::ICON_PLUS,
+            label: "add",
+            color: T::GREEN,
+            primary: true,
+        }];
+        if active_machine != MACHINE_LOCAL {
+            btns.push(ActionBtn {
+                key: "r",
+                icon: T::ICON_EDIT,
+                label: "rename",
+                color: T::MAUVE,
+                primary: false,
+            });
+            btns.push(ActionBtn {
+                key: "x",
+                icon: T::ICON_TRASH,
+                label: "delete",
+                color: T::RED,
+                primary: false,
+            });
+        }
+        return btns;
+    }
+
     let Some(row) = row else {
         return vec![ActionBtn {
             key: "a",
+            icon: T::ICON_PLUS,
             label: "new",
             color: T::GREEN,
             primary: true,
@@ -511,12 +586,14 @@ pub fn actions_for(
             vec![
                 ActionBtn {
                     key: "|",
+                    icon: T::ICON_SPLIT_R,
                     label: "right",
                     color: T::GREEN,
                     primary: false,
                 },
                 ActionBtn {
                     key: "-",
+                    icon: T::ICON_SPLIT_D,
                     label: "down",
                     color: T::MAUVE,
                     primary: false,
@@ -527,6 +604,7 @@ pub fn actions_for(
         };
         let peek = ActionBtn {
             key: "p",
+            icon: T::ICON_TERM,
             label: "peek",
             color: T::CYAN,
             primary: true,
@@ -538,6 +616,7 @@ pub fn actions_for(
         }
         let mut out = vec![ActionBtn {
             key: "t",
+            icon: T::ICON_TAB,
             label: "tab",
             color: T::CYAN,
             primary: false,
@@ -545,12 +624,14 @@ pub fn actions_for(
         out.extend(splits);
         out.push(ActionBtn {
             key: "x",
+            icon: T::ICON_TRASH,
             label: "pane",
             color: T::RED,
             primary: false,
         });
         out.push(ActionBtn {
             key: "X",
+            icon: T::ICON_TAB,
             label: "tab",
             color: T::RED,
             primary: false,
@@ -563,18 +644,21 @@ pub fn actions_for(
         return vec![
             ActionBtn {
                 key: "a",
+                icon: T::ICON_PLUS,
                 label: "new",
                 color: T::GREEN,
                 primary: true,
             },
             ActionBtn {
                 key: "r",
+                icon: T::ICON_EDIT,
                 label: "rename",
                 color: T::MAUVE,
                 primary: false,
             },
             ActionBtn {
                 key: "x",
+                icon: T::ICON_TRASH,
                 label: "delete",
                 color: T::RED,
                 primary: false,
@@ -584,6 +668,7 @@ pub fn actions_for(
 
     let mut btns = vec![ActionBtn {
         key: "p",
+        icon: T::ICON_TERM,
         label: "peek",
         color: T::CYAN,
         primary: true,
@@ -591,6 +676,7 @@ pub fn actions_for(
     if row.kind == "task" && row.entry.state != "running" {
         btns.push(ActionBtn {
             key: "r",
+            icon: T::ICON_REFRESH,
             label: "rerun",
             color: T::GREEN,
             primary: false,
@@ -598,6 +684,7 @@ pub fn actions_for(
     }
     btns.push(ActionBtn {
         key: "x",
+        icon: T::ICON_TRASH,
         label: "delete",
         color: T::RED,
         primary: false,

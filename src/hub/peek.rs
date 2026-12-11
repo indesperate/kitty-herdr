@@ -380,7 +380,8 @@ fn render_peek_top_border(
     } else if peek.typing {
         vec![
             Span::raw(" "),
-            T::span_styled("● TYPING", Some(T::GREEN), None, true),
+            T::span_styled("● ", Some(T::pulse_green(frame)), None, true),
+            T::span_styled("TYPING", Some(T::GREEN), None, true),
         ]
     } else if peek.closed && peek.finished {
         vec![
@@ -612,66 +613,54 @@ fn render_peek_action_bar(
         None,
     );
 
-    let mut btns: Vec<(&'static str, ActionBtn)> = Vec::new();
+    let mut btns: Vec<ActionBtn> = Vec::new();
     if peek.typing {
-        btns.push((
-            "exit_type",
-            ActionBtn {
-                key: "^]",
-                label: "exit typing",
-                color: T::GREEN,
-                primary: true,
-            },
-        ));
-        btns.push((
-            "jump",
-            ActionBtn {
-                key: "↵",
-                label: "jump",
-                color: T::CYAN,
-                primary: false,
-            },
-        ));
-        btns.push((
-            "close",
-            ActionBtn {
-                key: "×",
-                label: "back",
-                color: T::OV1,
-                primary: false,
-            },
-        ));
+        btns.push(ActionBtn {
+            key: "exit_type",
+            icon: T::ICON_CLOSE,
+            label: "exit typing (^])",
+            color: T::GREEN,
+            primary: true,
+        });
+        btns.push(ActionBtn {
+            key: "jump",
+            icon: T::ICON_TERM,
+            label: "jump",
+            color: T::CYAN,
+            primary: false,
+        });
+        btns.push(ActionBtn {
+            key: "close",
+            icon: T::ICON_CLOSE,
+            label: "back",
+            color: T::OV1,
+            primary: false,
+        });
     } else {
         let can_type = peek.interactive && !peek.closed && peek.error.is_empty();
         if can_type {
-            btns.push((
-                "i",
-                ActionBtn {
-                    key: "i",
-                    label: "type",
-                    color: T::GREEN,
-                    primary: true,
-                },
-            ));
+            btns.push(ActionBtn {
+                key: "i",
+                icon: T::ICON_TERM,
+                label: "type",
+                color: T::GREEN,
+                primary: true,
+            });
         }
-        btns.push((
-            "↵",
-            ActionBtn {
-                key: "↵",
-                label: "jump",
-                color: T::CYAN,
-                primary: !can_type,
-            },
-        ));
-        btns.push((
-            "esc",
-            ActionBtn {
-                key: "esc",
-                label: "back",
-                color: T::OV1,
-                primary: false,
-            },
-        ));
+        btns.push(ActionBtn {
+            key: "↵",
+            icon: T::ICON_CHECK,
+            label: "jump",
+            color: T::CYAN,
+            primary: !can_type,
+        });
+        btns.push(ActionBtn {
+            key: "esc",
+            icon: T::ICON_CLOSE,
+            label: "back",
+            color: T::OV1,
+            primary: false,
+        });
     }
 
     let hint_txt = if peek.typing {
@@ -686,15 +675,15 @@ fn render_peek_action_bar(
 
     let full_need: usize = btns
         .iter()
-        .map(|&(_, b)| T::spans_width(&T::button_spans(b, false, false)))
+        .map(|&b| T::spans_width(&T::button_spans(b, false, false)))
         .sum::<usize>()
         + btns.len().saturating_sub(1);
     let compact = full_need > iw.saturating_sub(hw + 1).max(1);
 
     let mut segs = vec![Span::raw(" ")];
     let mut x = 2u16;
-    for (i, (hit_key, btn)) in btns.into_iter().enumerate() {
-        let bs = T::button_spans(btn, ctrl.hover_btn == hit_key, compact);
+    for (i, btn) in btns.into_iter().enumerate() {
+        let bs = T::button_spans(btn, ctrl.hover_btn == btn.key, compact);
         let bw = T::spans_width(&bs);
         if T::spans_width(&segs) + usize::from(i > 0) + bw > iw {
             break;
@@ -703,7 +692,7 @@ fn render_peek_action_bar(
             segs.push(Span::raw(" "));
             x += 1;
         }
-        hit_map.buttons.push((bar_y, x, x + bw as u16, hit_key));
+        hit_map.buttons.push((bar_y, x, x + bw as u16, btn.key));
         segs.extend(bs);
         x += bw as u16;
     }
@@ -782,6 +771,9 @@ pub fn render_peek_frame(
     let sep_y = 1 + body_h;
     let bar_y = sep_y + 1;
     let bot_y = bar_y + 1;
+    hit_map.sep_y = sep_y;
+    hit_map.bar_y = bar_y;
+    hit_map.bot_y = bot_y;
     render_peek_action_bar(buf, ctrl, peek, accent, inner_w, sep_y, bar_y, &mut hit_map);
 
     if bar_y < term_rows {
@@ -810,6 +802,7 @@ pub fn render_peek_frame(
 
     FrameLayout {
         hit_map,
+        rail_scroll: ctrl.rail_scroll,
         tree_scroll: ctrl.tree_scroll,
         agent_scroll: ctrl.agent_scroll,
         cursor_xy,

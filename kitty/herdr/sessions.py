@@ -15,6 +15,7 @@ from .common import (
     make_attach_exec_prefix,
     parse_session_spec,
     random_session_name,
+    validate_machine_name,
     validate_session_name,
 )
 from .layout import (
@@ -776,6 +777,73 @@ class SessionManager:
             on_error(exc)
 
         self._store.delete_async(key, on_reply=_on_deleted, on_error=_on_err)
+
+    def _apply_renamed_machine_windows(self, old: str, actual: str) -> None:
+        self._recovery.clear_machine_state(old)
+        self._windows.flush_pending_tags()
+        old_sess_prefix = f"{old}:"
+        old_hc_prefix = f"{old}/"
+        for tm in list(self._windows.boss.all_tab_managers):
+            changed = False
+            for w in iter_tm_windows(tm):
+                sess = str(w.user_vars.get(USER_VAR_HC_SESSION) or "")
+                if sess.startswith(old_sess_prefix):
+                    w.set_user_var(
+                        USER_VAR_HC_SESSION,
+                        f"{actual}:{sess[len(old_sess_prefix) :]}",
+                    )
+                    changed = True
+                hc_id = str(w.user_vars.get(USER_VAR_HC_ID) or "")
+                if hc_id.startswith(old_hc_prefix):
+                    w.set_user_var(
+                        USER_VAR_HC_ID,
+                        f"{actual}/{hc_id[len(old_hc_prefix) :]}",
+                    )
+                    changed = True
+            if changed:
+                with suppress(AttributeError, RuntimeError):
+                    tm.mark_tab_bar_dirty()
+                self._notify_bar(tm)
+
+    def rename_machine_async(
+        self,
+        old_name: str,
+        new_name: str,
+        *,
+        on_done: Callable[[], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        old = old_name.strip()
+        new = validate_machine_name(new_name)
+        if not old or old == new:
+            on_done()
+            return
+
+        def _on_renamed(res: Any) -> None:
+            actual = str((res or {}).get("name") or new)
+            self._apply_renamed_machine_windows(old, actual)
+            on_done()
+
+        self._client.machine_rename_async(
+            old, new, on_reply=_on_renamed, on_error=on_error
+        )
+
+    def remove_machine_async(
+        self,
+        machine: str,
+        *,
+        on_done: Callable[[], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        name = machine.strip()
+        if not name:
+            raise ValueError("Machine name cannot be empty.")
+
+        def _on_removed(_res: Any) -> None:
+            self._recovery.clear_machine_state(name)
+            on_done()
+
+        self._client.machine_rm_async(name, on_reply=_on_removed, on_error=on_error)
 
     def run_task(self, target_window_id: int, argv: list[str]) -> None:
         location = "tab"

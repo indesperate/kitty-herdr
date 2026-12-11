@@ -1,16 +1,18 @@
 use crate::hub::model::{
-    ConfirmState, DeleteTarget, FocusCol, HitMap, HostHitKind, LeftRow, MACHINE_LOCAL,
-    MachineItem, Mode, PromptKind, PromptState, actions_for, build_left_rows, build_machine_items,
-    format_session_key, has_animated_entries, random_session_name, validate_session_name,
+    ConfirmState, DeleteTarget, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
+    PromptKind, PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
+    has_animated_entries, random_session_name, validate_machine_name, validate_session_name,
 };
 use crate::hub::peek::{PeekState, encode_peek_key};
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, PeekMessage, ReplyMessage, SnapshotMessage, StatusEntry,
-    StatusSnapshot, normalize_hub_view, split_session_display,
+    StatusSnapshot, addr_machine, normalize_hub_view, split_session_display,
 };
 use crate::terminal::{KeyCode, KeyEvent};
+use crate::theme as T;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use ratatui::style::Color;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tui_input::{Input, InputRequest};
@@ -18,14 +20,19 @@ use tui_input::{Input, InputRequest};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubFxEvent {
     Open,
-    FocusLeft,
-    FocusRight,
-    HostSwitch,
-    ModalOpen,
-    ModalError,
+    FocusCol { col: FocusCol, dir: i8 },
+    SectionSwitch { to_inbox: bool },
+    MachineSwitch { dir: i8 },
+    RowSelect { dir: i8 },
+    TileSelect { dir: i8 },
+    BarOpen { accent: Color },
+    BarError,
+    BarClose,
+    StatusNote { is_error: bool },
     PeekEnter,
-    PeekTyping,
-    Toast,
+    PeekTyping { entering: bool },
+    PeekExit,
+    OptimisticAction { accent: Color },
 }
 
 pub fn printable_text(text: &str) -> String {
@@ -45,9 +52,10 @@ pub struct HubController {
     pub selected_key: String,
     pub detail_sel_idx: usize,
     pub nav_x: f64,
+    pub rail_scroll: usize,
     pub tree_scroll: usize,
     pub agent_scroll: usize,
-    pub hover_host: Option<HostHitKind>,
+    pub hover_rail: Option<String>,
     pub hover_left: String,
     pub hover_detail: String,
     pub hover_btn: &'static str,
@@ -56,6 +64,7 @@ pub struct HubController {
     pub hit_map: HitMap,
     pending_tile_key: String,
     pending_select_key: String,
+    pending_machine: String,
 
     pub mode: Mode,
     pub prompt: Option<PromptState>,
@@ -89,9 +98,10 @@ impl HubController {
             selected_key: String::new(),
             detail_sel_idx: 0,
             nav_x: 0.0,
+            rail_scroll: 0,
             tree_scroll: 0,
             agent_scroll: 0,
-            hover_host: None,
+            hover_rail: None,
             hover_left: String::new(),
             hover_detail: String::new(),
             hover_btn: "",
@@ -100,6 +110,7 @@ impl HubController {
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
             pending_select_key: String::new(),
+            pending_machine: String::new(),
             mode: Mode::Normal,
             prompt: None,
             prompt_input: Input::default(),
@@ -127,8 +138,10 @@ impl HubController {
         std::mem::take(&mut self.fx_events)
     }
 
-    fn emit_fx(&mut self, ev: HubFxEvent) {
-        self.fx_events.push(ev);
+    fn push_fx(&mut self, ev: HubFxEvent) {
+        if !self.hiding && !self.closing {
+            self.fx_events.push(ev);
+        }
     }
 
     fn emit_action(&mut self, payload: Value) {
@@ -168,13 +181,13 @@ impl HubController {
             return self
                 .peek
                 .as_ref()
-                .is_some_and(|p| !p.connected && p.error.is_empty());
+                .is_some_and(|p| (!p.connected || p.typing) && !p.closed && p.error.is_empty());
         }
         self.mode == Mode::Normal && has_animated_entries(&self.snapshot)
     }
 
     pub fn advance_anim(&mut self) {
-        self.anim_frame = (self.anim_frame + 1) % 3000;
+        self.anim_frame = (self.anim_frame + 1) % 1260;
     }
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
@@ -187,6 +200,10 @@ impl HubController {
             return false;
         }
         let mut dirty = false;
+        if self.focus_col == FocusCol::Rail && hit_map.rail_x1 <= hit_map.rail_x0 {
+            self.focus_col = FocusCol::Middle;
+            dirty = true;
+        }
         let tiles = &hit_map.tiles;
         if !self.pending_tile_key.is_empty() {
             let key = std::mem::take(&mut self.pending_tile_key);
@@ -214,8 +231,15 @@ impl HubController {
         dirty
     }
 
-    pub fn commit_render(&mut self, hit_map: HitMap, tree_scroll: usize, agent_scroll: usize) {
+    pub fn commit_render(
+        &mut self,
+        hit_map: HitMap,
+        rail_scroll: usize,
+        tree_scroll: usize,
+        agent_scroll: usize,
+    ) {
         self.hit_map = hit_map;
+        self.rail_scroll = rail_scroll;
         self.tree_scroll = tree_scroll;
         self.agent_scroll = agent_scroll;
     }
@@ -232,7 +256,7 @@ impl HubController {
     }
 
     pub fn clear_hover(&mut self) {
-        self.hover_host = None;
+        self.hover_rail = None;
         self.hover_left.clear();
         self.hover_detail.clear();
         self.hover_btn = "";
@@ -246,6 +270,7 @@ impl HubController {
             self.emit_action(json!({ "action": "peek_stop" }));
         }
         self.hiding = true;
+        self.fx_events.clear();
         self.clear_hover();
     }
 
@@ -262,6 +287,7 @@ impl HubController {
         self.next_req_id += 1;
         let id = self.next_req_id;
         self.pending_action = Some((id, ok_note.into()));
+        let mut mutated = false;
         if self.has_snapshot && self.is_optimistic_action(act) {
             if self.optimistic_backup.is_none() {
                 self.optimistic_backup = Some(self.snapshot.clone());
@@ -269,14 +295,23 @@ impl HubController {
             self.optimistic_payload = Some(payload.clone());
             if let Some(note) = self.optimistic_status_note(&payload) {
                 self.status_note = note;
-                self.emit_fx(HubFxEvent::Toast);
+                self.push_fx(HubFxEvent::StatusNote { is_error: false });
             }
             if self.apply_optimistic_patch(&payload) {
                 self.rebuild_rows(false, false);
+                mutated = true;
             }
         } else if let Some(note) = self.optimistic_status_note(&payload) {
             self.status_note = note;
-            self.emit_fx(HubFxEvent::Toast);
+            self.push_fx(HubFxEvent::StatusNote { is_error: false });
+        }
+        if mutated || matches!(act, "new_pane" | "rerun_task" | "add_machine") {
+            let accent = match act {
+                "rm" | "rm_terminal" | "rm_terminals" | "rm_machine" => T::RED,
+                "rename" | "rename_machine" => T::MAUVE,
+                _ => T::GREEN,
+            };
+            self.push_fx(HubFxEvent::OptimisticAction { accent });
         }
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("id".to_owned(), json!(id));
@@ -287,7 +322,13 @@ impl HubController {
     fn is_optimistic_action(&self, act: &str) -> bool {
         matches!(
             act,
-            "rm_terminal" | "rm_terminals" | "rm" | "create" | "rename"
+            "rm_terminal"
+                | "rm_terminals"
+                | "rm"
+                | "rm_machine"
+                | "create"
+                | "rename"
+                | "rename_machine"
         )
     }
 
@@ -299,11 +340,19 @@ impl HubController {
                 .get("session")
                 .and_then(Value::as_str)
                 .map(|s| format!("deleting {s}…")),
+            "rm_machine" => payload
+                .get("machine")
+                .and_then(Value::as_str)
+                .map(|m| format!("removing {m}…")),
             "create" => payload
                 .get("session")
                 .and_then(Value::as_str)
                 .map(|s| format!("creating {s}…")),
             "rename" => payload
+                .get("new_name")
+                .and_then(Value::as_str)
+                .map(|n| format!("renaming to {n}…")),
+            "rename_machine" => payload
                 .get("new_name")
                 .and_then(Value::as_str)
                 .map(|n| format!("renaming to {n}…")),
@@ -390,6 +439,27 @@ impl HubController {
                 self.snapshot.session_tabs.remove(sess);
                 true
             }
+            "rm_machine" => {
+                let Some(m) = payload
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                self.snapshot.machines.retain(|(name, _)| name != m);
+                self.snapshot.entries.retain(|e| {
+                    split_session_display(&e.session).0 != Some(m)
+                        && addr_machine(&e.hc_id) != Some(m)
+                });
+                self.snapshot
+                    .session_panes
+                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
+                self.snapshot
+                    .session_tabs
+                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
+                true
+            }
             "create" => {
                 let Some(sess) = payload
                     .get("session")
@@ -459,6 +529,87 @@ impl HubController {
                 self.pending_select_key = format!("session:{new_sess}");
                 true
             }
+            "rename_machine" => {
+                let Some(old_m) = payload
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let Some(new_m) = payload
+                    .get("new_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if old_m == new_m {
+                    return false;
+                }
+                let old_sess_p = format!("{old_m}:");
+                let new_sess_p = format!("{new_m}:");
+                let old_hc_p = format!("{old_m}/");
+                let new_hc_p = format!("{new_m}/");
+                let rewrite_sess = |s: &str| {
+                    s.strip_prefix(&old_sess_p)
+                        .map(|rest| format!("{new_sess_p}{rest}"))
+                        .unwrap_or_else(|| s.to_owned())
+                };
+                let rewrite_hc = |s: &str| {
+                    s.strip_prefix(&old_hc_p)
+                        .map(|rest| format!("{new_hc_p}{rest}"))
+                        .unwrap_or_else(|| s.to_owned())
+                };
+                for (name, _) in &mut self.snapshot.machines {
+                    if name == old_m {
+                        *name = new_m.to_owned();
+                    }
+                }
+                for e in &mut self.snapshot.entries {
+                    let next_s = rewrite_sess(&e.session);
+                    if next_s != e.session {
+                        e.session = next_s.clone();
+                        if e.section == "session" {
+                            e.key = format!("session:{next_s}");
+                        }
+                    }
+                    let next_hc = rewrite_hc(&e.hc_id);
+                    if next_hc != e.hc_id {
+                        e.hc_id = next_hc;
+                    }
+                }
+                self.snapshot.session_panes = self
+                    .snapshot
+                    .session_panes
+                    .drain()
+                    .map(|(sess, mut panes)| {
+                        let next_s = rewrite_sess(&sess);
+                        for p in &mut panes {
+                            p.session = next_s.clone();
+                            p.hc_id = rewrite_hc(&p.hc_id);
+                        }
+                        (next_s, panes)
+                    })
+                    .collect();
+                self.snapshot.session_tabs = self
+                    .snapshot
+                    .session_tabs
+                    .drain()
+                    .map(|(sess, mut tabs)| {
+                        let next_s = rewrite_sess(&sess);
+                        for t in &mut tabs {
+                            t.active_hc_id = rewrite_hc(&t.active_hc_id);
+                            for id in &mut t.panes {
+                                *id = rewrite_hc(id);
+                            }
+                        }
+                        (next_s, tabs)
+                    })
+                    .collect();
+                self.pending_machine = new_m.to_owned();
+                true
+            }
             _ => false,
         }
     }
@@ -470,14 +621,46 @@ impl HubController {
             .or_else(|| self.rows.first())
     }
 
-    pub fn select_machine(&mut self, machine_key: &str) -> bool {
-        if !self.machines.iter().any(|m| m.key == machine_key) {
+    pub fn exit_rail(&mut self) -> bool {
+        if self.focus_col != FocusCol::Rail {
             return false;
         }
-        let changed = self.active_machine != machine_key || self.focus_col != FocusCol::Middle;
-        let host_changed = self.active_machine != machine_key;
-        self.active_machine = machine_key.to_owned();
         self.focus_col = FocusCol::Middle;
+        self.hover_btn = "";
+        self.status_note.clear();
+        self.sync_focused_pane();
+        self.push_fx(HubFxEvent::FocusCol {
+            col: FocusCol::Middle,
+            dir: 1,
+        });
+        true
+    }
+
+    fn select_machine_with_dir(
+        &mut self,
+        machine_key: &str,
+        keep_rail_focus: bool,
+        explicit_dir: Option<i8>,
+    ) -> bool {
+        let Some(new_idx) = self.machines.iter().position(|m| m.key == machine_key) else {
+            return false;
+        };
+        let old_idx = self
+            .machines
+            .iter()
+            .position(|m| m.key == self.active_machine)
+            .unwrap_or(0);
+        let old_col = self.focus_col;
+        let target_col = if keep_rail_focus {
+            FocusCol::Rail
+        } else {
+            FocusCol::Middle
+        };
+        let machine_changed = self.active_machine != machine_key;
+        let col_changed = old_col != target_col;
+        let changed = machine_changed || col_changed;
+        self.active_machine = machine_key.to_owned();
+        self.focus_col = target_col;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
         self.tree_scroll = 0;
@@ -491,15 +674,28 @@ impl HubController {
             .default_row(self.focused_pane)
             .map(|r| r.key.clone())
             .unwrap_or_default();
-        self.sync_focused_pane();
-        if host_changed {
-            self.emit_fx(HubFxEvent::HostSwitch);
-            self.emit_fx(HubFxEvent::FocusLeft);
+        if !keep_rail_focus {
+            self.sync_focused_pane();
+        }
+        if machine_changed {
+            let dir = explicit_dir.unwrap_or(if new_idx >= old_idx { 1 } else { -1 });
+            self.push_fx(HubFxEvent::MachineSwitch { dir });
+        }
+        if col_changed {
+            let dir = if target_col == FocusCol::Rail { -1 } else { 1 };
+            self.push_fx(HubFxEvent::FocusCol {
+                col: target_col,
+                dir,
+            });
         }
         changed
     }
 
-    pub fn move_machine(&mut self, delta: isize) -> bool {
+    pub fn select_machine(&mut self, machine_key: &str, keep_rail_focus: bool) -> bool {
+        self.select_machine_with_dir(machine_key, keep_rail_focus, None)
+    }
+
+    pub fn move_machine(&mut self, delta: isize, keep_rail_focus: bool, wrap: bool) -> bool {
         let len = self.machines.len();
         if len <= 1 {
             return false;
@@ -509,58 +705,108 @@ impl HubController {
             .iter()
             .position(|m| m.key == self.active_machine)
             .unwrap_or(0);
-        let nxt = (idx as isize + delta).rem_euclid(len as isize) as usize;
-        if nxt != idx {
+        let nxt = if wrap {
+            (idx as isize + delta).rem_euclid(len as isize) as usize
+        } else {
+            (idx as isize + delta).clamp(0, len as isize - 1) as usize
+        };
+        let target_col = if keep_rail_focus {
+            FocusCol::Rail
+        } else {
+            FocusCol::Middle
+        };
+        if nxt != idx || self.focus_col != target_col {
             let key = self.machines[nxt].key.clone();
-            return self.select_machine(&key);
+            let dir = if delta >= 0 { 1 } else { -1 };
+            return self.select_machine_with_dir(&key, keep_rail_focus, Some(dir));
         }
         false
     }
 
     pub fn select_row_key(&mut self, key: &str) -> bool {
-        let focus_changed = self.focus_col != FocusCol::Middle;
-        let changed = self.selected_key != key || focus_changed;
+        let old_idx = self.rows.iter().position(|r| r.key == self.selected_key);
+        let new_idx = self.rows.iter().position(|r| r.key == key);
+        let old_col = self.focus_col;
+        let old_pane = self.focused_pane;
+        let row_changed = self.selected_key != key;
+        let col_changed = old_col != FocusCol::Middle;
+        let changed = row_changed || col_changed;
         self.selected_key = key.to_owned();
         self.focus_col = FocusCol::Middle;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
+        self.hover_rail = None;
         self.hover_detail.clear();
         self.hover_btn = "";
         self.status_note.clear();
         self.sync_focused_pane();
-        if focus_changed {
-            self.emit_fx(HubFxEvent::FocusLeft);
+        if self.focused_pane != old_pane {
+            self.push_fx(HubFxEvent::SectionSwitch {
+                to_inbox: self.focused_pane == HUB_VIEW_INBOX,
+            });
+        }
+        if col_changed {
+            let dir = if old_col == FocusCol::Rail { 1 } else { -1 };
+            self.push_fx(HubFxEvent::FocusCol {
+                col: FocusCol::Middle,
+                dir,
+            });
+        }
+        if row_changed {
+            let dir = match (old_idx, new_idx) {
+                (Some(a), Some(b)) if b > a => 1,
+                (Some(a), Some(b)) if b < a => -1,
+                _ => 0,
+            };
+            self.push_fx(HubFxEvent::RowSelect { dir });
         }
         changed
     }
 
-    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
+    fn select_tile_with_dir(&mut self, idx: usize, update_nav_x: bool, dir: i8) -> bool {
         let Some(tile) = self.hit_map.tiles.get(idx) else {
             return false;
         };
-        let focus_changed = self.focus_col != FocusCol::Right;
+        let old_col = self.focus_col;
+        let old_idx = self.detail_sel_idx;
         self.focus_col = FocusCol::Right;
         self.detail_sel_idx = idx;
         if update_nav_x {
             self.nav_x = (tile.rect.x as f64 + tile.rect.right() as f64) / 2.0;
         }
+        self.hover_rail = None;
         self.hover_btn = "";
         self.status_note.clear();
-        if focus_changed {
-            self.emit_fx(HubFxEvent::FocusRight);
+        if old_col != FocusCol::Right {
+            self.push_fx(HubFxEvent::FocusCol {
+                col: FocusCol::Right,
+                dir: 1,
+            });
+            self.push_fx(HubFxEvent::TileSelect { dir: 1 });
+        } else if idx != old_idx {
+            self.push_fx(HubFxEvent::TileSelect { dir });
         }
         true
+    }
+
+    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
+        let dir = if idx >= self.detail_sel_idx { 1 } else { -1 };
+        self.select_tile_with_dir(idx, update_nav_x, dir)
     }
 
     pub fn focus_section(&mut self, target_pane: &str) -> bool {
         let norm = normalize_hub_view(target_pane);
         let pane_rows: Vec<&LeftRow> = self.rows.iter().filter(|r| r.pane == norm).collect();
         if pane_rows.is_empty() {
-            if self.focus_col != FocusCol::Middle {
+            let old_col = self.focus_col;
+            if old_col != FocusCol::Middle {
                 self.focus_col = FocusCol::Middle;
                 self.hover_btn = "";
                 self.status_note.clear();
-                self.emit_fx(HubFxEvent::FocusLeft);
+                self.push_fx(HubFxEvent::FocusCol {
+                    col: FocusCol::Middle,
+                    dir: if old_col == FocusCol::Rail { 1 } else { -1 },
+                });
                 return true;
             }
             return false;
@@ -601,20 +847,23 @@ impl HubController {
         else {
             return false;
         };
-        self.select_tile(nxt, matches!(dir, Dir::Left | Dir::Right))
+        let sweep = match dir {
+            Dir::Left | Dir::Up => -1,
+            Dir::Right | Dir::Down => 1,
+        };
+        self.select_tile_with_dir(nxt, matches!(dir, Dir::Left | Dir::Right), sweep)
     }
 
     pub fn toggle_section(&mut self) -> bool {
+        if self.focus_col == FocusCol::Rail {
+            return self.exit_rail();
+        }
         let next = if self.focused_pane == HUB_VIEW_TREE {
             HUB_VIEW_INBOX
         } else {
             HUB_VIEW_TREE
         };
-        let changed = self.focus_section(next);
-        if changed {
-            self.emit_fx(HubFxEvent::FocusLeft);
-        }
-        changed
+        self.focus_section(next)
     }
 
     fn rebuild_rows(&mut self, shown: bool, pane_changed: bool) {
@@ -642,6 +891,8 @@ impl HubController {
             } else if !has_machine(&self.active_machine) {
                 self.active_machine = MACHINE_LOCAL.to_owned();
             }
+        } else if !self.pending_machine.is_empty() && has_machine(&self.pending_machine) {
+            self.active_machine = std::mem::take(&mut self.pending_machine);
         } else if !has_machine(&self.active_machine) {
             self.active_machine = MACHINE_LOCAL.to_owned();
         }
@@ -705,7 +956,9 @@ impl HubController {
             }
             self.detail_sel_idx = 0;
         }
-        self.sync_focused_pane();
+        if self.focus_col != FocusCol::Rail {
+            self.sync_focused_pane();
+        }
         if self.focus_col == FocusCol::Right && !prev_tile.is_empty() {
             self.pending_tile_key = prev_tile;
         }
@@ -717,6 +970,7 @@ impl HubController {
         }
         let shown = msg.shown;
         let view = msg.view.clone();
+        let prev_err = self.snapshot.error.clone();
         self.has_snapshot = true;
         self.snapshot = StatusSnapshot::from(msg);
 
@@ -732,9 +986,11 @@ impl HubController {
             }
             self.hiding = false;
             self.pending_select_key.clear();
+            self.pending_machine.clear();
             self.optimistic_backup = None;
             self.optimistic_payload = None;
             self.anim_frame = 0;
+            self.rail_scroll = 0;
             self.tree_scroll = 0;
             self.agent_scroll = 0;
             self.mode = Mode::Normal;
@@ -743,9 +999,12 @@ impl HubController {
             self.status_note.clear();
             self.clear_hover();
             if shown {
-                self.emit_fx(HubFxEvent::Open);
-            } else {
-                self.emit_fx(HubFxEvent::FocusLeft);
+                self.fx_events.clear();
+                self.push_fx(HubFxEvent::Open);
+            } else if pane_changed {
+                self.push_fx(HubFxEvent::SectionSwitch {
+                    to_inbox: self.focused_pane == HUB_VIEW_INBOX,
+                });
             }
         } else if self.pending_action.is_some()
             && let Some(pending_payload) = self.optimistic_payload.clone()
@@ -757,6 +1016,9 @@ impl HubController {
         } else {
             self.optimistic_backup = None;
             self.optimistic_payload = None;
+        }
+        if !shown && !self.snapshot.error.is_empty() && self.snapshot.error != prev_err {
+            self.push_fx(HubFxEvent::StatusNote { is_error: true });
         }
         if let Some(peek) = self.peek.as_mut() {
             let hc_id = peek.entry.hc_id.as_str();
@@ -830,24 +1092,40 @@ impl HubController {
 
     pub fn apply_reply(&mut self, msg: ReplyMessage) -> bool {
         let err = msg.error.filter(|s| !s.is_empty());
-        if let Some((pending_id, ok_note)) = self.pending_action.clone()
+        let added_m = msg.machine.unwrap_or_default();
+        if let Some((pending_id, mut ok_note)) = self.pending_action.clone()
             && msg.id == Some(pending_id)
         {
             self.pending_action = None;
             self.optimistic_payload = None;
-            if err.is_some() {
+            let is_err = err.is_some();
+            if is_err {
                 self.pending_select_key.clear();
+                self.pending_machine.clear();
                 if let Some(backup) = self.optimistic_backup.take() {
                     self.snapshot = backup;
                     self.rebuild_rows(false, false);
                 }
             } else {
                 self.optimistic_backup = None;
+                if !added_m.is_empty() {
+                    self.pending_machine = added_m.clone();
+                    if ok_note.starts_with("added ") {
+                        ok_note = format!("added {added_m}");
+                    }
+                }
             }
             if !self.closing {
+                if !is_err
+                    && !added_m.is_empty()
+                    && self.machines.iter().any(|m| m.key == added_m)
+                {
+                    self.pending_machine.clear();
+                    self.select_machine(&added_m, self.focus_col == FocusCol::Rail);
+                }
                 self.status_note = err.unwrap_or(ok_note);
                 if !self.status_note.is_empty() {
-                    self.emit_fx(HubFxEvent::Toast);
+                    self.push_fx(HubFxEvent::StatusNote { is_error: is_err });
                 }
                 return !self.hiding;
             }
@@ -857,30 +1135,41 @@ impl HubController {
             && !self.closing
         {
             self.pending_select_key.clear();
+            self.pending_machine.clear();
             self.optimistic_payload = None;
             if let Some(backup) = self.optimistic_backup.take() {
                 self.snapshot = backup;
                 self.rebuild_rows(false, false);
             }
             self.status_note = err;
-            self.emit_fx(HubFxEvent::Toast);
+            self.push_fx(HubFxEvent::StatusNote { is_error: true });
             return !self.hiding;
         }
         false
     }
 
     pub fn cancel_mode(&mut self) -> bool {
-        if self.peek.take().is_some() || self.mode == Mode::Peek {
+        let prev = self.mode;
+        if self.peek.take().is_some() || prev == Mode::Peek {
             self.emit_action(json!({ "action": "peek_stop" }));
         }
         self.mode = Mode::Normal;
         self.prompt = None;
         self.confirm = None;
         self.hover_btn = "";
+        if prev == Mode::Peek {
+            self.push_fx(HubFxEvent::PeekExit);
+        } else if matches!(prev, Mode::Prompt | Mode::ConfirmRm) {
+            self.push_fx(HubFxEvent::BarClose);
+        }
         true
     }
 
     pub fn open_prompt(&mut self, prompt: PromptState, initial_text: &str) -> bool {
+        let accent = match prompt.kind {
+            PromptKind::New | PromptKind::AddMachine => T::GREEN,
+            PromptKind::Rename | PromptKind::RenameMachine => T::MAUVE,
+        };
         self.mode = Mode::Prompt;
         self.prompt = Some(prompt);
         self.confirm = None;
@@ -890,7 +1179,7 @@ impl HubController {
         self.status_note.clear();
         self.prompt_input = Input::new(initial_text.to_owned());
         self.clear_hover();
-        self.emit_fx(HubFxEvent::ModalOpen);
+        self.push_fx(HubFxEvent::BarOpen { accent });
         true
     }
 
@@ -939,11 +1228,65 @@ impl HubController {
             if let Some(p) = this.prompt.as_mut() {
                 p.error = msg;
             }
-            this.emit_fx(HubFxEvent::ModalError);
+            this.push_fx(HubFxEvent::BarError);
             true
         };
 
         match pr.kind {
+            PromptKind::AddMachine => {
+                let parts: Vec<&str> = raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    return set_err(self, "SSH target required".to_owned());
+                }
+                if parts.len() > 2 {
+                    return set_err(self, "Use: <ssh-target> [name]".to_owned());
+                }
+                let target = parts[0].to_owned();
+                let mut name: Option<String> = None;
+                if parts.len() == 2 {
+                    let Ok(valid) = validate_machine_name(parts[1]) else {
+                        return set_err(self, "Invalid machine name".to_owned());
+                    };
+                    if self.machines.iter().any(|m| m.key == valid) {
+                        return set_err(self, format!("{valid} already exists"));
+                    }
+                    name = Some(valid);
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_machine = name.clone().unwrap_or_default();
+                let label = name.as_deref().unwrap_or(&target).to_owned();
+                self.status_note = format!("adding {label}…");
+                let mut payload = json!({ "action": "add_machine", "target": target });
+                if let Some(n) = name {
+                    payload["name"] = json!(n);
+                }
+                self.push_fx(HubFxEvent::BarClose);
+                self.push_fx(HubFxEvent::StatusNote { is_error: false });
+                self.run_action(payload, format!("added {label}"));
+                true
+            }
+            PromptKind::RenameMachine => {
+                let old_m = pr.machine.unwrap_or_default();
+                let Ok(new_m) = validate_machine_name(&raw) else {
+                    return set_err(self, "Invalid machine name".to_owned());
+                };
+                if new_m == old_m {
+                    return self.cancel_mode();
+                }
+                if self.machines.iter().any(|m| m.key == new_m) {
+                    return set_err(self, format!("{new_m} already exists"));
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_machine = new_m.clone();
+                self.push_fx(HubFxEvent::BarClose);
+                self.run_action(
+                    json!({ "action": "rename_machine", "machine": old_m, "new_name": new_m }),
+                    format!("renamed to {new_m}"),
+                );
+                true
+            }
             PromptKind::New => {
                 let machine = pr.machine.as_deref();
                 if self.is_machine_offline(machine) {
@@ -964,6 +1307,7 @@ impl HubController {
                 self.mode = Mode::Normal;
                 self.prompt = None;
                 self.pending_select_key = format!("session:{full}");
+                self.push_fx(HubFxEvent::BarClose);
                 self.run_action(
                     json!({ "action": "create", "session": full }),
                     format!("created {full}"),
@@ -984,6 +1328,7 @@ impl HubController {
                 self.mode = Mode::Normal;
                 self.prompt = None;
                 self.pending_select_key = format!("session:{full}");
+                self.push_fx(HubFxEvent::BarClose);
                 self.run_action(
                     json!({ "action": "rename", "session": pr.session_key, "new_name": short }),
                     format!("renamed to {full}"),
@@ -997,6 +1342,7 @@ impl HubController {
         let cf = self.confirm.take();
         self.mode = Mode::Normal;
         self.hover_btn = "";
+        self.push_fx(HubFxEvent::BarClose);
         if yes && let Some(cf) = cf {
             self.run_action(cf.payload, cf.ok_note);
         }
@@ -1007,8 +1353,20 @@ impl HubController {
         self.mode = Mode::ConfirmRm;
         self.confirm = Some(cf);
         self.clear_hover();
-        self.emit_fx(HubFxEvent::ModalOpen);
+        self.push_fx(HubFxEvent::BarOpen { accent: T::RED });
         true
+    }
+
+    fn delete_machine(&mut self, machine: &str) -> bool {
+        if machine == MACHINE_LOCAL {
+            return false;
+        }
+        self.open_confirm(ConfirmState {
+            label: "delete".to_owned(),
+            target_name: machine.to_owned(),
+            payload: json!({ "action": "rm_machine", "machine": machine }),
+            ok_note: format!("removed {machine}"),
+        })
     }
 
     fn delete_tile(&mut self, tile: &Tile) -> bool {
@@ -1065,6 +1423,13 @@ impl HubController {
 
     fn trigger_delete_target(&mut self, target: DeleteTarget) -> bool {
         match target {
+            DeleteTarget::Machine(m) => {
+                if m == MACHINE_LOCAL || !self.machines.iter().any(|item| item.key == m) {
+                    return false;
+                }
+                self.select_machine(&m, true);
+                self.delete_machine(&m)
+            }
             DeleteTarget::LeftRow(row_key) => {
                 let Some(row) = self.rows.iter().find(|r| r.key == row_key).cloned() else {
                     return false;
@@ -1112,7 +1477,7 @@ impl HubController {
         self.confirm = None;
         self.status_note.clear();
         self.clear_hover();
-        self.emit_fx(HubFxEvent::PeekEnter);
+        self.push_fx(HubFxEvent::PeekEnter);
         self.emit_action(json!({
             "action": "peek_start",
             "hc_id": e.hc_id,
@@ -1126,6 +1491,7 @@ impl HubController {
         }
         self.mode = Mode::Normal;
         self.clear_hover();
+        self.push_fx(HubFxEvent::PeekExit);
         self.emit_action(json!({ "action": "peek_stop" }));
         true
     }
@@ -1152,7 +1518,7 @@ impl HubController {
         peek.typing = true;
         peek.scrollback = 0;
         peek.sync_scrollback();
-        self.emit_fx(HubFxEvent::PeekTyping);
+        self.push_fx(HubFxEvent::PeekTyping { entering: true });
         true
     }
 
@@ -1165,7 +1531,7 @@ impl HubController {
         }
         peek.typing = false;
         peek.sync_scrollback();
-        self.emit_fx(HubFxEvent::PeekTyping);
+        self.push_fx(HubFxEvent::PeekTyping { entering: false });
         true
     }
 
@@ -1218,18 +1584,54 @@ impl HubController {
     pub fn trigger_action(&mut self, key: &str) -> bool {
         let row = self.current_row().cloned();
         if key != "↵"
-            && !actions_for(row.as_ref(), self.focus_col, &self.snapshot)
-                .iter()
-                .any(|a| a.key == key)
+            && !actions_for(
+                row.as_ref(),
+                self.focus_col,
+                &self.snapshot,
+                &self.active_machine,
+            )
+            .iter()
+            .any(|a| a.key == key)
         {
             return false;
+        }
+
+        if self.focus_col == FocusCol::Rail {
+            return match key {
+                "↵" => self.exit_rail(),
+                "a" => self.open_prompt(
+                    PromptState {
+                        kind: PromptKind::AddMachine,
+                        machine: None,
+                        session_key: String::new(),
+                        error: String::new(),
+                    },
+                    "",
+                ),
+                "r" if self.active_machine != MACHINE_LOCAL => {
+                    let m = self.active_machine.clone();
+                    self.open_prompt(
+                        PromptState {
+                            kind: PromptKind::RenameMachine,
+                            machine: Some(m.clone()),
+                            session_key: String::new(),
+                            error: String::new(),
+                        },
+                        &m,
+                    )
+                }
+                "x" if self.active_machine != MACHINE_LOCAL => {
+                    let m = self.active_machine.clone();
+                    self.delete_machine(&m)
+                }
+                _ => false,
+            };
         }
 
         if key == "a" {
             let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
             if self.is_machine_offline(machine.as_deref()) {
                 self.status_note = format!("{} is offline", machine.as_deref().unwrap_or(""));
-                self.emit_fx(HubFxEvent::Toast);
                 return true;
             }
             return self.open_prompt(
@@ -1529,13 +1931,33 @@ impl HubController {
             return false;
         }
         if ch == '[' {
-            return self.move_machine(-1);
+            return self.move_machine(-1, self.focus_col == FocusCol::Rail, true);
         }
         if ch == ']' {
-            return self.move_machine(1);
+            return self.move_machine(1, self.focus_col == FocusCol::Rail, true);
         }
 
         match self.focus_col {
+            FocusCol::Rail => match ch {
+                'j' => self.move_machine(1, true, false),
+                'k' => self.move_machine(-1, true, false),
+                'l' => self.exit_rail(),
+                '1'..='9' => {
+                    let mi = (ch as usize) - ('1' as usize);
+                    if let Some(m) = self.machines.get(mi) {
+                        let target = m.key.clone();
+                        if target == self.active_machine {
+                            return self.exit_rail();
+                        }
+                        return self.select_machine(&target, true);
+                    }
+                    false
+                }
+                'a' => self.trigger_action("a"),
+                'r' => self.trigger_action("r"),
+                'x' => self.trigger_action("x"),
+                _ => false,
+            },
             FocusCol::Right => match ch {
                 'h' => {
                     if self.move_tile(Dir::Left) {
@@ -1543,7 +1965,10 @@ impl HubController {
                     }
                     self.focus_col = FocusCol::Middle;
                     self.hover_btn = "";
-                    self.emit_fx(HubFxEvent::FocusLeft);
+                    self.push_fx(HubFxEvent::FocusCol {
+                        col: FocusCol::Middle,
+                        dir: -1,
+                    });
                     true
                 }
                 'j' => self.move_tile(Dir::Down),
@@ -1568,6 +1993,18 @@ impl HubController {
                 _ => false,
             },
             FocusCol::Middle => match ch {
+                'h' => {
+                    if self.hit_map.rail_x1 > self.hit_map.rail_x0 {
+                        self.focus_col = FocusCol::Rail;
+                        self.hover_btn = "";
+                        self.push_fx(HubFxEvent::FocusCol {
+                            col: FocusCol::Rail,
+                            dir: -1,
+                        });
+                        return true;
+                    }
+                    false
+                }
                 'l' => {
                     if !self.hit_map.tiles.is_empty() {
                         let cur_hc = self
@@ -1604,7 +2041,7 @@ impl HubController {
                     }
                     false
                 }
-                'a' | 'n' => self.trigger_action("a"),
+                'a' => self.trigger_action("a"),
                 'p' => self.trigger_action("p"),
                 'r' => self.trigger_action("r"),
                 'x' => self.trigger_action("x"),
@@ -1722,7 +2159,7 @@ impl HubController {
         })
     }
 
-    pub fn handle_mouse_wheel(&mut self, _cx: u16, up: bool) -> bool {
+    pub fn handle_mouse_wheel(&mut self, cx: u16, up: bool) -> bool {
         if self.closing || self.hiding {
             return false;
         }
@@ -1734,6 +2171,11 @@ impl HubController {
             return false;
         }
         let delta = if up { -1 } else { 1 };
+        if self.focus_col == FocusCol::Rail
+            || (cx >= self.hit_map.rail_x0 && cx < self.hit_map.rail_x1)
+        {
+            return self.move_machine(delta, self.focus_col == FocusCol::Rail, false);
+        }
         if self.focus_col == FocusCol::Right {
             return self.move_tile(if up { Dir::Up } else { Dir::Down });
         }
@@ -1748,15 +2190,18 @@ impl HubController {
             return false;
         }
         self.last_hover_cell = Some((cx, cy));
-        let mut n_host: Option<HostHitKind> = None;
+        let mut n_rail: Option<String> = None;
         let mut n_left = String::new();
         let mut n_detail = String::new();
         let mut n_delete: Option<DeleteTarget> = None;
         let n_btn = self.hit_button(cx, cy);
         if self.mode == Mode::Normal && n_btn.is_empty() {
             n_delete = self.hit_map.hit_delete(cx, cy).cloned();
-            if let Some(hk) = self.hit_map.hit_host(cx, cy) {
-                n_host = Some(hk.clone());
+            if cx >= self.hit_map.rail_x0
+                && cx < self.hit_map.rail_x1
+                && let Some(mkey) = self.hit_map.rail_rows.get(&cy)
+            {
+                n_rail = Some(mkey.clone());
             } else if cx >= self.hit_map.left_x0
                 && cx < self.hit_map.left_x1
                 && let Some(&ri) = self.hit_map.left_rows.get(&cy)
@@ -1767,7 +2212,7 @@ impl HubController {
                 n_detail = self.hit_map.tiles[ti].key.clone();
             }
         }
-        if n_host == self.hover_host
+        if n_rail == self.hover_rail
             && n_left == self.hover_left
             && n_detail == self.hover_detail
             && n_btn == self.hover_btn
@@ -1775,7 +2220,7 @@ impl HubController {
         {
             return false;
         }
-        self.hover_host = n_host;
+        self.hover_rail = n_rail;
         self.hover_left = n_left;
         self.hover_detail = n_detail;
         self.hover_btn = n_btn;
@@ -1827,12 +2272,12 @@ impl HubController {
             return self.trigger_delete_target(target);
         }
 
-        if !right && let Some(host_hit) = self.hit_map.hit_host(cx, cy).cloned() {
-            return match host_hit {
-                HostHitKind::Prev => self.move_machine(-1),
-                HostHitKind::Next => self.move_machine(1),
-                HostHitKind::Machine(mkey) => self.select_machine(&mkey),
-            };
+        if !right
+            && cx >= self.hit_map.rail_x0
+            && cx < self.hit_map.rail_x1
+            && let Some(mkey) = self.hit_map.rail_rows.get(&cy).cloned()
+        {
+            return self.select_machine(&mkey, true);
         }
 
         if !right
@@ -1878,7 +2323,20 @@ impl HubController {
             return self.select_tile(ti, true);
         }
 
-        if !right && cy >= self.hit_map.body_y0 && cy < self.hit_map.body_y1 {
+        if !right && cy < self.hit_map.body_y1 {
+            if cx >= self.hit_map.rail_x0 && cx < self.hit_map.rail_x1 {
+                if self.focus_col != FocusCol::Rail {
+                    self.focus_col = FocusCol::Rail;
+                    self.hover_btn = "";
+                    self.status_note.clear();
+                    self.push_fx(HubFxEvent::FocusCol {
+                        col: FocusCol::Rail,
+                        dir: -1,
+                    });
+                    return true;
+                }
+                return false;
+            }
             if cx >= self.hit_map.left_x0 && cx < self.hit_map.left_x1 {
                 let target = match self.hit_map.inbox_div_y {
                     Some(div_y) if cy >= div_y => HUB_VIEW_INBOX,
@@ -1886,13 +2344,17 @@ impl HubController {
                 };
                 return self.focus_section(target);
             }
-            if cx >= self.hit_map.right_x0
-                && cx < self.hit_map.right_x1
-                && !self.hit_map.tiles.is_empty()
-                && self.focus_col != FocusCol::Right
-            {
-                let idx = self.detail_sel_idx.min(self.hit_map.tiles.len() - 1);
-                return self.select_tile(idx, true);
+            if cx >= self.hit_map.right_x0 && cx < self.hit_map.right_x1 {
+                if !self.hit_map.tiles.is_empty() {
+                    if self.focus_col != FocusCol::Right {
+                        let idx = self.detail_sel_idx.min(self.hit_map.tiles.len() - 1);
+                        return self.select_tile(idx, true);
+                    }
+                    return false;
+                }
+                if self.focus_col != FocusCol::Middle {
+                    return self.exit_rail();
+                }
             }
         }
 
@@ -2015,12 +2477,17 @@ mod tests {
             render_loading_frame(&mut buf, area, ctrl.focused_pane, ctrl.anim_frame)
         };
         let cursor = layout.cursor_xy;
-        ctrl.commit_render(layout.hit_map, layout.tree_scroll, layout.agent_scroll);
+        ctrl.commit_render(
+            layout.hit_map,
+            layout.rail_scroll,
+            layout.tree_scroll,
+            layout.agent_scroll,
+        );
         cursor
     }
 
     #[test]
-    fn renders_all_widths_and_navigates_two_columns_and_hosts() {
+    fn renders_all_widths_and_navigates_three_columns() {
         let mut ctrl = HubController::new("inbox");
         render_and_commit(&mut ctrl, 100, 24);
         assert!(ctrl.needs_animation());
@@ -2029,7 +2496,7 @@ mod tests {
         assert_eq!(ctrl.selected_key, "session:dev");
         assert_eq!(ctrl.machines.len(), 2);
 
-        // Wide, medium, narrow (1 col), and short (1-row cards) must not panic.
+        // Wide (3 cols), medium (2 cols), narrow (1 col), and short (1-row cards) must not panic.
         for (cols, rows) in [(110, 26), (70, 18), (50, 14), (90, 6)] {
             render_and_commit(&mut ctrl, cols, rows);
         }
@@ -2049,18 +2516,16 @@ mod tests {
         assert_eq!(acts[0]["location"], "vsplit");
         assert_eq!(acts[0]["window_id"], 11);
 
-        // Move back left -> Middle; `]` switches host to `vps` from anywhere without a rail!
+        // Move back left twice -> Rail, switch to remote machine `vps`.
         assert!(ctrl.handle_char('h'));
         assert!(ctrl.handle_char('h'));
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
-        assert!(ctrl.handle_char(']'));
+        assert!(ctrl.handle_char('h'));
+        assert_eq!(ctrl.focus_col, FocusCol::Rail);
+        assert!(ctrl.handle_char('j'));
         assert_eq!(ctrl.active_machine, "vps");
         assert_eq!(ctrl.rows.len(), 1);
         assert_eq!(ctrl.rows[0].entry.session, "vps:prod");
-
-        // `[` switches back to local.
-        assert!(ctrl.handle_char('['));
-        assert_eq!(ctrl.active_machine, MACHINE_LOCAL);
     }
 
     #[test]
@@ -2070,7 +2535,7 @@ mod tests {
         render_and_commit(&mut ctrl, 100, 24);
         ctrl.take_actions();
 
-        // Open new-session prompt (`a` or `n`) and attempt duplicate name "dev" -> inline error.
+        // Open new-session prompt and attempt duplicate name "dev" -> inline error.
         assert!(ctrl.handle_char('a'));
         assert_eq!(ctrl.mode, Mode::Prompt);
         assert!(ctrl.handle_text("dev", false));
@@ -2130,6 +2595,7 @@ mod tests {
         assert!(ctrl.apply_reply(ReplyMessage {
             id: Some(req_id),
             error: None,
+            machine: None,
         }));
         assert_eq!(ctrl.status_note, "created feature-x");
 
@@ -2146,7 +2612,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
+    fn hover_and_click_delete_buttons_across_machine_session_inbox_and_pane() {
         use crate::theme as T;
         use ratatui::style::Modifier;
 
@@ -2157,11 +2623,31 @@ mod tests {
         let render_buf = |ctrl: &mut HubController| -> Buffer {
             let mut buf = Buffer::empty(area);
             let layout = render_frame(&mut buf, area, ctrl);
-            ctrl.commit_render(layout.hit_map, layout.tree_scroll, layout.agent_scroll);
+            ctrl.commit_render(
+                layout.hit_map,
+                layout.rail_scroll,
+                layout.tree_scroll,
+                layout.agent_scroll,
+            );
             buf
         };
 
         let buf = render_buf(&mut ctrl);
+        // `local` machine is never deletable; remote `vps`, session `dev`, inbox `osc:10:`, and pane tiles are.
+        assert!(
+            !ctrl
+                .hit_map
+                .delete_hits
+                .iter()
+                .any(|h| h.target == DeleteTarget::Machine(MACHINE_LOCAL.to_owned()))
+        );
+        let machine_hit = ctrl
+            .hit_map
+            .delete_hits
+            .iter()
+            .find(|h| h.target == DeleteTarget::Machine("vps".to_owned()))
+            .cloned()
+            .expect("expected delete hit on remote machine vps");
         let sess_hit = ctrl
             .hit_map
             .delete_hits
@@ -2185,7 +2671,7 @@ mod tests {
             .expect("expected delete hit on pane tile t2");
 
         // Unhovered cards do not render the '×' glyph.
-        for h in [&sess_hit, &inbox_hit, &tile_hit] {
+        for h in [&machine_hit, &sess_hit, &inbox_hit, &tile_hit] {
             assert_ne!(buf[(h.x0 + 1, h.y)].symbol(), "\u{00d7}");
         }
 
@@ -2235,6 +2721,17 @@ mod tests {
         );
         assert_eq!(ctrl.confirm.as_ref().unwrap().payload["hc_id"], "t1");
         assert!(ctrl.confirm_delete(false));
+
+        // 4. Clicking '×' on remote machine vps selects it and opens rm_machine confirmation.
+        render_buf(&mut ctrl);
+        assert!(ctrl.handle_click(machine_hit.x0 + 1, machine_hit.y, false));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        assert_eq!(
+            ctrl.confirm.as_ref().unwrap().payload["action"],
+            "rm_machine"
+        );
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["machine"], "vps");
     }
 
     #[test]
@@ -2258,6 +2755,7 @@ mod tests {
         assert!(ctrl.apply_reply(ReplyMessage {
             id: req_id,
             error: Some("backend error".to_owned()),
+            machine: None,
         }));
         assert!(!ctrl.rows.iter().any(|r| r.key == "session:fresh"));
         assert_eq!(ctrl.status_note, "backend error");
@@ -2281,6 +2779,7 @@ mod tests {
         assert!(ctrl.apply_reply(ReplyMessage {
             id: del_id,
             error: None,
+            machine: None,
         }));
         assert_eq!(ctrl.status_note, "deleted dev");
 
@@ -2293,6 +2792,13 @@ mod tests {
         let dev_panes = ctrl.snapshot.session_panes.get("dev").unwrap();
         assert!(dev_panes.iter().all(|p| p.hc_id != "t2"));
         assert!(dev_panes.iter().any(|p| p.hc_id == "t1"));
+
+        // 4. Optimistic machine delete drops vps immediately on frame 0.
+        ctrl.run_action(
+            json!({ "action": "rm_machine", "machine": "vps" }),
+            "removed vps",
+        );
+        assert!(ctrl.machines.iter().all(|m| m.key != "vps"));
     }
 
     #[test]
@@ -2318,7 +2824,12 @@ mod tests {
         let layout = render_frame(&mut buf, area, &ctrl);
         assert_eq!(layout.hit_map.peek_view_h, 16);
         ctrl.clamp_after_render(&layout.hit_map);
-        ctrl.commit_render(layout.hit_map, layout.tree_scroll, layout.agent_scroll);
+        ctrl.commit_render(
+            layout.hit_map,
+            layout.rail_scroll,
+            layout.tree_scroll,
+            layout.agent_scroll,
+        );
 
         // Daemon pushes `reset` with real target dims 120x30 (larger than modal 98x16 -> 0 resize!).
         assert!(ctrl.apply_peek(PeekMessage {
@@ -2459,53 +2970,47 @@ mod tests {
     }
 
     #[test]
-    fn clicking_columns_and_host_pills_switches_focus_and_host() {
+    fn clicking_anywhere_in_column_switches_focus_col() {
         let mut ctrl = HubController::new("tree");
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
         render_and_commit(&mut ctrl, 120, 28);
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
 
+        let rail_x = ctrl.hit_map.rail_x0 + 2;
         let left_x = ctrl.hit_map.left_x0 + 2;
         let right_x = ctrl.hit_map.right_x0 + 2;
         let empty_y = ctrl.hit_map.body_y1 - 2; // below cards/tiles, inside body
         let inbox_div_y = ctrl.hit_map.inbox_div_y.expect("expected inbox divider");
 
-        // 1. Clicking empty space in Details right column focuses Right.
+        // 1. Clicking empty space in Machines rail focuses Rail.
+        assert!(!ctrl.hit_map.rail_rows.contains_key(&empty_y));
+        assert!(ctrl.handle_click(rail_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Rail);
+
+        // 2. Clicking empty space in Details right column focuses Right.
         assert!(ctrl.handle_click(right_x, empty_y, false));
         assert_eq!(ctrl.focus_col, FocusCol::Right);
 
-        // 2. Clicking empty space in Left (below inbox divider) focuses Middle + Inbox.
+        // 3. Clicking empty space in Middle (below inbox divider) focuses Middle + Inbox.
         assert!(!ctrl.hit_map.left_rows.contains_key(&empty_y));
         assert!(ctrl.handle_click(left_x, empty_y, false));
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
 
-        // 3. Clicking Left header rule switches back to Sessions (tree) in Middle.
-        assert!(ctrl.handle_click(left_x, ctrl.hit_map.body_y0, false));
+        // 4. Clicking Middle header row switches back to Sessions (tree) in Middle.
+        assert!(ctrl.handle_click(left_x, 0, false));
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
 
-        // 4. Clicking Programs divider switches to Inbox in Middle.
+        // 5. Clicking Programs divider switches to Inbox in Middle.
         assert!(ctrl.handle_click(left_x + 8, inbox_div_y, false));
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
 
-        // 5. Clicking empty space on the bottom footer does NOT change focus_col.
-        let bar_y = 27;
+        // 6. Clicking empty space on the bottom action bar does NOT change focus_col.
+        let bar_y = ctrl.hit_map.body_y1 + 1;
         assert!(!ctrl.handle_click(right_x, bar_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
-
-        // 6. Clicking the `vps` host pill switches active_machine without changing focus model.
-        let vps_pill = ctrl
-            .hit_map
-            .host_pills
-            .iter()
-            .find(|h| h.kind == HostHitKind::Machine("vps".into()))
-            .cloned()
-            .expect("expected vps host pill");
-        assert!(ctrl.handle_click(vps_pill.x0 + 1, vps_pill.y, false));
-        assert_eq!(ctrl.active_machine, "vps");
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
     }
 }

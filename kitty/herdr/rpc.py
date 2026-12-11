@@ -16,6 +16,7 @@ __all__ = [
     "find_hc_binary",
 ]
 
+_MACHINE_ADD_TIMEOUT = 20.0
 _EVENT_STATE_TIMEOUT = 2.0
 
 
@@ -235,6 +236,55 @@ class HerdrClient:
                 "line": line,
                 "cwd": cwd,
             },
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def machine_add_async(
+        self,
+        target: str,
+        *,
+        name: str | None = None,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float = _MACHINE_ADD_TIMEOUT,
+    ) -> int:
+        params: dict[str, Any] = {"target": target}
+        if name:
+            params["name"] = name
+        return self.call_async(
+            "machine.add",
+            params,
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=timeout,
+        )
+
+    def machine_rename_async(
+        self,
+        machine: str,
+        new_name: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.call_async(
+            "machine.rename",
+            {"machine": machine, "new_name": new_name},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def machine_rm_async(
+        self,
+        machine: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.call_async(
+            "machine.rm",
+            {"machine": machine},
             on_reply=on_reply,
             on_error=on_error,
         )
