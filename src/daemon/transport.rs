@@ -1,17 +1,20 @@
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::env;
-use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep, sleep_until, timeout};
+use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
 
 pub const PROTOCOL_GENERATION: u64 = 1;
 pub const FRAME_HEADER_SIZE: usize = 9;
@@ -119,80 +122,68 @@ pub fn parse_rpc_error(err: &Value) -> RpcError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnState {
-    Closed,
-    Connecting,
-    HelloSent,
-    Framed,
-}
-
-#[derive(Debug)]
-pub enum TransportOutput {
-    Reply {
-        req_id: u64,
-        result: Result<Value, RpcError>,
-    },
-    Event {
-        msg: Value,
-        is_reconnect: bool,
-    },
-    Log(String),
-}
-
-pub fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() > MAX_FRAME_PAYLOAD {
-        return Err(format!(
-            "Frame payload {} exceeds {}",
-            payload.len(),
-            MAX_FRAME_PAYLOAD
-        ));
-    }
-    let mut out = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
-    out.extend_from_slice(&channel.to_le_bytes());
-    out.push(kind);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub channel: u32,
+    pub kind: u8,
+    pub payload: Bytes,
 }
 
 #[derive(Default)]
-pub struct FrameDecoder {
-    buf: Vec<u8>,
+pub struct FrameCodec;
+
+impl Decoder for FrameCodec {
+    type Item = Frame;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if src.len() < FRAME_HEADER_SIZE {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(src[5..9].try_into().unwrap()) as usize;
+        if len > MAX_FRAME_PAYLOAD {
+            src.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Frame {len} exceeds {MAX_FRAME_PAYLOAD}"),
+            ));
+        }
+        if src.len() < FRAME_HEADER_SIZE + len {
+            src.reserve(FRAME_HEADER_SIZE + len - src.len());
+            return Ok(None);
+        }
+        let channel = src.get_u32_le();
+        let kind = src.get_u8();
+        let _ = src.get_u32_le();
+        let payload = src.split_to(len).freeze();
+        Ok(Some(Frame {
+            channel,
+            kind,
+            payload,
+        }))
+    }
 }
 
-impl FrameDecoder {
-    pub fn clear(&mut self) {
-        self.buf.clear();
-    }
+impl Encoder<Frame> for FrameCodec {
+    type Error = io::Error;
 
-    pub fn feed(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    pub fn decode_all(&mut self) -> Result<Vec<(u32, u8, Vec<u8>)>, String> {
-        let mut frames = Vec::new();
-        let mut off = 0usize;
-        let total = self.buf.len();
-        while total - off >= FRAME_HEADER_SIZE {
-            let ch = u32::from_le_bytes(self.buf[off..off + 4].try_into().unwrap());
-            let kind = self.buf[off + 4];
-            let len = u32::from_le_bytes(self.buf[off + 5..off + 9].try_into().unwrap()) as usize;
-            if len > MAX_FRAME_PAYLOAD {
-                self.buf.clear();
-                return Err(format!("Frame {len} exceeds {MAX_FRAME_PAYLOAD}"));
-            }
-            let end = off + FRAME_HEADER_SIZE + len;
-            if end > total {
-                break;
-            }
-            frames.push((ch, kind, self.buf[off + FRAME_HEADER_SIZE..end].to_vec()));
-            off = end;
+    fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        if item.payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Frame payload {} exceeds {}",
+                    item.payload.len(),
+                    MAX_FRAME_PAYLOAD
+                ),
+            ));
         }
-        if off > 0 {
-            self.buf.drain(..off);
-        }
-        Ok(frames)
+        dst.reserve(FRAME_HEADER_SIZE + item.payload.len());
+        dst.put_u32_le(item.channel);
+        dst.put_u8(item.kind);
+        dst.put_u32_le(item.payload.len() as u32);
+        dst.put_slice(&item.payload);
+        Ok(())
     }
 }
 
@@ -219,12 +210,8 @@ pub fn resolve_socket_path() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let cfg_home = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    if let Ok(raw) = fs::read_to_string(cfg_home.join("herdr-core").join("config.toml"))
+    if let Some(cfg_home) = dirs::config_dir()
+        && let Ok(raw) = fs::read_to_string(cfg_home.join("herdr-core").join("config.toml"))
         && let Ok(parsed) = raw.parse::<toml::Table>()
         && let Some(val) = parsed.get("socket").and_then(toml::Value::as_str)
     {
@@ -233,45 +220,33 @@ pub fn resolve_socket_path() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(runtime_dir)
+    if let Some(runtime_dir) = dirs::runtime_dir() {
+        return Ok(runtime_dir
             .join("herdr-core")
             .join(format!("{session}.sock")));
     }
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if run_user.is_dir() {
         return Ok(run_user.join("herdr-core").join(format!("{session}.sock")));
     }
-    let state_home = env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local").join("state"));
+    let state_home = dirs::state_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+        .unwrap_or_else(|| PathBuf::from(".local/state"));
     Ok(state_home
         .join("herdr-core")
         .join(session)
         .join(format!("{session}.sock")))
 }
 
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
 pub fn find_hc_binary() -> Option<PathBuf> {
-    let path_var = env::var_os("PATH").unwrap_or_default();
-    let home = env::var_os("HOME").map(PathBuf::from);
     for name in ["hc", "herdr-core"] {
-        for dir in env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if is_executable(&cand) {
-                return Some(cand);
-            }
+        if let Ok(found) = which::which(name) {
+            return Some(found);
         }
-        if let Some(ref h) = home {
-            let local = h.join(".local").join("bin").join(name);
-            if is_executable(&local) {
+        if let Some(home) = dirs::home_dir() {
+            let local = home.join(".local").join("bin").join(name);
+            if local.is_file() {
                 return Some(local);
             }
         }
@@ -279,906 +254,705 @@ pub fn find_hc_binary() -> Option<PathBuf> {
     None
 }
 
-fn connect_unix_nonblocking(path: &Path) -> io::Result<(UnixStream, bool)> {
-    let bytes = path.as_os_str().as_bytes();
-    let cpath = CString::new(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in socket path"))?;
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let max_len = addr.sun_path.len();
-    let src = cpath.as_bytes_with_nul();
-    if src.len() > max_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Unix socket path too long",
-        ));
-    }
-    for (dst, &b) in addr.sun_path.iter_mut().zip(src.iter()) {
-        *dst = b as libc::c_char;
-    }
-
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let addr_len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + src.len()) as libc::socklen_t;
-    let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
-    if rc == 0 {
-        return Ok((unsafe { UnixStream::from_raw_fd(fd) }, true));
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EINPROGRESS) || err.kind() == io::ErrorKind::WouldBlock {
-        return Ok((unsafe { UnixStream::from_raw_fd(fd) }, false));
-    }
-    unsafe {
-        libc::close(fd);
-    }
-    Err(err)
+pub fn is_read_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "terminal.list" | "terminal.get" | "doc.get" | "machine.list"
+    )
 }
 
-fn socket_so_error(fd: RawFd) -> io::Result<()> {
-    let mut err: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&raw mut err).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if err != 0 {
-        return Err(io::Error::from_raw_os_error(err));
-    }
-    Ok(())
+#[derive(Debug)]
+pub enum TransportEvent {
+    Event { msg: Value, is_reconnect: bool },
+    Log(String),
 }
 
-struct PendingCall {
-    req_id: u64,
+struct PendingRpc {
     method: String,
-    payload: Vec<u8>,
-    deadline: Instant,
-    sent: bool,
-    internal: bool,
+    params: Value,
+    reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
 }
 
-pub struct FramedTransport {
-    socket_path_override: Option<PathBuf>,
-    auto_start_enabled: bool,
-    liveness_timeout: Duration,
-    handshake_timeout: Duration,
-    backoff_initial: Duration,
-    backoff_max: Duration,
-
-    pub state: ConnState,
-    sock: Option<UnixStream>,
-    hello_rx: Vec<u8>,
-    tx: Vec<u8>,
-    event_buf: Vec<u8>,
-    decoder: FrameDecoder,
-    handshake_deadline: Instant,
-    last_heard: Instant,
-    reconnect_at: Instant,
-    next_id: u64,
-    event_channel: Option<u32>,
-    last_seq: u64,
-    min_seq: u64,
-    sub_req_id: Option<u64>,
-    subscribed_once: bool,
-    auto_reconnect: bool,
-    backoff: Duration,
-    pending: HashMap<u64, PendingCall>,
-    credit: HashMap<u32, usize>,
-    unknown_frames: HashMap<u32, Vec<(u8, Vec<u8>)>>,
-    unknown_bytes: usize,
-    daemon_proc: Option<Child>,
-    last_start_at: Option<Instant>,
-    pub outputs: VecDeque<TransportOutput>,
+#[derive(Clone)]
+pub struct TransportHandle {
+    cmd_tx: mpsc::UnboundedSender<PendingRpc>,
 }
 
-impl FramedTransport {
-    pub fn new(socket_path_override: Option<PathBuf>) -> Self {
-        let now = Instant::now();
-        Self {
-            socket_path_override,
-            auto_start_enabled: true,
-            liveness_timeout: LIVENESS_TIMEOUT,
-            handshake_timeout: HANDSHAKE_TIMEOUT,
-            backoff_initial: BACKOFF_INITIAL,
-            backoff_max: BACKOFF_MAX,
-            state: ConnState::Closed,
-            sock: None,
-            hello_rx: Vec::new(),
-            tx: Vec::new(),
-            event_buf: Vec::new(),
-            decoder: FrameDecoder::default(),
-            handshake_deadline: now,
-            last_heard: now,
-            reconnect_at: now,
-            next_id: 0,
-            event_channel: None,
-            last_seq: 0,
-            min_seq: 0,
-            sub_req_id: None,
-            subscribed_once: false,
-            auto_reconnect: true,
-            backoff: BACKOFF_INITIAL,
-            pending: HashMap::new(),
-            credit: HashMap::new(),
-            unknown_frames: HashMap::new(),
-            unknown_bytes: 0,
-            daemon_proc: None,
-            last_start_at: None,
-            outputs: VecDeque::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn disable_auto_start(&mut self) {
-        self.auto_start_enabled = false;
-    }
-
-    pub fn raw_fd(&self) -> Option<RawFd> {
-        self.sock.as_ref().map(AsRawFd::as_raw_fd)
-    }
-
-    pub fn wants_write(&self) -> bool {
-        self.state == ConnState::Connecting || !self.tx.is_empty()
-    }
-
-    pub fn start(&mut self, now: Instant) {
-        self.auto_reconnect = true;
-        if self.state == ConnState::Closed {
-            self.try_connect(now);
-        }
-    }
-
-    pub fn call(&mut self, method: &str, params: Value, timeout: Duration, now: Instant) -> u64 {
-        self.register_call(method, params, timeout, false, now)
-    }
-
-    pub fn cancel_call(&mut self, req_id: u64) {
-        self.pending.remove(&req_id);
-    }
-
-    fn register_call(
-        &mut self,
+impl TransportHandle {
+    pub async fn rpc_once(
+        &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-        internal: bool,
-        now: Instant,
-    ) -> u64 {
-        self.next_id += 1;
-        let req_id = self.next_id;
-        let payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        }))
-        .unwrap_or_default();
+        call_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PendingRpc {
+                method: method.to_owned(),
+                params,
+                reply: Some(tx),
+            })
+            .map_err(|_| RpcError::connection("herdr-core transport is closed"))?;
+        match timeout(call_timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(RpcError::connection("herdr-core transport closed")),
+            Err(_) => Err(RpcError::timeout(format!("herdr RPC {method} timed out"))),
+        }
+    }
 
-        let mut call = PendingCall {
-            req_id,
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        call_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        match self.rpc_once(method, params.clone(), call_timeout).await {
+            Err(err) if err.class == "connection" && is_read_only_method(method) => {
+                self.rpc_once(method, params, call_timeout).await
+            }
+            other => other,
+        }
+    }
+
+    pub fn call_fire_and_forget(&self, method: &str, params: Value) {
+        let _ = self.cmd_tx.send(PendingRpc {
             method: method.to_owned(),
-            payload,
-            deadline: now + timeout,
-            sent: false,
-            internal,
-        };
-
-        if self.state == ConnState::Framed {
-            if let Ok(frame) = encode_frame(0, KIND_DATA, &call.payload) {
-                call.sent = true;
-                self.tx.extend_from_slice(&frame);
-            }
-            self.pending.insert(req_id, call);
-            self.flush_tx(now);
-        } else {
-            self.pending.insert(req_id, call);
-            if self.state == ConnState::Closed && !internal {
-                self.try_connect(now);
-            }
-        }
-        req_id
+            params,
+            reply: None,
+        });
     }
+}
 
-    pub fn next_timeout_ms(&self, now: Instant) -> i32 {
-        let mut earliest: Option<Instant> = None;
-        let mut consider = |t: Instant| {
-            earliest = Some(match earliest {
-                Some(cur) => cur.min(t),
-                None => t,
-            });
-        };
+pub fn spawn_transport(
+    socket_path_override: Option<PathBuf>,
+    auto_start_enabled: bool,
+) -> (TransportHandle, mpsc::UnboundedReceiver<TransportEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    tokio::task::spawn_local(run_transport_actor(
+        socket_path_override,
+        auto_start_enabled,
+        cmd_rx,
+        ev_tx,
+    ));
+    (TransportHandle { cmd_tx }, ev_rx)
+}
 
-        if self.state == ConnState::Closed && (self.auto_reconnect || !self.pending.is_empty()) {
-            consider(self.reconnect_at);
-        }
-        if matches!(self.state, ConnState::Connecting | ConnState::HelloSent) {
-            consider(self.handshake_deadline);
-        }
-        if self.state == ConnState::Framed && self.event_channel.is_some() {
-            consider(self.last_heard + self.liveness_timeout);
-        }
-        for call in self.pending.values() {
-            consider(call.deadline);
-        }
+async fn run_transport_actor(
+    socket_path_override: Option<PathBuf>,
+    auto_start_enabled: bool,
+    mut cmd_rx: mpsc::UnboundedReceiver<PendingRpc>,
+    ev_tx: mpsc::UnboundedSender<TransportEvent>,
+) {
+    let mut backoff = BACKOFF_INITIAL;
+    let mut subscribed_once = false;
+    let mut queued: Vec<PendingRpc> = Vec::new();
+    let mut daemon_proc: Option<Child> = None;
+    let mut last_start_at: Option<Instant> = None;
 
-        match earliest {
-            None => -1,
-            Some(t) if t <= now => 0,
-            Some(t) => t.duration_since(now).as_millis().min(i32::MAX as u128) as i32,
-        }
-    }
-
-    pub fn tick(&mut self, readable: bool, writable: bool, now: Instant) {
-        if let Some(child) = self.daemon_proc.as_mut()
+    loop {
+        if let Some(child) = daemon_proc.as_mut()
             && matches!(child.try_wait(), Ok(Some(_)))
         {
-            self.daemon_proc = None;
+            daemon_proc = None;
         }
 
-        if self.state == ConnState::Closed
-            && (self.auto_reconnect || !self.pending.is_empty())
-            && now >= self.reconnect_at
-        {
-            self.try_connect(now);
-        }
-
-        if self.state == ConnState::Connecting {
-            if writable {
-                if let Some(fd) = self.raw_fd() {
-                    match socket_so_error(fd) {
-                        Ok(()) => self.on_connected(now),
-                        Err(err) => {
-                            self.close_sock();
-                            self.on_connect_fail(&err, now);
-                        }
-                    }
-                }
-            } else if now >= self.handshake_deadline {
-                self.close_sock();
-                self.schedule_backoff(None, now);
-            }
-        }
-
-        if matches!(self.state, ConnState::HelloSent | ConnState::Framed) {
-            if writable || !self.tx.is_empty() {
-                self.flush_tx(now);
-            }
-            if readable && matches!(self.state, ConnState::HelloSent | ConnState::Framed) {
-                self.drain_rx(now);
-            }
-        }
-
-        if self.state == ConnState::HelloSent && now >= self.handshake_deadline {
-            self.drop_conn(
-                RpcError::timeout("herdr-core hello handshake timed out"),
-                false,
-                None,
-                now,
-            );
-        } else if self.state == ConnState::Framed
-            && self.event_channel.is_some()
-            && now.duration_since(self.last_heard) >= self.liveness_timeout
-        {
-            self.drop_conn(
-                RpcError::timeout("herdr-core connection timed out (no heartbeat)"),
-                false,
-                None,
-                now,
-            );
-        }
-
-        self.expire_pending(now);
-
-        if self.state == ConnState::Framed {
-            self.flush_credits(true);
-            self.flush_tx(now);
-        }
-    }
-
-    fn try_connect(&mut self, now: Instant) {
-        let path = match &self.socket_path_override {
+        let path = match &socket_path_override {
             Some(p) => p.clone(),
             None => match resolve_socket_path() {
                 Ok(p) => p,
                 Err(msg) => {
-                    self.outputs.push_back(TransportOutput::Log(msg));
-                    self.schedule_backoff(None, now);
-                    return;
+                    let _ = ev_tx.send(TransportEvent::Log(msg));
+                    if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                    continue;
                 }
             },
         };
 
-        match connect_unix_nonblocking(&path) {
-            Ok((stream, connected)) => {
-                self.sock = Some(stream);
-                if connected {
-                    self.on_connected(now);
-                } else {
-                    self.state = ConnState::Connecting;
-                    self.handshake_deadline = now + self.handshake_timeout;
+        let stream = match timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(&path)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                if auto_start_enabled
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                {
+                    maybe_auto_start(&mut daemon_proc, &mut last_start_at, &ev_tx);
                 }
+                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+                continue;
             }
+            Err(_) => {
+                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+                continue;
+            }
+        };
+
+        let framed = match perform_hello(stream).await {
+            Ok(f) => f,
             Err(err) => {
-                self.on_connect_fail(&err, now);
-            }
-        }
-    }
-
-    fn on_connect_fail(&mut self, err: &io::Error, now: Instant) {
-        let missing_or_refused =
-            matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) || matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ECONNREFUSED));
-
-        if self.auto_start_enabled && missing_or_refused {
-            if let Some(child) = self.daemon_proc.as_mut()
-                && matches!(child.try_wait(), Ok(Some(_)))
-            {
-                self.daemon_proc = None;
-            }
-            let cooldown_ok = self
-                .last_start_at
-                .map(|t| now.duration_since(t) >= AUTO_START_COOLDOWN)
-                .unwrap_or(true);
-            if self.daemon_proc.is_none() && cooldown_ok {
-                self.last_start_at = Some(now);
-                if let Some(hc) = find_hc_binary() {
-                    match Command::new(hc)
-                        .args(["server", "start"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        Ok(child) => self.daemon_proc = Some(child),
-                        Err(e) => self.outputs.push_back(TransportOutput::Log(format!(
-                            "herdr auto-start failed: {e}"
-                        ))),
-                    }
+                let _ = ev_tx.send(TransportEvent::Log(format!(
+                    "herdr-core handshake failed: {}",
+                    err.display_message()
+                )));
+                fail_queued(&mut queued, &err);
+                if !sleep_or_queue(BACKOFF_MAX, &mut cmd_rx, &mut queued).await {
+                    break;
                 }
+                continue;
             }
+        };
+
+        backoff = BACKOFF_INITIAL;
+        let keep_running = run_framed_session(
+            framed,
+            &mut cmd_rx,
+            &mut queued,
+            &ev_tx,
+            &mut subscribed_once,
+        )
+        .await;
+        if !keep_running {
+            break;
         }
-        self.schedule_backoff(None, now);
-    }
-
-    fn on_connected(&mut self, now: Instant) {
-        self.state = ConnState::HelloSent;
-        self.hello_rx.clear();
-        self.decoder.clear();
-        self.tx.clear();
-        self.handshake_deadline = now + self.handshake_timeout;
-        self.last_heard = now;
-        let hello = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "hello",
-            "params": {"generation": PROTOCOL_GENERATION, "framed": true},
-        }))
-        .unwrap_or_default();
-        self.tx.extend_from_slice(&hello);
-        self.tx.push(b'\n');
-        self.flush_tx(now);
-    }
-
-    fn schedule_backoff(&mut self, delay: Option<Duration>, now: Instant) {
-        let d = delay.unwrap_or(self.backoff);
-        self.reconnect_at = now + d;
-        if delay.is_none() {
-            self.backoff = (self.backoff * 2).min(self.backoff_max);
+        if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+            break;
         }
+        backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+}
 
-    fn close_sock(&mut self) {
-        self.sock = None;
-        self.state = ConnState::Closed;
+fn maybe_auto_start(
+    daemon_proc: &mut Option<Child>,
+    last_start_at: &mut Option<Instant>,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+) {
+    let now = Instant::now();
+    let cooldown_ok = last_start_at
+        .map(|t| now.duration_since(t) >= AUTO_START_COOLDOWN)
+        .unwrap_or(true);
+    if daemon_proc.is_some() || !cooldown_ok {
+        return;
     }
-
-    fn drop_conn(
-        &mut self,
-        error: RpcError,
-        fail_unsent: bool,
-        retry_delay: Option<Duration>,
-        now: Instant,
-    ) {
-        self.close_sock();
-        self.hello_rx.clear();
-        self.decoder.clear();
-        self.tx.clear();
-        self.sub_req_id = None;
-        self.event_channel = None;
-        self.event_buf.clear();
-        self.credit.clear();
-        self.unknown_frames.clear();
-        self.unknown_bytes = 0;
-
-        let keys: Vec<u64> = self.pending.keys().copied().collect();
-        for req_id in keys {
-            let remove = self
-                .pending
-                .get(&req_id)
-                .map(|c| c.internal || c.sent || fail_unsent)
-                .unwrap_or(false);
-            if remove
-                && let Some(call) = self.pending.remove(&req_id)
-                && !call.internal
-            {
-                self.outputs.push_back(TransportOutput::Reply {
-                    req_id: call.req_id,
-                    result: Err(error.clone()),
-                });
-            }
-        }
-        if self.auto_reconnect {
-            self.schedule_backoff(retry_delay, now);
-        }
-    }
-
-    fn start_subscribe(&mut self, now: Instant) {
-        if self.state != ConnState::Framed
-            || self.event_channel.is_some()
-            || self.sub_req_id.is_some()
+    *last_start_at = Some(now);
+    if let Some(hc) = find_hc_binary() {
+        match Command::new(hc)
+            .args(["server", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
         {
-            return;
-        }
-        let req_id = self.register_call(
-            "events.subscribe",
-            json!({}),
-            DEFAULT_CALL_TIMEOUT,
-            true,
-            now,
-        );
-        if self.state == ConnState::Framed && self.pending.contains_key(&req_id) {
-            self.sub_req_id = Some(req_id);
-        }
-    }
-
-    fn flush_tx(&mut self, now: Instant) {
-        while !self.tx.is_empty() {
-            let Some(sock) = self.sock.as_mut() else {
-                return;
-            };
-            match sock.write(&self.tx) {
-                Ok(0) => {
-                    self.drop_conn(
-                        RpcError::connection("herdr-core closed connection"),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
-                }
-                Ok(n) => {
-                    self.tx.drain(..n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    self.drop_conn(
-                        RpcError::connection(format!("herdr-core write failed: {e}")),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    fn drain_rx(&mut self, now: Instant) {
-        let mut buf = [0u8; 65536];
-        while matches!(self.state, ConnState::HelloSent | ConnState::Framed) {
-            let Some(sock) = self.sock.as_mut() else {
-                return;
-            };
-            match sock.read(&mut buf) {
-                Ok(0) => {
-                    self.drop_conn(
-                        RpcError::connection("herdr-core closed connection"),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
-                }
-                Ok(n) => {
-                    self.last_heard = now;
-                    let chunk = &buf[..n];
-                    if self.state == ConnState::HelloSent {
-                        self.hello_rx.extend_from_slice(chunk);
-                        if !self.finish_hello(now) {
-                            continue;
-                        }
-                    } else {
-                        self.decoder.feed(chunk);
-                    }
-                    self.decode_frames(now);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    self.drop_conn(
-                        RpcError::connection(format!("herdr-core read failed: {e}")),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    fn fail_hello(&mut self, err: RpcError, now: Instant) -> bool {
-        self.outputs.push_back(TransportOutput::Log(format!(
-            "herdr-core handshake failed: {}",
-            err.display_message()
-        )));
-        self.drop_conn(err, true, Some(self.backoff_max), now);
-        false
-    }
-
-    fn finish_hello(&mut self, now: Instant) -> bool {
-        let Some(nl) = self.hello_rx.iter().position(|&b| b == b'\n') else {
-            if self.hello_rx.len() > HELLO_MAX_LINE {
-                return self.fail_hello(RpcError::runtime("Hello line exceeded 1 MiB"), now);
-            }
-            return false;
-        };
-        let raw = self.hello_rx[..nl].to_vec();
-        let rest = self.hello_rx[nl + 1..].to_vec();
-        self.hello_rx.clear();
-
-        let resp: Value = match serde_json::from_slice(&raw) {
-            Ok(v) => v,
+            Ok(child) => *daemon_proc = Some(child),
             Err(e) => {
-                return self.fail_hello(
-                    RpcError::runtime(format!("Invalid hello response: {e}")),
-                    now,
-                );
+                let _ = ev_tx.send(TransportEvent::Log(format!("herdr auto-start failed: {e}")));
             }
-        };
-        let Some(obj) = resp.as_object() else {
-            return self.fail_hello(RpcError::runtime("Hello response must be an object"), now);
-        };
+        }
+    }
+}
+
+/// Wait for `delay` while accepting queued commands; returns `false` if all handles dropped.
+async fn sleep_or_queue(
+    delay: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PendingRpc>,
+    queued: &mut Vec<PendingRpc>,
+) -> bool {
+    let wake = sleep(delay);
+    tokio::pin!(wake);
+    loop {
+        tokio::select! {
+            () = &mut wake => return true,
+            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd) => {
+                    if cmd.reply.as_ref().is_none_or(|tx| !tx.is_closed()) {
+                        queued.push(cmd);
+                    }
+                }
+                None => return false,
+            }
+        }
+    }
+}
+
+fn fail_queued(queued: &mut Vec<PendingRpc>, err: &RpcError) {
+    for cmd in queued.drain(..) {
+        if let Some(tx) = cmd.reply {
+            let _ = tx.send(Err(err.clone()));
+        }
+    }
+}
+
+async fn perform_hello(stream: UnixStream) -> Result<Framed<UnixStream, FrameCodec>, RpcError> {
+    let mut reader = BufReader::new(stream);
+    let mut hello = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "hello",
+        "params": {"generation": PROTOCOL_GENERATION, "framed": true},
+    }))
+    .unwrap_or_default();
+    hello.push(b'\n');
+
+    timeout(HANDSHAKE_TIMEOUT, async {
+        reader
+            .get_mut()
+            .write_all(&hello)
+            .await
+            .map_err(|e| RpcError::connection(format!("herdr-core write failed: {e}")))?;
+
+        let mut line = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| RpcError::connection(format!("herdr-core read failed: {e}")))?;
+        if n == 0 {
+            return Err(RpcError::connection("herdr-core closed connection"));
+        }
+        if line.len() > HELLO_MAX_LINE {
+            return Err(RpcError::runtime("Hello line exceeded 1 MiB"));
+        }
+        if line.ends_with(b"\n") {
+            line.pop();
+        }
+        let resp: Value = serde_json::from_slice(&line)
+            .map_err(|e| RpcError::runtime(format!("Invalid hello response: {e}")))?;
+        let obj = resp
+            .as_object()
+            .ok_or_else(|| RpcError::runtime("Hello response must be an object"))?;
         if let Some(err) = obj.get("error") {
-            return self.fail_hello(parse_rpc_error(err), now);
+            return Err(parse_rpc_error(err));
         }
         let res = obj.get("result").and_then(Value::as_object);
         let generation = res
             .and_then(|r| r.get("generation"))
             .and_then(Value::as_u64);
         if generation != Some(PROTOCOL_GENERATION) {
-            return self.fail_hello(
-                RpcError::rpc(
-                    "unsupported_generation",
-                    format!("herdr-core protocol generation {generation:?} not supported"),
-                    format!("client expects generation {PROTOCOL_GENERATION}"),
-                ),
-                now,
-            );
+            return Err(RpcError::rpc(
+                "unsupported_generation",
+                format!("herdr-core protocol generation {generation:?} not supported"),
+                format!("client expects generation {PROTOCOL_GENERATION}"),
+            ));
         }
         if res.and_then(|r| r.get("framed")).and_then(Value::as_bool) != Some(true) {
-            return self.fail_hello(
-                RpcError::rpc(
-                    "unsupported_generation",
-                    "herdr-core did not negotiate framed mode",
-                    "upgrade herdr-core to a version with framed transport support",
-                ),
-                now,
-            );
+            return Err(RpcError::rpc(
+                "unsupported_generation",
+                "herdr-core did not negotiate framed mode",
+                "upgrade herdr-core to a version with framed transport support",
+            ));
         }
 
-        self.state = ConnState::Framed;
-        self.backoff = self.backoff_initial;
-        self.last_heard = now;
-        if !rest.is_empty() {
-            self.decoder.feed(&rest);
+        let leftover = reader.buffer().to_vec();
+        let stream = reader.into_inner();
+        let mut parts = FramedParts::new(stream, FrameCodec);
+        parts.read_buf.extend_from_slice(&leftover);
+        Ok(Framed::from_parts(parts))
+    })
+    .await
+    .map_err(|_| RpcError::timeout("herdr-core hello handshake timed out"))?
+}
+
+struct SessionState {
+    next_id: u64,
+    pending: HashMap<u64, Option<oneshot::Sender<Result<Value, RpcError>>>>,
+    sub_req_id: Option<u64>,
+    event_channel: Option<u32>,
+    event_buf: Vec<u8>,
+    last_seq: u64,
+    min_seq: u64,
+    credit: HashMap<u32, usize>,
+    unknown_frames: HashMap<u32, Vec<(u8, Bytes)>>,
+    unknown_bytes: usize,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            pending: HashMap::new(),
+            sub_req_id: None,
+            event_channel: None,
+            event_buf: Vec::new(),
+            last_seq: 0,
+            min_seq: 0,
+            credit: HashMap::new(),
+            unknown_frames: HashMap::new(),
+            unknown_bytes: 0,
         }
-        self.start_subscribe(now);
-        if self.state != ConnState::Framed {
-            return false;
-        }
-        let mut unsent_ids: Vec<u64> = self
-            .pending
-            .values()
-            .filter(|c| !c.sent)
-            .map(|c| c.req_id)
-            .collect();
-        unsent_ids.sort_unstable();
-        for id in unsent_ids {
-            if let Some(call) = self.pending.get_mut(&id)
-                && let Ok(frame) = encode_frame(0, KIND_DATA, &call.payload)
-            {
-                call.sent = true;
-                self.tx.extend_from_slice(&frame);
-            }
-        }
-        self.flush_tx(now);
-        self.state == ConnState::Framed
     }
 
-    fn decode_frames(&mut self, now: Instant) {
-        let frames = match self.decoder.decode_all() {
-            Ok(f) => f,
-            Err(msg) => {
-                self.outputs.push_back(TransportOutput::Log(format!(
-                    "herdr-core framing error: {msg}"
-                )));
-                self.drop_conn(RpcError::runtime(msg), false, None, now);
-                return;
+    fn fail_all(&mut self, err: &RpcError) {
+        for (_, tx) in self.pending.drain() {
+            if let Some(tx) = tx {
+                let _ = tx.send(Err(err.clone()));
             }
+        }
+    }
+}
+
+async fn send_rpc_frame(
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    method: &str,
+    params: Value,
+    reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
+) -> io::Result<u64> {
+    st.next_id += 1;
+    let id = st.next_id;
+    let payload = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap_or_default();
+    st.pending.insert(id, reply);
+    framed
+        .send(Frame {
+            channel: 0,
+            kind: KIND_DATA,
+            payload: Bytes::from(payload),
+        })
+        .await?;
+    Ok(id)
+}
+
+/// Runs one established framed connection. Returns `false` if command channel closed (shutdown).
+async fn run_framed_session(
+    mut framed: Framed<UnixStream, FrameCodec>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PendingRpc>,
+    queued: &mut Vec<PendingRpc>,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+    subscribed_once: &mut bool,
+) -> bool {
+    let mut st = SessionState::new();
+    let mut last_heard = tokio::time::Instant::now();
+
+    // Subscribe to events immediately.
+    match send_rpc_frame(&mut framed, &mut st, "events.subscribe", json!({}), None).await {
+        Ok(id) => st.sub_req_id = Some(id),
+        Err(e) => {
+            let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+            st.fail_all(&err);
+            return true;
+        }
+    }
+
+    // Flush calls that arrived while connecting.
+    for cmd in queued.drain(..) {
+        if cmd.reply.as_ref().is_some_and(|tx| tx.is_closed()) {
+            continue;
+        }
+        if let Err(e) =
+            send_rpc_frame(&mut framed, &mut st, &cmd.method, cmd.params, cmd.reply).await
+        {
+            let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+            st.fail_all(&err);
+            return true;
+        }
+    }
+
+    loop {
+        let liveness_deadline = if st.event_channel.is_some() {
+            last_heard + LIVENESS_TIMEOUT
+        } else {
+            last_heard + DEFAULT_CALL_TIMEOUT
         };
-        for (ch, kind, payload) in frames {
-            if self.state != ConnState::Framed {
-                return;
+
+        tokio::select! {
+            maybe_frame = framed.next() => {
+                let frame = match maybe_frame {
+                    Some(Ok(f)) => f,
+                    Some(Err(e)) => {
+                        let msg = format!("herdr-core read/framing error: {e}");
+                        let _ = ev_tx.send(TransportEvent::Log(msg.clone()));
+                        st.fail_all(&RpcError::connection(msg));
+                        return true;
+                    }
+                    None => {
+                        st.fail_all(&RpcError::connection("herdr-core closed connection"));
+                        return true;
+                    }
+                };
+                last_heard = tokio::time::Instant::now();
+                if let Err(err) = handle_incoming_frame(
+                    frame,
+                    &mut framed,
+                    &mut st,
+                    ev_tx,
+                    subscribed_once,
+                ).await {
+                    st.fail_all(&err);
+                    return true;
+                }
             }
-            if ch == 0 {
-                if kind == KIND_DATA {
-                    self.on_control(&payload, now);
-                } else if kind == KIND_CLOSE {
-                    self.drop_conn(
-                        RpcError::connection("herdr-core closed control channel"),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
+
+            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd) => {
+                    if cmd.reply.as_ref().is_some_and(|tx| tx.is_closed()) {
+                        continue;
+                    }
+                    if let Err(e) = send_rpc_frame(&mut framed, &mut st, &cmd.method, cmd.params, cmd.reply).await {
+                        let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+                        st.fail_all(&err);
+                        return true;
+                    }
                 }
-            } else if Some(ch) == self.event_channel {
-                self.on_event_frame(ch, kind, &payload, now);
-            } else if self.sub_req_id.is_some() {
-                if self.unknown_bytes + payload.len() > MAX_FRAME_PAYLOAD {
-                    self.drop_conn(
-                        RpcError::runtime("unknown channel buffer overflowed"),
-                        false,
-                        None,
-                        now,
-                    );
-                    return;
+                None => {
+                    st.fail_all(&RpcError::connection("herdr-core transport closed"));
+                    return false;
                 }
-                self.unknown_bytes += payload.len();
-                self.unknown_frames
-                    .entry(ch)
-                    .or_default()
-                    .push((kind, payload));
+            },
+
+            () = sleep_until(liveness_deadline) => {
+                let msg = if st.event_channel.is_some() {
+                    "herdr-core connection timed out (no heartbeat)"
+                } else {
+                    "herdr-core events.subscribe timed out"
+                };
+                st.fail_all(&RpcError::timeout(msg));
+                return true;
             }
         }
     }
+}
 
-    fn on_control(&mut self, payload: &[u8], now: Instant) {
-        let resp: Value = match serde_json::from_slice(payload) {
+async fn handle_incoming_frame(
+    frame: Frame,
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+    subscribed_once: &mut bool,
+) -> Result<(), RpcError> {
+    if frame.channel == 0 {
+        if frame.kind == KIND_CLOSE {
+            return Err(RpcError::connection("herdr-core closed control channel"));
+        }
+        if frame.kind != KIND_DATA {
+            return Ok(());
+        }
+        let resp: Value = match serde_json::from_slice(&frame.payload) {
             Ok(v) => v,
             Err(e) => {
-                self.outputs.push_back(TransportOutput::Log(format!(
+                let _ = ev_tx.send(TransportEvent::Log(format!(
                     "herdr-core malformed reply: {e}"
                 )));
-                return;
+                return Ok(());
             }
         };
         let Some(req_id) = resp.get("id").and_then(Value::as_u64) else {
-            return;
+            return Ok(());
         };
-        let Some(call) = self.pending.remove(&req_id) else {
-            return;
+        let Some(reply_tx) = st.pending.remove(&req_id) else {
+            return Ok(());
         };
-        if Some(req_id) == self.sub_req_id {
-            self.sub_req_id = None;
-            self.on_subscribe_reply(resp, now);
-        } else if let Some(err) = resp.get("error") {
-            self.outputs.push_back(TransportOutput::Reply {
-                req_id: call.req_id,
-                result: Err(parse_rpc_error(err)),
-            });
-        } else {
-            self.outputs.push_back(TransportOutput::Reply {
-                req_id: call.req_id,
-                result: Ok(resp.get("result").cloned().unwrap_or(Value::Null)),
-            });
+        if Some(req_id) == st.sub_req_id {
+            st.sub_req_id = None;
+            handle_subscribe_reply(resp, framed, st, ev_tx, subscribed_once).await?;
+        } else if let Some(tx) = reply_tx {
+            let out = match resp.get("error") {
+                Some(err) => Err(parse_rpc_error(err)),
+                None => Ok(resp.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let _ = tx.send(out);
         }
+        return Ok(());
     }
 
-    fn on_subscribe_reply(&mut self, resp: Value, now: Instant) {
-        if let Some(err_val) = resp.get("error") {
-            let err = parse_rpc_error(err_val);
-            self.outputs.push_back(TransportOutput::Log(format!(
-                "herdr-core events.subscribe failed: {}",
-                err.display_message()
-            )));
-            self.drop_conn(err, false, None, now);
-            return;
+    if Some(frame.channel) == st.event_channel {
+        handle_event_frame(frame.channel, frame.kind, &frame.payload, framed, st, ev_tx).await?;
+    } else if st.sub_req_id.is_some() {
+        if st.unknown_bytes + frame.payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(RpcError::runtime("unknown channel buffer overflowed"));
         }
-        let res = resp.get("result").and_then(Value::as_object);
-        let ch = res
-            .and_then(|r| r.get("channel"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0);
-        let Some(ch) = ch else {
-            let err = RpcError::runtime("herdr-core events.subscribe returned invalid channel");
-            self.outputs
-                .push_back(TransportOutput::Log(err.message.clone()));
-            self.drop_conn(err, false, None, now);
-            return;
+        st.unknown_bytes += frame.payload.len();
+        st.unknown_frames
+            .entry(frame.channel)
+            .or_default()
+            .push((frame.kind, frame.payload));
+    }
+    Ok(())
+}
+
+async fn handle_subscribe_reply(
+    resp: Value,
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+    subscribed_once: &mut bool,
+) -> Result<(), RpcError> {
+    if let Some(err_val) = resp.get("error") {
+        let err = parse_rpc_error(err_val);
+        let _ = ev_tx.send(TransportEvent::Log(format!(
+            "herdr-core events.subscribe failed: {}",
+            err.display_message()
+        )));
+        return Err(err);
+    }
+    let res = resp.get("result").and_then(Value::as_object);
+    let ch = res
+        .and_then(|r| r.get("channel"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let Some(ch) = ch else {
+        let err = RpcError::runtime("herdr-core events.subscribe returned invalid channel");
+        let _ = ev_tx.send(TransportEvent::Log(err.message.clone()));
+        return Err(err);
+    };
+    let seq = res
+        .and_then(|r| r.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let terminals = res
+        .and_then(|r| r.get("terminals"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let is_reconnect = *subscribed_once;
+    *subscribed_once = true;
+    st.event_channel = Some(ch);
+    st.last_seq = seq;
+    st.min_seq = seq;
+    st.event_buf.clear();
+    let _ = ev_tx.send(TransportEvent::Event {
+        msg: json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"seq": seq, "terminals": terminals},
+        }),
+        is_reconnect,
+    });
+
+    let buffered = st.unknown_frames.remove(&ch).unwrap_or_default();
+    st.unknown_frames.clear();
+    st.unknown_bytes = 0;
+    for (kind, payload) in buffered {
+        if st.event_channel == Some(ch) {
+            handle_event_frame(ch, kind, &payload, framed, st, ev_tx).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_event_frame(
+    ch: u32,
+    kind: u8,
+    payload: &[u8],
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+) -> Result<(), RpcError> {
+    if kind == KIND_CLOSE {
+        st.event_channel = None;
+        st.event_buf.clear();
+        st.credit.remove(&ch);
+        let id = send_rpc_frame(framed, st, "events.subscribe", json!({}), None)
+            .await
+            .map_err(|e| RpcError::connection(format!("herdr-core write failed: {e}")))?;
+        st.sub_req_id = Some(id);
+        return Ok(());
+    }
+    if kind != KIND_DATA {
+        return Ok(());
+    }
+    if !payload.is_empty() {
+        let entry = st.credit.entry(ch).or_insert(0);
+        *entry += payload.len();
+        if *entry >= CREDIT_THRESHOLD {
+            let amt = *entry;
+            *entry = 0;
+            send_credit(framed, ch, amt).await?;
+        }
+    }
+    if st.event_buf.len() + payload.len() > MAX_FRAME_PAYLOAD {
+        return Err(RpcError::runtime("event stream line exceeded max payload"));
+    }
+    st.event_buf.extend_from_slice(payload);
+    while let Some(nl) = st.event_buf.iter().position(|&b| b == b'\n') {
+        let line = st.event_buf[..nl].to_vec();
+        st.event_buf.drain(..=nl);
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+            continue;
         };
-        let seq = res
-            .and_then(|r| r.get("seq"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let terminals = res
-            .and_then(|r| r.get("terminals"))
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-
-        let is_reconnect = self.subscribed_once;
-        self.subscribed_once = true;
-        self.event_channel = Some(ch);
-        self.last_seq = seq;
-        self.min_seq = seq;
-        self.event_buf.clear();
-        self.outputs.push_back(TransportOutput::Event {
-            msg: json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {"seq": seq, "terminals": terminals},
-            }),
-            is_reconnect,
-        });
-
-        let buffered = self.unknown_frames.remove(&ch).unwrap_or_default();
-        self.unknown_frames.clear();
-        self.unknown_bytes = 0;
-        for (kind, payload) in buffered {
-            if self.state == ConnState::Framed && self.event_channel == Some(ch) {
-                self.on_event_frame(ch, kind, &payload, now);
-            }
-        }
-    }
-
-    fn on_event_frame(&mut self, ch: u32, kind: u8, payload: &[u8], now: Instant) {
-        if kind == KIND_CLOSE {
-            self.event_channel = None;
-            self.event_buf.clear();
-            self.credit.remove(&ch);
-            self.start_subscribe(now);
-            return;
-        }
-        if kind != KIND_DATA {
-            return;
-        }
-        if !payload.is_empty() {
-            let entry = self.credit.entry(ch).or_insert(0);
-            *entry += payload.len();
-            if *entry >= CREDIT_THRESHOLD {
-                self.flush_credits(false);
-                self.flush_tx(now);
-            }
-        }
-        if self.event_buf.len() + payload.len() > MAX_FRAME_PAYLOAD {
-            self.drop_conn(
-                RpcError::runtime("event stream line exceeded max payload"),
-                false,
-                None,
-                now,
-            );
-            return;
-        }
-        self.event_buf.extend_from_slice(payload);
-        while let Some(nl) = self.event_buf.iter().position(|&b| b == b'\n') {
-            let line = self.event_buf[..nl].to_vec();
-            self.event_buf.drain(..=nl);
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            let Some(obj) = msg.as_object() else {
-                continue;
-            };
-            let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
-            let seq = obj
-                .get("params")
-                .and_then(|p| p.get("seq"))
-                .and_then(Value::as_u64);
-            match method {
-                "heartbeat" => {
-                    if let Some(s) = seq {
-                        self.last_seq = self.last_seq.max(s);
-                    }
-                }
-                "missed" => {
-                    if let Some(s) = seq {
-                        self.min_seq = s;
-                        self.last_seq = self.last_seq.max(s);
-                    }
-                    self.outputs.push_back(TransportOutput::Event {
-                        msg,
-                        is_reconnect: false,
-                    });
-                }
-                "event" => {
-                    if let Some(s) = seq {
-                        if s <= self.min_seq {
-                            continue;
-                        }
-                        self.last_seq = self.last_seq.max(s);
-                    }
-                    self.outputs.push_back(TransportOutput::Event {
-                        msg,
-                        is_reconnect: false,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn flush_credits(&mut self, force: bool) {
-        let channels: Vec<u32> = self.credit.keys().copied().collect();
-        for ch in channels {
-            let mut amt = *self.credit.get(&ch).unwrap_or(&0);
-            if amt > 0 && (force || amt >= CREDIT_THRESHOLD) {
-                self.credit.insert(ch, 0);
-                while amt > 0 {
-                    let chunk = amt.min(u32::MAX as usize) as u32;
-                    if let Ok(frame) = encode_frame(ch, KIND_CREDIT, &chunk.to_le_bytes()) {
-                        self.tx.extend_from_slice(&frame);
-                    }
-                    amt -= chunk as usize;
+        let Some(obj) = msg.as_object() else {
+            continue;
+        };
+        let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+        let seq = obj
+            .get("params")
+            .and_then(|p| p.get("seq"))
+            .and_then(Value::as_u64);
+        match method {
+            "heartbeat" => {
+                if let Some(s) = seq {
+                    st.last_seq = st.last_seq.max(s);
                 }
             }
-        }
-    }
-
-    fn expire_pending(&mut self, now: Instant) {
-        let expired: Vec<u64> = self
-            .pending
-            .values()
-            .filter(|c| now >= c.deadline)
-            .map(|c| c.req_id)
-            .collect();
-        for req_id in expired {
-            let Some(call) = self.pending.remove(&req_id) else {
-                continue;
-            };
-            if Some(req_id) == self.sub_req_id {
-                self.sub_req_id = None;
-                self.drop_conn(
-                    RpcError::timeout("herdr-core events.subscribe timed out"),
-                    false,
-                    None,
-                    now,
-                );
-                return;
-            }
-            if !call.internal {
-                self.outputs.push_back(TransportOutput::Reply {
-                    req_id: call.req_id,
-                    result: Err(RpcError::timeout(format!(
-                        "herdr RPC {} timed out",
-                        call.method
-                    ))),
+            "missed" => {
+                if let Some(s) = seq {
+                    st.min_seq = s;
+                    st.last_seq = st.last_seq.max(s);
+                }
+                let _ = ev_tx.send(TransportEvent::Event {
+                    msg,
+                    is_reconnect: false,
                 });
             }
+            "event" => {
+                if let Some(s) = seq {
+                    if s <= st.min_seq {
+                        continue;
+                    }
+                    st.last_seq = st.last_seq.max(s);
+                }
+                let _ = ev_tx.send(TransportEvent::Event {
+                    msg,
+                    is_reconnect: false,
+                });
+            }
+            _ => {}
         }
     }
+    // Flush accumulated credit so the server window stays topped up.
+    if let Some(amt) = st.credit.get_mut(&ch)
+        && *amt > 0
+    {
+        let to_send = *amt;
+        *amt = 0;
+        send_credit(framed, ch, to_send).await?;
+    }
+    Ok(())
+}
+
+async fn send_credit(
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    ch: u32,
+    mut amt: usize,
+) -> Result<(), RpcError> {
+    while amt > 0 {
+        let chunk = amt.min(u32::MAX as usize) as u32;
+        framed
+            .send(Frame {
+                channel: ch,
+                kind: KIND_CREDIT,
+                payload: Bytes::copy_from_slice(&chunk.to_le_bytes()),
+            })
+            .await
+            .map_err(|e| RpcError::connection(format!("herdr-core write failed: {e}")))?;
+        amt -= chunk as usize;
+    }
+    Ok(())
 }

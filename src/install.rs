@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+use walkdir::WalkDir;
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_kitty.rs"));
@@ -48,16 +51,14 @@ pub fn resolve_kitty_dir(override_dir: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(dir) = override_dir {
         return Ok(dir);
     }
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("kitty"));
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home).join(".config").join("kitty"));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "could not determine Kitty config dir (set --kitty-dir, XDG_CONFIG_HOME, or HOME)",
-    ))
+    dirs::config_dir()
+        .map(|dir| dir.join("kitty"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "could not determine Kitty config dir (set --kitty-dir, XDG_CONFIG_HOME, or HOME)",
+            )
+        })
 }
 
 pub fn install_to(
@@ -109,7 +110,7 @@ pub fn install_to(
             clean_pycache(&herdr_dir)?;
         }
         if !dry_run {
-            prune_empty_dirs(&herdr_dir, true)?;
+            prune_empty_dirs(&herdr_dir)?;
         }
     }
 
@@ -143,103 +144,93 @@ fn sync_file(
     }
 
     if !dry_run {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = dest
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent dir"))?;
+        fs::create_dir_all(parent)?;
         if dest_is_symlink {
             fs::remove_file(&dest)?;
         }
-        atomic_write(&dest, desired)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(desired)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        tmp.persist(&dest).map_err(|e| e.error)?;
     }
     report.written.push(rel.to_string());
     Ok(())
 }
 
-fn atomic_write(dest: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| io::Error::other("missing parent dir"))?;
-    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        fastrand::u32(..)
-    ));
-    fs::write(&tmp, data)?;
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn prune_stale_py(
     kitty_dir: &Path,
-    dir: &Path,
+    herdr_dir: &Path,
     manifest: &HashSet<&str>,
     dry_run: bool,
     report: &mut InstallReport,
 ) -> io::Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<io::Result<_>>()?;
-    entries.sort();
-
-    for path in entries {
-        let meta = fs::symlink_metadata(&path)?;
-        let ftype = meta.file_type();
-        if ftype.is_symlink() {
+    let mut stale = Vec::new();
+    for entry in WalkDir::new(herdr_dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.file_name().to_str() != Some("__pycache__"))
+    {
+        let entry = entry.map_err(io::Error::other)?;
+        if !entry.file_type().is_file() {
             continue;
         }
-        if ftype.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
-                continue;
-            }
-            prune_stale_py(kitty_dir, &path, manifest, dry_run, report)?;
-        } else if ftype.is_file() && path.extension().and_then(|e| e.to_str()) == Some("py") {
-            let rel = path
-                .strip_prefix(kitty_dir)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !manifest.contains(rel.as_str()) {
-                if !dry_run {
-                    fs::remove_file(&path)?;
-                }
-                report.pruned.push(rel);
-            }
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(kitty_dir)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !manifest.contains(rel.as_str()) {
+            stale.push((entry.into_path(), rel));
+        }
+    }
+    for (path, rel) in stale {
+        if !dry_run {
+            fs::remove_file(&path)?;
+        }
+        report.pruned.push(rel);
+    }
+    Ok(())
+}
+
+fn clean_pycache(herdr_dir: &Path) -> io::Result<()> {
+    let dirs: Vec<PathBuf> = WalkDir::new(herdr_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_dir() && e.file_name().to_str() == Some("__pycache__"))
+        .map(|e| e.into_path())
+        .collect();
+    for dir in dirs {
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
         }
     }
     Ok(())
 }
 
-fn clean_pycache(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
+fn prune_empty_dirs(herdr_dir: &Path) -> io::Result<()> {
+    let dirs: Vec<PathBuf> = WalkDir::new(herdr_dir)
+        .follow_links(false)
+        .contents_first(true)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_dir())
+        .map(|e| e.into_path())
+        .collect();
+    for dir in dirs {
+        if fs::read_dir(&dir)?.next().is_none() {
+            fs::remove_dir(dir)?;
         }
-        if path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
-            fs::remove_dir_all(&path)?;
-        } else {
-            clean_pycache(&path)?;
-        }
-    }
-    Ok(())
-}
-
-fn prune_empty_dirs(dir: &Path, is_root: bool) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
-        }
-        prune_empty_dirs(&path, false)?;
-    }
-    if !is_root && fs::read_dir(dir)?.next().is_none() {
-        fs::remove_dir(dir)?;
     }
     Ok(())
 }
@@ -248,58 +239,39 @@ fn prune_empty_dirs(dir: &Path, is_root: bool) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path = env::temp_dir().join(format!(
-                "kitty-herdr-test-{label}-{}-{}",
-                std::process::id(),
-                fastrand::u64(..)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use tempfile::tempdir;
 
     #[test]
     fn install_is_complete_idempotent_and_preserves_local_conf() {
-        let tmp = TempDir::new("idempotent");
+        let tmp = tempdir().unwrap();
         let bin = Path::new("/opt/bin/kitty-herdr");
-        let local_conf = tmp.0.join("local.conf");
-        let extra_conf = tmp.0.join("conf.d/custom.conf");
+        let local_conf = tmp.path().join("local.conf");
+        let extra_conf = tmp.path().join("conf.d/custom.conf");
         fs::create_dir_all(extra_conf.parent().unwrap()).unwrap();
         fs::write(&local_conf, "font_size 14\n").unwrap();
         fs::write(&extra_conf, "# user extra\n").unwrap();
 
         let expected = embedded::CONFIG_FILES.len() + embedded::BOSS_FILES.len() + 1;
-        let first = install_to(&tmp.0, Some(bin), true, false).unwrap();
+        let first = install_to(tmp.path(), Some(bin), true, false).unwrap();
         assert_eq!(first.written.len(), expected);
         assert_eq!(first.unchanged, 0);
         assert!(first.pruned.is_empty());
-        assert!(tmp.0.join("kitty.conf").is_file());
-        assert!(tmp.0.join("conf.d/herdr.conf").is_file());
-        assert!(tmp.0.join("conf.d/keybindings.conf").is_file());
-        assert!(tmp.0.join("conf.d/mocha.conf").is_file());
-        assert!(tmp.0.join("launch_wrapper.py").is_file());
-        assert!(tmp.0.join("herdr/hooks.py").is_file());
-        assert!(tmp.0.join("herdr/hub/manager.py").is_file());
-        assert!(tmp.0.join("herdr/bar/bridge.py").is_file());
+        assert!(tmp.path().join("kitty.conf").is_file());
+        assert!(tmp.path().join("conf.d/herdr.conf").is_file());
+        assert!(tmp.path().join("conf.d/keybindings.conf").is_file());
+        assert!(tmp.path().join("conf.d/mocha.conf").is_file());
+        assert!(tmp.path().join("launch_wrapper.py").is_file());
+        assert!(tmp.path().join("herdr/hooks.py").is_file());
+        assert!(tmp.path().join("herdr/hub/manager.py").is_file());
+        assert!(tmp.path().join("herdr/bar/bridge.py").is_file());
         assert_eq!(
-            fs::read_to_string(tmp.0.join(BIN_PATH_REL)).unwrap(),
+            fs::read_to_string(tmp.path().join(BIN_PATH_REL)).unwrap(),
             "/opt/bin/kitty-herdr\n"
         );
         assert_eq!(fs::read_to_string(&local_conf).unwrap(), "font_size 14\n");
         assert_eq!(fs::read_to_string(&extra_conf).unwrap(), "# user extra\n");
 
-        let second = install_to(&tmp.0, Some(bin), true, false).unwrap();
+        let second = install_to(tmp.path(), Some(bin), true, false).unwrap();
         assert!(second.written.is_empty());
         assert_eq!(second.unchanged, expected);
         assert!(second.pruned.is_empty());
@@ -307,20 +279,20 @@ mod tests {
 
     #[test]
     fn install_no_config_skips_conf_files() {
-        let tmp = TempDir::new("no-config");
-        let report = install_to(&tmp.0, None, false, false).unwrap();
+        let tmp = tempdir().unwrap();
+        let report = install_to(tmp.path(), None, false, false).unwrap();
         assert_eq!(report.written.len(), embedded::BOSS_FILES.len());
-        assert!(!tmp.0.join("kitty.conf").exists());
-        assert!(!tmp.0.join("conf.d").exists());
-        assert!(tmp.0.join("launch_wrapper.py").is_file());
+        assert!(!tmp.path().join("kitty.conf").exists());
+        assert!(!tmp.path().join("conf.d").exists());
+        assert!(tmp.path().join("launch_wrapper.py").is_file());
     }
 
     #[test]
     fn install_prunes_legacy_py_and_cleans_pycache() {
-        let tmp = TempDir::new("prune");
-        let stale_bar = tmp.0.join("herdr/bar/app.py");
-        let stale_sub = tmp.0.join("herdr/legacy/old.py");
-        let pycache = tmp.0.join("herdr/__pycache__");
+        let tmp = tempdir().unwrap();
+        let stale_bar = tmp.path().join("herdr/bar/app.py");
+        let stale_sub = tmp.path().join("herdr/legacy/old.py");
+        let pycache = tmp.path().join("herdr/__pycache__");
         fs::create_dir_all(stale_bar.parent().unwrap()).unwrap();
         fs::create_dir_all(stale_sub.parent().unwrap()).unwrap();
         fs::create_dir_all(&pycache).unwrap();
@@ -328,29 +300,29 @@ mod tests {
         fs::write(&stale_sub, "# legacy").unwrap();
         fs::write(pycache.join("stale.pyc"), b"pyc").unwrap();
 
-        let dry = install_to(&tmp.0, None, true, true).unwrap();
+        let dry = install_to(tmp.path(), None, true, true).unwrap();
         assert_eq!(dry.pruned, vec!["herdr/bar/app.py", "herdr/legacy/old.py"]);
         assert!(stale_bar.exists());
 
-        let report = install_to(&tmp.0, None, true, false).unwrap();
+        let report = install_to(tmp.path(), None, true, false).unwrap();
         assert_eq!(
             report.pruned,
             vec!["herdr/bar/app.py", "herdr/legacy/old.py"]
         );
         assert!(!stale_bar.exists());
         assert!(!stale_sub.exists());
-        assert!(!tmp.0.join("herdr/legacy").exists());
+        assert!(!tmp.path().join("herdr/legacy").exists());
         assert!(!pycache.exists());
-        assert!(tmp.0.join("conf.d/herdr.conf").is_file());
+        assert!(tmp.path().join("conf.d/herdr.conf").is_file());
     }
 
     #[test]
     fn install_replaces_symlinks_without_modifying_targets() {
-        let tmp = TempDir::new("symlink");
-        let src_dir = tmp.0.join("src_checkout");
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src_checkout");
         let src_herdr = src_dir.join("herdr");
         let src_conf_d = src_dir.join("conf.d");
-        let kitty_dir = tmp.0.join("kitty_cfg");
+        let kitty_dir = tmp.path().join("kitty_cfg");
         fs::create_dir_all(&src_herdr).unwrap();
         fs::create_dir_all(&src_conf_d).unwrap();
         fs::create_dir_all(&kitty_dir).unwrap();

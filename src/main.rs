@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod bar;
 mod daemon;
 mod hub;

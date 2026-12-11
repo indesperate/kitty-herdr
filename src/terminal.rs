@@ -1,12 +1,13 @@
 use crate::protocol::{BossMessage, encode_hub_osc};
 use crossterm::terminal::{self, WindowSize};
 use ratatui::{Terminal, backend::CrosstermBackend};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::Value;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::low_level::pipe as signal_pipe;
 use std::collections::VecDeque;
 use std::io::{self, Read, Stdout, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use vte::{Params, Parser, Perform};
@@ -595,77 +596,65 @@ impl TuiHost {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let timeout_ms: libc::c_int = match eff_timeout {
-            None => -1,
-            Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int,
-        };
+        let timeout_ts = eff_timeout.and_then(|d| Timespec::try_from(d).ok());
 
-        let stdin_fd: RawFd = io::stdin().as_raw_fd();
+        let stdin = io::stdin();
         let mut fds = [
-            libc::pollfd {
-                fd: stdin_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.winch_rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.term_rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.int_rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            PollFd::new(&stdin, PollFlags::IN),
+            PollFd::new(&self.winch_rx, PollFlags::IN),
+            PollFd::new(&self.term_rx, PollFlags::IN),
+            PollFd::new(&self.int_rx, PollFlags::IN),
         ];
 
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
+        if let Err(err) = poll(&mut fds, timeout_ts.as_ref()) {
+            let io_err = io::Error::from(err);
+            if io_err.kind() != io::ErrorKind::Interrupted {
+                return Err(io_err);
             }
         }
 
+        let revents = [
+            fds[0].revents(),
+            fds[1].revents(),
+            fds[2].revents(),
+            fds[3].revents(),
+        ];
+
         let mut out: Vec<TermEvent> = self.input.drain_events().collect();
 
-        if (fds[2].revents & libc::POLLIN) != 0 {
+        if revents[2].contains(PollFlags::IN) {
             drain_nonblocking(&mut self.term_rx);
             out.push(TermEvent::Quit);
             return Ok(out);
         }
 
-        if (fds[3].revents & libc::POLLIN) != 0 {
+        if revents[3].contains(PollFlags::IN) {
             drain_nonblocking(&mut self.int_rx);
             out.push(TermEvent::Interrupt);
         }
 
-        if (fds[1].revents & libc::POLLIN) != 0 {
+        if revents[1].contains(PollFlags::IN) {
             drain_nonblocking(&mut self.winch_rx);
             self.geom = ScreenGeom::query();
             self.input.set_geom(self.geom);
             out.push(TermEvent::Resize);
         }
 
-        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        if revents[0].intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             let mut buf = [0u8; 16384];
-            let n = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n == 0 {
-                out.push(TermEvent::Quit);
-            } else if n > 0 {
-                self.input.feed(&buf[..n as usize]);
-                out.extend(self.input.drain_events());
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::Interrupted
-                    && err.kind() != io::ErrorKind::WouldBlock
-                {
-                    out.push(TermEvent::Quit);
+            match rustix::io::read(stdin.as_fd(), &mut buf) {
+                Ok(0) => out.push(TermEvent::Quit),
+                Ok(n) => {
+                    self.input.feed(&buf[..n]);
+                    out.extend(self.input.drain_events());
+                }
+                Err(err) => {
+                    let io_err = io::Error::from(err);
+                    if io_err.kind() != io::ErrorKind::Interrupted
+                        && io_err.kind() != io::ErrorKind::WouldBlock
+                    {
+                        out.push(TermEvent::Quit);
+                    }
                 }
             }
         } else {
