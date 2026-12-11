@@ -187,6 +187,7 @@ class HerdrEngine:
     ) -> None:
         if self._shutting_down:
             return
+        toast_addr = str(self._toast.active_addr or "").strip()
         self._toast.hide_all()
         self.hub.hide_all_floats()
         self.hub.close_all_peeks()
@@ -206,13 +207,16 @@ class HerdrEngine:
             exclude_addr = (
                 (self.windows.hc_id(src_win) or "") if src_win is not None else ""
             )
-            target = self.client.next_attention(exclude_addr=exclude_addr)
-            if not target:
-                return
-            addr = str(target.get("addr") or "").strip()
-            session = str(target.get("session") or "").strip()
-            if not addr:
-                return
+            if toast_addr and toast_addr != exclude_addr:
+                addr = toast_addr
+            else:
+                target = self.client.next_attention(exclude_addr=exclude_addr)
+                if not target:
+                    return
+                addr = str(target.get("addr") or "").strip()
+                session = str(target.get("session") or "").strip()
+                if not addr:
+                    return
 
         if (win := self.windows.find_window_by_hc_id(addr)) is not None:
             self.sessions.focus_window(int(win.id))

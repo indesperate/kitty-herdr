@@ -48,6 +48,10 @@ class ToastController:
         self._active_os_wid: int | None = None
         self._hide_timer: int | None = None
 
+    @property
+    def active_addr(self) -> str | None:
+        return self._active_addr
+
     def _cancel_hide_timer(self) -> None:
         cancel_kitty_timer(self._hide_timer)
         self._hide_timer = None

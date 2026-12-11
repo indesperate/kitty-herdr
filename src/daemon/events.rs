@@ -114,6 +114,7 @@ pub struct EventTracker {
     status_since_ms: HashMap<String, u64>,
     session_by_addr: HashMap<String, String>,
     last_attention: HashMap<String, (String, u64)>,
+    latched_attention: HashMap<String, (String, u64)>,
     lost_at: HashMap<String, Instant>,
     recently_restarted: HashMap<String, Instant>,
     pub pending_recovery: bool,
@@ -216,19 +217,25 @@ impl EventTracker {
         String::new()
     }
 
-    fn active_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
+    fn active_attention_state<'a>(&'a self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
         if term.get("state").and_then(Value::as_str) != Some("live") {
             return None;
         }
         let state = term_effective_state(term);
-        if !is_attention_state(state) {
-            return None;
+        if is_attention_state(state) {
+            let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+            return Some((state, since_ms));
         }
-        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
-        Some((state, since_ms))
+        if let Some((latched_state, latched_ms)) = self.latched_attention.get(addr) {
+            let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+            if *latched_ms > wm {
+                return Some((latched_state.as_str(), *latched_ms));
+            }
+        }
+        None
     }
 
-    fn unseen_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
+    fn unseen_attention_state<'a>(&'a self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
         let (state, since_ms) = self.active_attention_state(addr, term)?;
         let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
         if since_ms > wm {
@@ -433,12 +440,20 @@ impl EventTracker {
     }
 
     pub fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
-        let state = self.terminals.get(addr).map(term_effective_state)?;
-        if !is_attention_state(state) {
-            return None;
-        }
-        let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
         let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+        let live_since = self
+            .terminals
+            .get(addr)
+            .map(term_effective_state)
+            .filter(|state| is_attention_state(state))
+            .map(|_| self.status_since_ms.get(addr).copied().unwrap_or(0));
+        let latched_since = self.latched_attention.remove(addr).map(|(_, ms)| ms);
+        let since_ms = match (live_since, latched_since) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
         if since_ms <= wm {
             return None;
         }
@@ -465,6 +480,13 @@ impl EventTracker {
                 .entry(addr.to_owned())
                 .and_modify(|cur| *cur = (*cur).max(ms))
                 .or_insert(ms);
+            if self
+                .latched_attention
+                .get(addr)
+                .is_some_and(|(_, latched_ms)| *latched_ms <= ms)
+            {
+                self.latched_attention.remove(addr);
+            }
         }
     }
 
@@ -482,6 +504,7 @@ impl EventTracker {
         self.seen_watermarks.remove(addr);
         self.session_by_addr.remove(addr);
         self.last_attention.remove(addr);
+        self.latched_attention.remove(addr);
         self.lost_at.remove(addr);
         if include_recent {
             self.recently_restarted.remove(addr);
@@ -669,6 +692,9 @@ impl EventTracker {
         }
 
         let is_live = stored.get("state").and_then(Value::as_str) == Some("live");
+        if !is_live || !new_word.is_empty() {
+            self.latched_attention.remove(addr);
+        }
         if !is_live || !is_attention_state(new_word) {
             self.last_attention.remove(addr);
         } else if seed_attention {
@@ -717,6 +743,7 @@ impl EventTracker {
         tracked.extend(self.terminals.keys().cloned());
         tracked.extend(self.session_by_addr.keys().cloned());
         tracked.extend(self.last_attention.keys().cloned());
+        tracked.extend(self.latched_attention.keys().cloned());
         tracked.extend(self.lost_at.keys().cloned());
         tracked.extend(self.status_since_ms.keys().cloned());
         tracked.extend(self.seen_watermarks.keys().cloned());
@@ -933,9 +960,28 @@ impl EventTracker {
                     let prev_word = prev_sig.as_ref().map_or("", |s| s.state.as_str());
                     let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
                     let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+                    let is_live = self
+                        .terminals
+                        .get(addr)
+                        .and_then(|t| t.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("live");
                     let new_sig = effective_status_sig(data);
                     let new_word = new_sig.as_ref().map_or("", |s| s.state.as_str());
                     let data_ms = data.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
+                    // herdr-core resets status to null ~500ms after a wrapped CLI (`oscrun`)
+                    // exits back to the root shell; latch unseen attention until visited or
+                    // superseded by a new non-empty status.
+                    if new_word.is_empty() {
+                        if is_live && is_attention_state(prev_word) && prev_ms > wm {
+                            self.latched_attention
+                                .insert(addr.to_owned(), (prev_word.to_owned(), prev_ms));
+                        } else if !prev_word.is_empty() {
+                            self.latched_attention.remove(addr);
+                        }
+                    } else {
+                        self.latched_attention.remove(addr);
+                    }
                     // herdr-core only bumps status_ms when the root state word changes; keyed
                     // record transitions and same-state re-reports arrive with null or stale ms.
                     let next_ms = if new_word.is_empty() {
@@ -1071,6 +1117,7 @@ impl EventTracker {
                     }
                     self.lost_at.remove(addr);
                     self.last_attention.remove(addr);
+                    self.latched_attention.remove(addr);
                 }
             }
             "removed" if !addr.is_empty() => {
@@ -1884,17 +1931,100 @@ mod tests {
             matches!(a, EventAction::Attention(ev) if ev.addr == "t1" && ev.msg == "second run")
         }));
 
-        // 4. Clearing status removes it from fallback jump too.
+        // 4. Shell-return status reset (`herdr-core` watch_foreground clears status to null ~500ms
+        //    after `oscrun` exits back to fish/bash) latches unseen attention until visited/marked seen.
         tr.handle_message_at(
             &ev_msg(
                 6,
                 "status",
                 "t1",
-                json!({"status": null, "records": {}, "reported": true, "status_ms": null}),
+                json!({"status": null, "records": {}, "reported": true, "status_ms": 8000}),
             ),
             false,
             now,
             8000,
+        );
+        assert_eq!(tr.unseen_attention_count(), 1);
+        assert_eq!(
+            tr.pick_next_attention(Some("t2")),
+            Some(AttentionTarget {
+                addr: "t1".to_owned(),
+                session: "dev".to_owned(),
+                state: "done".to_owned(),
+                unseen_count: 1,
+            })
+        );
+        assert_eq!(tr.pick_next_attention(Some("t1")), None);
+
+        // Visiting/marking seen clears the latched attention cleanly.
+        assert_eq!(tr.mark_seen_at("t1", 9000), Some(9000));
+        assert_eq!(tr.unseen_attention_count(), 0);
+        assert_eq!(tr.pick_next_attention(None), None);
+
+        // 5. Clearing from `working` (e.g. Ctrl+C) or clearing an already-seen attention state
+        //    must NOT latch.
+        tr.handle_message_at(
+            &ev_msg(
+                7,
+                "status",
+                "t1",
+                json!({"status": {"state": "working", "app": "sleep"}, "status_ms": 10000}),
+            ),
+            false,
+            now,
+            10000,
+        );
+        tr.handle_message_at(
+            &ev_msg(
+                8,
+                "status",
+                "t1",
+                json!({"status": null, "records": {}, "reported": true, "status_ms": 11000}),
+            ),
+            false,
+            now,
+            11000,
+        );
+        assert_eq!(tr.unseen_attention_count(), 0);
+        assert_eq!(tr.pick_next_attention(None), None);
+
+        // New `working` status supersedes a latched unseen `error` cleanly.
+        tr.handle_message_at(
+            &ev_msg(
+                9,
+                "status",
+                "t1",
+                json!({"status": {"state": "error", "app": "false"}, "status_ms": 12000}),
+            ),
+            false,
+            now,
+            12000,
+        );
+        tr.handle_message_at(
+            &ev_msg(
+                10,
+                "status",
+                "t1",
+                json!({"status": null, "records": {}, "reported": true, "status_ms": 12500}),
+            ),
+            false,
+            now,
+            12500,
+        );
+        assert_eq!(
+            tr.pick_next_attention(None).map(|t| t.state),
+            Some("error".to_owned())
+        );
+        tr.handle_message_at(
+            &ev_msg(
+                11,
+                "status",
+                "t1",
+                json!({"status": {"state": "working", "app": "sleep"}, "status_ms": 13000}),
+            ),
+            false,
+            now,
+            13000,
         );
         assert_eq!(tr.pick_next_attention(None), None);
     }
