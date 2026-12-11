@@ -1,0 +1,1717 @@
+use crate::hub::model::{
+    ConfirmState, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode, PromptKind,
+    PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
+    has_animated_entries, random_session_name, validate_machine_name, validate_session_name,
+};
+use crate::hub::tiles::{Dir, Tile, spatial_move};
+use crate::protocol::{
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, ReplyMessage, SnapshotMessage, StatusEntry, StatusSnapshot,
+    normalize_hub_view, split_session_display,
+};
+use crate::terminal::{KeyCode, KeyEvent};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tui_input::{Input, InputRequest};
+
+pub fn printable_text(text: &str) -> String {
+    text.chars()
+        .filter(|&c| (c as u32) >= 0x20 && c != '\x7f')
+        .collect()
+}
+
+pub struct HubController {
+    pub focused_pane: &'static str,
+    pane_last_key: HashMap<&'static str, String>,
+    pub snapshot: StatusSnapshot,
+    pub machines: Vec<MachineItem>,
+    pub active_machine: String,
+    pub focus_col: FocusCol,
+    pub rows: Vec<LeftRow>,
+    pub selected_key: String,
+    pub detail_sel_idx: usize,
+    pub nav_x: f64,
+    pub rail_scroll: usize,
+    pub tree_scroll: usize,
+    pub agent_scroll: usize,
+    pub hover_rail: Option<String>,
+    pub hover_left: String,
+    pub hover_detail: String,
+    pub hover_btn: &'static str,
+    last_hover_cell: Option<(u16, u16)>,
+    pub hit_map: HitMap,
+    pending_tile_key: String,
+    pending_select_key: String,
+    pending_machine: String,
+    return_from_peek: bool,
+
+    pub mode: Mode,
+    pub prompt: Option<PromptState>,
+    pub prompt_input: Input,
+    pub confirm: Option<ConfirmState>,
+
+    pub status_note: String,
+    pub anim_frame: usize,
+    pub has_snapshot: bool,
+    pub closing: bool,
+    pub hiding: bool,
+    next_req_id: u64,
+    pending_action: Option<(u64, String)>,
+    outgoing: Vec<Value>,
+}
+
+impl HubController {
+    pub fn new(initial_view: &str) -> Self {
+        Self {
+            focused_pane: normalize_hub_view(initial_view),
+            pane_last_key: HashMap::new(),
+            snapshot: StatusSnapshot::default(),
+            machines: Vec::new(),
+            active_machine: MACHINE_LOCAL.to_owned(),
+            focus_col: FocusCol::Middle,
+            rows: Vec::new(),
+            selected_key: String::new(),
+            detail_sel_idx: 0,
+            nav_x: 0.0,
+            rail_scroll: 0,
+            tree_scroll: 0,
+            agent_scroll: 0,
+            hover_rail: None,
+            hover_left: String::new(),
+            hover_detail: String::new(),
+            hover_btn: "",
+            last_hover_cell: None,
+            hit_map: HitMap::default(),
+            pending_tile_key: String::new(),
+            pending_select_key: String::new(),
+            pending_machine: String::new(),
+            return_from_peek: false,
+            mode: Mode::Normal,
+            prompt: None,
+            prompt_input: Input::default(),
+            confirm: None,
+            status_note: String::new(),
+            anim_frame: 0,
+            has_snapshot: false,
+            closing: false,
+            hiding: false,
+            next_req_id: 0,
+            pending_action: None,
+            outgoing: Vec::new(),
+        }
+    }
+
+    pub fn take_actions(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    fn emit_action(&mut self, payload: Value) {
+        self.outgoing.push(payload);
+    }
+
+    pub fn split_prompt_at_cursor(&self) -> (&str, &str) {
+        let val = self.prompt_input.value();
+        let char_idx = self.prompt_input.cursor();
+        let byte_idx = val
+            .char_indices()
+            .nth(char_idx)
+            .map_or(val.len(), |(i, _)| i);
+        (&val[..byte_idx], &val[byte_idx..])
+    }
+
+    pub fn current_row(&self) -> Option<&LeftRow> {
+        self.rows.iter().find(|r| r.key == self.selected_key)
+    }
+
+    pub fn current_tile(&self) -> Option<&Tile> {
+        if self.focus_col == FocusCol::Right {
+            self.hit_map.tiles.get(self.detail_sel_idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn needs_animation(&self) -> bool {
+        if self.closing || self.hiding {
+            return false;
+        }
+        if !self.has_snapshot {
+            return true;
+        }
+        self.mode == Mode::Normal && has_animated_entries(&self.snapshot)
+    }
+
+    pub fn advance_anim(&mut self) {
+        self.anim_frame = (self.anim_frame + 1) % 1000;
+    }
+
+    pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
+        let mut dirty = false;
+        if self.focus_col == FocusCol::Rail && hit_map.rail_x1 <= hit_map.rail_x0 {
+            self.focus_col = FocusCol::Middle;
+            dirty = true;
+        }
+        let tiles = &hit_map.tiles;
+        if !self.pending_tile_key.is_empty() {
+            let key = std::mem::take(&mut self.pending_tile_key);
+            if !tiles.is_empty() {
+                let ni = tiles
+                    .iter()
+                    .position(|t| t.key == key)
+                    .unwrap_or_else(|| self.detail_sel_idx.min(tiles.len() - 1));
+                if ni != self.detail_sel_idx {
+                    self.detail_sel_idx = ni;
+                    dirty = true;
+                }
+            }
+        }
+        if self.focus_col == FocusCol::Right {
+            if tiles.is_empty() {
+                self.focus_col = FocusCol::Middle;
+                self.detail_sel_idx = 0;
+                dirty = true;
+            } else if self.detail_sel_idx >= tiles.len() {
+                self.detail_sel_idx = tiles.len() - 1;
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn commit_render(
+        &mut self,
+        hit_map: HitMap,
+        rail_scroll: usize,
+        tree_scroll: usize,
+        agent_scroll: usize,
+    ) {
+        self.hit_map = hit_map;
+        self.rail_scroll = rail_scroll;
+        self.tree_scroll = tree_scroll;
+        self.agent_scroll = agent_scroll;
+    }
+
+    fn sync_focused_pane(&mut self) {
+        let Some(row) = self.current_row().cloned() else {
+            return;
+        };
+        self.pane_last_key.insert(row.pane, row.key);
+        if row.pane != self.focused_pane {
+            self.focused_pane = row.pane;
+            self.emit_action(json!({ "action": "set_view", "view": self.focused_pane }));
+        }
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.hover_rail = None;
+        self.hover_left.clear();
+        self.hover_detail.clear();
+        self.hover_btn = "";
+        self.last_hover_cell = None;
+    }
+
+    pub fn begin_hide(&mut self) {
+        self.hiding = true;
+        self.clear_hover();
+    }
+
+    pub fn run_action(&mut self, mut payload: Value, ok_note: impl Into<String>) {
+        let act = payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(act, "back" | "focus" | "open" | "attach") {
+            self.begin_hide();
+            self.emit_action(payload);
+            return;
+        }
+        self.next_req_id += 1;
+        let id = self.next_req_id;
+        self.pending_action = Some((id, ok_note.into()));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("id".to_owned(), json!(id));
+        }
+        self.emit_action(payload);
+    }
+
+    fn default_row(&self, pane: &'static str) -> Option<&LeftRow> {
+        self.rows
+            .iter()
+            .find(|r| r.pane == pane)
+            .or_else(|| self.rows.first())
+    }
+
+    pub fn exit_rail(&mut self) -> bool {
+        if self.focus_col != FocusCol::Rail {
+            return false;
+        }
+        self.focus_col = FocusCol::Middle;
+        self.hover_btn = "";
+        self.status_note.clear();
+        self.sync_focused_pane();
+        true
+    }
+
+    pub fn select_machine(&mut self, machine_key: &str, keep_rail_focus: bool) -> bool {
+        if !self.machines.iter().any(|m| m.key == machine_key) {
+            return false;
+        }
+        let target_col = if keep_rail_focus {
+            FocusCol::Rail
+        } else {
+            FocusCol::Middle
+        };
+        let changed = self.active_machine != machine_key || self.focus_col != target_col;
+        self.active_machine = machine_key.to_owned();
+        self.focus_col = target_col;
+        self.detail_sel_idx = 0;
+        self.nav_x = 0.0;
+        self.tree_scroll = 0;
+        self.agent_scroll = 0;
+        self.hover_left.clear();
+        self.hover_detail.clear();
+        self.hover_btn = "";
+        self.status_note.clear();
+        self.rows = build_left_rows(&self.snapshot, &self.active_machine);
+        self.selected_key = self
+            .default_row(self.focused_pane)
+            .map(|r| r.key.clone())
+            .unwrap_or_default();
+        if !keep_rail_focus {
+            self.sync_focused_pane();
+        }
+        changed
+    }
+
+    pub fn move_machine(&mut self, delta: isize, keep_rail_focus: bool, wrap: bool) -> bool {
+        let len = self.machines.len();
+        if len <= 1 {
+            return false;
+        }
+        let idx = self
+            .machines
+            .iter()
+            .position(|m| m.key == self.active_machine)
+            .unwrap_or(0);
+        let nxt = if wrap {
+            (idx as isize + delta).rem_euclid(len as isize) as usize
+        } else {
+            (idx as isize + delta).clamp(0, len as isize - 1) as usize
+        };
+        let target_col = if keep_rail_focus {
+            FocusCol::Rail
+        } else {
+            FocusCol::Middle
+        };
+        if nxt != idx || self.focus_col != target_col {
+            let key = self.machines[nxt].key.clone();
+            return self.select_machine(&key, keep_rail_focus);
+        }
+        false
+    }
+
+    pub fn select_row_key(&mut self, key: &str) -> bool {
+        let changed = self.selected_key != key || self.focus_col != FocusCol::Middle;
+        self.selected_key = key.to_owned();
+        self.focus_col = FocusCol::Middle;
+        self.detail_sel_idx = 0;
+        self.nav_x = 0.0;
+        self.hover_rail = None;
+        self.hover_detail.clear();
+        self.hover_btn = "";
+        self.status_note.clear();
+        self.sync_focused_pane();
+        changed
+    }
+
+    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
+        let Some(tile) = self.hit_map.tiles.get(idx) else {
+            return false;
+        };
+        self.focus_col = FocusCol::Right;
+        self.detail_sel_idx = idx;
+        if update_nav_x {
+            self.nav_x = (tile.rect.x as f64 + tile.rect.right() as f64) / 2.0;
+        }
+        self.hover_rail = None;
+        self.hover_btn = "";
+        self.status_note.clear();
+        true
+    }
+
+    pub fn focus_section(&mut self, target_pane: &str) -> bool {
+        let norm = normalize_hub_view(target_pane);
+        let pane_rows: Vec<&LeftRow> = self.rows.iter().filter(|r| r.pane == norm).collect();
+        if pane_rows.is_empty() {
+            if self.focus_col != FocusCol::Middle {
+                self.focus_col = FocusCol::Middle;
+                return true;
+            }
+            return false;
+        }
+        let saved = self
+            .pane_last_key
+            .get(norm)
+            .map(String::as_str)
+            .unwrap_or("");
+        let target_key = pane_rows
+            .iter()
+            .find(|r| r.key == saved)
+            .unwrap_or(&pane_rows[0])
+            .key
+            .clone();
+        self.select_row_key(&target_key)
+    }
+
+    pub fn move_left(&mut self, delta: isize) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let idx = self
+            .rows
+            .iter()
+            .position(|r| r.key == self.selected_key)
+            .unwrap_or(0);
+        let nxt = (idx as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        if nxt != idx {
+            let key = self.rows[nxt].key.clone();
+            return self.select_row_key(&key);
+        }
+        false
+    }
+
+    pub fn move_tile(&mut self, dir: Dir) -> bool {
+        let Some(nxt) = spatial_move(&self.hit_map.tiles, self.detail_sel_idx, dir, self.nav_x)
+        else {
+            return false;
+        };
+        self.select_tile(nxt, matches!(dir, Dir::Left | Dir::Right))
+    }
+
+    pub fn toggle_section(&mut self) -> bool {
+        if self.focus_col == FocusCol::Rail {
+            return self.exit_rail();
+        }
+        let next = if self.focused_pane == HUB_VIEW_TREE {
+            HUB_VIEW_INBOX
+        } else {
+            HUB_VIEW_TREE
+        };
+        self.focus_section(next)
+    }
+
+    fn rebuild_rows(&mut self, shown: bool, pane_changed: bool, returning_peek: bool) {
+        let prev_key = self.selected_key.clone();
+        let prev_tile = self
+            .current_tile()
+            .map(|t| t.key.clone())
+            .unwrap_or_default();
+        self.machines = build_machine_items(&self.snapshot);
+        let has_machine = |k: &str| self.machines.iter().any(|m| m.key == k);
+
+        if shown && !returning_peek {
+            self.focus_col = FocusCol::Middle;
+            self.detail_sel_idx = 0;
+            self.nav_x = 0.0;
+            if !self.snapshot.current_session.is_empty() {
+                let cur_m = split_session_display(&self.snapshot.current_session)
+                    .0
+                    .unwrap_or(MACHINE_LOCAL);
+                self.active_machine = if has_machine(cur_m) {
+                    cur_m.to_owned()
+                } else {
+                    MACHINE_LOCAL.to_owned()
+                };
+            } else if !has_machine(&self.active_machine) {
+                self.active_machine = MACHINE_LOCAL.to_owned();
+            }
+        } else if !self.pending_machine.is_empty() && has_machine(&self.pending_machine) {
+            self.active_machine = std::mem::take(&mut self.pending_machine);
+        } else if !has_machine(&self.active_machine) {
+            self.active_machine = MACHINE_LOCAL.to_owned();
+        }
+
+        self.rows = build_left_rows(&self.snapshot, &self.active_machine);
+        if self.rows.is_empty() {
+            self.selected_key.clear();
+            self.detail_sel_idx = 0;
+            if self.focus_col == FocusCol::Right {
+                self.focus_col = FocusCol::Middle;
+            }
+            return;
+        }
+
+        if shown || pane_changed {
+            if self.focus_col == FocusCol::Right {
+                self.focus_col = FocusCol::Middle;
+            }
+            self.detail_sel_idx = 0;
+            self.nav_x = 0.0;
+            let mut chosen: Option<&LeftRow> = None;
+            if shown && !returning_peek && !self.snapshot.current_session.is_empty() {
+                let cur_sess = &self.snapshot.current_session;
+                chosen = if self.focused_pane == HUB_VIEW_TREE {
+                    self.rows
+                        .iter()
+                        .find(|r| r.kind == "session" && &r.entry.session == cur_sess)
+                } else {
+                    self.rows
+                        .iter()
+                        .find(|r| r.pane == HUB_VIEW_INBOX && &r.entry.session == cur_sess)
+                };
+            }
+            if chosen.is_none() && !pane_changed && !prev_key.is_empty() {
+                chosen = self
+                    .rows
+                    .iter()
+                    .find(|r| r.key == prev_key && r.pane == self.focused_pane);
+            }
+            if chosen.is_none() {
+                chosen = self.default_row(self.focused_pane);
+            }
+            self.selected_key = chosen.map(|r| r.key.clone()).unwrap_or_default();
+            self.sync_focused_pane();
+            return;
+        }
+
+        if !self.pending_select_key.is_empty()
+            && self.rows.iter().any(|r| r.key == self.pending_select_key)
+        {
+            self.selected_key = std::mem::take(&mut self.pending_select_key);
+            self.focus_col = FocusCol::Middle;
+            self.detail_sel_idx = 0;
+        } else if !self.rows.iter().any(|r| r.key == prev_key) {
+            self.selected_key = self
+                .default_row(self.focused_pane)
+                .map(|r| r.key.clone())
+                .unwrap_or_default();
+            if self.focus_col == FocusCol::Right {
+                self.focus_col = FocusCol::Middle;
+            }
+            self.detail_sel_idx = 0;
+        }
+        if self.focus_col != FocusCol::Rail {
+            self.sync_focused_pane();
+        }
+        if self.focus_col == FocusCol::Right && !prev_tile.is_empty() {
+            self.pending_tile_key = prev_tile;
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, msg: SnapshotMessage) -> bool {
+        if self.closing {
+            return false;
+        }
+        let shown = msg.shown;
+        let view = msg.view.clone();
+        self.has_snapshot = true;
+        self.snapshot = StatusSnapshot::from(msg);
+
+        let mut pane_changed = false;
+        if let Some(raw_view) = view {
+            let target = normalize_hub_view(&raw_view);
+            pane_changed = target != self.focused_pane;
+            self.focused_pane = target;
+        }
+        let mut returning_peek = false;
+        if shown || pane_changed {
+            if shown {
+                returning_peek = self.return_from_peek;
+                self.return_from_peek = false;
+            }
+            self.hiding = false;
+            self.pending_select_key.clear();
+            self.pending_machine.clear();
+            self.anim_frame = 0;
+            self.rail_scroll = 0;
+            self.tree_scroll = 0;
+            self.agent_scroll = 0;
+            self.mode = Mode::Normal;
+            self.prompt = None;
+            self.confirm = None;
+            self.status_note.clear();
+            self.clear_hover();
+        }
+        self.rebuild_rows(shown, pane_changed, returning_peek);
+        !self.hiding
+    }
+
+    pub fn apply_reply(&mut self, msg: ReplyMessage) -> bool {
+        let err = msg.error.filter(|s| !s.is_empty());
+        let added_m = msg.machine.unwrap_or_default();
+        if let Some((pending_id, mut ok_note)) = self.pending_action.clone()
+            && msg.id == Some(pending_id)
+        {
+            self.pending_action = None;
+            if err.is_some() {
+                self.pending_select_key.clear();
+                self.pending_machine.clear();
+            } else if !added_m.is_empty() {
+                self.pending_machine = added_m.clone();
+                if ok_note.starts_with("added ") {
+                    ok_note = format!("added {added_m}");
+                }
+            }
+            if !self.closing {
+                if err.is_none()
+                    && !added_m.is_empty()
+                    && self.machines.iter().any(|m| m.key == added_m)
+                {
+                    self.pending_machine.clear();
+                    self.select_machine(&added_m, self.focus_col == FocusCol::Rail);
+                }
+                self.status_note = err.unwrap_or(ok_note);
+                return !self.hiding;
+            }
+            return false;
+        }
+        if let Some(err) = err
+            && !self.closing
+        {
+            self.pending_select_key.clear();
+            self.pending_machine.clear();
+            self.status_note = err;
+            return !self.hiding;
+        }
+        false
+    }
+
+    pub fn cancel_mode(&mut self) -> bool {
+        self.mode = Mode::Normal;
+        self.prompt = None;
+        self.confirm = None;
+        self.hover_btn = "";
+        true
+    }
+
+    pub fn open_prompt(&mut self, prompt: PromptState, initial_text: &str) -> bool {
+        self.mode = Mode::Prompt;
+        self.prompt = Some(prompt);
+        self.confirm = None;
+        if self.focus_col == FocusCol::Right {
+            self.focus_col = FocusCol::Middle;
+        }
+        self.status_note.clear();
+        self.prompt_input = Input::new(initial_text.to_owned());
+        self.clear_hover();
+        true
+    }
+
+    pub fn prompt_edited(&mut self) -> bool {
+        let Some(pr) = self.prompt.as_mut() else {
+            return false;
+        };
+        pr.error.clear();
+        true
+    }
+
+    fn session_exists(&self, full: &str) -> bool {
+        self.snapshot
+            .entries
+            .iter()
+            .any(|e| e.section == "session" && e.session == full)
+    }
+
+    fn unique_random_name(&self, machine: Option<&str>) -> String {
+        for _ in 0..32 {
+            let cand = random_session_name();
+            if !self.session_exists(&format_session_key(machine, &cand)) {
+                return cand;
+            }
+        }
+        random_session_name()
+    }
+
+    fn is_machine_offline(&self, machine: Option<&str>) -> bool {
+        let Some(m) = machine else {
+            return false;
+        };
+        self.snapshot
+            .machines
+            .iter()
+            .find(|(name, _)| name == m)
+            .is_some_and(|(_, st)| st != "connected")
+    }
+
+    pub fn submit_prompt(&mut self) -> bool {
+        let Some(pr) = self.prompt.clone() else {
+            return false;
+        };
+        let raw = self.prompt_input.value().trim().to_owned();
+        let set_err = |this: &mut Self, msg: String| {
+            if let Some(p) = this.prompt.as_mut() {
+                p.error = msg;
+            }
+            true
+        };
+
+        match pr.kind {
+            PromptKind::AddMachine => {
+                let parts: Vec<&str> = raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    return set_err(self, "SSH target required".to_owned());
+                }
+                if parts.len() > 2 {
+                    return set_err(self, "Use: <ssh-target> [name]".to_owned());
+                }
+                let target = parts[0].to_owned();
+                let mut name: Option<String> = None;
+                if parts.len() == 2 {
+                    let Ok(valid) = validate_machine_name(parts[1]) else {
+                        return set_err(self, "Invalid machine name".to_owned());
+                    };
+                    if self.machines.iter().any(|m| m.key == valid) {
+                        return set_err(self, format!("{valid} already exists"));
+                    }
+                    name = Some(valid);
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_machine = name.clone().unwrap_or_default();
+                let label = name.as_deref().unwrap_or(&target).to_owned();
+                self.status_note = format!("adding {label}…");
+                let mut payload = json!({ "action": "add_machine", "target": target });
+                if let Some(n) = name {
+                    payload["name"] = json!(n);
+                }
+                self.run_action(payload, format!("added {label}"));
+                true
+            }
+            PromptKind::RenameMachine => {
+                let old_m = pr.machine.unwrap_or_default();
+                let Ok(new_m) = validate_machine_name(&raw) else {
+                    return set_err(self, "Invalid machine name".to_owned());
+                };
+                if new_m == old_m {
+                    return self.cancel_mode();
+                }
+                if self.machines.iter().any(|m| m.key == new_m) {
+                    return set_err(self, format!("{new_m} already exists"));
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_machine = new_m.clone();
+                self.run_action(
+                    json!({ "action": "rename_machine", "machine": old_m, "new_name": new_m }),
+                    format!("renamed to {new_m}"),
+                );
+                true
+            }
+            PromptKind::New => {
+                let machine = pr.machine.as_deref();
+                if self.is_machine_offline(machine) {
+                    return set_err(self, format!("{} is offline", machine.unwrap_or("")));
+                }
+                let raw_name = if raw.is_empty() {
+                    self.unique_random_name(machine)
+                } else {
+                    raw
+                };
+                let Ok(short) = validate_session_name(&raw_name) else {
+                    return set_err(self, "Invalid session name".to_owned());
+                };
+                let full = format_session_key(machine, &short);
+                if self.session_exists(&full) {
+                    return set_err(self, format!("{full} already exists"));
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_select_key = format!("session:{full}");
+                self.run_action(
+                    json!({ "action": "create", "session": full }),
+                    format!("created {full}"),
+                );
+                true
+            }
+            PromptKind::Rename => {
+                let Ok(short) = validate_session_name(&raw) else {
+                    return set_err(self, "Invalid session name".to_owned());
+                };
+                let full = format_session_key(pr.machine.as_deref(), &short);
+                if full == pr.session_key {
+                    return self.cancel_mode();
+                }
+                if self.session_exists(&full) {
+                    return set_err(self, format!("{full} already exists"));
+                }
+                self.mode = Mode::Normal;
+                self.prompt = None;
+                self.pending_select_key = format!("session:{full}");
+                self.run_action(
+                    json!({ "action": "rename", "session": pr.session_key, "new_name": short }),
+                    format!("renamed to {full}"),
+                );
+                true
+            }
+        }
+    }
+
+    pub fn confirm_delete(&mut self, yes: bool) -> bool {
+        let cf = self.confirm.take();
+        self.mode = Mode::Normal;
+        self.hover_btn = "";
+        if yes && let Some(cf) = cf {
+            self.run_action(cf.payload, cf.ok_note);
+        }
+        true
+    }
+
+    fn open_confirm(&mut self, cf: ConfirmState) -> bool {
+        self.mode = Mode::ConfirmRm;
+        self.confirm = Some(cf);
+        self.clear_hover();
+        true
+    }
+
+    fn peek_entry(&mut self, e: &StatusEntry, session: &str) {
+        if e.hc_id.is_empty() {
+            return;
+        }
+        self.return_from_peek = true;
+        let sess = if session.is_empty() {
+            e.session.as_str()
+        } else {
+            session
+        };
+        let label = if e.section == "task" {
+            e.title.as_str()
+        } else if !e.app.is_empty() {
+            e.app.as_str()
+        } else if !e.title.is_empty() {
+            e.title.as_str()
+        } else {
+            e.hc_id.as_str()
+        };
+        let title = if sess.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{sess} · {label}")
+        };
+        self.run_action(
+            json!({
+                "action": "peek_float",
+                "hc_id": e.hc_id,
+                "is_task": e.section == "task" || e.kind.as_deref() == Some("task"),
+                "state": e.state,
+                "cwd": e.cwd,
+                "title": title,
+            }),
+            "",
+        );
+    }
+
+    fn activate_pane(&mut self, e: &StatusEntry, session: &str) {
+        if let Some(wid) = e.window_id {
+            self.run_action(json!({ "action": "focus", "window_id": wid }), "");
+        } else if !e.hc_id.is_empty() {
+            let sess = if session.is_empty() {
+                e.session.as_str()
+            } else {
+                session
+            };
+            let title = if !e.title.is_empty() {
+                e.title.as_str()
+            } else {
+                e.app.as_str()
+            };
+            self.run_action(
+                json!({
+                    "action": "attach",
+                    "hc_id": e.hc_id,
+                    "session": sess,
+                    "is_task": e.section == "task" || e.kind.as_deref() == Some("task"),
+                    "cwd": e.cwd,
+                    "title": title,
+                }),
+                "",
+            );
+        }
+    }
+
+    pub fn trigger_action(&mut self, key: &str) -> bool {
+        let row = self.current_row().cloned();
+        if key != "↵"
+            && !actions_for(
+                row.as_ref(),
+                self.focus_col,
+                &self.snapshot,
+                &self.active_machine,
+            )
+            .iter()
+            .any(|a| a.key == key)
+        {
+            return false;
+        }
+
+        if self.focus_col == FocusCol::Rail {
+            return match key {
+                "↵" => self.exit_rail(),
+                "a" => self.open_prompt(
+                    PromptState {
+                        kind: PromptKind::AddMachine,
+                        machine: None,
+                        session_key: String::new(),
+                        error: String::new(),
+                    },
+                    "",
+                ),
+                "r" if self.active_machine != MACHINE_LOCAL => {
+                    let m = self.active_machine.clone();
+                    self.open_prompt(
+                        PromptState {
+                            kind: PromptKind::RenameMachine,
+                            machine: Some(m.clone()),
+                            session_key: String::new(),
+                            error: String::new(),
+                        },
+                        &m,
+                    )
+                }
+                "x" if self.active_machine != MACHINE_LOCAL => {
+                    let m = self.active_machine.clone();
+                    self.open_confirm(ConfirmState {
+                        label: "delete".to_owned(),
+                        target_name: m.clone(),
+                        payload: json!({ "action": "rm_machine", "machine": m }),
+                        ok_note: format!("removed {m}"),
+                    })
+                }
+                _ => false,
+            };
+        }
+
+        if key == "a" {
+            let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
+            if self.is_machine_offline(machine.as_deref()) {
+                self.status_note = format!("{} is offline", machine.as_deref().unwrap_or(""));
+                return true;
+            }
+            return self.open_prompt(
+                PromptState {
+                    kind: PromptKind::New,
+                    machine,
+                    session_key: String::new(),
+                    error: String::new(),
+                },
+                "",
+            );
+        }
+
+        let Some(row) = row else {
+            return false;
+        };
+        let tile = self.current_tile().cloned();
+
+        match key {
+            "↵" => {
+                if let Some(t) = tile {
+                    self.activate_pane(&t.entry, &t.session);
+                } else if row.kind == "session" {
+                    self.run_action(
+                        json!({ "action": "open", "session": row.entry.session }),
+                        "",
+                    );
+                } else {
+                    self.activate_pane(&row.entry, "");
+                }
+                false
+            }
+            "p" => {
+                if let Some(t) = tile {
+                    self.peek_entry(&t.entry, &t.session);
+                } else if row.pane == HUB_VIEW_INBOX {
+                    self.peek_entry(&row.entry, "");
+                }
+                false
+            }
+            "t" | "|" | "-" => {
+                let Some(t) = tile else {
+                    return false;
+                };
+                let (loc, note) = match key {
+                    "t" => ("tab", "created tab"),
+                    "|" => ("vsplit", "split right"),
+                    _ => ("hsplit", "split down"),
+                };
+                let mut payload = json!({
+                    "action": "new_pane",
+                    "session": t.session,
+                    "location": loc,
+                });
+                if let Some(wid) = t.entry.window_id {
+                    payload["window_id"] = json!(wid);
+                }
+                if !t.entry.cwd.is_empty() {
+                    payload["cwd"] = json!(t.entry.cwd);
+                }
+                self.run_action(payload, note);
+                false
+            }
+            "r" => {
+                if row.kind == "session" {
+                    let (sess_m, short) = split_session_display(&row.entry.session);
+                    return self.open_prompt(
+                        PromptState {
+                            kind: PromptKind::Rename,
+                            machine: sess_m.map(str::to_owned),
+                            session_key: row.entry.session.clone(),
+                            error: String::new(),
+                        },
+                        short,
+                    );
+                }
+                if row.kind == "task" && row.entry.state != "running" {
+                    let e = &row.entry;
+                    self.run_action(
+                        json!({
+                            "action": "rerun_task",
+                            "hc_id": e.hc_id,
+                            "line": e.title,
+                            "session": e.session,
+                            "cwd": e.cwd,
+                        }),
+                        format!("reran {}", e.title),
+                    );
+                }
+                false
+            }
+            "x" => {
+                if let Some(t) = tile {
+                    let name = if !t.entry.title.is_empty() {
+                        t.entry.title.clone()
+                    } else {
+                        t.entry.hc_id.clone()
+                    };
+                    return self.open_confirm(ConfirmState {
+                        label: "close pane".to_owned(),
+                        target_name: name.clone(),
+                        payload: json!({ "action": "rm_terminal", "hc_id": t.entry.hc_id }),
+                        ok_note: format!("closed {name}"),
+                    });
+                }
+                if row.kind == "task" && row.entry.state != "running" {
+                    self.run_action(
+                        json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+                        format!("removed {}", row.entry.title),
+                    );
+                    return false;
+                }
+                if row.kind == "session" {
+                    let s = row.entry.session.clone();
+                    return self.open_confirm(ConfirmState {
+                        label: "delete".to_owned(),
+                        target_name: s.clone(),
+                        payload: json!({ "action": "rm", "session": s }),
+                        ok_note: format!("deleted {s}"),
+                    });
+                }
+                let name = if !row.entry.app.is_empty() {
+                    row.entry.app.clone()
+                } else if !row.entry.title.is_empty() {
+                    row.entry.title.clone()
+                } else {
+                    row.entry.hc_id.clone()
+                };
+                self.open_confirm(ConfirmState {
+                    label: "delete".to_owned(),
+                    target_name: name.clone(),
+                    payload: json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+                    ok_note: format!("killed {name}"),
+                })
+            }
+            "X" => {
+                let Some(t) = tile else {
+                    return false;
+                };
+                let hc_ids: Vec<String> = if !t.tab_panes.is_empty() {
+                    t.tab_panes
+                } else if !t.entry.hc_id.is_empty() {
+                    vec![t.entry.hc_id]
+                } else {
+                    Vec::new()
+                };
+                if hc_ids.is_empty() {
+                    return false;
+                }
+                self.open_confirm(ConfirmState {
+                    label: "close tab".to_owned(),
+                    target_name: t.tab_title.clone(),
+                    payload: json!({ "action": "rm_terminals", "hc_ids": hc_ids }),
+                    ok_note: format!("closed tab {}", t.tab_title),
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub fn handle_interrupt(&mut self) -> bool {
+        if self.mode != Mode::Normal {
+            return self.cancel_mode();
+        }
+        self.run_action(json!({ "action": "back" }), "");
+        false
+    }
+
+    pub fn handle_eot(&mut self) -> bool {
+        if self.mode == Mode::Prompt && self.prompt.is_some() {
+            self.prompt_input.handle(InputRequest::DeleteNextChar);
+            return self.prompt_edited();
+        }
+        self.run_action(json!({ "action": "back" }), "");
+        false
+    }
+
+    pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
+        if self.closing || self.hiding {
+            return false;
+        }
+        if self.mode == Mode::Prompt {
+            return self.handle_prompt_key(ev);
+        }
+        if self.mode == Mode::ConfirmRm {
+            let yes = matches!(ev.code, KeyCode::Char('y' | 'Y')) && !ev.mods.has_non_shift();
+            return self.confirm_delete(yes);
+        }
+
+        match ev.code {
+            KeyCode::Escape => {
+                self.run_action(json!({ "action": "back" }), "");
+                false
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.toggle_section(),
+            _ if !self.has_snapshot => false,
+            KeyCode::Enter => self.trigger_action("↵"),
+            KeyCode::Left => self.handle_char('h'),
+            KeyCode::Down => self.handle_char('j'),
+            KeyCode::Up => self.handle_char('k'),
+            KeyCode::Right => self.handle_char('l'),
+            KeyCode::Char(c) if !ev.mods.has_non_shift() => self.handle_char(c),
+            _ => false,
+        }
+    }
+
+    fn handle_prompt_key(&mut self, ev: KeyEvent) -> bool {
+        let req = match ev.code {
+            KeyCode::Escape => return self.cancel_mode(),
+            KeyCode::Enter => return self.submit_prompt(),
+            KeyCode::Backspace => Some(InputRequest::DeletePrevChar),
+            KeyCode::Delete => Some(InputRequest::DeleteNextChar),
+            KeyCode::Left => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::GoToPrevWord
+            } else {
+                InputRequest::GoToPrevChar
+            }),
+            KeyCode::Right => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::GoToNextWord
+            } else {
+                InputRequest::GoToNextChar
+            }),
+            KeyCode::Home => Some(InputRequest::GoToStart),
+            KeyCode::End => Some(InputRequest::GoToEnd),
+            KeyCode::Char('u' | 'U') if ev.mods.ctrl => Some(InputRequest::DeleteLine),
+            KeyCode::Char('w' | 'W') if ev.mods.ctrl => Some(InputRequest::DeletePrevWord),
+            KeyCode::Char('a' | 'A') if ev.mods.ctrl => Some(InputRequest::GoToStart),
+            KeyCode::Char('e' | 'E') if ev.mods.ctrl => Some(InputRequest::GoToEnd),
+            KeyCode::Char('b' | 'B') if ev.mods.ctrl => Some(InputRequest::GoToPrevChar),
+            KeyCode::Char('f' | 'F') if ev.mods.ctrl => Some(InputRequest::GoToNextChar),
+            KeyCode::Char('k' | 'K') if ev.mods.ctrl => Some(InputRequest::DeleteTillEnd),
+            KeyCode::Char(c) if !ev.mods.has_non_shift() && (c as u32) >= 0x20 && c != '\x7f' => {
+                Some(InputRequest::InsertChar(c))
+            }
+            _ => None,
+        };
+        if let Some(r) = req
+            && self.prompt_input.handle(r).is_some()
+        {
+            return self.prompt_edited();
+        }
+        false
+    }
+
+    pub fn handle_char(&mut self, ch: char) -> bool {
+        if self.mode == Mode::ConfirmRm {
+            return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
+        }
+        if ch == 'q' {
+            self.run_action(json!({ "action": "back" }), "");
+            return false;
+        }
+        if !self.has_snapshot {
+            return false;
+        }
+        if ch == '[' {
+            return self.move_machine(-1, self.focus_col == FocusCol::Rail, true);
+        }
+        if ch == ']' {
+            return self.move_machine(1, self.focus_col == FocusCol::Rail, true);
+        }
+
+        match self.focus_col {
+            FocusCol::Rail => match ch {
+                'j' => self.move_machine(1, true, false),
+                'k' => self.move_machine(-1, true, false),
+                'l' => self.exit_rail(),
+                '1'..='9' => {
+                    let mi = (ch as usize) - ('1' as usize);
+                    if let Some(m) = self.machines.get(mi) {
+                        let target = m.key.clone();
+                        if target == self.active_machine {
+                            return self.exit_rail();
+                        }
+                        return self.select_machine(&target, true);
+                    }
+                    false
+                }
+                'a' => self.trigger_action("a"),
+                'r' => self.trigger_action("r"),
+                'x' => self.trigger_action("x"),
+                _ => false,
+            },
+            FocusCol::Right => match ch {
+                'h' => {
+                    if self.move_tile(Dir::Left) {
+                        return true;
+                    }
+                    self.focus_col = FocusCol::Middle;
+                    self.hover_btn = "";
+                    true
+                }
+                'j' => self.move_tile(Dir::Down),
+                'k' => self.move_tile(Dir::Up),
+                'l' => self.move_tile(Dir::Right),
+                '1'..='9' => {
+                    let ti = (ch as usize) - ('1' as usize);
+                    if ti < self.hit_map.tiles.len() {
+                        if self.detail_sel_idx == ti {
+                            return self.trigger_action("↵");
+                        }
+                        return self.select_tile(ti, true);
+                    }
+                    false
+                }
+                '\\' | '|' => self.trigger_action("|"),
+                'p' => self.trigger_action("p"),
+                't' => self.trigger_action("t"),
+                '-' => self.trigger_action("-"),
+                'x' => self.trigger_action("x"),
+                'X' => self.trigger_action("X"),
+                _ => false,
+            },
+            FocusCol::Middle => match ch {
+                'h' => {
+                    if self.hit_map.rail_x1 > self.hit_map.rail_x0 {
+                        self.focus_col = FocusCol::Rail;
+                        self.hover_btn = "";
+                        return true;
+                    }
+                    false
+                }
+                'l' => {
+                    if !self.hit_map.tiles.is_empty() {
+                        let cur_hc = self
+                            .current_row()
+                            .map(|r| r.entry.hc_id.as_str())
+                            .unwrap_or("");
+                        let idx = if cur_hc.is_empty() {
+                            0
+                        } else {
+                            self.hit_map
+                                .tiles
+                                .iter()
+                                .position(|t| t.entry.hc_id == cur_hc)
+                                .unwrap_or(0)
+                        };
+                        return self.select_tile(idx, true);
+                    }
+                    false
+                }
+                'j' => self.move_left(1),
+                'k' => self.move_left(-1),
+                '1'..='9' => {
+                    let digit = (ch as usize) - ('0' as usize);
+                    if let Some(m) = self
+                        .rows
+                        .iter()
+                        .find(|r| r.pane == self.focused_pane && r.digit == Some(digit))
+                        .cloned()
+                    {
+                        if m.key == self.selected_key {
+                            return self.trigger_action("↵");
+                        }
+                        return self.select_row_key(&m.key);
+                    }
+                    false
+                }
+                'a' => self.trigger_action("a"),
+                'p' => self.trigger_action("p"),
+                'r' => self.trigger_action("r"),
+                'x' => self.trigger_action("x"),
+                _ => false,
+            },
+        }
+    }
+
+    pub fn handle_text(&mut self, text: &str, bracketed_paste: bool) -> bool {
+        if self.closing || self.hiding || text.is_empty() {
+            return false;
+        }
+        if self.mode == Mode::Prompt {
+            if !bracketed_paste && text.contains('\x1b') {
+                return self.cancel_mode();
+            }
+            let submit = !bracketed_paste && (text.contains('\r') || text.contains('\n'));
+            let clean = printable_text(text);
+            let mut dirty = false;
+            if !clean.is_empty() && self.prompt.is_some() {
+                for ch in clean.chars() {
+                    self.prompt_input.handle(InputRequest::InsertChar(ch));
+                }
+                dirty = self.prompt_edited();
+            }
+            if submit {
+                dirty = self.submit_prompt() || dirty;
+            }
+            return dirty;
+        }
+
+        let chars: Vec<char> = text.chars().collect();
+        let mut dirty = false;
+        let mut i = 0;
+        while i < chars.len() {
+            if self.closing || self.hiding {
+                break;
+            }
+            let ch = chars[i];
+            if self.mode == Mode::Normal
+                && self.has_snapshot
+                && self.focus_col == FocusCol::Middle
+                && matches!(ch, 'j' | 'k')
+            {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] == ch {
+                    j += 1;
+                }
+                let count = (j - i) as isize;
+                dirty = self.move_left(if ch == 'j' { count } else { -count }) || dirty;
+                i = j;
+                continue;
+            }
+            i += 1;
+            if self.mode == Mode::Prompt {
+                if (ch as u32) >= 0x20 && ch != '\x7f' && self.prompt.is_some() {
+                    self.prompt_input.handle(InputRequest::InsertChar(ch));
+                    dirty = self.prompt_edited() || dirty;
+                } else if matches!(ch, '\r' | '\n') {
+                    dirty = self.submit_prompt() || dirty;
+                } else if ch == '\x1b' {
+                    dirty = self.cancel_mode() || dirty;
+                }
+            } else {
+                dirty = self.handle_char(ch) || dirty;
+            }
+        }
+        dirty && !self.hiding
+    }
+
+    fn hit_button(&self, cx: u16, cy: u16) -> &'static str {
+        self.hit_map
+            .buttons
+            .iter()
+            .find(|&&(by, x0, x1, _)| cy == by && cx >= x0 && cx < x1)
+            .map_or("", |&(_, _, _, k)| k)
+    }
+
+    fn hit_tile(&self, cx: u16, cy: u16) -> Option<usize> {
+        self.hit_map.tiles.iter().position(|t| {
+            cx >= t.rect.x && cx < t.rect.right() && cy >= t.rect.y && cy < t.rect.bottom()
+        })
+    }
+
+    pub fn handle_mouse_wheel(&mut self, cx: u16, up: bool) -> bool {
+        if self.closing || self.hiding || self.mode != Mode::Normal {
+            return false;
+        }
+        let delta = if up { -1 } else { 1 };
+        if self.focus_col == FocusCol::Rail
+            || (cx >= self.hit_map.rail_x0 && cx < self.hit_map.rail_x1)
+        {
+            return self.move_machine(delta, self.focus_col == FocusCol::Rail, false);
+        }
+        if self.focus_col == FocusCol::Right {
+            return self.move_tile(if up { Dir::Up } else { Dir::Down });
+        }
+        self.move_left(delta)
+    }
+
+    pub fn handle_mouse_move(&mut self, cx: u16, cy: u16) -> bool {
+        if self.closing || self.hiding || !self.has_snapshot {
+            return false;
+        }
+        if self.last_hover_cell == Some((cx, cy)) {
+            return false;
+        }
+        self.last_hover_cell = Some((cx, cy));
+        let mut n_rail: Option<String> = None;
+        let mut n_left = String::new();
+        let mut n_detail = String::new();
+        let n_btn = self.hit_button(cx, cy);
+        if self.mode == Mode::Normal && n_btn.is_empty() {
+            if cx >= self.hit_map.rail_x0
+                && cx < self.hit_map.rail_x1
+                && let Some(mkey) = self.hit_map.rail_rows.get(&cy)
+            {
+                n_rail = Some(mkey.clone());
+            } else if cx >= self.hit_map.left_x0
+                && cx < self.hit_map.left_x1
+                && let Some(&ri) = self.hit_map.left_rows.get(&cy)
+                && let Some(row) = self.rows.get(ri)
+            {
+                n_left = row.key.clone();
+            } else if let Some(ti) = self.hit_tile(cx, cy) {
+                n_detail = self.hit_map.tiles[ti].key.clone();
+            }
+        }
+        if n_rail == self.hover_rail
+            && n_left == self.hover_left
+            && n_detail == self.hover_detail
+            && n_btn == self.hover_btn
+        {
+            return false;
+        }
+        self.hover_rail = n_rail;
+        self.hover_left = n_left;
+        self.hover_detail = n_detail;
+        self.hover_btn = n_btn;
+        true
+    }
+
+    pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
+        if self.closing || self.hiding || !self.has_snapshot {
+            return false;
+        }
+        if self.mode == Mode::Prompt {
+            if !right {
+                match self.hit_button(cx, cy) {
+                    "↵" => return self.submit_prompt(),
+                    "esc" => return self.cancel_mode(),
+                    _ => {}
+                }
+            }
+            return false;
+        }
+        if self.mode == Mode::ConfirmRm {
+            if !right {
+                return self.confirm_delete(self.hit_button(cx, cy) == "y");
+            }
+            return false;
+        }
+
+        if !right
+            && let Some(target) = self
+                .hit_map
+                .top_tabs
+                .iter()
+                .find(|(ty, x0, x1, _)| cy == *ty && cx >= *x0 && cx < *x1)
+                .map(|(_, _, _, t)| t.clone())
+        {
+            if target == "rail" {
+                if self.focus_col != FocusCol::Rail && self.hit_map.rail_x1 > self.hit_map.rail_x0 {
+                    self.focus_col = FocusCol::Rail;
+                    self.hover_btn = "";
+                    self.status_note.clear();
+                    return true;
+                }
+                return false;
+            }
+            return self.focus_section(&target);
+        }
+
+        if !right {
+            let btn = self.hit_button(cx, cy);
+            if !btn.is_empty() {
+                return self.trigger_action(btn);
+            }
+        }
+
+        if !right
+            && cx >= self.hit_map.rail_x0
+            && cx < self.hit_map.rail_x1
+            && let Some(mkey) = self.hit_map.rail_rows.get(&cy).cloned()
+        {
+            return self.select_machine(&mkey, true);
+        }
+
+        if !right
+            && let Some((sy, sx0, sx1, sess)) = self.hit_map.session_chip.clone()
+            && cy == sy
+            && cx >= sx0
+            && cx < sx1
+        {
+            if let Some(key) = self
+                .rows
+                .iter()
+                .find(|r| r.kind == "session" && r.entry.session == sess)
+                .map(|r| r.key.clone())
+            {
+                return self.select_row_key(&key);
+            }
+            return false;
+        }
+
+        if cx >= self.hit_map.left_x0
+            && cx < self.hit_map.left_x1
+            && let Some(&ri) = self.hit_map.left_rows.get(&cy)
+            && let Some(row) = self.rows.get(ri).cloned()
+        {
+            if right {
+                if !row.entry.hc_id.is_empty() {
+                    self.peek_entry(&row.entry, "");
+                }
+                return false;
+            }
+            if self.selected_key == row.key && self.focus_col == FocusCol::Middle {
+                return self.trigger_action("↵");
+            }
+            return self.select_row_key(&row.key);
+        }
+
+        if let Some(ti) = self.hit_tile(cx, cy) {
+            let tile = self.hit_map.tiles[ti].clone();
+            if right {
+                self.peek_entry(&tile.entry, &tile.session);
+                return false;
+            }
+            if self.focus_col == FocusCol::Right && self.detail_sel_idx == ti {
+                self.activate_pane(&tile.entry, &tile.session);
+                return false;
+            }
+            return self.select_tile(ti, true);
+        }
+
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::ui::{render_frame, render_loading_frame};
+    use crate::protocol::{SplitNode, TabInfo};
+    use crate::terminal::Modifiers;
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    fn sample_snapshot(shown: bool, view: Option<&str>) -> SnapshotMessage {
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "dev".to_owned(),
+            vec![
+                StatusEntry {
+                    key: "pane:t1".into(),
+                    section: "pane".into(),
+                    state: "working".into(),
+                    kind: Some("terminal".into()),
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    session: "dev".into(),
+                    tab_title: "code".into(),
+                    cwd: "/tmp/proj".into(),
+                    window_id: Some(10),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:t2".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    kind: Some("terminal".into()),
+                    app: "nvim".into(),
+                    title: "nvim".into(),
+                    session: "dev".into(),
+                    tab_title: "code".into(),
+                    cwd: "/tmp/proj".into(),
+                    window_id: Some(11),
+                    hc_id: "t2".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let mut session_tabs = HashMap::new();
+        session_tabs.insert(
+            "dev".to_owned(),
+            vec![TabInfo {
+                title: "code".into(),
+                panes: vec!["t1".into(), "t2".into()],
+                active_hc_id: "t1".into(),
+                splits: Some(SplitNode::Branch {
+                    h: true,
+                    bias: 0.5,
+                    one: Box::new(SplitNode::Leaf("t1".into())),
+                    two: Box::new(SplitNode::Leaf("t2".into())),
+                }),
+            }],
+        );
+
+        SnapshotMessage {
+            entries: vec![
+                StatusEntry {
+                    key: "osc:10:".into(),
+                    section: "osc".into(),
+                    state: "blocked".into(),
+                    kind: Some("permission".into()),
+                    progress: Some(60),
+                    app: "claude".into(),
+                    title: "Claude".into(),
+                    msg: "Run cargo test?".into(),
+                    session: "dev".into(),
+                    tab_title: "code".into(),
+                    cwd: "/tmp/proj".into(),
+                    window_id: Some(10),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:dev".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    session: "dev".into(),
+                    cwd: "/tmp/proj".into(),
+                    status_counts: vec![("blocked".into(), 1)],
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:vps:prod".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "vps:prod".into(),
+                    cwd: "/srv/app".into(),
+                    ..Default::default()
+                },
+            ],
+            session_panes,
+            session_tabs,
+            machines: vec![("vps".into(), "connected".into())],
+            error: String::new(),
+            shown,
+            view: view.map(str::to_owned),
+            current_session: "dev".into(),
+        }
+    }
+
+    fn render_and_commit(ctrl: &mut HubController, cols: u16, rows: u16) -> Option<(u16, u16)> {
+        let area = Rect::new(0, 0, cols, rows);
+        let mut buf = Buffer::empty(area);
+        let layout = if ctrl.has_snapshot {
+            render_frame(&mut buf, area, ctrl)
+        } else {
+            render_loading_frame(&mut buf, area, ctrl.focused_pane, ctrl.anim_frame)
+        };
+        let cursor = layout.cursor_xy;
+        ctrl.commit_render(
+            layout.hit_map,
+            layout.rail_scroll,
+            layout.tree_scroll,
+            layout.agent_scroll,
+        );
+        cursor
+    }
+
+    #[test]
+    fn renders_all_widths_and_navigates_three_columns() {
+        let mut ctrl = HubController::new("inbox");
+        render_and_commit(&mut ctrl, 100, 24);
+        assert!(ctrl.needs_animation());
+
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        assert_eq!(ctrl.selected_key, "session:dev");
+        assert_eq!(ctrl.machines.len(), 2);
+
+        // Wide (3 cols), medium (2 cols), narrow (1 col), and short (1-row cards) must not panic.
+        for (cols, rows) in [(110, 26), (70, 18), (50, 14), (90, 6)] {
+            render_and_commit(&mut ctrl, cols, rows);
+        }
+        render_and_commit(&mut ctrl, 110, 26);
+        assert_eq!(ctrl.hit_map.tiles.len(), 2);
+
+        // Move right into pane tiles, move to second tile, split right -> emits new_pane vsplit.
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        ctrl.take_actions();
+        ctrl.handle_char('|');
+        let acts = ctrl.take_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["action"], "new_pane");
+        assert_eq!(acts[0]["location"], "vsplit");
+        assert_eq!(acts[0]["window_id"], 11);
+
+        // Move back left twice -> Rail, switch to remote machine `vps`.
+        assert!(ctrl.handle_char('h'));
+        assert!(ctrl.handle_char('h'));
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert!(ctrl.handle_char('h'));
+        assert_eq!(ctrl.focus_col, FocusCol::Rail);
+        assert!(ctrl.handle_char('j'));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert_eq!(ctrl.rows.len(), 1);
+        assert_eq!(ctrl.rows[0].entry.session, "vps:prod");
+    }
+
+    #[test]
+    fn prompt_editing_validation_and_confirm_flow() {
+        let mut ctrl = HubController::new("tree");
+        ctrl.apply_snapshot(sample_snapshot(true, Some("tree")));
+        render_and_commit(&mut ctrl, 100, 24);
+        ctrl.take_actions();
+
+        // Open new-session prompt and attempt duplicate name "dev" -> inline error.
+        assert!(ctrl.handle_char('a'));
+        assert_eq!(ctrl.mode, Mode::Prompt);
+        assert!(ctrl.handle_text("dev", false));
+        let cursor = render_and_commit(&mut ctrl, 100, 24);
+        assert!(cursor.is_some());
+        assert!(ctrl.submit_prompt());
+        assert_eq!(ctrl.mode, Mode::Prompt);
+        assert!(
+            ctrl.prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("already exists")
+        );
+
+        // Ctrl+U clears line, type valid name, submit -> emits `create`.
+        assert!(ctrl.handle_key(KeyEvent {
+            code: KeyCode::Char('u'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert!(ctrl.handle_text("feature-x", false));
+        assert!(ctrl.submit_prompt());
+        assert_eq!(ctrl.mode, Mode::Normal);
+        let acts = ctrl.take_actions();
+        assert_eq!(acts[0]["action"], "create");
+        assert_eq!(acts[0]["session"], "feature-x");
+        let req_id = acts[0]["id"].as_u64().unwrap();
+
+        // Boss reply updates status_note.
+        assert!(ctrl.apply_reply(ReplyMessage {
+            id: Some(req_id),
+            error: None,
+            machine: None,
+        }));
+        assert_eq!(ctrl.status_note, "created feature-x");
+
+        // Delete confirm flow (`x` -> `y`).
+        assert!(ctrl.handle_char('x'));
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        render_and_commit(&mut ctrl, 100, 24);
+        assert!(ctrl.handle_char('y'));
+        assert_eq!(ctrl.mode, Mode::Normal);
+        let acts = ctrl.take_actions();
+        assert_eq!(acts[0]["action"], "rm");
+        assert_eq!(acts[0]["session"], "dev");
+    }
+}

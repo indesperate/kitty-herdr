@@ -1,0 +1,698 @@
+use ratatui::{
+    buffer::Buffer,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::path::Path;
+use unicode_width::UnicodeWidthChar;
+
+// Catppuccin Mocha Glass Minimal palette.
+pub const BASE: Color = Color::Rgb(0x11, 0x11, 0x1b);
+pub const BLACK: Color = Color::Rgb(0x00, 0x00, 0x00);
+pub const TEXT: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
+pub const SUB1: Color = Color::Rgb(0xba, 0xc2, 0xde);
+pub const SUB0: Color = Color::Rgb(0xa6, 0xad, 0xc8);
+pub const OV1: Color = Color::Rgb(0x7f, 0x84, 0x9c);
+pub const OV0: Color = Color::Rgb(0x6c, 0x70, 0x86);
+pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
+pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
+pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
+pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
+pub const TILE_ACTIVE_BG: Color = Color::Rgb(0x22, 0x22, 0x34);
+pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
+pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
+pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
+pub const GREEN: Color = Color::Rgb(0xa6, 0xe3, 0xa1);
+pub const YELLOW: Color = Color::Rgb(0xf9, 0xe2, 0xaf);
+pub const BLUE: Color = Color::Rgb(0x89, 0xb4, 0xfa);
+pub const CYAN: Color = Color::Rgb(0x94, 0xe2, 0xd5);
+pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
+pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
+
+pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// Every PUA Nerd Font icon (codepoint >= 0xE000) carries a trailing ASCII space so
+// Kitty allocates 2 cells and never clips the right half of the glyph.
+pub const ICON_SESSIONS: &str = "\u{f0e8} ";
+pub const ICON_PROGRAMS: &str = "\u{f06a9} ";
+pub const ICON_BELL: &str = "\u{f009e} ";
+pub const ICON_LOCAL: &str = "\u{f0322} ";
+pub const ICON_REMOTE: &str = "\u{f048b} ";
+pub const ICON_OFFLINE: &str = "\u{f0319} ";
+pub const ICON_TAB: &str = "\u{f04e9} ";
+pub const ICON_FOLDER: &str = "\u{f0256} ";
+pub const ICON_WARN: &str = "\u{f071} ";
+pub const ICON_ERR: &str = "\u{ea87} ";
+pub const ICON_CHECK: &str = "\u{f00c} ";
+pub const ICON_TERM: &str = "\u{e795} ";
+pub const ICON_CMD: &str = "\u{f120} ";
+pub const ICON_PLUS: &str = "\u{f457} ";
+pub const ICON_EDIT: &str = "\u{f044} ";
+pub const ICON_TRASH: &str = "\u{f1f8} ";
+pub const ICON_REFRESH: &str = "\u{f021} ";
+pub const ICON_SPLIT_R: &str = "\u{eb56} ";
+pub const ICON_SPLIT_D: &str = "\u{eb57} ";
+pub const ICON_CLOSE: &str = "\u{f00d} ";
+pub const ICON_HUB: &str = "\u{f0c9} ";
+pub const ICON_ZOOM: &str = "\u{f004c} ";
+
+const CMD_WRAPPERS: &[&str] = &[
+    "env", "sudo", "doas", "time", "nice", "nohup", "exec", "command",
+];
+
+const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
+    (&["claude"], ("\u{ec82} ", PEACH)),
+    (&["codex"], ("\u{ec81} ", TEXT)),
+    (&["gemini"], ("\u{f0ae2} ", BLUE)),
+    (&["pi", "omp"], ("π ", MAUVE)),
+    (&["opencode"], ("\u{eac4} ", CYAN)),
+    (&["nvim"], ("\u{e6ae} ", GREEN)),
+    (&["vim", "vi"], ("\u{e62b} ", GREEN)),
+    (&["fish"], ("\u{f023a} ", CYAN)),
+    (&["bash", "sh"], ("\u{ebca} ", GREEN)),
+    (&["zsh"], ("\u{f0b21} ", GREEN)),
+    (&["git", "lazygit", "jj"], ("\u{e702} ", YELLOW)),
+];
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActionBtn {
+    pub key: &'static str,
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub color: Color,
+    pub primary: bool,
+}
+
+pub fn blend(fg: Color, alpha: f64) -> Color {
+    let (Color::Rgb(fr, fg_c, fb), Color::Rgb(br, bg_c, bb)) = (fg, BASE) else {
+        return fg;
+    };
+    let inv = 1.0 - alpha;
+    Color::Rgb(
+        (fr as f64 * alpha + br as f64 * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (fg_c as f64 * alpha + bg_c as f64 * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (fb as f64 * alpha + bb as f64 * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub fn mk_style(
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    ul_color: Option<Color>,
+) -> Style {
+    let mut s = Style::default();
+    if let Some(c) = fg {
+        s = s.fg(c);
+    }
+    if let Some(c) = bg {
+        s = s.bg(c);
+    }
+    if bold {
+        s = s.add_modifier(Modifier::BOLD);
+    }
+    if let Some(c) = ul_color {
+        s = s.add_modifier(Modifier::UNDERLINED).underline_color(c);
+    }
+    s
+}
+
+pub fn span_fg(text: impl Into<String>, fg: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(fg))
+}
+
+pub fn span_styled(
+    text: impl Into<String>,
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+) -> Span<'static> {
+    Span::styled(text.into(), mk_style(fg, bg, bold, None))
+}
+
+pub fn span_full(
+    text: impl Into<String>,
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    ul_color: Option<Color>,
+) -> Span<'static> {
+    Span::styled(text.into(), mk_style(fg, bg, bold, ul_color))
+}
+
+pub fn is_pua(c: char) -> bool {
+    (c as u32) >= 0xE000
+}
+
+pub fn char_width(c: char) -> usize {
+    if is_pua(c) { 1 } else { c.width().unwrap_or(0) }
+}
+
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+pub fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum()
+}
+
+/// Ensure every PUA Nerd Font codepoint is followed by an ASCII space so Kitty
+/// allocates 2 cells and never clips the glyph.
+pub fn ensure_pua_spacing(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        if is_pua(ch) && chars.get(i + 1) != Some(&' ') {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn safe_rstrip(text: &str) -> &str {
+    let mut end = text.len();
+    while end > 0 && text.as_bytes()[end - 1] == b' ' {
+        let before = &text[..end - 1];
+        if before.chars().next_back().is_some_and(is_pua) {
+            break;
+        }
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub fn truncate(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 || text.is_empty() {
+        return String::new();
+    }
+    let safe = ensure_pua_spacing(text);
+    if display_width(&safe) <= max_cols {
+        return safe;
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let limit = max_cols - 1;
+    let mut used = 0usize;
+    let mut cut_byte = 0usize;
+    for (byte_idx, ch) in safe.char_indices() {
+        let w = char_width(ch);
+        if used + w > limit {
+            break;
+        }
+        used += w;
+        cut_byte = byte_idx + ch.len_utf8();
+    }
+    // Never leave a trailing PUA codepoint without its space.
+    while cut_byte > 0 {
+        let prefix = &safe[..cut_byte];
+        if let Some(last) = prefix.chars().next_back()
+            && is_pua(last)
+        {
+            cut_byte -= last.len_utf8();
+            continue;
+        }
+        break;
+    }
+    let trimmed = safe_rstrip(&safe[..cut_byte]);
+    format!("{trimmed}…")
+}
+
+/// Render a list of styled spans into `buf` at `(x, y)` clipped to `width`,
+/// padding any remaining cells with `fill_bg` (and optional underline seam).
+pub fn render_spans(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    spans: Vec<Span<'static>>,
+    fill_bg: Option<Color>,
+    fill_ul: Option<Color>,
+) {
+    if width == 0 || y >= buf.area.bottom() || x >= buf.area.right() {
+        return;
+    }
+    let max_w = (width as usize).min((buf.area.right() - x) as usize);
+    let mut clipped: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 1);
+    let mut used = 0usize;
+
+    for sp in spans {
+        if used >= max_w {
+            break;
+        }
+        let s = sp.content.as_ref();
+        if s.is_empty() {
+            continue;
+        }
+        let w = display_width(s);
+        if used + w <= max_w {
+            used += w;
+            clipped.push(sp);
+            continue;
+        }
+        let rem = max_w - used;
+        let mut take_w = 0usize;
+        let mut cut = 0usize;
+        for (idx, ch) in s.char_indices() {
+            let cw = char_width(ch);
+            if take_w + cw > rem {
+                break;
+            }
+            take_w += cw;
+            cut = idx + ch.len_utf8();
+        }
+        while cut > 0 {
+            if let Some(last) = s[..cut].chars().next_back()
+                && is_pua(last)
+            {
+                cut -= last.len_utf8();
+                continue;
+            }
+            break;
+        }
+        if cut > 0 {
+            let piece = s[..cut].to_owned();
+            used += display_width(&piece);
+            clipped.push(Span::styled(piece, sp.style));
+        }
+        break;
+    }
+
+    if used < max_w {
+        let pad = " ".repeat(max_w - used);
+        clipped.push(Span::styled(pad, mk_style(None, fill_bg, false, fill_ul)));
+    }
+
+    buf.set_line(x, y, &Line::from(clipped), max_w as u16);
+}
+
+pub fn spinner_glyph(frame: usize) -> String {
+    format!("{} ", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()])
+}
+
+pub fn pulse_yellow(frame: usize) -> Color {
+    if (frame % 12) < 9 {
+        YELLOW
+    } else {
+        blend(YELLOW, 0.55)
+    }
+}
+
+pub fn state_color(state: &str) -> Color {
+    match state {
+        "blocked" => YELLOW,
+        "error" | "failed" => RED,
+        "working" | "running" => CYAN,
+        "done" | "finished" => GREEN,
+        "idle" => OV0,
+        _ => OV1,
+    }
+}
+
+pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
+    match state {
+        "working" | "running" => (spinner_glyph(frame), CYAN),
+        "blocked" => (ICON_WARN.to_owned(), pulse_yellow(frame)),
+        "error" | "failed" => (ICON_ERR.to_owned(), RED),
+        "done" | "finished" => (ICON_CHECK.to_owned(), GREEN),
+        _ => ("· ".to_owned(), OV0),
+    }
+}
+
+pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
+    let mut prog = String::new();
+    for tok in app_or_title.split_whitespace() {
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok)
+            .trim_start_matches('-')
+            .to_lowercase();
+        if !CMD_WRAPPERS.contains(&base.as_str()) && !base.contains('=') {
+            prog = base;
+            break;
+        }
+    }
+    if prog.is_empty() {
+        return (ICON_TERM, OV1);
+    }
+    for (names, spec) in PROG_MATCHES {
+        if names.contains(&prog.as_str()) {
+            return *spec;
+        }
+    }
+    for (names, spec) in PROG_MATCHES {
+        if names.iter().any(|n| n.len() > 2 && prog.contains(n)) {
+            return *spec;
+        }
+    }
+    (ICON_TERM, OV1)
+}
+
+pub fn surface_bg(
+    is_sel: bool,
+    col_focused: bool,
+    is_hov: bool,
+    is_active: bool,
+    is_offline: bool,
+) -> Color {
+    if is_sel {
+        return blend(CYAN, if col_focused { 0.22 } else { 0.10 });
+    }
+    if is_hov {
+        return blend(CYAN, 0.13);
+    }
+    if is_offline {
+        return blend(RED, 0.08);
+    }
+    if is_active { TILE_ACTIVE_BG } else { TILE_BG }
+}
+
+pub fn box_gutter(
+    digit: Option<usize>,
+    is_sel: bool,
+    is_hov: bool,
+    col_focused: bool,
+    bg: Color,
+    seam: Option<Color>,
+) -> Vec<Span<'static>> {
+    if is_sel {
+        return vec![span_full(
+            " ▎ ",
+            Some(if col_focused { CYAN } else { SURFACE2 }),
+            Some(bg),
+            true,
+            seam,
+        )];
+    }
+    let Some(d) = digit else {
+        return vec![span_full("   ", None, Some(bg), false, seam)];
+    };
+    if is_hov {
+        return vec![span_full(
+            format!(" {d} "),
+            Some(PEACH),
+            Some(blend(PEACH, 0.28)),
+            true,
+            seam,
+        )];
+    }
+    let fg = blend(PEACH, if col_focused { 0.62 } else { 0.34 });
+    let box_bg = blend(PEACH, if col_focused { 0.11 } else { 0.05 });
+    vec![span_full(
+        format!(" {d} "),
+        Some(fg),
+        Some(box_bg),
+        true,
+        seam,
+    )]
+}
+
+/// Extra separating space after a 2-cell Nerd Font PUA icon.
+pub fn icon_gap(icon: &str) -> &'static str {
+    if icon.chars().next().is_some_and(is_pua) {
+        " "
+    } else {
+        ""
+    }
+}
+
+pub fn chip_spans(
+    icon: &str,
+    label: &str,
+    color: Color,
+    value: &str,
+    value_icon: &str,
+    value_icon_color: Option<Color>,
+) -> Vec<Span<'static>> {
+    let cap_bg = blend(color, 0.22);
+    let body_bg = blend(color, 0.12);
+    let safe_label = ensure_pua_spacing(label);
+    if !value.is_empty() || !value_icon.is_empty() {
+        let mut segs = vec![
+            span_styled(
+                format!(" {icon}{}{safe_label} ", icon_gap(icon)),
+                Some(color),
+                Some(cap_bg),
+                true,
+            ),
+            span_styled(" ", Some(TEXT), Some(body_bg), false),
+        ];
+        if !value_icon.is_empty() {
+            segs.push(span_styled(
+                value_icon,
+                Some(value_icon_color.unwrap_or(TEXT)),
+                Some(body_bg),
+                false,
+            ));
+        }
+        if !value.is_empty() {
+            let vgap = if value_icon.is_empty() {
+                ""
+            } else {
+                icon_gap(value_icon)
+            };
+            segs.push(span_styled(
+                format!("{vgap}{} ", ensure_pua_spacing(value)),
+                Some(TEXT),
+                Some(body_bg),
+                true,
+            ));
+        }
+        return segs;
+    }
+    vec![
+        span_styled(format!(" {icon}"), Some(color), Some(cap_bg), false),
+        span_styled(format!(" {safe_label} "), Some(TEXT), Some(body_bg), false),
+    ]
+}
+
+pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'static>> {
+    let (k_fg, k_bg, b_bg, ic_fg, bold) = if hovered {
+        (BASE, btn.color, blend(btn.color, 0.42), TEXT, true)
+    } else if btn.primary {
+        (
+            btn.color,
+            blend(btn.color, 0.36),
+            blend(btn.color, 0.22),
+            btn.color,
+            true,
+        )
+    } else {
+        (
+            btn.color,
+            blend(btn.color, 0.25),
+            blend(btn.color, 0.14),
+            btn.color,
+            false,
+        )
+    };
+    if compact {
+        return vec![
+            span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
+            span_styled(format!(" {} ", btn.label), Some(TEXT), Some(b_bg), bold),
+        ];
+    }
+    vec![
+        span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
+        span_styled(format!(" {}", btn.icon), Some(ic_fg), Some(b_bg), false),
+        span_styled(
+            format!("{}{} ", icon_gap(btn.icon), btn.label),
+            Some(TEXT),
+            Some(b_bg),
+            bold,
+        ),
+    ]
+}
+
+fn fish_shorten_segment(seg: &str, length: usize) -> String {
+    if seg.is_empty() || seg == "~" || length == 0 {
+        return seg.to_owned();
+    }
+    let dots = seg.chars().take_while(|&c| c == '.').count();
+    let total_chars = seg.chars().count();
+    if dots >= total_chars {
+        return seg.to_owned();
+    }
+    seg.chars().take(dots + length).collect()
+}
+
+fn truncate_segment(seg: &str, max_len: usize) -> String {
+    if seg.chars().count() <= max_len {
+        return seg.to_owned();
+    }
+    let keep = max_len.saturating_sub(1).max(1);
+    let prefix: String = seg.chars().take(keep).collect();
+    format!("{prefix}…")
+}
+
+/// 5-tier Starship-style CWD shortening matching `herdr/common.py::short_cwd`.
+pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
+    if cwd.is_empty() {
+        return String::new();
+    }
+    let trimmed = cwd.trim_end_matches('/');
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home.trim_end_matches('/');
+
+    let (in_home, parts, lead): (bool, Vec<&str>, &str) = if path == "~" || path.starts_with("~/") {
+        let rel = path[1..].trim_start_matches('/');
+        (
+            true,
+            rel.split('/').filter(|p| !p.is_empty()).collect(),
+            "~/",
+        )
+    } else if !home.is_empty() && (path == home || path.starts_with(&format!("{home}/"))) {
+        let rel = path[home.len()..].trim_start_matches('/');
+        (
+            true,
+            rel.split('/').filter(|p| !p.is_empty()).collect(),
+            "~/",
+        )
+    } else {
+        let raw_parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        if remote
+            && path.starts_with('/')
+            && raw_parts.len() >= 2
+            && matches!(raw_parts[0], "home" | "Users")
+        {
+            (true, raw_parts[2..].to_vec(), "~/")
+        } else {
+            (
+                false,
+                raw_parts,
+                if path.starts_with('/') { "/" } else { "" },
+            )
+        }
+    };
+
+    if in_home && parts.is_empty() {
+        return "~".to_owned();
+    }
+    if parts.is_empty() {
+        return if path == "/" {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        };
+    }
+
+    let join = |parents: &[String], tail: &[&str], clipped: bool| -> String {
+        let prefix = if clipped {
+            if in_home { "~/…/" } else { "…/" }
+        } else {
+            lead
+        };
+        let mut segs: Vec<&str> = parents.iter().map(String::as_str).collect();
+        segs.extend_from_slice(tail);
+        format!("{prefix}{}", segs.join("/"))
+    };
+
+    let (raw_parents, raw_tail) = if parts.len() > 2 {
+        (&parts[..parts.len() - 2], &parts[parts.len() - 2..])
+    } else {
+        (&[][..], &parts[..])
+    };
+
+    // 1. Fish-shorten hidden ancestors to 2 chars, keep last 2 full.
+    let parents_2: Vec<String> = raw_parents
+        .iter()
+        .map(|p| fish_shorten_segment(p, 2))
+        .collect();
+    let mut result = join(&parents_2, raw_tail, false);
+    if result.chars().count() <= max_len {
+        return result;
+    }
+
+    // 2. Fold earlier tail segments into 2-char fish parents, keep leaf full.
+    let leaf = raw_tail[raw_tail.len() - 1];
+    let all_raw_parents = &parts[..parts.len() - 1];
+    if raw_tail.len() > 1 {
+        let parents_2_all: Vec<String> = all_raw_parents
+            .iter()
+            .map(|p| fish_shorten_segment(p, 2))
+            .collect();
+        result = join(&parents_2_all, &[leaf], false);
+        if result.chars().count() <= max_len {
+            return result;
+        }
+    }
+
+    // 3. Tighten ancestor segments to 1-char fish style.
+    let parents_1: Vec<String> = all_raw_parents
+        .iter()
+        .map(|p| fish_shorten_segment(p, 1))
+        .collect();
+    result = join(&parents_1, &[leaf], false);
+    if result.chars().count() <= max_len {
+        return result;
+    }
+
+    // 4. Drop leftmost parents with `…/` while it shortens the path.
+    let mut trimmed_parents = parents_1;
+    while !trimmed_parents.is_empty() {
+        let cand = join(&trimmed_parents[1..], &[leaf], true);
+        if cand.chars().count() >= result.chars().count() && trimmed_parents.len() == 1 {
+            break;
+        }
+        trimmed_parents.remove(0);
+        result = cand;
+        if result.chars().count() <= max_len {
+            return result;
+        }
+    }
+
+    // 5. Truncate the leaf itself to fit within max_len.
+    let leaf_len = leaf.chars().count();
+    let res_len = result.chars().count();
+    let prefix_chars = res_len.saturating_sub(leaf_len);
+    let prefix: String = result.chars().take(prefix_chars).collect();
+    let budget = max_len.saturating_sub(prefix_chars).max(2);
+    format!("{prefix}{}", truncate_segment(leaf, budget))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pua_width_and_truncation() {
+        assert_eq!(display_width(ICON_SESSIONS), 2);
+        assert_eq!(display_width(ICON_PROGRAMS), 2);
+        assert_eq!(ensure_pua_spacing("\u{f0e8}abc"), "\u{f0e8} abc");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("\u{f0e8} hello", 2), "…");
+        assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
+        assert_eq!(truncate("\u{f0e8} hello", 5), "\u{f0e8} he…");
+    }
+
+    #[test]
+    fn blend_matches_python() {
+        assert_eq!(blend(PEACH, 0.08), Color::Rgb(0x24, 0x1e, 0x24));
+        assert_eq!(blend(CYAN, 0.22), Color::Rgb(0x2e, 0x3f, 0x44));
+    }
+
+    #[test]
+    fn short_cwd_tiers() {
+        assert_eq!(
+            short_cwd("/home/alice/work/foo/bar", 32, true),
+            "~/wo/foo/bar"
+        );
+        assert_eq!(short_cwd("/home/alice/work/foo/bar", 10, true), "~/w/f/bar");
+        assert_eq!(short_cwd("/", 10, false), "/");
+    }
+}

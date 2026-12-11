@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""End-to-end PTY wire test between Python Boss encoders and the Rust kitty-herdr binary."""
+from __future__ import annotations
+
+import base64
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "kitty"))
+
+from herdr.common import (  # noqa: E402
+    StatusEntry,
+    StatusSnapshot,
+    TabInfo,
+    decode_hub_osc_value,
+    encode_bar_state_dcs,
+    encode_hub_hidden_dcs,
+    encode_hub_reply_dcs,
+    encode_hub_snapshot_dcs,
+)
+from herdr.hub.manager import find_ui_binary  # noqa: E402
+
+OSC_RE = re.compile(rb"\x1b\]1337;SetUserVar=hc_act=([A-Za-z0-9+/=]+)\x07")
+
+
+def set_winsize(fd: int, rows: int, cols: int, xpx: int, ypx: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpx, ypx))
+
+
+def read_osc_actions(fd: int, *, wait_count: int = 1, timeout: float = 2.0) -> tuple[bytes, list[dict]]:
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    actions: list[dict] = []
+    scan_pos = 0
+    while time.monotonic() < deadline:
+        rem = max(0.01, deadline - time.monotonic())
+        r, _, _ = select.select([fd], [], [], min(0.05, rem))
+        if not r:
+            if len(actions) >= wait_count:
+                break
+            continue
+        try:
+            chunk = os.read(fd, 16384)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        for m in OSC_RE.finditer(buf, scan_pos):
+            raw = base64.b64decode(m.group(1)).decode("utf-8")
+            actions.append(decode_hub_osc_value(raw))
+            scan_pos = m.end()
+        if len(actions) >= wait_count:
+            break
+    return bytes(buf), actions
+
+
+def spawn_in_pty(argv: list[str], *, rows: int, cols: int, xpx: int, ypx: int) -> tuple[subprocess.Popen[bytes], int]:
+    master, slave = pty.openpty()
+    set_winsize(slave, rows, cols, xpx, ypx)
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+    )
+    os.close(slave)
+    return proc, master
+
+
+def test_bar(bin_path: str) -> None:
+    proc, fd = spawn_in_pty([bin_path, "bar"], rows=1, cols=100, xpx=1000, ypx=20)
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts and acts[0] == {"action": "bar_ready"}, f"unexpected bar ready: {acts!r}"
+        assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
+
+        # Push Boss Bar state via real encode_bar_state_dcs.
+        dcs = encode_bar_state_dcs(
+            {
+                "session": "vps:dev",
+                "tabs": [
+                    {"tab_id": 7, "title": "nvim", "active": True, "status": "working", "status_text": "50%", "zoomed": False, "needs_attention": False},
+                    {"tab_id": 8, "title": "shell", "active": False, "status": "", "status_text": "", "zoomed": False, "needs_attention": True},
+                ],
+                "errors": 0,
+                "blocked": 1,
+                "working": 1,
+                "done": 2,
+                "hub_open": False,
+            }
+        )
+        os.write(fd, dcs)
+        time.sleep(0.08)
+
+        # Left-click on session pill at col 3 (px = 35, py = 10) -> toggle_hub tree.
+        os.write(fd, b"\x1b[<0;35;10M\x1b[<0;35;10m")
+        # Wheel up anywhere -> cycle_tab -1.
+        os.write(fd, b"\x1b[<64;35;10M")
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert {"action": "toggle_hub", "view": "tree"} in acts, f"missing toggle_hub: {acts!r}"
+        assert {"action": "cycle_tab", "delta": -1} in acts, f"missing cycle_tab: {acts!r}"
+
+        # Clean exit on Ctrl+C.
+        os.write(fd, b"\x03")
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=2.0)
+
+
+def test_hub(bin_path: str) -> None:
+    proc, fd = spawn_in_pty([bin_path, "hub", "--view", "tree"], rows=24, cols=100, xpx=1000, ypx=480)
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts and acts[0] == {"action": "ready"}, f"unexpected hub ready: {acts!r}"
+        assert b"\x1b[>5u" in raw, "expected Kitty keyboard mode push"
+
+        snap = StatusSnapshot(
+            entries=[
+                StatusEntry(
+                    key="osc:10:",
+                    section="osc",
+                    state="blocked",
+                    app="claude",
+                    title="Claude",
+                    msg="Approve?",
+                    session="dev",
+                    window_id=10,
+                    hc_id="t1",
+                ),
+                StatusEntry(
+                    key="session:dev",
+                    section="session",
+                    state="open",
+                    session="dev",
+                    cwd="/tmp",
+                    status_counts=(("blocked", 1),),
+                ),
+            ],
+            session_panes={
+                "dev": [
+                    StatusEntry(
+                        key="pane:t1",
+                        section="pane",
+                        state="blocked",
+                        kind="terminal",
+                        app="claude",
+                        title="claude",
+                        session="dev",
+                        tab_title="main",
+                        cwd="/tmp",
+                        window_id=10,
+                        hc_id="t1",
+                    )
+                ]
+            },
+            session_tabs={
+                "dev": [TabInfo(title="main", panes=("t1",), active_hc_id="t1", splits="t1")]
+            },
+            machines=(("vps", "connected"),),
+            current_session="dev",
+        )
+        os.write(fd, encode_hub_snapshot_dcs(snap, shown=True, view="tree", current_session="dev"))
+        time.sleep(0.08)
+
+        # Press 'a', type 'new-s', press Enter -> emits `create` with id=1.
+        os.write(fd, b"anew-s\x1b[13u")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert len(acts) == 1 and acts[0]["action"] == "create" and acts[0]["session"] == "new-s", f"bad create: {acts!r}"
+        req_id = acts[0]["id"]
+
+        # Reply from Boss, then send Hidden + fresh shown snapshot, then press Escape -> emits `back`.
+        os.write(fd, encode_hub_reply_dcs(req_id))
+        os.write(fd, encode_hub_hidden_dcs())
+        time.sleep(0.04)
+        os.write(fd, encode_hub_snapshot_dcs(snap, shown=True, view="tree", current_session="dev"))
+        time.sleep(0.06)
+        os.write(fd, b"\x1b[27u")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts and acts[0] == {"action": "back"}, f"expected back on Escape: {acts!r}"
+
+        # Clean exit on SIGTERM.
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+
+def main() -> None:
+    bin_path = find_ui_binary()
+    print(f"Testing native binary: {bin_path}")
+    test_bar(bin_path)
+    print("  bar PTY roundtrip: OK")
+    test_hub(bin_path)
+    print("  hub PTY roundtrip: OK")
+
+
+if __name__ == "__main__":
+    main()

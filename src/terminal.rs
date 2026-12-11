@@ -1,0 +1,800 @@
+use crate::protocol::{BossMessage, encode_hub_osc};
+use crossterm::terminal::{self, WindowSize};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use serde_json::Value;
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+use signal_hook::low_level::pipe as signal_pipe;
+use std::collections::VecDeque;
+use std::io::{self, Read, Stdout, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+use vte::{Params, Parser, Perform};
+
+pub const POINTER_PUSH_HAND: &str = "\x1b]22;>pointer\x1b\\";
+pub const POINTER_POP: &str = "\x1b]22;<\x1b\\";
+
+const LEAVE_INDICATOR: u16 = 1 << 8;
+const MOTION_INDICATOR: u16 = 1 << 5;
+const CLICK_MAX_AGE: Duration = Duration::from_millis(500);
+const ESC_FLUSH_TIMEOUT: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseBtn {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCode {
+    Escape,
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Char(char),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub super_key: bool,
+}
+
+impl Modifiers {
+    pub fn from_kitty_bits(bits: u16) -> Self {
+        Self {
+            shift: (bits & 1) != 0,
+            alt: (bits & 2) != 0,
+            ctrl: (bits & 4) != 0,
+            super_key: (bits & 8) != 0,
+        }
+    }
+
+    pub fn has_non_shift(self) -> bool {
+        self.ctrl || self.alt || self.super_key
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub mods: Modifiers,
+}
+
+#[derive(Debug, Clone)]
+pub enum TermEvent {
+    Boss(Box<BossMessage>),
+    Key(KeyEvent),
+    Text { text: String, bracketed_paste: bool },
+    Interrupt,
+    Eot,
+    MouseMove { x: u16, y: u16 },
+    MouseLeave,
+    MouseClick { x: u16, y: u16, btn: MouseBtn },
+    MouseWheel { x: u16, up: bool },
+    Resize,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenGeom {
+    pub cols: u16,
+    pub rows: u16,
+    pub width_px: u16,
+    pub height_px: u16,
+}
+
+impl ScreenGeom {
+    pub fn query() -> Self {
+        if let Ok(WindowSize {
+            columns,
+            rows,
+            width,
+            height,
+        }) = terminal::window_size()
+        {
+            return Self {
+                cols: columns.max(1),
+                rows: rows.max(1),
+                width_px: width,
+                height_px: height,
+            };
+        }
+        let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        Self {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            width_px: 0,
+            height_px: 0,
+        }
+    }
+
+    pub fn pixel_to_cell(self, px: u16, py: u16) -> (u16, u16) {
+        let cx = if self.width_px >= self.cols && self.cols > 0 {
+            let cell_w = (self.width_px / self.cols).max(1);
+            (px.min(self.width_px.saturating_sub(1)) / cell_w).min(self.cols - 1)
+        } else {
+            px.saturating_sub(1).min(self.cols.saturating_sub(1))
+        };
+        let cy = if self.height_px >= self.rows && self.rows > 0 {
+            let cell_h = (self.height_px / self.rows).max(1);
+            (py.min(self.height_px.saturating_sub(1)) / cell_h).min(self.rows - 1)
+        } else {
+            py.saturating_sub(1).min(self.rows.saturating_sub(1))
+        };
+        (cx, cy)
+    }
+}
+
+pub struct VtInput {
+    parser: Parser,
+    performer: InputPerformer,
+    pending_esc_since: Option<Instant>,
+}
+
+impl VtInput {
+    pub fn new(geom: ScreenGeom) -> Self {
+        Self {
+            parser: Parser::new(),
+            performer: InputPerformer::new(geom),
+            pending_esc_since: None,
+        }
+    }
+
+    pub fn set_geom(&mut self, geom: ScreenGeom) {
+        self.performer.geom = geom;
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.pending_esc_since = None;
+        self.parser.advance(&mut self.performer, bytes);
+        self.performer.flush_text();
+        // If input ended with a standalone ESC byte (legacy terminals without CSI u),
+        // arm a short timeout so Escape still fires if no sequence byte follows.
+        if bytes.last() == Some(&0x1b) && !self.performer.in_dcs {
+            self.pending_esc_since = Some(Instant::now());
+        }
+    }
+
+    pub fn poll_esc_timeout(&mut self) -> Option<Duration> {
+        let since = self.pending_esc_since?;
+        let elapsed = since.elapsed();
+        if elapsed >= ESC_FLUSH_TIMEOUT {
+            self.pending_esc_since = None;
+            self.parser = Parser::new();
+            self.performer.events.push_back(TermEvent::Key(KeyEvent {
+                code: KeyCode::Escape,
+                mods: Modifiers::default(),
+            }));
+            None
+        } else {
+            Some(ESC_FLUSH_TIMEOUT - elapsed)
+        }
+    }
+
+    pub fn drain_events(&mut self) -> impl Iterator<Item = TermEvent> + '_ {
+        self.performer.events.drain(..)
+    }
+}
+
+struct LastPress {
+    btn: MouseBtn,
+    x: u16,
+    y: u16,
+    at: Instant,
+}
+
+struct InputPerformer {
+    geom: ScreenGeom,
+    events: VecDeque<TermEvent>,
+    in_dcs: bool,
+    dcs_buf: Vec<u8>,
+    in_bracketed_paste: bool,
+    text_buf: String,
+    last_press: Option<LastPress>,
+}
+
+impl InputPerformer {
+    fn new(geom: ScreenGeom) -> Self {
+        Self {
+            geom,
+            events: VecDeque::new(),
+            in_dcs: false,
+            dcs_buf: Vec::new(),
+            in_bracketed_paste: false,
+            text_buf: String::new(),
+            last_press: None,
+        }
+    }
+
+    fn flush_text(&mut self) {
+        if !self.text_buf.is_empty() {
+            let text = std::mem::take(&mut self.text_buf);
+            self.events.push_back(TermEvent::Text {
+                text,
+                bracketed_paste: self.in_bracketed_paste,
+            });
+        }
+    }
+
+    fn push_event(&mut self, ev: TermEvent) {
+        self.flush_text();
+        self.events.push_back(ev);
+    }
+
+    fn handle_sgr_mouse(&mut self, params: &Params, action: char) {
+        let mut iter = params.iter();
+        let cb = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
+        let raw_x = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
+        let raw_y = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
+
+        if (cb & LEAVE_INDICATOR) != 0 {
+            self.push_event(TermEvent::MouseLeave);
+            return;
+        }
+
+        let (cx, cy) = self.geom.pixel_to_cell(raw_x, raw_y);
+        let is_release = action == 'm';
+        let is_move = !is_release && (cb & MOTION_INDICATOR) != 0;
+
+        if is_move {
+            self.push_event(TermEvent::MouseMove { x: cx, y: cy });
+            return;
+        }
+
+        let btn = if cb >= 128 {
+            return;
+        } else if cb >= 64 {
+            match cb & 3 {
+                0 => MouseBtn::WheelUp,
+                1 => MouseBtn::WheelDown,
+                _ => return,
+            }
+        } else {
+            match cb & 3 {
+                0 => MouseBtn::Left,
+                1 => MouseBtn::Middle,
+                2 => MouseBtn::Right,
+                _ => return,
+            }
+        };
+
+        if !is_release {
+            match btn {
+                MouseBtn::WheelUp => {
+                    self.push_event(TermEvent::MouseWheel { x: cx, up: true });
+                }
+                MouseBtn::WheelDown => {
+                    self.push_event(TermEvent::MouseWheel { x: cx, up: false });
+                }
+                _ => {
+                    self.last_press = Some(LastPress {
+                        btn,
+                        x: cx,
+                        y: cy,
+                        at: Instant::now(),
+                    });
+                }
+            }
+        } else if let Some(prev) = self.last_press.take()
+            && prev.btn == btn
+            && prev.at.elapsed() <= CLICK_MAX_AGE
+            && prev.x.abs_diff(cx) <= 1
+            && prev.y.abs_diff(cy) <= 1
+        {
+            self.push_event(TermEvent::MouseClick { x: cx, y: cy, btn });
+        }
+    }
+
+    fn handle_csi_key(&mut self, params: &Params, action: char) {
+        let mut iter = params.iter();
+        let p0 = iter.next().unwrap_or(&[]);
+        let p1 = iter.next().unwrap_or(&[]);
+
+        // Bracketed paste markers.
+        if action == '~' {
+            match p0.first().copied().unwrap_or(0) {
+                200 => {
+                    self.flush_text();
+                    self.in_bracketed_paste = true;
+                    return;
+                }
+                201 => {
+                    self.flush_text();
+                    self.in_bracketed_paste = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Ignore Kitty key-release events (event type == 3).
+        let event_type = p1.get(1).copied().unwrap_or(1);
+        if event_type == 3 {
+            return;
+        }
+
+        let mods = Modifiers::from_kitty_bits(p1.first().copied().unwrap_or(1).saturating_sub(1));
+
+        let code = match action {
+            'A' => KeyCode::Up,
+            'B' => KeyCode::Down,
+            'C' => KeyCode::Right,
+            'D' => KeyCode::Left,
+            'H' => KeyCode::Home,
+            'F' => KeyCode::End,
+            'Z' => KeyCode::BackTab,
+            '~' => match p0.first().copied().unwrap_or(0) {
+                1 | 7 => KeyCode::Home,
+                3 => KeyCode::Delete,
+                4 | 8 => KeyCode::End,
+                _ => return,
+            },
+            'u' => {
+                let cp = p0.first().copied().unwrap_or(0);
+                let shifted = p0.get(1).copied().unwrap_or(0);
+                match cp {
+                    9 => {
+                        if mods.shift {
+                            KeyCode::BackTab
+                        } else {
+                            KeyCode::Tab
+                        }
+                    }
+                    13 | 57414 => KeyCode::Enter,
+                    27 => KeyCode::Escape,
+                    127 => KeyCode::Backspace,
+                    57348 => return,
+                    57349 => KeyCode::Delete,
+                    57350 => KeyCode::Left,
+                    57351 => KeyCode::Right,
+                    57352 => KeyCode::Up,
+                    57353 => KeyCode::Down,
+                    57356 => KeyCode::Home,
+                    57357 => KeyCode::End,
+                    c => {
+                        let effective = if mods.shift && !mods.has_non_shift() && shifted > 0 {
+                            shifted
+                        } else {
+                            c
+                        };
+                        let Some(ch) = char::from_u32(effective as u32) else {
+                            return;
+                        };
+                        if mods.ctrl && !mods.alt && !mods.super_key {
+                            if ch == 'c' || ch == 'C' {
+                                self.push_event(TermEvent::Interrupt);
+                                return;
+                            }
+                            if ch == 'd' || ch == 'D' {
+                                self.push_event(TermEvent::Eot);
+                                return;
+                            }
+                        }
+                        KeyCode::Char(ch)
+                    }
+                }
+            }
+            _ => return,
+        };
+
+        self.push_event(TermEvent::Key(KeyEvent { code, mods }));
+    }
+}
+
+impl Perform for InputPerformer {
+    fn print(&mut self, c: char) {
+        self.text_buf.push(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        if self.in_bracketed_paste {
+            if byte == b'\n' || byte == b'\r' {
+                self.text_buf.push(' ');
+            }
+            return;
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let plain = Modifiers::default();
+        match byte {
+            0x03 => self.push_event(TermEvent::Interrupt),
+            0x04 => self.push_event(TermEvent::Eot),
+            0x08 | 0x7f => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Backspace,
+                mods: plain,
+            })),
+            0x09 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Tab,
+                mods: plain,
+            })),
+            0x0a | 0x0d => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                mods: plain,
+            })),
+            0x01 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('a'),
+                mods: ctrl,
+            })),
+            0x02 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('b'),
+                mods: ctrl,
+            })),
+            0x05 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('e'),
+                mods: ctrl,
+            })),
+            0x06 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('f'),
+                mods: ctrl,
+            })),
+            0x0b => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('k'),
+                mods: ctrl,
+            })),
+            0x15 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('u'),
+                mods: ctrl,
+            })),
+            0x17 => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('w'),
+                mods: ctrl,
+            })),
+            _ => {}
+        }
+    }
+
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, action: char) {
+        self.flush_text();
+        self.in_dcs = action == '@';
+        self.dcs_buf.clear();
+    }
+
+    fn put(&mut self, byte: u8) {
+        if self.in_dcs {
+            self.dcs_buf.push(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if !self.in_dcs {
+            return;
+        }
+        self.in_dcs = false;
+        const PREFIX: &[u8] = b"kitty-cmd";
+        if let Some(json_bytes) = self.dcs_buf.strip_prefix(PREFIX)
+            && let Ok(msg) = serde_json::from_slice::<BossMessage>(json_bytes)
+        {
+            self.events.push_back(TermEvent::Boss(Box::new(msg)));
+        }
+        self.dcs_buf.clear();
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        if intermediates == b"<" && (action == 'm' || action == 'M') {
+            self.handle_sgr_mouse(params, action);
+        } else if intermediates.is_empty() {
+            self.handle_csi_key(params, action);
+        }
+    }
+}
+
+/// Manages raw TTY lifecycle, Kitty mouse/keyboard/OSC modes, signals, and Ratatui terminal.
+pub struct TuiHost {
+    pub terminal: Terminal<CrosstermBackend<Stdout>>,
+    pub geom: ScreenGeom,
+    input: VtInput,
+    winch_rx: UnixStream,
+    term_rx: UnixStream,
+    int_rx: UnixStream,
+    kitty_keyboard: bool,
+    pointer_pushed: bool,
+}
+
+impl TuiHost {
+    pub fn enter(kitty_keyboard: bool) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        // Alternate screen, disable autowrap, hide cursor, bracketed paste, SGR pixel + full mouse.
+        out.write_all(b"\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1016h\x1b[?1003h\x1b[2J")?;
+        if kitty_keyboard {
+            // Disambiguate escape codes (1) + report alternate keys (4).
+            out.write_all(b"\x1b[>5u")?;
+        }
+        out.flush()?;
+
+        let backend = CrosstermBackend::new(out);
+        let terminal = Terminal::new(backend)?;
+        let geom = ScreenGeom::query();
+
+        let (winch_rx, winch_tx) = UnixStream::pair()?;
+        winch_rx.set_nonblocking(true)?;
+        signal_pipe::register(SIGWINCH, winch_tx)?;
+
+        let (term_rx, term_tx) = UnixStream::pair()?;
+        term_rx.set_nonblocking(true)?;
+        signal_pipe::register(SIGTERM, term_tx.try_clone()?)?;
+        signal_pipe::register(SIGHUP, term_tx)?;
+
+        let (int_rx, int_tx) = UnixStream::pair()?;
+        int_rx.set_nonblocking(true)?;
+        signal_pipe::register(SIGINT, int_tx)?;
+
+        Ok(Self {
+            terminal,
+            geom,
+            input: VtInput::new(geom),
+            winch_rx,
+            term_rx,
+            int_rx,
+            kitty_keyboard,
+            pointer_pushed: false,
+        })
+    }
+
+    pub fn emit_action(&mut self, payload: &Value) -> io::Result<()> {
+        let osc = encode_hub_osc(payload);
+        let mut out = io::stdout().lock();
+        out.write_all(osc.as_bytes())?;
+        out.flush()
+    }
+
+    pub fn set_pointer_hand(&mut self, hand: bool) -> io::Result<()> {
+        if hand == self.pointer_pushed {
+            return Ok(());
+        }
+        self.pointer_pushed = hand;
+        let seq = if hand { POINTER_PUSH_HAND } else { POINTER_POP };
+        let mut out = io::stdout().lock();
+        out.write_all(seq.as_bytes())?;
+        out.flush()
+    }
+
+    pub fn draw_frame<F>(&mut self, cursor: Option<(u16, u16)>, f: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut ratatui::Frame),
+    {
+        {
+            let mut out = io::stdout().lock();
+            out.write_all(b"\x1b[?2026h")?;
+            if cursor.is_some() {
+                out.write_all(b"\x1b[5 q")?;
+            }
+            out.flush()?;
+        }
+        self.terminal.draw(|frame| {
+            f(frame);
+            if let Some((cx, cy)) = cursor {
+                frame.set_cursor_position((cx, cy));
+            }
+        })?;
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?2026l")?;
+        out.flush()
+    }
+
+    /// Block until stdin data, signal, or timeout elapses, then return parsed events.
+    pub fn poll_events(&mut self, timeout: Option<Duration>) -> io::Result<Vec<TermEvent>> {
+        let esc_rem = self.input.poll_esc_timeout();
+        let eff_timeout = match (timeout, esc_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let timeout_ms: libc::c_int = match eff_timeout {
+            None => -1,
+            Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int,
+        };
+
+        let stdin_fd: RawFd = io::stdin().as_raw_fd();
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.winch_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.term_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.int_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+
+        let mut out: Vec<TermEvent> = self.input.drain_events().collect();
+
+        if (fds[2].revents & libc::POLLIN) != 0 {
+            drain_nonblocking(&mut self.term_rx);
+            out.push(TermEvent::Quit);
+            return Ok(out);
+        }
+
+        if (fds[3].revents & libc::POLLIN) != 0 {
+            drain_nonblocking(&mut self.int_rx);
+            out.push(TermEvent::Interrupt);
+        }
+
+        if (fds[1].revents & libc::POLLIN) != 0 {
+            drain_nonblocking(&mut self.winch_rx);
+            self.geom = ScreenGeom::query();
+            self.input.set_geom(self.geom);
+            out.push(TermEvent::Resize);
+        }
+
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let mut buf = [0u8; 16384];
+            let n = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 0 {
+                out.push(TermEvent::Quit);
+            } else if n > 0 {
+                self.input.feed(&buf[..n as usize]);
+                out.extend(self.input.drain_events());
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted
+                    && err.kind() != io::ErrorKind::WouldBlock
+                {
+                    out.push(TermEvent::Quit);
+                }
+            }
+        } else {
+            let _ = self.input.poll_esc_timeout();
+            out.extend(self.input.drain_events());
+        }
+
+        Ok(out)
+    }
+}
+
+impl Drop for TuiHost {
+    fn drop(&mut self) {
+        let mut w = io::stdout().lock();
+        if self.pointer_pushed {
+            let _ = w.write_all(POINTER_POP.as_bytes());
+        }
+        if self.kitty_keyboard {
+            let _ = w.write_all(b"\x1b[<u");
+        }
+        let _ =
+            w.write_all(b"\x1b[0 q\x1b[?1003l\x1b[?1016l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l");
+        let _ = w.flush();
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn drain_nonblocking(stream: &mut UnixStream) {
+    let mut buf = [0u8; 64];
+    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_geom() -> ScreenGeom {
+        ScreenGeom {
+            cols: 80,
+            rows: 24,
+            width_px: 800,
+            height_px: 480,
+        }
+    }
+
+    #[test]
+    fn parses_dcs_kitty_cmd_streamed_in_chunks() {
+        let mut vt = VtInput::new(test_geom());
+        vt.feed(b"\x1bP@kitty-cmd{\"herdr\":");
+        assert_eq!(vt.drain_events().count(), 0);
+        vt.feed(b"\"hidden\"}\x1b\\");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], TermEvent::Boss(ref b) if matches!(**b, BossMessage::Hidden)));
+    }
+
+    #[test]
+    fn parses_sgr_pixel_mouse_click_move_wheel_and_leave() {
+        let mut vt = VtInput::new(test_geom());
+        // Move to pixel (105, 45) -> cell (10, 2)
+        vt.feed(b"\x1b[<35;105;45M");
+        // Left press then release at cell (10, 2) -> click
+        vt.feed(b"\x1b[<0;105;45M\x1b[<0;105;45m");
+        // Wheel up
+        vt.feed(b"\x1b[<64;105;45M");
+        // Kitty leave indicator (256 | 32 = 288)
+        vt.feed(b"\x1b[<288;0;0M");
+
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], TermEvent::MouseMove { x: 10, y: 2 }));
+        assert!(matches!(
+            events[1],
+            TermEvent::MouseClick {
+                x: 10,
+                y: 2,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[2],
+            TermEvent::MouseWheel { x: 10, up: true }
+        ));
+        assert!(matches!(events[3], TermEvent::MouseLeave));
+    }
+
+    #[test]
+    fn parses_kitty_keys_and_ignores_releases() {
+        let mut vt = VtInput::new(test_geom());
+        // Escape press, BackTab, Shift+X press, 'x' release (ignored), Ctrl+C via CSI u
+        vt.feed(b"\x1b[27u\x1b[9;2u\x1b[120:88;2u\x1b[120;1:3u\x1b[99;5u");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events[0],
+            TermEvent::Key(KeyEvent {
+                code: KeyCode::Escape,
+                ..
+            })
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::Key(KeyEvent {
+                code: KeyCode::BackTab,
+                ..
+            })
+        ));
+        assert!(matches!(
+            events[2],
+            TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('X'),
+                ..
+            })
+        ));
+        assert!(matches!(events[3], TermEvent::Interrupt));
+    }
+
+    #[test]
+    fn handles_bracketed_paste() {
+        let mut vt = VtInput::new(test_geom());
+        vt.feed(b"\x1b[200~hello world\x1b[201~");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            TermEvent::Text {
+                text,
+                bracketed_paste: true
+            } if text == "hello world"
+        ));
+    }
+}
