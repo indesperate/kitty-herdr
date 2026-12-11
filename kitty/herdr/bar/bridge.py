@@ -120,6 +120,7 @@ class BarBridge:
         toggle_hub: _ToggleHubFn,
         is_shutting_down: Callable[[], bool],
         on_layout_dirty: Callable[[Any], None] | None = None,
+        on_bars_changed: Callable[[], None] | None = None,
     ) -> None:
         self._windows = windows
         self._hub = hub
@@ -127,6 +128,7 @@ class BarBridge:
         self._toggle_hub = toggle_hub
         self._is_shutting_down = is_shutting_down
         self._on_layout_dirty = on_layout_dirty
+        self._on_bars_changed = on_bars_changed
         self._ready_wids: set[int] = set()
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -139,8 +141,11 @@ class BarBridge:
         return bool(self._ready_wids)
 
     def discard_ready_wid(self, wid: int) -> None:
+        had_bars = bool(self._ready_wids)
         self._ready_wids.discard(wid)
         self._last_sent.pop(wid, None)
+        if had_bars and not self._ready_wids and self._on_bars_changed is not None:
+            self._on_bars_changed()
 
     def set_status_notice(self, os_wid: int, text: str) -> None:
         clean = str(text or "")
@@ -269,15 +274,17 @@ class BarBridge:
 
     def on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
+        had_bars = bool(self._ready_wids)
         self._hub.note_bar_ready(int(bar_win.os_window_id))
         self._ready_wids.add(bar_wid)
         self._last_sent.pop(bar_wid, None)
+        if not had_bars and self._on_bars_changed is not None:
+            self._on_bars_changed()
         if (tm := self._windows.window_tm(bar_win)) is not None:
             self.push_for_tm(tm)
 
     def _dismiss_overlays(self) -> None:
         self._hub.hide_all_floats()
-        self._hub.close_all_peeks()
 
     def handle_osc(self, bar_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
@@ -353,18 +360,31 @@ class BarBridge:
             self._dismiss_overlays()
             key = self._windows.tm_session_key(tm)
             if key is not None:
+
+                def _on_spawned(new_win: Any) -> None:
+                    if self._is_shutting_down():
+                        return
+                    if new_win is not None:
+                        boss.focus_os_window(os_wid)
+                    if (cur_tm := boss.os_window_map.get(os_wid)) is not None:
+                        self.schedule_push(cur_tm)
+
                 try:
-                    new_win = self._sessions.spawn_in_session(key, location="tab")
+                    self._sessions.spawn_in_session_async(
+                        key,
+                        location="tab",
+                        on_done=_on_spawned,
+                        on_error=lambda exc: boss.show_error(
+                            "herdr-core (new_tab)", str(exc)
+                        ),
+                    )
                 except RECOVERABLE_ERRORS as exc:
                     boss.show_error("herdr-core (new_tab)", str(exc))
-                    return
-                if new_win is not None:
-                    boss.focus_os_window(os_wid)
             else:
                 boss.focus_os_window(os_wid)
                 with suppress(AttributeError, RuntimeError):
                     boss.new_tab()
-            self.schedule_push(tm)
+                self.schedule_push(tm)
             return
 
         if action == "close_tab":
@@ -379,13 +399,26 @@ class BarBridge:
                     and (hc_id := self._windows.hc_id(w))
                 ]
                 if hc_ids:
+
+                    def _on_removed(_migrated: Any) -> None:
+                        if self._is_shutting_down():
+                            return
+                        if (cur_tm := boss.os_window_map.get(os_wid)) is not None:
+                            self.schedule_push(cur_tm)
+
                     try:
-                        self._sessions.remove_terminals(hc_ids)
+                        self._sessions.remove_terminals_async(
+                            hc_ids,
+                            on_done=_on_removed,
+                            on_error=lambda exc: boss.show_error(
+                                "herdr-core (close_tab)", str(exc)
+                            ),
+                        )
                     except RECOVERABLE_ERRORS as exc:
                         boss.show_error("herdr-core (close_tab)", str(exc))
                 else:
                     boss.close_tab(target)
-                self.schedule_push(tm)
+                    self.schedule_push(tm)
             return
 
     def shutdown(self) -> None:

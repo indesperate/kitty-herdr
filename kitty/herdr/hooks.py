@@ -10,7 +10,6 @@ from .common import (
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
-    USER_VAR_HC_PEEK,
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
     SessionKey,
@@ -55,7 +54,6 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     if (
         ctx.user_vars.get(USER_VAR_HC_ID)
         or ctx.user_vars.get(USER_VAR_HC_HUB)
-        or ctx.user_vars.get(USER_VAR_HC_PEEK)
         or ctx.user_vars.get(USER_VAR_HC_BAR)
     ):
         return None

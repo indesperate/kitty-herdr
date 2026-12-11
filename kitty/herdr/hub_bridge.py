@@ -8,14 +8,13 @@ from .common import (
     RECOVERABLE_ERRORS,
     SessionSnapshot,
     addr_machine,
-    cancel_kitty_timer,
     encode_hub_hidden_dcs,
+    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     log_kitty_error,
     normalize_hub_view,
     parse_session_spec,
-    schedule_kitty_timer,
     validate_machine_name,
 )
 
@@ -29,11 +28,9 @@ if TYPE_CHECKING:
     from .transport import DaemonTransport
     from .windows import WindowRegistry
 
-_HUB_THROTTLE_SECONDS = 0.05
-
 
 class HubBridge:
-    """Handles Hub IPC, snapshot pushing, Peek Float launching, and Hub actions."""
+    """Handles Hub IPC, 1-hop daemon snapshot/peek relay, and async Hub actions."""
 
     def __init__(
         self,
@@ -46,6 +43,7 @@ class HubBridge:
         *,
         on_bar_dirty: Callable[[Any], None],
         on_snapshot_counts: Callable[[tuple[int, int, int, int]], None],
+        has_live_bars: Callable[[], bool],
         is_shutting_down: Callable[[], bool],
     ) -> None:
         self._windows = windows
@@ -56,25 +54,26 @@ class HubBridge:
         self._sessions = sessions
         self._on_bar_dirty = on_bar_dirty
         self._on_snapshot_counts = on_snapshot_counts
+        self._has_live_bars = has_live_bars
         self._is_shutting_down = is_shutting_down
-        self._hub_throttle_timer: int | None = None
-        self._hub_throttle_trailing = False
         self._last_hub_push_at = 0.0
         self._ready_hub_wids: set[int] = set()
         self._hub_last_snapshot: str | None = None
-        self._hub_push_in_flight = False
-        self._hub_push_pending = False
-        self._hub_push_shown = False
-        self._hub_push_view: str | None = None
-        self._hub_push_target_wid: int | None = None
-        self._hub_push_req_id: int | None = None
+        self._peek_active = False
+        self._last_synced_kitty_state: (
+            tuple[
+                list[str],
+                dict[str, dict[str, Any]],
+                dict[str, SessionSnapshot],
+                bool,
+                bool,
+            ]
+            | None
+        ) = None
 
     @property
     def last_push_at(self) -> float:
         return self._last_hub_push_at
-
-    def is_push_in_flight(self) -> bool:
-        return self._hub_push_in_flight
 
     def has_cached_snapshot(self) -> bool:
         return self._hub_last_snapshot is not None
@@ -87,6 +86,11 @@ class HubBridge:
 
     def invalidate_all_detached_caches(self) -> None:
         self._client.invalidate_detached_cache(all_machines=True)
+
+    def _stop_peek(self) -> None:
+        if self._peek_active:
+            self._peek_active = False
+            self._client.peek_stop()
 
     def _write_to_hub_window(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
@@ -103,7 +107,7 @@ class HubBridge:
         return key.display if key is not None else ""
 
     def _send_shown(self, hub_wid: int, cached: str | None, view: str) -> None:
-        # Replay the cached snapshot instantly; fall back to a fresh shown push.
+        # Replay the cached snapshot instantly; daemon pushes a fresh 1-hop update.
         cur_sess = self._hub_session_for_wid(hub_wid)
         if cached is not None and self._write_to_hub_window(
             hub_wid,
@@ -128,9 +132,11 @@ class HubBridge:
     def notify_hub_hidden(self, hub_win: Any) -> None:
         if self._is_shutting_down() or hub_win is None:
             return
+        self._stop_peek()
         hub_wid = int(hub_win.id)
         if hub_wid in self._ready_hub_wids:
             self._write_to_hub_window(hub_wid, encode_hub_hidden_dcs())
+        self.sync_kitty_state()
         if (tm := self._windows.window_tm(hub_win)) is not None:
             self._on_bar_dirty(tm)
 
@@ -181,41 +187,22 @@ class HubBridge:
             self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
             self._on_bar_dirty(target_tm)
 
-    def open_peek_float(
-        self,
-        hc_id: str,
-        *,
-        is_task: bool = False,
-        state: str = "",
-        cwd: str | None = None,
-        title: str = "",
-        hub_window_id: int | None = None,
-    ) -> Any:
-        tm = None
-        if (
-            hub_window_id is not None
-            and (hub_win := self._windows.boss.window_id_map.get(hub_window_id))
-            is not None
-        ):
-            tm = self._windows.window_tm(hub_win)
-        if tm is None:
-            tm = (
-                self._windows.find_last_session_tm()
-                or self._windows.boss.active_tab_manager
-            )
-        if tm is None:
-            raise ValueError("No Kitty OS window available for peek float.")
-        return self._hub.open_peek_in_tm(
-            tm,
-            hc_id,
-            is_task=is_task,
-            state=state,
-            cwd=cwd,
-            title=title,
-        )
+    def on_daemon_peek(self, msg: dict[str, Any]) -> None:
+        if self._is_shutting_down():
+            return
+        if msg.get("op") in ("closed", "error"):
+            self._peek_active = False
+        targets = list(self._ready_hub_wids)
+        if not targets:
+            return
+        frame = encode_hub_peek_dcs(msg)
+        for wid in targets:
+            win = self._windows.boss.window_id_map.get(wid)
+            if win is not None and not self._hub.is_float_visible(win):
+                continue
+            self._write_to_hub_window(wid, frame)
 
     def handle_hub_action(self, payload: dict[str, Any]) -> None:
-        sessions = self._sessions
         action = payload.get("action")
         raw_hub_wid = payload.get("hub_window_id")
         hub_wid = int(raw_hub_wid) if raw_hub_wid is not None else None
@@ -223,100 +210,9 @@ class HubBridge:
             self.focus_last_session_or_hide_hub(hub_window_id=hub_wid)
             return
         if action == "focus" and payload.get("window_id") is not None:
-            sessions.focus_window(int(payload["window_id"]))
+            self._sessions.focus_window(int(payload["window_id"]))
             return
-        if action == "peek_float" and payload.get("hc_id"):
-            self.open_peek_float(
-                str(payload["hc_id"]),
-                is_task=bool(payload.get("is_task")),
-                state=str(payload.get("state") or ""),
-                cwd=str(payload.get("cwd") or "") or None,
-                title=str(payload.get("title") or ""),
-                hub_window_id=hub_wid,
-            )
-            return
-        if action == "open" and payload.get("session"):
-            self._hub.hide_all_floats()
-            sessions.open_session(parse_session_spec(str(payload["session"])))
-            return
-        if action == "attach" and payload.get("hc_id"):
-            self._hub.hide_all_floats()
-            sessions.attach_hc(
-                str(payload["hc_id"]),
-                session=str(payload.get("session") or ""),
-                is_task=bool(payload.get("is_task")),
-                cwd=str(payload.get("cwd") or "") or None,
-                title=str(payload.get("title") or "") or None,
-            )
-            return
-
-        migrated: tuple[Any, str] | None = None
-        if action == "new_pane" and payload.get("session"):
-            raw_wid = payload.get("window_id")
-            sessions.spawn_in_session(
-                parse_session_spec(str(payload["session"])),
-                location=str(payload.get("location") or "tab"),
-                window_id=int(raw_wid) if raw_wid is not None else None,
-                cwd=str(payload.get("cwd") or "") or None,
-                hub_window_id=hub_wid,
-            )
-        elif action == "rerun_task" and payload.get("line"):
-            old_hc = str(payload.get("hc_id") or "")
-            raw_sess = str(payload.get("session") or "")
-            sessions.run_task_in_session(
-                str(payload["line"]),
-                key=parse_session_spec(raw_sess) if raw_sess else None,
-                machine=addr_machine(old_hc),
-                cwd=str(payload.get("cwd") or "") or None,
-                hub_window_id=hub_wid,
-            )
-            if old_hc:
-                with suppress(*RECOVERABLE_ERRORS):
-                    migrated = sessions.remove_terminals(
-                        [old_hc], hub_window_id=hub_wid
-                    )
-        elif action == "create" and payload.get("session"):
-            sessions.create_session(parse_session_spec(str(payload["session"])))
-        elif action == "rm_terminal" and payload.get("hc_id"):
-            migrated = sessions.remove_terminals(
-                [str(payload["hc_id"])], hub_window_id=hub_wid
-            )
-        elif action == "rm_terminals" and payload.get("hc_ids"):
-            raw_ids = payload["hc_ids"]
-            if not isinstance(raw_ids, list):
-                raise ValueError("hc_ids must be a list.")
-            hc_ids = [str(x) for x in raw_ids if x]
-            if not hc_ids:
-                raise ValueError("hc_ids cannot be empty.")
-            migrated = sessions.remove_terminals(hc_ids, hub_window_id=hub_wid)
-        elif action == "rename" and payload.get("session") and payload.get("new_name"):
-            sessions.rename_session(
-                parse_session_spec(str(payload["session"])), str(payload["new_name"])
-            )
-        elif action == "rm" and payload.get("session"):
-            migrated = sessions.delete_session(
-                parse_session_spec(str(payload["session"])), hub_window_id=hub_wid
-            )
-        elif (
-            action == "rename_machine"
-            and payload.get("machine")
-            and payload.get("new_name")
-        ):
-            sessions.rename_machine(str(payload["machine"]), str(payload["new_name"]))
-        elif action == "rm_machine" and payload.get("machine"):
-            sessions.remove_machine(str(payload["machine"]))
-        else:
-            raise ValueError(f"Unsupported hub-action: {action!r}")
-
-        if migrated is not None:
-            new_hub_win, view = migrated
-            self.push_hub_snapshot(
-                shown=True,
-                view=view,
-                target_wid=int(new_hub_win.id) if new_hub_win is not None else None,
-            )
-            return
-        self.push_hub_snapshot()
+        raise ValueError(f"Unsupported hub-action: {action!r}")
 
     def collect_kitty_windows(
         self,
@@ -385,6 +281,25 @@ class HubBridge:
                 if plain_frame is None:
                     plain_frame = encode_hub_snapshot_dcs(snapshot_json, shown=False)
                 self._write_to_hub_window(wid, plain_frame)
+
+    def on_daemon_snapshot(
+        self,
+        snapshot_json: str,
+        counts: tuple[int, int, int, int],
+        shown: bool,
+        view: str | None,
+        target_wid: int | None,
+    ) -> None:
+        if self._is_shutting_down():
+            return
+        self._last_hub_push_at = time.monotonic()
+        self.broadcast_snapshot(
+            snapshot_json,
+            counts,
+            shown=shown,
+            view=view,
+            target_wid=target_wid,
+        )
 
     def on_hub_ready(self, hub_win: Any) -> None:
         hub_wid = int(hub_win.id)
@@ -482,6 +397,28 @@ class HubBridge:
         def on_err(exc: Exception) -> None:
             self._fail_async_hub_action(hub_wid, req_id, action, exc)
 
+        if action == "open" and payload.get("session"):
+            self._hub.hide_all_floats()
+            self.sync_kitty_state()
+            sessions.open_session_async(
+                parse_session_spec(str(payload["session"])),
+                on_done=lambda _os_wid: self.sync_kitty_state(),
+                on_error=on_err,
+            )
+            return True
+        if action == "attach" and payload.get("hc_id"):
+            self._hub.hide_all_floats()
+            self.sync_kitty_state()
+            sessions.attach_hc_async(
+                str(payload["hc_id"]),
+                session=str(payload.get("session") or ""),
+                is_task=bool(payload.get("is_task")),
+                cwd=str(payload.get("cwd") or "") or None,
+                title=str(payload.get("title") or "") or None,
+                on_done=self.sync_kitty_state,
+                on_error=on_err,
+            )
+            return True
         if action == "add_machine" and payload.get("target"):
             self._start_add_machine(
                 hub_wid,
@@ -617,6 +554,16 @@ class HubBridge:
                 int(hub_win.os_window_id), str(payload["view"])
             )
             return
+        if action == "peek_start" and payload.get("hc_id"):
+            self._peek_active = True
+            self._client.peek_start(str(payload["hc_id"]))
+            return
+        if action == "peek_input" and payload.get("data_b64"):
+            self._client.peek_input(str(payload["data_b64"]))
+            return
+        if action == "peek_stop":
+            self._stop_peek()
+            return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
         try:
@@ -631,30 +578,47 @@ class HubBridge:
             return
         self._reply_hub_action(hub_wid, req_id, None)
 
-    def _arm_hub_cooldown(self) -> None:
-        if self._hub_throttle_timer is not None or self._is_shutting_down():
-            return
-        self._hub_throttle_timer = schedule_kitty_timer(
-            _HUB_THROTTLE_SECONDS, self._on_hub_cooldown
-        )
-
-    def _on_hub_cooldown(self, _timer_id: int | None = None) -> None:
-        self._hub_throttle_timer = None
-        trailing = self._hub_throttle_trailing
-        self._hub_throttle_trailing = False
-        if not trailing or self._is_shutting_down():
-            return
-        self.push_hub_snapshot()
-        self._arm_hub_cooldown()
-
-    def schedule_hub_push(self) -> None:
+    def sync_kitty_state(
+        self,
+        *,
+        force_push: bool = False,
+        shown: bool = False,
+        view: str | None = None,
+        target_wid: int | None = None,
+    ) -> None:
         if self._is_shutting_down():
             return
-        if self._hub_throttle_timer is not None:
-            self._hub_throttle_trailing = True
-            return
-        self.push_hub_snapshot()
-        self._arm_hub_cooldown()
+        try:
+            open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
+            sorted_sessions = sorted(open_sessions)
+            hub_visible = self._hub.is_any_hub_visible()
+            has_bars = self._has_live_bars()
+            state = (
+                sorted_sessions,
+                win_by_hc_id,
+                open_snaps,
+                hub_visible,
+                has_bars,
+            )
+            if not force_push and not shown and state == self._last_synced_kitty_state:
+                return
+            self._last_synced_kitty_state = state
+            self._client.sync_kitty_windows(
+                sorted_sessions,
+                win_by_hc_id,
+                open_snaps,
+                hub_visible=hub_visible,
+                has_bars=has_bars,
+                force_push=force_push,
+                shown=shown,
+                view=normalize_hub_view(view) if view is not None else None,
+                target_wid=target_wid,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_kitty_error(f"herdr kitty state sync failed: {exc!r}")
+
+    def schedule_hub_push(self) -> None:
+        self.sync_kitty_state(force_push=False)
 
     def push_hub_snapshot(
         self,
@@ -663,79 +627,13 @@ class HubBridge:
         view: str | None = None,
         target_wid: int | None = None,
     ) -> None:
-        if self._is_shutting_down():
-            return
-        if shown:
-            self._hub_push_shown = True
-            if target_wid is not None:
-                self._hub_push_target_wid = target_wid
-        if view is not None:
-            self._hub_push_view = normalize_hub_view(view)
-        if self._hub_push_in_flight:
-            self._hub_push_pending = True
-            return
-
-        self._hub_push_in_flight = True
-        use_shown = self._hub_push_shown
-        use_view = self._hub_push_view
-        use_target_wid = self._hub_push_target_wid
-        self._hub_push_shown = False
-        self._hub_push_view = None
-        self._hub_push_target_wid = None
-        self._last_hub_push_at = time.monotonic()
-
-        def _finish() -> None:
-            self._hub_push_req_id = None
-            self._hub_push_in_flight = False
-            if self._hub_push_pending and not self._is_shutting_down():
-                self._hub_push_pending = False
-                self.push_hub_snapshot()
-
-        def _on_reply(res: Any) -> None:
-            try:
-                if self._is_shutting_down() or not isinstance(res, dict):
-                    return
-                snap_json = res.get("snapshot_json")
-                raw_counts = res.get("counts") or (0, 0, 0, 0)
-                if isinstance(snap_json, str) and snap_json:
-                    counts = (
-                        int(raw_counts[0]),
-                        int(raw_counts[1]),
-                        int(raw_counts[2]),
-                        int(raw_counts[3]),
-                    )
-                    self.broadcast_snapshot(
-                        snap_json,
-                        counts,
-                        shown=use_shown,
-                        view=use_view,
-                        target_wid=use_target_wid,
-                    )
-            finally:
-                _finish()
-
-        def _on_error(exc: Exception) -> None:
-            log_kitty_error(f"herdr hub push failed: {exc!r}")
-            _finish()
-
-        try:
-            open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
-            self._hub_push_req_id = self._client.build_hub_snapshot_async(
-                sorted(open_sessions),
-                win_by_hc_id,
-                open_snaps,
-                on_reply=_on_reply,
-                on_error=_on_error,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _on_error(exc)
+        self.sync_kitty_state(
+            force_push=True,
+            shown=shown,
+            view=view,
+            target_wid=target_wid,
+        )
 
     def shutdown(self) -> None:
-        cancel_kitty_timer(self._hub_throttle_timer)
-        self._hub_throttle_timer = None
-        self._hub_throttle_trailing = False
-        if self._hub_push_req_id is not None:
-            self._transport.cancel(self._hub_push_req_id)
-            self._hub_push_req_id = None
-        self._hub_push_in_flight = False
-        self._hub_push_pending = False
+        self._stop_peek()
+        self._last_synced_kitty_state = None

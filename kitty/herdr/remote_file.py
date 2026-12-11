@@ -173,12 +173,10 @@ class RemoteFileController:
         self._client = client
 
     def _lookup_machine(self, machine_name: str) -> MachineInfo | None:
-        listing = self._client.machine_list(timeout=HerdrClient.REMOTE_CWD_TIMEOUT)
-        for raw in listing.get("machines") or ():
-            info = parse_machine_info(raw)
-            if info is not None and info.name == machine_name:
-                return info
-        return None
+        raw = self._client.lookup_machine(
+            machine_name, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
+        )
+        return parse_machine_info(raw)
 
     def handle_open_url(
         self,

@@ -1,10 +1,16 @@
 pub mod events;
+pub mod plan;
 pub mod put;
 pub mod snapshot;
 pub mod store;
 pub mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker, now_epoch_ms};
+use crate::daemon::plan::{
+    build_session_plan, classify_startup_plan, collect_startup_candidates, pick_host_replacement,
+    pick_new_session_name, rank_best_startup_candidate, single_created_session_plan,
+    term_window_titles,
+};
 use crate::daemon::put::{PUT_FILE_TIMEOUT, put_files};
 use crate::daemon::snapshot::{
     OpenWinInfo, build_status_snapshot, snapshot_counts, tab_info_from_snap,
@@ -13,12 +19,16 @@ use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, MirrorSync,
     SESSIONS_DOC, apply_batch, display_session, listing_machine_states, listing_terms_by_addr,
     parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses,
-    term_is_restorable, term_session_name, validate_session_name,
+    term_cwd, term_is_lost, term_is_restorable, term_is_task, term_session_name,
+    validate_session_name,
 };
 use crate::daemon::transport::{
-    DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
+    DEFAULT_CALL_TIMEOUT, PeekStreamEvent, RpcError, TransportEvent, TransportHandle,
+    spawn_transport,
 };
 use crate::protocol::{TabInfo, addr_machine};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use bytes::Bytes;
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -32,9 +42,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, LocalSet};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const BOSS_WAKE_FRAME: &[u8] = b"\x1bP@kitty-cmd{\"w\":1}\x1b\\";
+const STARTUP_REMOTE_DOC_TIMEOUT: Duration = Duration::from_millis(250);
+const SNAPSHOT_PUSH_COOLDOWN: Duration = Duration::from_millis(40);
+const PEEK_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+const PEEK_FLUSH_BYTES: usize = 16 * 1024;
+const PEEK_DEFAULT_HISTORY: u32 = 2000;
 
 #[derive(Debug, Deserialize)]
 struct BossRequest {
@@ -56,6 +71,8 @@ struct BossRequest {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    session: String,
+    #[serde(default)]
     old_name: String,
     #[serde(default)]
     new_name: String,
@@ -74,6 +91,18 @@ struct BossRequest {
     #[serde(default)]
     open_snaps: HashMap<String, Value>,
     #[serde(default)]
+    hub_visible: bool,
+    #[serde(default)]
+    has_bars: bool,
+    #[serde(default)]
+    force_push: bool,
+    #[serde(default)]
+    shown: bool,
+    #[serde(default)]
+    view: Option<String>,
+    #[serde(default)]
+    target_wid: Option<i64>,
+    #[serde(default)]
     addr: String,
     #[serde(default)]
     paths: Vec<String>,
@@ -87,11 +116,51 @@ struct BossRequest {
     target_id: Option<u64>,
 }
 
+#[derive(Default, PartialEq)]
+struct KittyWindowState {
+    initialized: bool,
+    open_sessions: HashSet<String>,
+    win_by_hc_id: HashMap<String, OpenWinInfo>,
+    open_snaps: HashMap<String, Value>,
+    hub_visible: bool,
+    has_bars: bool,
+}
+
+#[derive(Default)]
+struct SnapshotPushState {
+    in_flight: bool,
+    pending: bool,
+    cooldown_active: bool,
+    trailing: bool,
+    shown: bool,
+    view: Option<String>,
+    target_wid: Option<i64>,
+    cooldown_task: Option<JoinHandle<()>>,
+    push_task: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PeekRelayState {
+    stream_id: u64,
+    active: bool,
+    addr: String,
+    cols: u16,
+    rows: u16,
+    history: u32,
+    first_sent: bool,
+    buf: Vec<u8>,
+    flush_task: Option<JoinHandle<()>>,
+    fallback_task: Option<JoinHandle<()>>,
+}
+
 struct Shared {
     transport: TransportHandle,
     events: RefCell<EventTracker>,
     mirror: RefCell<MirrorSync>,
     detached_cache: RefCell<DetachedSnapsCache>,
+    kitty_state: RefCell<KittyWindowState>,
+    snap_push: RefCell<SnapshotPushState>,
+    peek: RefCell<PeekRelayState>,
     out_tx: mpsc::UnboundedSender<Value>,
     in_flight: RefCell<HashMap<u64, JoinHandle<()>>>,
     flush_tasks: RefCell<HashMap<Option<String>, JoinHandle<()>>>,
@@ -221,17 +290,137 @@ fn extract_machines(val: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn apply_machines(shared: &Shared, machines: Vec<Value>) {
-    shared.mirror.borrow_mut().observe_machines(&machines);
-    let changed = shared.events.borrow_mut().set_machines(machines);
-    if changed {
-        let _ = shared
-            .out_tx
-            .send(json!({"event": "ui_dirty", "bar": false}));
+fn notify_ui_dirty(shared: &Rc<Shared>, bar: bool) {
+    let (initialized, wants_push) = {
+        let ks = shared.kitty_state.borrow();
+        (ks.initialized, ks.hub_visible || (bar && ks.has_bars))
+    };
+    if initialized {
+        if wants_push {
+            schedule_snapshot_push(shared, false, false, None, None);
+        }
+    } else {
+        let _ = shared.out_tx.send(json!({"event": "ui_dirty", "bar": bar}));
     }
 }
 
-async fn refresh_machines_now(shared: &Shared) {
+fn arm_snapshot_cooldown(shared: &Rc<Shared>) {
+    let mut sp = shared.snap_push.borrow_mut();
+    if sp.cooldown_active {
+        return;
+    }
+    sp.cooldown_active = true;
+    let shared_clone = Rc::clone(shared);
+    sp.cooldown_task = Some(tokio::task::spawn_local(async move {
+        sleep(SNAPSHOT_PUSH_COOLDOWN).await;
+        let should_push = {
+            let mut st = shared_clone.snap_push.borrow_mut();
+            st.cooldown_active = false;
+            st.cooldown_task = None;
+            let trailing = st.trailing;
+            st.trailing = false;
+            trailing
+        };
+        if should_push {
+            schedule_snapshot_push(&shared_clone, true, false, None, None);
+            arm_snapshot_cooldown(&shared_clone);
+        }
+    }));
+}
+
+fn spawn_snapshot_push(shared: Rc<Shared>) {
+    let (use_shown, use_view, use_target_wid, open_sessions, win_by_hc_id, open_snaps) = {
+        let mut sp = shared.snap_push.borrow_mut();
+        sp.in_flight = true;
+        let shown = sp.shown;
+        let view = sp.view.take();
+        let target_wid = sp.target_wid.take();
+        sp.shown = false;
+        let ks = shared.kitty_state.borrow();
+        (
+            shown,
+            view,
+            target_wid,
+            ks.open_sessions.clone(),
+            ks.win_by_hc_id.clone(),
+            ks.open_snaps.clone(),
+        )
+    };
+    let shared_clone = Rc::clone(&shared);
+    let handle = tokio::task::spawn_local(async move {
+        let res =
+            op_build_hub_snapshot(&shared_clone, open_sessions, win_by_hc_id, open_snaps).await;
+        if let Ok(val) = res {
+            let _ = shared_clone.out_tx.send(json!({
+                "event": "hub_snapshot",
+                "snapshot_json": val["snapshot_json"],
+                "counts": val["counts"],
+                "shown": use_shown,
+                "view": use_view,
+                "target_wid": use_target_wid,
+            }));
+        }
+        let rerun = {
+            let mut sp = shared_clone.snap_push.borrow_mut();
+            sp.in_flight = false;
+            sp.push_task = None;
+            let pending = sp.pending;
+            sp.pending = false;
+            pending
+        };
+        if rerun {
+            spawn_snapshot_push(shared_clone);
+        }
+    });
+    shared.snap_push.borrow_mut().push_task = Some(handle);
+}
+
+fn schedule_snapshot_push(
+    shared: &Rc<Shared>,
+    immediate: bool,
+    shown: bool,
+    view: Option<String>,
+    target_wid: Option<i64>,
+) {
+    let should_start = {
+        let mut sp = shared.snap_push.borrow_mut();
+        if shown {
+            sp.shown = true;
+            if target_wid.is_some() {
+                sp.target_wid = target_wid;
+            }
+        }
+        if view.is_some() {
+            sp.view = view;
+        }
+        if !immediate && sp.cooldown_active {
+            sp.trailing = true;
+            return;
+        }
+        if sp.in_flight {
+            sp.pending = true;
+            false
+        } else {
+            true
+        }
+    };
+    if should_start {
+        spawn_snapshot_push(Rc::clone(shared));
+        if !immediate {
+            arm_snapshot_cooldown(shared);
+        }
+    }
+}
+
+fn apply_machines(shared: &Rc<Shared>, machines: Vec<Value>) {
+    shared.mirror.borrow_mut().observe_machines(&machines);
+    let changed = shared.events.borrow_mut().set_machines(machines);
+    if changed {
+        notify_ui_dirty(shared, false);
+    }
+}
+
+async fn refresh_machines_now(shared: &Rc<Shared>) {
     if let Ok(val) = shared.rpc("machine.list", json!({})).await {
         apply_machines(shared, extract_machines(&val));
     }
@@ -680,7 +869,7 @@ async fn op_store_drop_sync(
         .unwrap_or_else(|_| Err(RpcError::connection("mirror flush cancelled")))
 }
 
-async fn current_listing(shared: &Shared) -> Result<Value, RpcError> {
+async fn current_listing(shared: &Rc<Shared>) -> Result<Value, RpcError> {
     if shared.events.borrow().is_seeded() {
         if !shared.events.borrow().machines_loaded() {
             refresh_machines_now(shared).await;
@@ -691,7 +880,7 @@ async fn current_listing(shared: &Shared) -> Result<Value, RpcError> {
 }
 
 async fn op_store_rename(
-    shared: &Shared,
+    shared: &Rc<Shared>,
     machine: Option<&str>,
     old_name: &str,
     new_name: &str,
@@ -752,6 +941,7 @@ async fn op_store_rename(
     for res in label_results {
         res?;
     }
+    notify_ui_dirty(shared, true);
     Ok(Value::String(clean_new))
 }
 
@@ -760,8 +950,10 @@ async fn op_store_delete(
     machine: Option<&str>,
     name: &str,
 ) -> Result<Value, RpcError> {
-    let snap = op_store_get(shared, machine, name).await?;
-    let listing = current_listing(shared).await?;
+    let (snap_res, listing_res) =
+        tokio::join!(op_store_get(shared, machine, name), current_listing(shared));
+    let snap = snap_res?;
+    let listing = listing_res?;
     let terms = listing_terms_by_addr(Some(&listing));
 
     let mut handled = HashSet::new();
@@ -805,11 +997,277 @@ async fn op_store_delete(
         res?;
     }
     drop_res?;
+    notify_ui_dirty(shared, true);
     Ok(Value::Null)
 }
 
-async fn op_build_hub_snapshot(
+async fn fetch_qualified_snaps_with_cap(
     shared: &Shared,
+    machine: Option<String>,
+    remote_cap: Option<Duration>,
+) -> (Option<String>, HashMap<String, Value>) {
+    if let Some(sessions) = shared.mirror.borrow().cached_sessions(machine.as_deref()) {
+        return (
+            machine.clone(),
+            qualify_all_snapshots(sessions, machine.as_deref()),
+        );
+    }
+    if let Some(snaps) = shared
+        .detached_cache
+        .borrow()
+        .get(machine.as_deref(), Instant::now())
+        .cloned()
+    {
+        return (machine, snaps);
+    }
+    let gen_before = shared.mirror.borrow().invalidation_gen(machine.as_deref());
+    let rpc_fut = shared.rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}));
+    let fetched = match (machine.as_ref(), remote_cap) {
+        (Some(_), Some(cap)) => match timeout(cap, rpc_fut).await {
+            Ok(res) => res,
+            Err(_) => Err(RpcError::timeout("remote doc.get startup cap exceeded")),
+        },
+        _ => rpc_fut.await,
+    };
+    let snaps = match fetched {
+        Ok(doc_val) => {
+            let (sessions, version) = parse_sessions_doc(&doc_val);
+            let qualified = qualify_all_snapshots(&sessions, machine.as_deref());
+            shared.mirror.borrow_mut().set_cached_doc(
+                machine.as_deref(),
+                sessions,
+                version,
+                gen_before,
+            );
+            shared.detached_cache.borrow_mut().put(
+                machine.as_deref(),
+                qualified.clone(),
+                Instant::now(),
+            );
+            qualified
+        }
+        Err(_) => shared
+            .detached_cache
+            .borrow()
+            .get_stale(machine.as_deref())
+            .cloned()
+            .unwrap_or_default(),
+    };
+    (machine, snaps)
+}
+
+async fn op_lookup_machine(shared: &Rc<Shared>, name: &str) -> Result<Value, RpcError> {
+    if name.is_empty() {
+        return Ok(Value::Null);
+    }
+    if !shared.events.borrow().machines_loaded() {
+        refresh_machines_now(shared).await;
+    }
+    Ok(shared
+        .events
+        .borrow()
+        .machine(name)
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+async fn op_terminal_info(
+    shared: &Shared,
+    addr: &str,
+    fallback_title: &str,
+) -> Result<Value, RpcError> {
+    if addr.is_empty() {
+        return Ok(Value::Null);
+    }
+    let term = if let Some(t) = shared.events.borrow().terminal(addr).cloned() {
+        Some(t)
+    } else {
+        shared
+            .transport
+            .call(
+                "terminal.get",
+                json!({"terminal": addr}),
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()
+    };
+    let Some(t) = term else {
+        return Ok(Value::Null);
+    };
+    let (default_title, initial_title) = term_window_titles(Some(&t), fallback_title);
+    Ok(json!({
+        "terminal": t,
+        "is_task": term_is_task(&t),
+        "cwd": term_cwd(&t),
+        "default_title": default_title,
+        "initial_title": initial_title,
+    }))
+}
+
+async fn op_is_stream_loss(
+    shared: &Shared,
+    machine: Option<&str>,
+    addr: &str,
+) -> Result<Value, RpcError> {
+    let norm_m = machine.filter(|s| !s.is_empty());
+    if let Some(ans) = shared
+        .events
+        .borrow_mut()
+        .is_stream_loss(norm_m, addr, Instant::now())
+    {
+        return Ok(Value::Bool(ans));
+    }
+    if let Some(m) = norm_m {
+        return match shared.rpc("terminal.list", json!({"all": true})).await {
+            Ok(listing) => {
+                let machines = listing_machine_states(Some(&listing));
+                if machines.get(m).map(String::as_str) != Some("connected") {
+                    return Ok(Value::Bool(true));
+                }
+                let terms = listing_terms_by_addr(Some(&listing));
+                Ok(Value::Bool(
+                    terms.get(addr).is_some_and(|t| term_is_lost(t)),
+                ))
+            }
+            Err(_) => Ok(Value::Bool(true)),
+        };
+    }
+    match shared
+        .transport
+        .call(
+            "terminal.get",
+            json!({"terminal": addr}),
+            Duration::from_secs(2),
+        )
+        .await
+    {
+        Ok(term) => Ok(Value::Bool(term_is_lost(&term))),
+        Err(err) if err.class == "rpc" => Ok(Value::Bool(false)),
+        Err(_) => Ok(Value::Bool(true)),
+    }
+}
+
+async fn op_pick_new_session_key(
+    shared: &Shared,
+    machine: Option<&str>,
+    open_sessions: &[String],
+) -> Result<Value, RpcError> {
+    let listing = if shared.events.borrow().is_seeded() {
+        Some(shared.events.borrow().live_listing())
+    } else {
+        shared.rpc("terminal.list", json!({"all": true})).await.ok()
+    };
+    let terms = listing_terms_by_addr(listing.as_ref());
+    let norm_m = norm_machine_key(machine);
+    let name = pick_new_session_name(norm_m.as_deref(), open_sessions, &terms);
+    let disp = display_session(norm_m.as_deref(), &name);
+    Ok(json!({
+        "machine": norm_m,
+        "name": name,
+        "session": disp,
+    }))
+}
+
+async fn op_plan_host_replacement(
+    shared: &Rc<Shared>,
+    closing_session: Option<&str>,
+    open_sessions: &[String],
+) -> Result<Value, RpcError> {
+    let listing = current_listing(shared).await?;
+    let picked = pick_host_replacement(closing_session, open_sessions, &listing);
+    Ok(json!({"session": picked}))
+}
+
+async fn op_plan_open_session(
+    shared: &Rc<Shared>,
+    machine: Option<&str>,
+    name: &str,
+) -> Result<Value, RpcError> {
+    let norm_m = norm_machine_key(machine);
+    let (listing_res, doc_res) = tokio::join!(
+        current_listing(shared),
+        fetch_sessions_doc(shared, norm_m.as_deref()),
+    );
+    let listing = listing_res?;
+    let sessions_doc = doc_res.unwrap_or_default();
+    let snapshot = sessions_doc
+        .get(name)
+        .map(|s| rewrite_snapshot_addresses(s, norm_m.as_deref(), true));
+    let terms = listing_terms_by_addr(Some(&listing));
+    let plan = build_session_plan(norm_m.as_deref(), name, snapshot.as_ref(), &terms);
+    if plan.pane_count > 0 {
+        return Ok(serde_json::to_value(plan).unwrap_or(Value::Null));
+    }
+    let created = shared
+        .rpc(
+            "terminal.run",
+            json!({
+                "no_parent": true,
+                "keep": true,
+                "rm": true,
+                "on": norm_m,
+                "argv": [],
+                "line": Value::Null,
+                "cwd": Value::Null,
+                "env": {},
+                "labels": { LABEL_KITTY_SESSION: name },
+                "size": Value::Null,
+            }),
+        )
+        .await?;
+    shared.events.borrow_mut().apply_local_created(&created);
+    notify_ui_dirty(shared, true);
+    let plan = single_created_session_plan(norm_m.as_deref(), name, &created);
+    Ok(serde_json::to_value(plan).unwrap_or(Value::Null))
+}
+
+async fn op_claim_startup(shared: &Rc<Shared>) -> Result<Value, RpcError> {
+    let listing = match current_listing(shared).await {
+        Ok(l) => l,
+        Err(_) => return Ok(Value::Null),
+    };
+    if !shared.events.borrow().machines_loaded() {
+        let machines = extract_machines(&listing);
+        if !machines.is_empty() {
+            shared.mirror.borrow_mut().observe_machines(&machines);
+            shared.events.borrow_mut().set_machines(machines);
+        }
+    }
+    let candidates = collect_startup_candidates(&listing);
+    if candidates.is_empty() {
+        return Ok(Value::Null);
+    }
+    let unique_machines: Vec<Option<String>> = candidates
+        .keys()
+        .map(|k| k.machine.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let fetched = join_all(
+        unique_machines
+            .into_iter()
+            .map(|m| fetch_qualified_snaps_with_cap(shared, m, Some(STARTUP_REMOTE_DOC_TIMEOUT))),
+    )
+    .await;
+    let snaps_by_machine: HashMap<Option<String>, HashMap<String, Value>> =
+        fetched.into_iter().collect();
+    let Some(best) = rank_best_startup_candidate(&candidates, &snaps_by_machine) else {
+        return Ok(Value::Null);
+    };
+    let best_snap = snaps_by_machine
+        .get(&best.machine)
+        .and_then(|m| m.get(&best.name));
+    let terms = listing_terms_by_addr(Some(&listing));
+    let plan = build_session_plan(best.machine.as_deref(), &best.name, best_snap, &terms);
+    match classify_startup_plan(plan) {
+        Some(claim) => Ok(serde_json::to_value(claim).unwrap_or(Value::Null)),
+        None => Ok(Value::Null),
+    }
+}
+
+async fn op_build_hub_snapshot(
+    shared: &Rc<Shared>,
     open_sessions: HashSet<String>,
     win_by_hc_id: HashMap<String, OpenWinInfo>,
     open_snaps: HashMap<String, Value>,
@@ -862,51 +1320,13 @@ async fn op_build_hub_snapshot(
     }
 
     let mut all_snaps = open_snaps;
-    for m in detached_machines {
-        let from_mirror = shared
-            .mirror
-            .borrow()
-            .cached_sessions(m.as_deref())
-            .map(|sessions| qualify_all_snapshots(sessions, m.as_deref()));
-        let snaps = if let Some(s) = from_mirror {
-            s
-        } else if let Some(s) = shared
-            .detached_cache
-            .borrow()
-            .get(m.as_deref(), Instant::now())
-            .cloned()
-        {
-            s
-        } else {
-            let gen_before = shared.mirror.borrow().invalidation_gen(m.as_deref());
-            match shared
-                .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": m}))
-                .await
-            {
-                Ok(doc_val) => {
-                    let (sessions, version) = parse_sessions_doc(&doc_val);
-                    let qualified = qualify_all_snapshots(&sessions, m.as_deref());
-                    shared.mirror.borrow_mut().set_cached_doc(
-                        m.as_deref(),
-                        sessions,
-                        version,
-                        gen_before,
-                    );
-                    shared.detached_cache.borrow_mut().put(
-                        m.as_deref(),
-                        qualified.clone(),
-                        Instant::now(),
-                    );
-                    qualified
-                }
-                Err(_) => shared
-                    .detached_cache
-                    .borrow()
-                    .get_stale(m.as_deref())
-                    .cloned()
-                    .unwrap_or_default(),
-            }
-        };
+    let fetched = join_all(
+        detached_machines
+            .into_iter()
+            .map(|m| fetch_qualified_snaps_with_cap(shared, m, None)),
+    )
+    .await;
+    for (m, snaps) in fetched {
         for (name, snap) in snaps {
             let disp = display_session(m.as_deref(), &name);
             all_snaps.entry(disp).or_insert(snap);
@@ -973,6 +1393,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                 match method.as_str() {
                     "terminal.run" => {
                         shared.events.borrow_mut().apply_local_created(val);
+                        notify_ui_dirty(&shared, true);
                     }
                     "machine.list" => {
                         apply_machines(&shared, extract_machines(val));
@@ -986,6 +1407,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                             shared.events.borrow_mut().apply_local_machine_removed(m);
                             shared.mirror.borrow_mut().invalidate(Some(m));
                             shared.detached_cache.borrow_mut().invalidate(Some(m));
+                            notify_ui_dirty(&shared, true);
                         }
                         spawn_refresh_machines(Rc::clone(&shared));
                     }
@@ -1006,6 +1428,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                             shared.mirror.borrow_mut().invalidate(Some(new));
                             shared.detached_cache.borrow_mut().invalidate(Some(old));
                             shared.detached_cache.borrow_mut().invalidate(Some(new));
+                            notify_ui_dirty(&shared, true);
                         }
                         spawn_refresh_machines(Rc::clone(&shared));
                     }
@@ -1020,28 +1443,83 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             }
             res
         }
-        "terminal_kill" => op_terminal_kill(&shared, &req.terminal).await,
-        "terminal_kill_many" => op_terminal_kill_many(&shared, &req.terminals).await,
-        "terminal_rm" => op_terminal_rm(&shared, &req.terminal).await,
+        "terminal_kill" => {
+            let r = op_terminal_kill(&shared, &req.terminal).await?;
+            notify_ui_dirty(&shared, true);
+            Ok(r)
+        }
+        "terminal_kill_many" => {
+            let r = op_terminal_kill_many(&shared, &req.terminals).await?;
+            notify_ui_dirty(&shared, true);
+            Ok(r)
+        }
+        "terminal_rm" => {
+            let r = op_terminal_rm(&shared, &req.terminal).await?;
+            notify_ui_dirty(&shared, true);
+            Ok(r)
+        }
         "create_session" => {
-            op_create_session(
+            let r = op_create_session(
                 &shared,
                 req.machine.as_deref(),
                 &req.name,
                 &req.open_sessions,
             )
-            .await
+            .await?;
+            notify_ui_dirty(&shared, true);
+            Ok(r)
         }
         "spawn_detached_tab" => {
-            op_spawn_detached_tab(
+            let r = op_spawn_detached_tab(
                 &shared,
                 req.machine.as_deref(),
                 &req.name,
                 req.line.as_deref(),
                 req.cwd.as_deref(),
             )
-            .await
+            .await?;
+            notify_ui_dirty(&shared, true);
+            Ok(r)
         }
+        "lookup_machine" => {
+            let target = if !req.name.is_empty() {
+                req.name.as_str()
+            } else {
+                req.machine.as_deref().unwrap_or("")
+            };
+            op_lookup_machine(&shared, target).await
+        }
+        "terminal_info" => {
+            let addr = if !req.addr.is_empty() {
+                req.addr.as_str()
+            } else {
+                req.terminal.as_str()
+            };
+            op_terminal_info(&shared, addr, &req.session).await
+        }
+        "is_stream_loss" => {
+            let addr = if !req.addr.is_empty() {
+                req.addr.as_str()
+            } else {
+                req.terminal.as_str()
+            };
+            op_is_stream_loss(&shared, req.machine.as_deref(), addr).await
+        }
+        "pick_new_session_key" => {
+            op_pick_new_session_key(&shared, req.machine.as_deref(), &req.open_sessions).await
+        }
+        "plan_host_replacement" => {
+            let closing = if !req.session.is_empty() {
+                Some(req.session.as_str())
+            } else {
+                None
+            };
+            op_plan_host_replacement(&shared, closing, &req.open_sessions).await
+        }
+        "plan_open_session" => {
+            op_plan_open_session(&shared, req.machine.as_deref(), &req.name).await
+        }
+        "claim_startup" => op_claim_startup(&shared).await,
         "store_get_snapshot" => op_store_get(&shared, req.machine.as_deref(), &req.name).await,
         "store_get_all_snapshots" => op_store_get_all(&shared, req.machine.as_deref()).await,
         "store_rename" => {
@@ -1069,6 +1547,251 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
     }
 }
 
+fn stop_active_peek(shared: &Shared) {
+    let old_stream = {
+        let mut p = shared.peek.borrow_mut();
+        if let Some(h) = p.flush_task.take() {
+            h.abort();
+        }
+        if let Some(h) = p.fallback_task.take() {
+            h.abort();
+        }
+        p.buf.clear();
+        p.active = false;
+        let id = p.stream_id;
+        p.stream_id = p.stream_id.wrapping_add(1);
+        id
+    };
+    if old_stream > 0 {
+        shared.transport.peek_stop(old_stream);
+    }
+}
+
+fn flush_peek_buf(shared: &Shared) {
+    let (addr, bytes) = {
+        let mut p = shared.peek.borrow_mut();
+        if let Some(h) = p.flush_task.take() {
+            h.abort();
+        }
+        if !p.active || p.buf.is_empty() {
+            p.buf.clear();
+            return;
+        }
+        p.first_sent = true;
+        (p.addr.clone(), std::mem::take(&mut p.buf))
+    };
+    let _ = shared.out_tx.send(json!({
+        "event": "peek",
+        "hc_id": addr,
+        "op": "data",
+        "data_b64": B64.encode(&bytes),
+    }));
+}
+
+fn normalize_crlf(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + text.len() / 16);
+    let mut prev_cr = false;
+    for b in text.bytes() {
+        if b == b'\n' && !prev_cr {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev_cr = b == b'\r';
+    }
+    out
+}
+
+fn extract_read_text(val: &Value) -> String {
+    for key in ["output", "text", "data"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            return s.to_owned();
+        }
+    }
+    if let Some(arr) = val.get("lines").and_then(Value::as_array) {
+        let lines: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        return lines.join("\n");
+    }
+    val.as_str().unwrap_or("").to_owned()
+}
+
+fn handle_peek_stream_event(shared: &Rc<Shared>, ev: PeekStreamEvent) {
+    match ev {
+        PeekStreamEvent::Opened {
+            stream_id,
+            addr,
+            cols,
+            rows,
+            interactive,
+        } => {
+            {
+                let mut p = shared.peek.borrow_mut();
+                if !p.active || p.stream_id != stream_id {
+                    return;
+                }
+                p.cols = cols;
+                p.rows = rows;
+                p.first_sent = false;
+                p.buf.clear();
+            }
+            let _ = shared.out_tx.send(json!({
+                "event": "peek",
+                "hc_id": addr,
+                "op": "reset",
+                "cols": cols,
+                "rows": rows,
+                "interactive": interactive,
+            }));
+        }
+        PeekStreamEvent::Data { stream_id, bytes } => {
+            let flush_now = {
+                let mut p = shared.peek.borrow_mut();
+                if !p.active || p.stream_id != stream_id {
+                    return;
+                }
+                p.buf.extend_from_slice(&bytes);
+                !p.first_sent || p.buf.len() >= PEEK_FLUSH_BYTES
+            };
+            if flush_now {
+                flush_peek_buf(shared);
+            } else {
+                let mut p = shared.peek.borrow_mut();
+                if p.flush_task.is_none() {
+                    let shared_clone = Rc::clone(shared);
+                    p.flush_task = Some(tokio::task::spawn_local(async move {
+                        sleep(PEEK_FLUSH_INTERVAL).await;
+                        shared_clone.peek.borrow_mut().flush_task = None;
+                        flush_peek_buf(&shared_clone);
+                    }));
+                }
+            }
+        }
+        PeekStreamEvent::Resize {
+            stream_id,
+            cols,
+            rows,
+        } => {
+            let addr = {
+                let p = shared.peek.borrow();
+                if !p.active || p.stream_id != stream_id {
+                    return;
+                }
+                p.addr.clone()
+            };
+            flush_peek_buf(shared);
+            {
+                let mut p = shared.peek.borrow_mut();
+                p.cols = cols;
+                p.rows = rows;
+            }
+            let _ = shared.out_tx.send(json!({
+                "event": "peek",
+                "hc_id": addr,
+                "op": "resize",
+                "cols": cols,
+                "rows": rows,
+            }));
+        }
+        PeekStreamEvent::Closed { stream_id, reason } => {
+            let addr = {
+                let p = shared.peek.borrow();
+                if !p.active || p.stream_id != stream_id {
+                    return;
+                }
+                p.addr.clone()
+            };
+            flush_peek_buf(shared);
+            shared.peek.borrow_mut().active = false;
+            let _ = shared.out_tx.send(json!({
+                "event": "peek",
+                "hc_id": addr,
+                "op": "closed",
+                "reason": reason,
+                "finished": false,
+            }));
+        }
+        PeekStreamEvent::AttachFailed {
+            stream_id,
+            addr,
+            error,
+        } => {
+            let (cols, rows, history) = {
+                let p = shared.peek.borrow();
+                if !p.active || p.stream_id != stream_id {
+                    return;
+                }
+                (p.cols, p.rows, p.history)
+            };
+            if error.class == "rpc" && error.kind == "finished" {
+                let shared_clone = Rc::clone(shared);
+                let addr_clone = addr.clone();
+                let handle = tokio::task::spawn_local(async move {
+                    let res = shared_clone
+                        .rpc(
+                            "terminal.read",
+                            json!({"terminal": addr_clone, "lines": history}),
+                        )
+                        .await;
+                    let still_same = {
+                        let mut p = shared_clone.peek.borrow_mut();
+                        p.fallback_task = None;
+                        p.active && p.stream_id == stream_id
+                    };
+                    if !still_same {
+                        return;
+                    }
+                    shared_clone.peek.borrow_mut().active = false;
+                    match res {
+                        Ok(val) => {
+                            let text = extract_read_text(&val);
+                            let bytes = normalize_crlf(&text);
+                            let _ = shared_clone.out_tx.send(json!({
+                                "event": "peek",
+                                "hc_id": addr_clone,
+                                "op": "reset",
+                                "cols": cols,
+                                "rows": rows,
+                                "interactive": false,
+                            }));
+                            if !bytes.is_empty() {
+                                let _ = shared_clone.out_tx.send(json!({
+                                    "event": "peek",
+                                    "hc_id": addr_clone,
+                                    "op": "data",
+                                    "data_b64": B64.encode(&bytes),
+                                }));
+                            }
+                            let _ = shared_clone.out_tx.send(json!({
+                                "event": "peek",
+                                "hc_id": addr_clone,
+                                "op": "closed",
+                                "reason": "finished",
+                                "finished": true,
+                            }));
+                        }
+                        Err(read_err) => {
+                            let _ = shared_clone.out_tx.send(json!({
+                                "event": "peek",
+                                "hc_id": addr_clone,
+                                "op": "error",
+                                "message": read_err.display_message(),
+                            }));
+                        }
+                    }
+                });
+                shared.peek.borrow_mut().fallback_task = Some(handle);
+            } else {
+                shared.peek.borrow_mut().active = false;
+                let _ = shared.out_tx.send(json!({
+                    "event": "peek",
+                    "hc_id": addr,
+                    "op": "error",
+                    "message": error.display_message(),
+                }));
+            }
+        }
+    }
+}
+
 fn dispatch_line(shared: &Rc<Shared>, line: &str) {
     if line.is_empty() {
         return;
@@ -1082,6 +1805,87 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
     };
 
     match req.op.as_str() {
+        "sync_kitty_windows" => {
+            let next = KittyWindowState {
+                initialized: true,
+                open_sessions: req.open_sessions.into_iter().collect(),
+                win_by_hc_id: req.win_by_hc_id,
+                open_snaps: req.open_snaps,
+                hub_visible: req.hub_visible,
+                has_bars: req.has_bars,
+            };
+            let wants_live = next.hub_visible || next.has_bars;
+            let changed = {
+                let mut cur = shared.kitty_state.borrow_mut();
+                let diff = *cur != next;
+                *cur = next;
+                diff
+            };
+            if req.force_push || req.shown {
+                schedule_snapshot_push(shared, true, req.shown, req.view, req.target_wid);
+            } else if changed && wants_live {
+                schedule_snapshot_push(shared, false, false, None, None);
+            }
+            return;
+        }
+        "peek_start" => {
+            let addr = if !req.addr.is_empty() {
+                req.addr
+            } else {
+                req.terminal
+            };
+            if addr.is_empty() {
+                return;
+            }
+            let history = req
+                .params
+                .get("history")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(PEEK_DEFAULT_HISTORY);
+            let (cols, rows, use_size_control) = {
+                let ev = shared.events.borrow();
+                let (c, r) = ev.terminal_size(&addr).unwrap_or((80, 24));
+                (c, r, ev.supports_feature("size_control"))
+            };
+            stop_active_peek(shared);
+            let stream_id = {
+                let mut p = shared.peek.borrow_mut();
+                p.stream_id = p.stream_id.wrapping_add(1).max(1);
+                p.active = true;
+                p.addr = addr.clone();
+                p.cols = cols;
+                p.rows = rows;
+                p.history = history;
+                p.first_sent = false;
+                p.buf.clear();
+                p.stream_id
+            };
+            shared
+                .transport
+                .peek_start(stream_id, addr, cols, rows, history, use_size_control);
+            return;
+        }
+        "peek_input" => {
+            if let Some(b64) = req.params.get("data_b64").and_then(Value::as_str)
+                && let Ok(raw) = B64.decode(b64)
+                && !raw.is_empty()
+            {
+                let (active, stream_id) = {
+                    let p = shared.peek.borrow();
+                    (p.active, p.stream_id)
+                };
+                if active {
+                    shared.transport.peek_input(stream_id, Bytes::from(raw));
+                }
+            }
+            return;
+        }
+        "peek_stop" => {
+            stop_active_peek(shared);
+            return;
+        }
         "invalidate_detached_cache" => {
             if req.all {
                 shared.mirror.borrow_mut().invalidate_all();
@@ -1112,9 +1916,7 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
                         "labels": { LABEL_HERDR_SEEN: ms.to_string() },
                     }),
                 );
-                let _ = shared
-                    .out_tx
-                    .send(json!({"event": "ui_dirty", "bar": true}));
+                notify_ui_dirty(shared, true);
             }
             if let Some(boss_id) = req.id {
                 shared.send_reply(boss_id, Ok(json!(bumped)));
@@ -1219,12 +2021,14 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
 
     if req.op == "event_state" {
         let mut ev = shared.events.borrow_mut();
+        let seeded = ev.is_seeded();
         let session = ev.session_for_addr(&req.addr).map(str::to_owned);
         let lost_or_restarted = ev.is_lost_or_restarted(&req.addr, Instant::now());
         let cwd = ev.terminal_cwd(&req.addr);
         shared.send_reply(
             boss_id,
             Ok(json!({
+                "seeded": seeded,
                 "session": session,
                 "lost_or_restarted": lost_or_restarted,
                 "cwd": cwd,
@@ -1265,6 +2069,7 @@ async fn run_event_processor(
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             TransportEvent::Log(msg) => shared.send_log(msg),
+            TransportEvent::Peek(peek_ev) => handle_peek_stream_event(&shared, peek_ev),
             TransportEvent::Connected {
                 hello,
                 is_reconnect,
@@ -1296,7 +2101,7 @@ async fn run_event_processor(
                             let _ = shared.out_tx.send(json!({"event": "resync"}));
                         }
                         EventAction::UiDirty { bar } => {
-                            let _ = shared.out_tx.send(json!({"event": "ui_dirty", "bar": bar}));
+                            notify_ui_dirty(&shared, bar);
                         }
                         EventAction::DocChanged {
                             name,
@@ -1313,6 +2118,7 @@ async fn run_event_processor(
                                     .detached_cache
                                     .borrow_mut()
                                     .invalidate(machine.as_deref());
+                                notify_ui_dirty(&shared, false);
                             }
                         }
                         EventAction::DocsMissed => {
@@ -1415,6 +2221,9 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
             events: RefCell::new(EventTracker::default()),
             mirror: RefCell::new(MirrorSync::default()),
             detached_cache: RefCell::new(DetachedSnapsCache::default()),
+            kitty_state: RefCell::new(KittyWindowState::default()),
+            snap_push: RefCell::new(SnapshotPushState::default()),
+            peek: RefCell::new(PeekRelayState::default()),
             out_tx,
             in_flight: RefCell::new(HashMap::new()),
             flush_tasks: RefCell::new(HashMap::new()),
@@ -1429,6 +2238,16 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
 
         // Shutdown cleanly on stdin EOF.
         ev_handle.abort();
+        stop_active_peek(&shared);
+        {
+            let mut sp = shared.snap_push.borrow_mut();
+            if let Some(h) = sp.cooldown_task.take() {
+                h.abort();
+            }
+            if let Some(h) = sp.push_task.take() {
+                h.abort();
+            }
+        }
         for (_, h) in shared.in_flight.borrow_mut().drain() {
             h.abort();
         }
@@ -1444,9 +2263,9 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::transport::{Frame, FrameCodec, KIND_DATA};
-    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-    use bytes::Bytes;
+    use crate::daemon::transport::{
+        Frame, FrameCodec, KIND_CLOSE, KIND_DATA, KIND_FACTS, KIND_RESIZE, KIND_SIZE_CONTROL,
+    };
     use futures_util::{SinkExt, StreamExt};
     use std::cell::Cell;
     use std::fs;
@@ -1781,6 +2600,9 @@ mod tests {
                 events: RefCell::new(EventTracker::default()),
                 mirror: RefCell::new(MirrorSync::default()),
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
+                kitty_state: RefCell::new(KittyWindowState::default()),
+                snap_push: RefCell::new(SnapshotPushState::default()),
+                peek: RefCell::new(PeekRelayState::default()),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
                 flush_tasks: RefCell::new(HashMap::new()),
@@ -1792,9 +2614,10 @@ mod tests {
             let bell = next_matching(&mut out_rx, |v| v["event"] == "bell").await;
             assert_eq!(bell["addr"], "t1");
 
-            // Instant in-memory event_state query includes cwd!
+            // Instant in-memory event_state query includes seeded + cwd!
             dispatch_line(&shared, r#"{"id":1,"op":"event_state","addr":"t1"}"#);
             let ev_reply = next_matching(&mut out_rx, |v| v["id"] == 1).await;
+            assert_eq!(ev_reply["result"]["seeded"], true);
             assert_eq!(ev_reply["result"]["session"], "dev");
             assert_eq!(ev_reply["result"]["lost_or_restarted"], false);
             assert_eq!(ev_reply["result"]["cwd"], "/tmp/work");
@@ -1823,10 +2646,50 @@ mod tests {
             assert_eq!(t1_entry["status_since_ms"], 5000);
             assert_eq!(t1_entry["unseen"], true);
 
+            // RAM lookups & planning ops perform 0 terminal.list RPCs!
+            dispatch_line(&shared, r#"{"id":10,"op":"lookup_machine","name":"vps"}"#);
+            let m_reply = next_matching(&mut out_rx, |v| v["id"] == 10).await;
+            assert_eq!(m_reply["result"]["host"], "vps.local");
+
+            dispatch_line(&shared, r#"{"id":11,"op":"terminal_info","addr":"t1","session":"dev"}"#);
+            let ti_reply = next_matching(&mut out_rx, |v| v["id"] == 11).await;
+            assert_eq!(ti_reply["result"]["cwd"], "/tmp/work");
+            assert_eq!(ti_reply["result"]["default_title"], "nvim");
+
+            dispatch_line(&shared, r#"{"id":12,"op":"is_stream_loss","machine":null,"addr":"t1"}"#);
+            let sl_reply = next_matching(&mut out_rx, |v| v["id"] == 12).await;
+            assert_eq!(sl_reply["result"], false);
+
+            dispatch_line(&shared, r#"{"id":13,"op":"plan_host_replacement","session":"dev","open_sessions":["dev"]}"#);
+            let hr_reply = next_matching(&mut out_rx, |v| v["id"] == 13).await;
+            assert_eq!(hr_reply["result"]["session"], "detached");
+
+            dispatch_line(&shared, r#"{"id":14,"op":"plan_open_session","machine":null,"name":"detached"}"#);
+            let po_reply = next_matching(&mut out_rx, |v| v["id"] == 14).await;
+            assert_eq!(po_reply["result"]["pane_count"], 1);
+            assert_eq!(po_reply["result"]["tabs"][0]["title"], "editor");
+            assert_eq!(po_reply["result"]["tabs"][0]["panes"][0]["hc_id"], "t2");
+            assert_eq!(terminal_list_calls.get(), 0, "planning/lookup ops must perform 0 terminal.list RPCs");
+
             // Fire-and-forget mark_seen clears unseen and triggers terminal.label + ui_dirty{bar:true}
+            // (before sync_kitty_windows initializes 1-hop mode)
             dispatch_line(&shared, r#"{"op":"mark_seen","addr":"t1"}"#);
             let dirty = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty" && v["bar"] == true).await;
             assert_eq!(dirty["bar"], true);
+
+            // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes!
+            dispatch_line(
+                &shared,
+                r#"{"op":"sync_kitty_windows","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{},"hub_visible":true,"has_bars":true,"force_push":true,"shown":true,"view":"tree","target_wid":99}"#,
+            );
+            let pushed = next_matching(&mut out_rx, |v| v["event"] == "hub_snapshot").await;
+            assert_eq!(pushed["shown"], true);
+            assert_eq!(pushed["view"], "tree");
+            assert_eq!(pushed["target_wid"], 99);
+            assert_eq!(pushed["counts"], json!([0, 1, 0, 0]));
+            let pushed_snap: Value =
+                serde_json::from_str(pushed["snapshot_json"].as_str().unwrap()).unwrap();
+            assert_eq!(pushed_snap["machines"], json!([["vps", "connected"]]));
 
             // Rapid coalesced MirrorSync saves: fire-and-forget + sync coalesce into ONE CAS write (with 1 conflict retry -> 2 doc.set total).
             dispatch_line(
@@ -1874,6 +2737,412 @@ mod tests {
             assert!(!ok_file.exists(), "unlink_after must delete uploaded temp file");
             assert_eq!(put_calls.borrow().len(), 1);
             assert_eq!(put_calls.borrow()[0].2, B64.encode(b"PNGDATA"));
+
+            ev_handle.abort();
+            server.abort();
+            drop(shared);
+        }));
+    }
+
+    #[test]
+    fn claim_startup_caps_slow_remote_doc_at_250ms_and_picks_local_fast() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let td = tempdir().unwrap();
+            let sock_path = td.path().join("hc_startup.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let server = tokio::task::spawn_local(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut hello_line = String::new();
+                reader.read_line(&mut hello_line).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(
+                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true,"core":{"id":"c1","name":"local"}}}"#,
+                    )
+                    .await
+                    .unwrap();
+                reader.get_mut().write_all(b"\n").await.unwrap();
+
+                let leftover = reader.buffer().to_vec();
+                let mut parts = FramedParts::new(reader.into_inner(), FrameCodec);
+                parts.read_buf.extend_from_slice(&leftover);
+                let mut framed = Framed::from_parts(parts);
+
+                while let Some(Ok(frame)) = framed.next().await {
+                    if frame.channel != 0 || frame.kind != KIND_DATA {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let params = &req["params"];
+
+                    let reply = match method {
+                        "events.subscribe" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "channel": 7,
+                                "seq": 1,
+                                "terminals": [
+                                    {"address": "t1", "state": "live", "pid": 10, "rm": true, "cwd": "/repo", "argv": ["zsh"], "created_ms": 100, "labels": {"kitty_session": "local-dev"}},
+                                    {"address": "slow/t2", "state": "live", "pid": 20, "rm": true, "cwd": "/srv", "argv": ["bash"], "created_ms": 50, "labels": {"kitty_session": "remote-dev"}}
+                                ]
+                            }
+                        }),
+                        "machine.list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "machines": [{"name": "slow", "state": "connected", "connected_since": 1}]
+                            }
+                        }),
+                        "doc.get" => {
+                            if params.get("on").and_then(Value::as_str) == Some("slow") {
+                                // Intentionally never reply within startup cap!
+                                continue;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "version": 1,
+                                    "value": {
+                                        "local-dev": {
+                                            "active_tab_index": 0,
+                                            "updated_ms": 5000,
+                                            "tabs": [{
+                                                "title": "",
+                                                "layout": "splits",
+                                                "enabled_layouts": ["splits", "stack"],
+                                                "layout_state": null,
+                                                "active_hc_id": "t1",
+                                                "windows": [{"hc_id": "t1", "kitty_window_id": 1}]
+                                            }]
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    };
+                    framed
+                        .send(Frame {
+                            channel: 0,
+                            kind: KIND_DATA,
+                            payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                        })
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
+            let shared = Rc::new(Shared {
+                transport,
+                events: RefCell::new(EventTracker::default()),
+                mirror: RefCell::new(MirrorSync::default()),
+                detached_cache: RefCell::new(DetachedSnapsCache::default()),
+                kitty_state: RefCell::new(KittyWindowState::default()),
+                snap_push: RefCell::new(SnapshotPushState::default()),
+                peek: RefCell::new(PeekRelayState::default()),
+                out_tx,
+                in_flight: RefCell::new(HashMap::new()),
+                flush_tasks: RefCell::new(HashMap::new()),
+            });
+            let ev_handle =
+                tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
+
+            // Wait for seed + machine refresh.
+            let _ = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty").await;
+            let started = Instant::now();
+            dispatch_line(&shared, r#"{"id":99,"op":"claim_startup"}"#);
+            let reply = next_matching(&mut out_rx, |v| v["id"] == 99).await;
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(700),
+                "claim_startup must cap slow remote doc at 250ms, took {elapsed:?}"
+            );
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["result"]["kind"], "single");
+            assert_eq!(reply["result"]["session"], "local-dev");
+            assert_eq!(reply["result"]["pane"]["hc_id"], "t1");
+
+            ev_handle.abort();
+            server.abort();
+            drop(shared);
+        }));
+    }
+
+    #[test]
+    fn multiplexed_zero_resize_peek_and_finished_read_fallback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let td = tempdir().unwrap();
+            let sock_path = td.path().join("hc_peek.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let saw_resize = Rc::new(Cell::new(false));
+            let saw_facts = Rc::new(RefCell::new(Vec::<Value>::new()));
+            let saw_input = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+            let saw_close = Rc::new(Cell::new(false));
+            let attach_params = Rc::new(RefCell::new(Vec::<Value>::new()));
+
+            let sr_srv = Rc::clone(&saw_resize);
+            let sf_srv = Rc::clone(&saw_facts);
+            let si_srv = Rc::clone(&saw_input);
+            let sc_srv = Rc::clone(&saw_close);
+            let ap_srv = Rc::clone(&attach_params);
+
+            let server = tokio::task::spawn_local(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut hello_line = String::new();
+                reader.read_line(&mut hello_line).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(
+                        br#"{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true,"features":["size_control","resize_notifications"],"core":{"id":"c1","name":"local"}}}"#,
+                    )
+                    .await
+                    .unwrap();
+                reader.get_mut().write_all(b"\n").await.unwrap();
+
+                let leftover = reader.buffer().to_vec();
+                let mut parts = FramedParts::new(reader.into_inner(), FrameCodec);
+                parts.read_buf.extend_from_slice(&leftover);
+                let mut framed = Framed::from_parts(parts);
+
+                while let Some(Ok(frame)) = framed.next().await {
+                    if frame.channel == 12 {
+                        match frame.kind {
+                            KIND_RESIZE => sr_srv.set(true),
+                            KIND_FACTS => {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
+                                    sf_srv.borrow_mut().push(v);
+                                }
+                            }
+                            KIND_DATA => si_srv.borrow_mut().push(frame.payload.to_vec()),
+                            KIND_CLOSE => sc_srv.set(true),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if frame.channel != 0 || frame.kind != KIND_DATA {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let params = &req["params"];
+
+                    match method {
+                        "events.subscribe" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "channel": 7,
+                                    "seq": 1,
+                                    "terminals": [
+                                        {"address": "t_live", "state": "live", "pid": 10, "rm": true, "cols": 132, "rows": 42, "labels": {"kitty_session": "dev"}},
+                                        {"address": "t_done", "state": "finished", "rm": false, "exit_code": 0, "cols": 100, "rows": 30, "labels": {"kitty_session": "dev"}}
+                                    ]
+                                }
+                            });
+                            framed
+                                .send(Frame {
+                                    channel: 0,
+                                    kind: KIND_DATA,
+                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        "machine.list" => {
+                            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"machines": []}});
+                            framed
+                                .send(Frame {
+                                    channel: 0,
+                                    kind: KIND_DATA,
+                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        "terminal.attach" => {
+                            ap_srv.borrow_mut().push(params.clone());
+                            if params["terminal"] == "t_live" {
+                                // Send attach reply with channel 12, then DATA + SIZE_CONTROL!
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"channel": 12, "cols": 132, "rows": 42}
+                                });
+                                framed
+                                    .send(Frame {
+                                        channel: 0,
+                                        kind: KIND_DATA,
+                                        payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                                    })
+                                    .await
+                                    .unwrap();
+                                framed
+                                    .send(Frame {
+                                        channel: 12,
+                                        kind: KIND_DATA,
+                                        payload: Bytes::from_static(b"\x1b[32mhello peek\x1b[0m\r\n"),
+                                    })
+                                    .await
+                                    .unwrap();
+                                // Server notifies leader resized to 140x50.
+                                let mut sc_payload = Vec::with_capacity(5);
+                                sc_payload.extend_from_slice(&140u16.to_le_bytes());
+                                sc_payload.extend_from_slice(&50u16.to_le_bytes());
+                                sc_payload.push(0u8);
+                                framed
+                                    .send(Frame {
+                                        channel: 12,
+                                        kind: KIND_SIZE_CONTROL,
+                                        payload: Bytes::from(sc_payload),
+                                    })
+                                    .await
+                                    .unwrap();
+                            } else {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "terminal finished",
+                                        "data": {"kind": "finished"}
+                                    }
+                                });
+                                framed
+                                    .send(Frame {
+                                        channel: 0,
+                                        kind: KIND_DATA,
+                                        payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                                    })
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        "terminal.read" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"output": "build ok\ndone\n"}
+                            });
+                            framed
+                                .send(Frame {
+                                    channel: 0,
+                                    kind: KIND_DATA,
+                                    payload: Bytes::from(serde_json::to_vec(&reply).unwrap()),
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
+            let shared = Rc::new(Shared {
+                transport,
+                events: RefCell::new(EventTracker::default()),
+                mirror: RefCell::new(MirrorSync::default()),
+                detached_cache: RefCell::new(DetachedSnapsCache::default()),
+                kitty_state: RefCell::new(KittyWindowState::default()),
+                snap_push: RefCell::new(SnapshotPushState::default()),
+                peek: RefCell::new(PeekRelayState::default()),
+                out_tx,
+                in_flight: RefCell::new(HashMap::new()),
+                flush_tasks: RefCell::new(HashMap::new()),
+            });
+            let ev_handle =
+                tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
+
+            let _ = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty").await;
+
+            // 1. Live zero-resize peek on t_live (132x42, size_control+resumed).
+            dispatch_line(
+                &shared,
+                r#"{"op":"peek_start","addr":"t_live","params":{"history":2000}}"#,
+            );
+            let reset =
+                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "reset").await;
+            assert_eq!(reset["hc_id"], "t_live");
+            assert_eq!(reset["cols"], 132);
+            assert_eq!(reset["rows"], 42);
+            assert_eq!(reset["interactive"], true);
+
+            let data =
+                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "data").await;
+            let raw = B64.decode(data["data_b64"].as_str().unwrap()).unwrap();
+            assert_eq!(raw, b"\x1b[32mhello peek\x1b[0m\r\n");
+
+            let rsz =
+                next_matching(&mut out_rx, |v| v["event"] == "peek" && v["op"] == "resize").await;
+            assert_eq!(rsz["cols"], 140);
+            assert_eq!(rsz["rows"], 50);
+
+            // Forward interactive keystroke on multiplexed channel (0 SIGWINCH).
+            let inp = json!({"op": "peek_input", "params": {"data_b64": B64.encode(b"ls\r")}});
+            dispatch_line(&shared, &serde_json::to_string(&inp).unwrap());
+            // Stop peek -> sends KIND_CLOSE.
+            sleep(Duration::from_millis(20)).await;
+            dispatch_line(&shared, r#"{"op":"peek_stop"}"#);
+            sleep(Duration::from_millis(20)).await;
+
+            assert!(!saw_resize.get(), "Peek must NEVER send KIND_RESIZE (0 SIGWINCH)");
+            assert_eq!(saw_facts.borrow().len(), 1);
+            assert_eq!(saw_facts.borrow()[0]["size"], json!({"cols": 140, "rows": 50}));
+            assert_eq!(saw_input.borrow().as_slice(), &[b"ls\r".to_vec()]);
+            assert!(saw_close.get(), "peek_stop must send KIND_CLOSE");
+            assert_eq!(attach_params.borrow()[0]["size_control"], true);
+            assert_eq!(attach_params.borrow()[0]["resumed"], true);
+            assert_eq!(attach_params.borrow()[0]["cols"], 132);
+            assert_eq!(attach_params.borrow()[0]["rows"], 42);
+
+            // 2. Finished task falls back cleanly to terminal.read with CRLF normalization!
+            dispatch_line(
+                &shared,
+                r#"{"op":"peek_start","addr":"t_done","params":{"history":2000}}"#,
+            );
+            let done_reset = next_matching(&mut out_rx, |v| {
+                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "reset"
+            })
+            .await;
+            assert_eq!(done_reset["interactive"], false);
+            let done_data = next_matching(&mut out_rx, |v| {
+                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "data"
+            })
+            .await;
+            let done_raw = B64.decode(done_data["data_b64"].as_str().unwrap()).unwrap();
+            assert_eq!(done_raw, b"build ok\r\ndone\r\n");
+            let done_closed = next_matching(&mut out_rx, |v| {
+                v["event"] == "peek" && v["hc_id"] == "t_done" && v["op"] == "closed"
+            })
+            .await;
+            assert_eq!(done_closed["finished"], true);
 
             ev_handle.abort();
             server.abort();

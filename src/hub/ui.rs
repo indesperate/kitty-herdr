@@ -1922,6 +1922,11 @@ pub fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> Frame
 }
 
 fn render_frame_at(buf: &mut Buffer, area: Rect, ctrl: &HubController, now_ms: u64) -> FrameLayout {
+    if ctrl.mode == Mode::Peek
+        && let Some(peek) = ctrl.peek.as_ref()
+    {
+        return crate::hub::peek::render_peek_frame(buf, area, ctrl, peek);
+    }
     let cols = area.width.max(8);
     let term_rows = area.height.max(HUB_MIN_ROWS);
     let inner = cols.saturating_sub(2).max(1);

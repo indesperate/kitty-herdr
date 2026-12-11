@@ -16,8 +16,6 @@ if TYPE_CHECKING:
 HOME = os.path.expanduser("~")
 HUB_WIDTH_PCT = 80
 HUB_HEIGHT_PCT = 65
-PEEK_WIDTH_PCT = 82
-PEEK_HEIGHT_PCT = 78
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_TREE = "tree"
 
@@ -25,7 +23,6 @@ _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
-USER_VAR_HC_PEEK = "hc_peek"
 USER_VAR_HC_BAR = "hc_bar"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
@@ -45,7 +42,6 @@ WRAPPER_BIN_NAMES = frozenset(
         "herdr-core",
         "herdr-hc-wrap",
         "herdr-hc-task",
-        "herdr-hc-peek",
         "kitty-herdr",
     }
 )
@@ -295,18 +291,8 @@ def term_is_task(term: dict[str, Any]) -> bool:
     return not term.get("rm", True)
 
 
-def term_is_restorable(term: dict[str, Any]) -> bool:
-    return term.get("state") == "live" or term_is_task(term)
-
-
 def term_is_live_with_pid(term: dict[str, Any]) -> bool:
     return term.get("state") == "live" and term.get("pid") is not None
-
-
-def term_is_lost(term: dict[str, Any]) -> bool:
-    return term.get("state") == "live" and (
-        term.get("pid") is None or term.get("reason") is not None
-    )
 
 
 def listing_terms_by_addr(listing: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -344,46 +330,11 @@ def term_session_name(
     return None
 
 
-def session_restorable_terms(
-    key: SessionKey, terms_by_addr: dict[str, dict[str, Any]]
-) -> list[tuple[str, dict[str, Any]]]:
-    return [
-        (addr, info)
-        for addr, info in terms_by_addr.items()
-        if addr_machine(addr) == key.machine
-        and term_is_restorable(info)
-        and term_session_name(addr, terms_by_addr) == key.name
-    ]
-
-
 def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
     return {
         "active_tab_index": snapshot["active_tab_index"],
         "tabs": snapshot["tabs"],
     }
-
-
-def make_single_tab_snap(hc_id: str, *, title: str = "") -> TabSnap:
-    return {
-        "title": title,
-        "layout": "splits",
-        "enabled_layouts": ["splits", "stack"],
-        "layout_state": None,
-        "active_hc_id": hc_id,
-        "windows": [{"hc_id": hc_id, "kitty_window_id": 0}],
-    }
-
-
-def make_initial_snapshot(
-    hc_id: str, *, updated_ms: int | None = None
-) -> SessionSnapshot:
-    snap: SessionSnapshot = {
-        "active_tab_index": 0,
-        "tabs": [make_single_tab_snap(hc_id)],
-    }
-    if updated_ms is not None:
-        snap["updated_ms"] = updated_ms
-    return snap
 
 
 def normalize_hub_view(raw: str | None) -> str:
@@ -457,6 +408,12 @@ def encode_hub_reply_dcs(
     return encode_hub_dcs(payload)
 
 
+def encode_hub_peek_dcs(msg: dict[str, Any]) -> bytes:
+    payload = {k: v for k, v in msg.items() if k != "event"}
+    payload["herdr"] = "peek"
+    return encode_hub_dcs(payload)
+
+
 def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
     return encode_hub_dcs({"herdr": "bar", **payload})
 
@@ -483,22 +440,17 @@ def make_attach_exec_prefix(hc_bin: str, address: str) -> list[str]:
     ]
 
 
-def make_pane_cmd(
-    hc_bin: str, address: str, *, is_task: bool, remove_on_close: bool = True
-) -> list[str]:
-    # Peek floats pass remove_on_close=False so dismissing them keeps the task record.
+def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
     hist = str(_history_lines())
     if not is_task:
         return [hc_bin, "attach", "--history", hist, address]
     script = (
         '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
         'printf "\\n[%s — press Enter to close]" "$3"; '
-        "IFS= read -r _"
+        "IFS= read -r _; "
+        '"$1" rm "$3" 2>/dev/null || true'
     )
-    if remove_on_close:
-        script += '; "$1" rm "$3" 2>/dev/null || true'
-    argv0 = "herdr-hc-task" if remove_on_close else "herdr-hc-peek"
-    return ["/bin/sh", "-c", script, argv0, hc_bin, hist, address]
+    return ["/bin/sh", "-c", script, "herdr-hc-task", hc_bin, hist, address]
 
 
 def pane_launch_args(key: SessionKey, hc_id: str, cwd: str | None) -> list[str]:

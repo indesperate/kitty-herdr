@@ -102,6 +102,7 @@ class HerdrEngine:
             toggle_hub=self.toggle_hub,
             is_shutting_down=lambda: self._shutting_down,
             on_layout_dirty=lambda tm: self._recovery.schedule_autosave(tm, reset=True),
+            on_bars_changed=self._on_bars_changed,
         )
         self._drop = RemoteDropController(
             self.windows,
@@ -120,6 +121,7 @@ class HerdrEngine:
             self.sessions,
             on_bar_dirty=self._bar_bridge.schedule_push,
             on_snapshot_counts=self._bar_bridge.on_snapshot_counts,
+            has_live_bars=self._bar_bridge.has_live_bars,
             is_shutting_down=lambda: self._shutting_down,
         )
         self.subscriber = subscriber or HcEventSubscriber(
@@ -128,6 +130,8 @@ class HerdrEngine:
             on_restarted=self._recovery.on_terminal_restarted,
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
+            on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
+            on_peek=self._hub_bridge.on_daemon_peek,
         )
 
     @property
@@ -139,6 +143,10 @@ class HerdrEngine:
     def _schedule_bar_push(self, tm: Any) -> None:
         self._bar_bridge.schedule_push(tm)
 
+    def _on_bars_changed(self) -> None:
+        if not self._shutting_down:
+            self._hub_bridge.sync_kitty_state()
+
     def _invalidate_detached_cache(self, machine: str | None) -> None:
         self._hub_bridge.invalidate_detached_cache(machine)
 
@@ -146,6 +154,7 @@ class HerdrEngine:
         self.hub.ensure_bar_in_tm(tm)
         self._bar_bridge.schedule_push(tm)
         self._recovery.schedule_autosave(tm, key_hint=key)
+        self._hub_bridge.sync_kitty_state()
 
     def _on_urgent_bell(self, addr: str) -> None:
         if not self._shutting_down:
@@ -158,7 +167,7 @@ class HerdrEngine:
         if self.hub.is_any_hub_visible() or (
             bar_event and self._bar_bridge.has_live_bars()
         ):
-            self._hub_bridge.schedule_hub_push()
+            self._hub_bridge.push_hub_snapshot()
 
     def _has_live_ui(self) -> bool:
         return self.hub.is_any_hub_visible() or self._bar_bridge.has_live_bars()
@@ -209,23 +218,21 @@ class HerdrEngine:
             for win in iter_tm_windows(tm):
                 if not self.hub.is_float_window(win):
                     self.windows.ensure_bound(win)
-        if (
-            not self._hub_bridge.has_cached_snapshot()
-            and not self._hub_bridge.is_push_in_flight()
-        ):
+        if not self._hub_bridge.has_cached_snapshot():
             self._hub_bridge.push_hub_snapshot()
+        else:
+            self._hub_bridge.sync_kitty_state()
 
     def on_cwd_change(self, window: Any, data: dict[str, Any]) -> None:
         self.windows.note_cwd(int(window.id), str(data.get("cwd") or ""))
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
-        if self.hub.is_peek_window(window) or self.hub.is_bar_window(window):
+        if self.hub.is_bar_window(window):
             return
         if self.hub.is_hub_window(window):
             if (
                 focused
-                and not self._hub_bridge.is_push_in_flight()
                 and time.monotonic() - self._hub_bridge.last_push_at
                 > _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS
             ):
@@ -236,12 +243,11 @@ class HerdrEngine:
         tm = self.windows.window_tm(window)
         if tm is not None and tm.active_window is not window:
             return
-        # Clicking or focusing a pane behind a floating Hub or Peek dismisses it cleanly.
+        # Clicking or focusing a pane behind a floating Hub dismisses it cleanly.
         os_wid = int(window.os_window_id)
         if self.hub_host.is_keeping_open or self.hub_host.restore_pinned(os_wid):
             return
         self.hub.hide_in_os_window(os_wid)
-        self.hub.close_peek_in_os_window(os_wid)
         key, hc_id = self.windows.ensure_bound(window)
         if hc_id:
             self.client.mark_seen(hc_id)
@@ -266,6 +272,7 @@ class HerdrEngine:
             self._bar_bridge.schedule_push(tm)
         if self.windows.tm_session_key(tm) is not None:
             self._recovery.schedule_autosave(tm, reset=False)
+            self._hub_bridge.sync_kitty_state()
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")
@@ -280,8 +287,7 @@ class HerdrEngine:
                 self._bar_bridge.schedule_push(tm)
                 if sess_key is not None and hc_id:
                     self._recovery.schedule_autosave(tm, key_hint=sess_key)
-                    if self._has_live_ui():
-                        self._hub_bridge.schedule_hub_push()
+                    self._hub_bridge.sync_kitty_state()
             if sess_key is not None and getattr(window, "is_focused", False):
                 self.windows.note_last_session_os_window(int(window.os_window_id))
                 if hc_id:
@@ -308,8 +314,6 @@ class HerdrEngine:
             self._hub_bridge.handle_hub_osc(window, payload)
 
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
-        if self.hub.is_peek_window(window):
-            return
         if self.hub.is_bar_window(window):
             self._bar_bridge.discard_ready_wid(int(window.id))
             self.hub.note_bar_closed(int(window.os_window_id))
@@ -343,8 +347,7 @@ class HerdrEngine:
                 self._recovery.save_snapshot_sync(tm, key)
             except RECOVERABLE_ERRORS as exc:
                 log_kitty_error(f"herdr on_close save failed: {exc}")
-            if self._has_live_ui():
-                self._hub_bridge.schedule_hub_push()
+            self._hub_bridge.sync_kitty_state()
             return
 
         if reason == "window" and hc_id:
@@ -356,8 +359,7 @@ class HerdrEngine:
                 self._recovery.record_stream_drop(
                     tm, key, hc_id, has_other_windows=other_hc_windows
                 )
-                if self._has_live_ui():
-                    self._hub_bridge.schedule_hub_push()
+                self._hub_bridge.sync_kitty_state()
                 return
 
             if cause == "closed":
@@ -383,8 +385,7 @@ class HerdrEngine:
                     log_kitty_error(
                         f"herdr on_close drop failed for {key.display}: {exc}"
                     )
-            if self._has_live_ui():
-                self._hub_bridge.schedule_hub_push()
+            self._hub_bridge.sync_kitty_state()
 
     def on_quit(self, _window: Any, data: dict[str, Any]) -> None:
         if not data.get("confirmed"):

@@ -1,6 +1,6 @@
 use crate::daemon::store::{
     LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, parse_seen_label, qualify_address, term_cwd,
-    term_is_live_with_pid, term_is_task, term_label_session, term_root_state,
+    term_is_live_with_pid, term_is_lost, term_is_task, term_label_session, term_root_state,
 };
 use crate::protocol::addr_machine;
 use serde_json::{Value, json};
@@ -59,6 +59,7 @@ pub struct EventTracker {
     seeded: bool,
     hello_core_id: Option<String>,
     hello_core_name: Option<String>,
+    hello_features: HashSet<String>,
     machines: Vec<Value>,
     machines_loaded: bool,
     seen_watermarks: HashMap<String, u64>,
@@ -80,14 +81,40 @@ impl EventTracker {
         self.machines_loaded
     }
 
+    pub fn supports_feature(&self, feat: &str) -> bool {
+        self.hello_features.contains(feat)
+    }
+
     #[cfg(test)]
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
-    #[cfg(test)]
     pub fn terminal(&self, addr: &str) -> Option<&Value> {
         self.terminals.get(addr)
+    }
+
+    pub fn machine(&self, name: &str) -> Option<&Value> {
+        self.machines
+            .iter()
+            .find(|m| m.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    pub fn terminal_size(&self, addr: &str) -> Option<(u16, u16)> {
+        let term = self.terminals.get(addr)?;
+        let cols = term
+            .get("cols")
+            .or_else(|| term.get("size").and_then(|s| s.get("cols")))
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&v| v > 0)?;
+        let rows = term
+            .get("rows")
+            .or_else(|| term.get("size").and_then(|s| s.get("rows")))
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&v| v > 0)?;
+        Some((cols, rows))
     }
 
     pub fn seen_watermarks(&self) -> &HashMap<String, u64> {
@@ -112,6 +139,14 @@ impl EventTracker {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        self.hello_features.clear();
+        if let Some(arr) = hello.get("features").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    self.hello_features.insert(s.to_owned());
+                }
+            }
+        }
     }
 
     /// Replace the cached machine list. Returns `true` if the list changed.
@@ -146,6 +181,36 @@ impl EventTracker {
             self.recently_restarted.remove(addr);
         }
         false
+    }
+
+    /// Answer whether closing `addr` represents a stream loss from RAM without hitting RPCs.
+    /// Returns `None` only when the local cache has not been seeded yet.
+    pub fn is_stream_loss(
+        &mut self,
+        machine: Option<&str>,
+        addr: &str,
+        now: Instant,
+    ) -> Option<bool> {
+        if self.is_lost_or_restarted(addr, now) {
+            return Some(true);
+        }
+        if !self.seeded {
+            return None;
+        }
+        if let Some(m) = machine.filter(|s| !s.is_empty()) {
+            if !self.machines_loaded {
+                return None;
+            }
+            let connected = self
+                .machine(m)
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                == Some("connected");
+            if !connected {
+                return Some(true);
+            }
+        }
+        Some(self.terminals.get(addr).is_some_and(term_is_lost))
     }
 
     /// Normalize a terminal's `parent` address against the local core id/name and known machines:
@@ -602,9 +667,7 @@ impl EventTracker {
             }
             self.seed_snapshot(terms, seq, is_reconnect, now, &mut out);
             out.push(EventAction::RefreshMachines);
-            if is_reconnect {
-                out.push(EventAction::UiDirty { bar: true });
-            }
+            out.push(EventAction::UiDirty { bar: true });
             return out;
         }
 

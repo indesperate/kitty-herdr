@@ -15,7 +15,7 @@ use std::path::Path;
 const OSC_STATE_ORDER: [&str; 5] = ["blocked", "error", "done", "working", "idle"];
 const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct OpenWinInfo {
     pub window_id: i64,
     #[serde(default)]

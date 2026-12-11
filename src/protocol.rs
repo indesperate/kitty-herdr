@@ -37,6 +37,7 @@ pub enum BossMessage {
     Bar(BarState),
     Snapshot(Box<SnapshotMessage>),
     Reply(ReplyMessage),
+    Peek(PeekMessage),
     Hidden,
 }
 
@@ -106,6 +107,28 @@ pub struct ReplyMessage {
     pub error: Option<String>,
     #[serde(default)]
     pub machine: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PeekMessage {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub hc_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub op: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub data_b64: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cols: u16,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub rows: u16,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub interactive: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub finished: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -283,6 +306,18 @@ mod tests {
                 ));
             }
             _ => panic!("expected Snapshot"),
+        }
+
+        let peek_json = r#"{"herdr":"peek","hc_id":"vps/t1","op":"reset","cols":120,"rows":36,"interactive":true}"#;
+        let msg: BossMessage = serde_json::from_str(peek_json).unwrap();
+        match msg {
+            BossMessage::Peek(p) => {
+                assert_eq!(p.hc_id, "vps/t1");
+                assert_eq!(p.op, "reset");
+                assert_eq!((p.cols, p.rows), (120, 36));
+                assert!(p.interactive);
+            }
+            _ => panic!("expected Peek"),
         }
     }
 }

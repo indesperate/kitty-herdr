@@ -34,6 +34,7 @@ pub enum Mode {
     Normal,
     Prompt,
     ConfirmRm,
+    Peek,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,7 @@ pub struct HitMap {
     pub rail_x1: u16,
     pub left_x0: u16,
     pub left_x1: u16,
+    pub peek_view_h: u16,
 }
 
 impl HitMap {

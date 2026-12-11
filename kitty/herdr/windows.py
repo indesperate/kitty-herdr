@@ -464,11 +464,12 @@ class WindowRegistry:
 
         return {"active_tab_index": active_tab_index, "tabs": tabs_data}
 
-    def _event_state_cwd(self, hc_id: str) -> str | None:
+    def _event_state_cwd(self, hc_id: str) -> tuple[str | None, bool]:
         with suppress(*RECOVERABLE_ERRORS):
-            raw = self.client.event_state(hc_id).get("cwd")
-            return str(raw) if raw else None
-        return None
+            state = self.client.event_state(hc_id)
+            raw = state.get("cwd")
+            return (str(raw) if raw else None, bool(state.get("seeded")))
+        return None, False
 
     def _hc_terminal_cwd(self, hc_id: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -477,6 +478,12 @@ class WindowRegistry:
             )
             return term_cwd(info) or None
         return None
+
+    def _resolve_hc_cwd(self, hc_id: str) -> str | None:
+        cwd, seeded = self._event_state_cwd(hc_id)
+        if cwd or seeded:
+            return cwd
+        return self._hc_terminal_cwd(hc_id)
 
     def resolve_cwd(
         self,
@@ -495,10 +502,7 @@ class WindowRegistry:
                 if (
                     (hc_id := self.hc_id(window))
                     and addr_machine(hc_id) is None
-                    and (
-                        hc_cwd := self._event_state_cwd(hc_id)
-                        or self._hc_terminal_cwd(hc_id)
-                    )
+                    and (hc_cwd := self._resolve_hc_cwd(hc_id))
                     and os.path.isdir(hc_cwd)
                 ):
                     return hc_cwd
@@ -510,7 +514,7 @@ class WindowRegistry:
 
         hc_id = self.hc_id(window) if window is not None else None
         if hc_id and addr_machine(hc_id) == target_machine:
-            return self._event_state_cwd(hc_id) or self._hc_terminal_cwd(hc_id)
+            return self._resolve_hc_cwd(hc_id)
         return None
 
     def launch_hc_window(

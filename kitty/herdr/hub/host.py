@@ -6,11 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..common import (
     SessionKey,
-    addr_machine,
-    listing_machine_states,
-    listing_terms_by_addr,
-    term_is_restorable,
-    term_session_name,
+    parse_session_spec,
 )
 
 if TYPE_CHECKING:
@@ -164,30 +160,15 @@ class HubHostController:
         for tm, _ in self._windows.iter_session_tms():
             if tm is not closing_tm:
                 return tm
-        listing = self._client.terminal_list()
-        terms_by_addr = listing_terms_by_addr(listing)
-        machines = listing_machine_states(listing)
-        candidates: list[SessionKey] = []
-        seen: set[SessionKey] = set()
-        for addr, info in terms_by_addr.items():
-            if not term_is_restorable(info):
-                continue
-            sname = term_session_name(addr, terms_by_addr)
-            if not sname:
-                continue
-            m = addr_machine(addr)
-            if m is not None and machines.get(m, "connected") != "connected":
-                continue
-            cand = SessionKey(m, sname)
-            if cand == closing_key or cand in seen:
-                continue
-            seen.add(cand)
-            candidates.append(cand)
-        if not candidates:
+        open_sessions = sorted(k.display for k in self._windows.open_session_keys())
+        picked = self._client.plan_host_replacement(
+            closing_key.display if closing_key is not None else None,
+            open_sessions=open_sessions,
+        )
+        if not picked:
             return None
-        candidates.sort(key=lambda k: (0 if k.machine is None else 1, k.display))
         with self.keep_open():
-            new_os_wid = open_session(candidates[0])
+            new_os_wid = open_session(parse_session_spec(picked))
         return self._windows.boss.os_window_map.get(new_os_wid)
 
     def prepare_host_replacement(

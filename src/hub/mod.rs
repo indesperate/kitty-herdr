@@ -1,4 +1,5 @@
 pub mod model;
+pub mod peek;
 pub mod state;
 pub mod tiles;
 pub mod ui;
@@ -159,6 +160,11 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                     }
                     BossMessage::Reply(reply) => {
                         if ctrl.apply_reply(reply) {
+                            dirty = true;
+                        }
+                    }
+                    BossMessage::Peek(peek) => {
+                        if ctrl.apply_peek(peek) {
                             dirty = true;
                         }
                     }

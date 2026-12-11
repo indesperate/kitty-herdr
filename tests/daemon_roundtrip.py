@@ -167,6 +167,10 @@ class MockHerdrCore:
         self.removed: list[str] = []
         self.puts: list[tuple[str, str, bytes]] = []
         self.runs: list[dict[str, Any]] = []
+        self.peek_resizes: list[tuple[int, int]] = []
+        self.peek_facts: list[dict[str, Any]] = []
+        self.peek_inputs: list[bytes] = []
+        self.peek_closed = False
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(str(sock_path))
@@ -260,6 +264,16 @@ class MockHerdrCore:
                         break
                     payload = bytes(buf[FRAME_HDR.size : FRAME_HDR.size + length])
                     del buf[: FRAME_HDR.size + length]
+                    if ch == 42:
+                        if kind == 0:
+                            self.peek_inputs.append(payload)
+                        elif kind == 2:
+                            self.peek_closed = True
+                        elif kind == 3 and len(payload) >= 4:
+                            self.peek_resizes.append(struct.unpack("<HH", payload[:4]))
+                        elif kind == 5:
+                            self.peek_facts.append(json.loads(payload.decode("utf-8")))
+                        continue
                     if ch != 0 or kind != 0:
                         continue
                     req = json.loads(payload.decode("utf-8"))
@@ -564,6 +578,57 @@ class MockHerdrCore:
             )
             return
 
+        if method == "terminal.attach":
+            target = params.get("terminal", "")
+            if target == "t_done":
+                _send_frame(
+                    conn,
+                    0,
+                    0,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "error": {
+                                "code": -32000,
+                                "message": "already finished",
+                                "data": {"kind": "finished"},
+                            },
+                        }
+                    ).encode(),
+                )
+                return
+            _send_frame(
+                conn,
+                0,
+                0,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"channel": 42, "cols": 111, "rows": 33},
+                    }
+                ).encode(),
+            )
+            _send_frame(conn, 42, 7, struct.pack("<HH", 111, 33))
+            _send_frame(conn, 42, 0, b"\x1b[36mHELLO_PEEK\x1b[0m\r\n")
+            return
+
+        if method == "terminal.read":
+            _send_frame(
+                conn,
+                0,
+                0,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"text": "TASK_DONE_LINE1\nTASK_DONE_LINE2\n"},
+                    }
+                ).encode(),
+            )
+            return
+
         _send_frame(
             conn, 0, 0, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}).encode()
         )
@@ -771,6 +836,8 @@ def main() -> None:
         fake_boss = FakeKittyPeerBoss()
         bells: list[str] = []
         dirty: list[bool] = []
+        pushed_snaps: list[tuple[str, tuple[int, int, int, int], bool, str | None, int | None]] = []
+        peek_events: list[dict[str, Any]] = []
         transport = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
         client = HerdrClient(transport)
         store = WorkspaceStore(client)
@@ -778,6 +845,10 @@ def main() -> None:
             client,
             on_bell=bells.append,
             on_ui_dirty=dirty.append,
+            on_hub_snapshot=lambda sj, cnt, sh, vw, tw: pushed_snaps.append(
+                (sj, cnt, sh, vw, tw)
+            ),
+            on_peek=peek_events.append,
         )
         transport.subscribe(sub.handle_message)
         # Start with KittyPeerMon wakeup (ZERO polling!).
@@ -1004,6 +1075,115 @@ def main() -> None:
             assert "alpha" not in parsed_kill["session_panes"], (
                 "expected eager EventLines removal to prune alpha immediately"
             )
+
+            # 8c. S1-S5 E2E: 1-hop snapshot push, RAM lookups & Rust planning, claim_startup, zero-resize Peek
+            pushed_snaps.clear()
+            client.sync_kitty_windows(
+                ["work"],
+                {
+                    "t1": {
+                        "window_id": 5,
+                        "tab_title": "code",
+                        "window_title": "nvim",
+                        "session": "work",
+                    }
+                },
+                {},
+                hub_visible=True,
+                has_bars=True,
+                force_push=True,
+                shown=True,
+                view="tree",
+                target_wid=77,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not pushed_snaps:
+                fake_boss.pump_main_loop(0.05)
+            assert pushed_snaps, "expected 1-hop hub_snapshot push from sync_kitty_windows"
+            sj, cnt, sh, vw, tw = pushed_snaps[-1]
+            assert len(cnt) == 4 and sh is True and vw == "tree" and tw == 77
+            assert "work" in json.loads(sj)["session_panes"]
+
+            # S3 RAM lookups & planning (0 terminal.list RPCs)
+            list_before_plan = srv.terminal_list_calls
+            mach = client.lookup_machine("vps")
+            assert mach is not None and mach.get("host") == "vps-host.lan"
+            t1_info = client.terminal_info("t1", session="work")
+            assert t1_info is not None and t1_info.get("cwd") == "/tmp/work"
+            assert t1_info.get("default_title") == "nvim"
+            assert client.is_stream_loss(None, "t1") is False
+            picked = client.pick_new_session_key(None, open_sessions=["work"])
+            assert picked.get("name") and picked["name"] != "work"
+            repl = client.plan_host_replacement("work", open_sessions=["work"])
+            assert repl == "vps:api", f"expected 'vps:api', got {repl!r}"
+            plan = client.plan_open_session(None, "work")
+            assert plan.get("tabs") and plan["tabs"][0]["panes"][0]["hc_id"] == "t1"
+            startup = client.claim_startup()
+            assert startup is not None and startup.get("kind") in (
+                "single",
+                "multi_direct",
+                "multi",
+            ), f"unexpected claim_startup result: {startup!r}"
+            assert srv.terminal_list_calls == list_before_plan, (
+                "S3/S4 planning ops should run from EventLines RAM with 0 terminal.list RPCs"
+            )
+
+            # S5 Zero-resize multiplexed Peek stream + input + stop + finished-task read fallback
+            peek_events.clear()
+            client.peek_start("t1")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                e.get("op") == "data" for e in peek_events
+            ):
+                fake_boss.pump_main_loop(0.05)
+            reset_ev = next(e for e in peek_events if e.get("op") == "reset")
+            assert (reset_ev["cols"], reset_ev["rows"]) == (111, 33)
+            assert reset_ev["interactive"] is True
+            data_bytes = b"".join(
+                base64.b64decode(e["data_b64"])
+                for e in peek_events
+                if e.get("op") == "data"
+            )
+            assert b"HELLO_PEEK" in data_bytes, f"missing peek output: {data_bytes!r}"
+            assert srv.peek_resizes == [], (
+                f"zero-resize Peek must NEVER send KIND_RESIZE, got {srv.peek_resizes}"
+            )
+            assert any(
+                f.get("size") == {"cols": 111, "rows": 33} for f in srv.peek_facts
+            ), f"expected KIND_FACTS size ack, got {srv.peek_facts}"
+
+            client.peek_input(base64.b64encode(b"echo hi\r").decode("ascii"))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and b"echo hi\r" not in b"".join(srv.peek_inputs):
+                time.sleep(0.02)
+            assert b"echo hi\r" in b"".join(srv.peek_inputs)
+
+            client.peek_stop()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not srv.peek_closed:
+                time.sleep(0.02)
+            assert srv.peek_closed, "expected peek_stop to send KIND_CLOSE on peek channel"
+
+            # Finished task falls back to terminal.read with CRLF normalization
+            peek_events.clear()
+            client.peek_start("t_done")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                e.get("op") == "closed" for e in peek_events
+            ):
+                fake_boss.pump_main_loop(0.05)
+            done_reset = next(e for e in peek_events if e.get("op") == "reset")
+            assert done_reset["interactive"] is False
+            done_data = b"".join(
+                base64.b64decode(e["data_b64"])
+                for e in peek_events
+                if e.get("op") == "data"
+            )
+            assert done_data == b"TASK_DONE_LINE1\r\nTASK_DONE_LINE2\r\n", (
+                f"unexpected finished-task fallback data: {done_data!r}"
+            )
+            done_closed = next(e for e in peek_events if e.get("op") == "closed")
+            assert done_closed["finished"] is True
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
 
             # 9. First-launch sync-before-start & inject_peer fallback regressions
@@ -1013,7 +1193,7 @@ def main() -> None:
             fake_boss.close()
             srv.close()
     print(
-        "Python Boss (KittyPeerMon 0-poll) -> daemon (EventLines/MirrorSync/put_files) "
+        "Python Boss (KittyPeerMon 0-poll) -> daemon (S1-S5: 1-hop push/plan/startup/0-resize Peek) "
         "-> launch-pane -> hub E2E: OK"
     )
 

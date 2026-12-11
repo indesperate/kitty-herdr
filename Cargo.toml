@@ -24,6 +24,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tui-input = { version = "0.15", default-features = false }
 unicode-width = "0.2"
+vt100 = "0.18"
 vte = "0.15"
 walkdir = "2"
 which = "7"

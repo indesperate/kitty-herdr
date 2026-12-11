@@ -105,6 +105,12 @@ pub fn term_is_live_with_pid(term: &Value) -> bool {
         && term.get("pid").is_some_and(|p| !p.is_null())
 }
 
+pub fn term_is_lost(term: &Value) -> bool {
+    term.get("state").and_then(Value::as_str) == Some("live")
+        && (term.get("pid").is_none_or(Value::is_null)
+            || term.get("reason").is_some_and(|r| !r.is_null()))
+}
+
 pub fn listing_terms_by_addr(listing: Option<&Value>) -> HashMap<String, &Value> {
     let mut out = HashMap::new();
     let Some(terms) = listing

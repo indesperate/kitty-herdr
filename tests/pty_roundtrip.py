@@ -25,6 +25,7 @@ from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
     encode_hub_hidden_dcs,
+    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
 )
@@ -283,17 +284,73 @@ def test_hub(bin_path: str) -> None:
         ), f"bad create: {acts!r}"
         req_id = acts[0]["id"]
 
-        # Reply from Boss, then send Hidden + fresh shown snapshot, then press Escape -> emits `back`.
+        # Reply from Boss, then send Hidden + fresh shown snapshot on inbox view.
         os.write(fd, encode_hub_reply_dcs(req_id))
         os.write(fd, encode_hub_hidden_dcs())
         time.sleep(0.04)
         os.write(
             fd,
             encode_hub_snapshot_dcs(
-                snap_json, shown=True, view="tree", current_session="dev"
+                snap_json, shown=True, view="inbox", current_session="dev"
             ),
         )
         time.sleep(0.06)
+
+        # S5: Press 'p' to open zero-resize in-Hub vt100 Peek -> emits `peek_start`.
+        os.write(fd, b"p")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts and acts[0] == {"action": "peek_start", "hc_id": "t1"}, (
+            f"expected peek_start: {acts!r}"
+        )
+
+        # Stream reset (118x35, larger than Hub 100x24 -> 0 resize) + ANSI VT output.
+        os.write(
+            fd,
+            encode_hub_peek_dcs(
+                {
+                    "event": "peek",
+                    "hc_id": "t1",
+                    "op": "reset",
+                    "cols": 118,
+                    "rows": 35,
+                    "interactive": True,
+                }
+            ),
+        )
+        os.write(
+            fd,
+            encode_hub_peek_dcs(
+                {
+                    "event": "peek",
+                    "hc_id": "t1",
+                    "op": "data",
+                    "data_b64": base64.b64encode(
+                        b"\x1b[32mPEEK_LIVE_OK\x1b[0m\r\n"
+                    ).decode("ascii"),
+                }
+            ),
+        )
+        rendered = read_until_bytes(fd, b"PEEK_LIVE_OK", timeout=2.0)
+        assert b"PEEK_LIVE_OK" in rendered, f"Peek VT output missing: {rendered!r}"
+        assert b"LIVE" in rendered, f"Peek LIVE badge missing: {rendered!r}"
+        assert b"118" in rendered and b"35" in rendered, (
+            f"Peek target dims missing: {rendered!r}"
+        )
+
+        # Enter interactive typing (`i`), send `hi`, exit typing (`Ctrl+]`), close Peek (`Esc`).
+        os.write(fd, b"i")
+        time.sleep(0.03)
+        os.write(fd, b"hi\x1d\x1b[27u")
+        _, acts = read_osc_actions(fd, wait_count=2)
+        in_acts = [a for a in acts if a.get("action") == "peek_input"]
+        assert in_acts, f"expected peek_input OSC: {acts!r}"
+        typed = b"".join(base64.b64decode(a["data_b64"]) for a in in_acts)
+        assert typed == b"hi", f"unexpected peek_input bytes: {typed!r}"
+        assert any(a == {"action": "peek_stop"} for a in acts), (
+            f"expected peek_stop OSC on Esc: {acts!r}"
+        )
+
+        # Hub is back in Normal mode in 0ms; pressing Escape now emits `back`.
         os.write(fd, b"\x1b[27u")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts and acts[0] == {"action": "back"}, (
@@ -316,7 +373,7 @@ def main() -> None:
     test_bar(bin_path)
     print("  bar PTY roundtrip (clicks + status_notice + 2B tab drag): OK")
     test_hub(bin_path)
-    print("  hub PTY roundtrip (zero-double-JSON + elapsed/unseen): OK")
+    print("  hub PTY roundtrip (zero-double-JSON + elapsed/unseen + S5 vt100 Peek): OK")
 
 
 if __name__ == "__main__":

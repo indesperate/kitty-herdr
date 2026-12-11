@@ -328,6 +328,153 @@ class HerdrClient:
             on_error=on_error,
         )
 
+    def sync_kitty_windows(
+        self,
+        open_sessions: list[str],
+        win_by_hc_id: dict[str, dict[str, Any]],
+        open_snaps: dict[str, Any],
+        *,
+        hub_visible: bool,
+        has_bars: bool,
+        force_push: bool = False,
+        shown: bool = False,
+        view: str | None = None,
+        target_wid: int | None = None,
+    ) -> None:
+        self.transport.notify(
+            "sync_kitty_windows",
+            {
+                "open_sessions": open_sessions,
+                "win_by_hc_id": win_by_hc_id,
+                "open_snaps": open_snaps,
+                "hub_visible": hub_visible,
+                "has_bars": has_bars,
+                "force_push": force_push,
+                "shown": shown,
+                "view": view,
+                "target_wid": target_wid,
+            },
+        )
+
+    def lookup_machine(
+        self, name: str, *, timeout: float | None = None
+    ) -> dict[str, Any] | None:
+        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+        res = self.transport.request_sync(
+            "lookup_machine", {"name": name}, timeout=eff_timeout
+        )
+        return res if isinstance(res, dict) else None
+
+    def terminal_info(
+        self, addr: str, *, session: str = "", timeout: float | None = None
+    ) -> dict[str, Any] | None:
+        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+        res = self.transport.request_sync(
+            "terminal_info",
+            {"addr": addr, "session": session},
+            timeout=eff_timeout,
+        )
+        return res if isinstance(res, dict) else None
+
+    def terminal_info_async(
+        self,
+        addr: str,
+        *,
+        session: str = "",
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
+        return self.transport.request_async(
+            "terminal_info",
+            {"addr": addr, "session": session},
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=eff_timeout,
+        )
+
+    def is_stream_loss(
+        self, machine: str | None, addr: str, *, timeout: float | None = None
+    ) -> bool:
+        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+        res = self.transport.request_sync(
+            "is_stream_loss",
+            {"machine": machine, "addr": addr},
+            timeout=eff_timeout,
+        )
+        return bool(res)
+
+    def pick_new_session_key(
+        self, machine: str | None, *, open_sessions: list[str] | None = None
+    ) -> dict[str, Any]:
+        res = self.transport.request_sync(
+            "pick_new_session_key",
+            {"machine": machine, "open_sessions": open_sessions or []},
+            timeout=_EVENT_STATE_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def plan_host_replacement(
+        self,
+        closing_session: str | None,
+        *,
+        open_sessions: list[str] | None = None,
+    ) -> str | None:
+        res = self.transport.request_sync(
+            "plan_host_replacement",
+            {
+                "session": closing_session or "",
+                "open_sessions": open_sessions or [],
+            },
+        )
+        if isinstance(res, dict) and (raw := res.get("session")):
+            return str(raw)
+        return None
+
+    def plan_open_session(self, machine: str | None, name: str) -> dict[str, Any]:
+        res = self.transport.request_sync(
+            "plan_open_session",
+            {"machine": machine, "name": name},
+        )
+        return res if isinstance(res, dict) else {}
+
+    def plan_open_session_async(
+        self,
+        machine: str | None,
+        name: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "plan_open_session",
+            {"machine": machine, "name": name},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def claim_startup(self) -> dict[str, Any] | None:
+        res = self.transport.request_sync("claim_startup", {})
+        return res if isinstance(res, dict) else None
+
+    def peek_start(self, addr: str, *, history: int = 2000) -> None:
+        if addr:
+            self.transport.notify(
+                "peek_start",
+                {"addr": addr, "params": {"history": history}},
+            )
+
+    def peek_input(self, data_b64: str) -> None:
+        if data_b64:
+            self.transport.notify(
+                "peek_input",
+                {"params": {"data_b64": data_b64}},
+            )
+
+    def peek_stop(self) -> None:
+        self.transport.notify("peek_stop", {})
+
     def event_state(self, addr: str) -> dict[str, Any]:
         res = self.transport.request_sync(
             "event_state", {"addr": addr}, timeout=_EVENT_STATE_TIMEOUT
@@ -386,12 +533,19 @@ class HcEventSubscriber:
         on_restarted: Callable[[str], None] | None = None,
         on_resync: Callable[[], None] | None = None,
         on_ui_dirty: Callable[[bool], None] | None = None,
+        on_hub_snapshot: Callable[
+            [str, tuple[int, int, int, int], bool, str | None, int | None], None
+        ]
+        | None = None,
+        on_peek: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._client = client
         self._on_bell = on_bell
         self._on_restarted = on_restarted
         self._on_resync = on_resync
         self._on_ui_dirty = on_ui_dirty
+        self._on_hub_snapshot = on_hub_snapshot
+        self._on_peek = on_peek
 
     def session_for_addr(self, addr: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -418,5 +572,28 @@ class HcEventSubscriber:
         elif ev == "ui_dirty":
             if self._on_ui_dirty is not None:
                 self._on_ui_dirty(bool(msg.get("bar")))
+        elif ev == "hub_snapshot":
+            if self._on_hub_snapshot is not None:
+                snap_json = msg.get("snapshot_json")
+                raw_counts = msg.get("counts") or (0, 0, 0, 0)
+                if isinstance(snap_json, str) and snap_json:
+                    counts = (
+                        int(raw_counts[0]),
+                        int(raw_counts[1]),
+                        int(raw_counts[2]),
+                        int(raw_counts[3]),
+                    )
+                    raw_view = msg.get("view")
+                    raw_twid = msg.get("target_wid")
+                    self._on_hub_snapshot(
+                        snap_json,
+                        counts,
+                        bool(msg.get("shown")),
+                        str(raw_view) if raw_view else None,
+                        int(raw_twid) if raw_twid is not None else None,
+                    )
+        elif ev == "peek":
+            if self._on_peek is not None:
+                self._on_peek(msg)
         elif ev == "log" and (text := str(msg.get("message") or "")):
             log_kitty_error(text)

@@ -51,6 +51,8 @@ pub enum KeyCode {
     Down,
     Home,
     End,
+    PageUp,
+    PageDown,
     Char(char),
 }
 
@@ -352,6 +354,8 @@ impl InputPerformer {
                 1 | 7 => KeyCode::Home,
                 3 => KeyCode::Delete,
                 4 | 8 => KeyCode::End,
+                5 => KeyCode::PageUp,
+                6 => KeyCode::PageDown,
                 _ => return,
             },
             'u' => {
@@ -374,6 +378,8 @@ impl InputPerformer {
                     57351 => KeyCode::Right,
                     57352 => KeyCode::Up,
                     57353 => KeyCode::Down,
+                    57354 => KeyCode::PageUp,
+                    57355 => KeyCode::PageDown,
                     57356 => KeyCode::Home,
                     57357 => KeyCode::End,
                     c => {
@@ -438,32 +444,23 @@ impl Perform for InputPerformer {
                 code: KeyCode::Enter,
                 mods: plain,
             })),
-            0x01 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('a'),
+            0x01..=0x1a => {
+                let ch = (b'a' + (byte - 1)) as char;
+                self.push_event(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Char(ch),
+                    mods: ctrl,
+                }));
+            }
+            0x1c => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('\\'),
                 mods: ctrl,
             })),
-            0x02 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('b'),
+            0x1d => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char(']'),
                 mods: ctrl,
             })),
-            0x05 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('e'),
-                mods: ctrl,
-            })),
-            0x06 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('f'),
-                mods: ctrl,
-            })),
-            0x0b => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('k'),
-                mods: ctrl,
-            })),
-            0x15 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('u'),
-                mods: ctrl,
-            })),
-            0x17 => self.push_event(TermEvent::Key(KeyEvent {
-                code: KeyCode::Char('w'),
+            0x1f => self.push_event(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('_'),
                 mods: ctrl,
             })),
             _ => {}

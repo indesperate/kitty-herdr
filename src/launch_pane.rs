@@ -15,13 +15,7 @@ use std::time::Duration;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_HISTORY: &str = "2000";
 const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
-const WRAPPER_BIN_NAMES: [&str; 5] = [
-    "hc",
-    "herdr-core",
-    "herdr-hc-wrap",
-    "herdr-hc-task",
-    "herdr-hc-peek",
-];
+const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"];
 
 #[derive(Debug, Clone, Args)]
 pub struct LaunchPaneArgs {

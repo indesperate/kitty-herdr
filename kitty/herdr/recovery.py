@@ -16,11 +16,10 @@ from .common import (
     schedule_kitty_timer,
     snapshot_layout_payload,
     term_is_live_with_pid,
-    term_is_lost,
     term_is_task,
     term_session_name,
 )
-from .rpc import HerdrClient, HerdrRPCError
+from .rpc import HerdrClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -223,26 +222,10 @@ class RecoveryManager:
         self._sync_pending_recovery()
 
     def is_stream_loss(self, key: SessionKey, hc_id: str) -> bool:
-        if self._is_lost_or_restarted(hc_id):
-            return True
-        if key.machine is not None:
-            try:
-                listing = self._client.terminal_list()
-            except RECOVERABLE_ERRORS:
-                return True
-            if listing_machine_states(listing).get(key.machine) != "connected":
-                return True
-            term = listing_terms_by_addr(listing).get(hc_id)
-            return term_is_lost(term) if term is not None else False
         try:
-            term = self._client.terminal_get(
-                hc_id, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
-            )
-        except HerdrRPCError:
-            return False
+            return self._client.is_stream_loss(key.machine, hc_id)
         except RECOVERABLE_ERRORS:
             return True
-        return term_is_lost(term)
 
     def _recovery_key_for_addr(self, addr: str) -> SessionKey | None:
         for key, addrs in self._dropped_panes.items():
@@ -265,7 +248,9 @@ class RecoveryManager:
     ) -> Any:
         if term is None and (is_task is None or not title):
             with suppress(*RECOVERABLE_ERRORS):
-                term = self._client.terminal_get(hc_id)
+                info = self._client.terminal_info(hc_id, session=key.display)
+                if info is not None and isinstance(info.get("terminal"), dict):
+                    term = info["terminal"]
         eff_is_task = (
             term_is_task(term)
             if (is_task is None and term is not None)

@@ -22,6 +22,9 @@ pub const MAX_FRAME_PAYLOAD: usize = 16 << 20;
 pub const KIND_DATA: u8 = 0;
 pub const KIND_CREDIT: u8 = 1;
 pub const KIND_CLOSE: u8 = 2;
+pub const KIND_RESIZE: u8 = 3;
+pub const KIND_FACTS: u8 = 5;
+pub const KIND_SIZE_CONTROL: u8 = 7;
 pub const CREDIT_THRESHOLD: usize = 64 * 1024;
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -268,9 +271,39 @@ pub fn is_read_only_method(method: &str) -> bool {
 }
 
 #[derive(Debug)]
+pub enum PeekStreamEvent {
+    Opened {
+        stream_id: u64,
+        addr: String,
+        cols: u16,
+        rows: u16,
+        interactive: bool,
+    },
+    Data {
+        stream_id: u64,
+        bytes: Bytes,
+    },
+    Resize {
+        stream_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Closed {
+        stream_id: u64,
+        reason: String,
+    },
+    AttachFailed {
+        stream_id: u64,
+        addr: String,
+        error: RpcError,
+    },
+}
+
+#[derive(Debug)]
 pub enum TransportEvent {
     Connected { hello: Value, is_reconnect: bool },
     Event { msg: Value, is_reconnect: bool },
+    Peek(PeekStreamEvent),
     Log(String),
 }
 
@@ -280,9 +313,28 @@ struct PendingRpc {
     reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
 }
 
+enum TransportCmd {
+    Rpc(PendingRpc),
+    PeekStart {
+        stream_id: u64,
+        addr: String,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        use_size_control: bool,
+    },
+    PeekInput {
+        stream_id: u64,
+        data: Bytes,
+    },
+    PeekStop {
+        stream_id: u64,
+    },
+}
+
 #[derive(Clone)]
 pub struct TransportHandle {
-    cmd_tx: mpsc::UnboundedSender<PendingRpc>,
+    cmd_tx: mpsc::UnboundedSender<TransportCmd>,
 }
 
 impl TransportHandle {
@@ -294,11 +346,11 @@ impl TransportHandle {
     ) -> Result<Value, RpcError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(PendingRpc {
+            .send(TransportCmd::Rpc(PendingRpc {
                 method: method.to_owned(),
                 params,
                 reply: Some(tx),
-            })
+            }))
             .map_err(|_| RpcError::connection("herdr-core transport is closed"))?;
         match timeout(call_timeout, rx).await {
             Ok(Ok(res)) => res,
@@ -322,11 +374,40 @@ impl TransportHandle {
     }
 
     pub fn call_fire_and_forget(&self, method: &str, params: Value) {
-        let _ = self.cmd_tx.send(PendingRpc {
+        let _ = self.cmd_tx.send(TransportCmd::Rpc(PendingRpc {
             method: method.to_owned(),
             params,
             reply: None,
+        }));
+    }
+
+    pub fn peek_start(
+        &self,
+        stream_id: u64,
+        addr: String,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        use_size_control: bool,
+    ) {
+        let _ = self.cmd_tx.send(TransportCmd::PeekStart {
+            stream_id,
+            addr,
+            cols,
+            rows,
+            history,
+            use_size_control,
         });
+    }
+
+    pub fn peek_input(&self, stream_id: u64, data: Bytes) {
+        let _ = self
+            .cmd_tx
+            .send(TransportCmd::PeekInput { stream_id, data });
+    }
+
+    pub fn peek_stop(&self, stream_id: u64) {
+        let _ = self.cmd_tx.send(TransportCmd::PeekStop { stream_id });
     }
 }
 
@@ -348,7 +429,7 @@ pub fn spawn_transport(
 async fn run_transport_actor(
     socket_path_override: Option<PathBuf>,
     auto_start_enabled: bool,
-    mut cmd_rx: mpsc::UnboundedReceiver<PendingRpc>,
+    mut cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     ev_tx: mpsc::UnboundedSender<TransportEvent>,
 ) {
     let mut backoff = BACKOFF_INITIAL;
@@ -370,7 +451,7 @@ async fn run_transport_actor(
                 Ok(p) => p,
                 Err(msg) => {
                     let _ = ev_tx.send(TransportEvent::Log(msg));
-                    if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                    if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued, &ev_tx).await {
                         break;
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -390,14 +471,14 @@ async fn run_transport_actor(
                 {
                     maybe_auto_start(&mut daemon_proc, &mut last_start_at, &ev_tx);
                 }
-                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued, &ev_tx).await {
                     break;
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 continue;
             }
             Err(_) => {
-                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued, &ev_tx).await {
                     break;
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -413,7 +494,7 @@ async fn run_transport_actor(
                     err.display_message()
                 )));
                 fail_queued(&mut queued, &err);
-                if !sleep_or_queue(BACKOFF_MAX, &mut cmd_rx, &mut queued).await {
+                if !sleep_or_queue(BACKOFF_MAX, &mut cmd_rx, &mut queued, &ev_tx).await {
                     break;
                 }
                 continue;
@@ -436,7 +517,7 @@ async fn run_transport_actor(
         if !keep_running {
             break;
         }
-        if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+        if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued, &ev_tx).await {
             break;
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -475,8 +556,9 @@ fn maybe_auto_start(
 /// Wait for `delay` while accepting queued commands; returns `false` if all handles dropped.
 async fn sleep_or_queue(
     delay: Duration,
-    cmd_rx: &mut mpsc::UnboundedReceiver<PendingRpc>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<TransportCmd>,
     queued: &mut Vec<PendingRpc>,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
 ) -> bool {
     let wake = sleep(delay);
     tokio::pin!(wake);
@@ -484,11 +566,19 @@ async fn sleep_or_queue(
         tokio::select! {
             () = &mut wake => return true,
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(cmd) => {
+                Some(TransportCmd::Rpc(cmd)) => {
                     if cmd.reply.as_ref().is_none_or(|tx| !tx.is_closed()) {
                         queued.push(cmd);
                     }
                 }
+                Some(TransportCmd::PeekStart { stream_id, addr, .. }) => {
+                    let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::AttachFailed {
+                        stream_id,
+                        addr,
+                        error: RpcError::connection("herdr-core is not connected"),
+                    }));
+                }
+                Some(TransportCmd::PeekInput { .. } | TransportCmd::PeekStop { .. }) => {}
                 None => return false,
             }
         }
@@ -575,6 +665,21 @@ async fn perform_hello(
     .map_err(|_| RpcError::timeout("herdr-core hello handshake timed out"))?
 }
 
+struct PendingPeekAttach {
+    req_id: u64,
+    stream_id: u64,
+    addr: String,
+    cols: u16,
+    rows: u16,
+    interactive: bool,
+    cancelled: bool,
+}
+
+struct ActivePeek {
+    stream_id: u64,
+    channel: u32,
+}
+
 struct SessionState {
     next_id: u64,
     pending: HashMap<u64, Option<oneshot::Sender<Result<Value, RpcError>>>>,
@@ -583,6 +688,8 @@ struct SessionState {
     event_buf: Vec<u8>,
     last_seq: u64,
     min_seq: u64,
+    peek_pending: Option<PendingPeekAttach>,
+    peek_active: Option<ActivePeek>,
     credit: HashMap<u32, usize>,
     unknown_frames: HashMap<u32, Vec<(u8, Bytes)>>,
     unknown_bytes: usize,
@@ -598,18 +705,46 @@ impl SessionState {
             event_buf: Vec::new(),
             last_seq: 0,
             min_seq: 0,
+            peek_pending: None,
+            peek_active: None,
             credit: HashMap::new(),
             unknown_frames: HashMap::new(),
             unknown_bytes: 0,
         }
     }
 
-    fn fail_all(&mut self, err: &RpcError) {
+    fn fail_all(&mut self, err: &RpcError, ev_tx: &mpsc::UnboundedSender<TransportEvent>) {
         for (_, tx) in self.pending.drain() {
             if let Some(tx) = tx {
                 let _ = tx.send(Err(err.clone()));
             }
         }
+        if let Some(p) = self.peek_pending.take()
+            && !p.cancelled
+        {
+            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::AttachFailed {
+                stream_id: p.stream_id,
+                addr: p.addr,
+                error: err.clone(),
+            }));
+        }
+        if let Some(a) = self.peek_active.take() {
+            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::Closed {
+                stream_id: a.stream_id,
+                reason: err.display_message(),
+            }));
+        }
+    }
+
+    fn take_unknown_channel(&mut self, ch: u32) -> Vec<(u8, Bytes)> {
+        let buffered = self.unknown_frames.remove(&ch).unwrap_or_default();
+        let removed_bytes: usize = buffered.iter().map(|(_, p)| p.len()).sum();
+        self.unknown_bytes = self.unknown_bytes.saturating_sub(removed_bytes);
+        if self.sub_req_id.is_none() && self.peek_pending.is_none() {
+            self.unknown_frames.clear();
+            self.unknown_bytes = 0;
+        }
+        buffered
     }
 }
 
@@ -640,10 +775,27 @@ async fn send_rpc_frame(
     Ok(id)
 }
 
+async fn close_active_peek(
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+) -> io::Result<()> {
+    if let Some(active) = st.peek_active.take() {
+        st.credit.remove(&active.channel);
+        framed
+            .send(Frame {
+                channel: active.channel,
+                kind: KIND_CLOSE,
+                payload: Bytes::from_static(b"{}"),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
 /// Runs one established framed connection. Returns `false` if command channel closed (shutdown).
 async fn run_framed_session(
     mut framed: Framed<UnixStream, FrameCodec>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<PendingRpc>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<TransportCmd>,
     queued: &mut Vec<PendingRpc>,
     ev_tx: &mpsc::UnboundedSender<TransportEvent>,
     subscribed_once: &mut bool,
@@ -656,7 +808,7 @@ async fn run_framed_session(
         Ok(id) => st.sub_req_id = Some(id),
         Err(e) => {
             let err = RpcError::connection(format!("herdr-core write failed: {e}"));
-            st.fail_all(&err);
+            st.fail_all(&err, ev_tx);
             return true;
         }
     }
@@ -670,7 +822,7 @@ async fn run_framed_session(
             send_rpc_frame(&mut framed, &mut st, &cmd.method, cmd.params, cmd.reply).await
         {
             let err = RpcError::connection(format!("herdr-core write failed: {e}"));
-            st.fail_all(&err);
+            st.fail_all(&err, ev_tx);
             return true;
         }
     }
@@ -689,11 +841,11 @@ async fn run_framed_session(
                     Some(Err(e)) => {
                         let msg = format!("herdr-core read/framing error: {e}");
                         let _ = ev_tx.send(TransportEvent::Log(msg.clone()));
-                        st.fail_all(&RpcError::connection(msg));
+                        st.fail_all(&RpcError::connection(msg), ev_tx);
                         return true;
                     }
                     None => {
-                        st.fail_all(&RpcError::connection("herdr-core closed connection"));
+                        st.fail_all(&RpcError::connection("herdr-core closed connection"), ev_tx);
                         return true;
                     }
                 };
@@ -705,24 +857,119 @@ async fn run_framed_session(
                     ev_tx,
                     subscribed_once,
                 ).await {
-                    st.fail_all(&err);
+                    st.fail_all(&err, ev_tx);
                     return true;
                 }
             }
 
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(cmd) => {
+                Some(TransportCmd::Rpc(cmd)) => {
                     if cmd.reply.as_ref().is_some_and(|tx| tx.is_closed()) {
                         continue;
                     }
                     if let Err(e) = send_rpc_frame(&mut framed, &mut st, &cmd.method, cmd.params, cmd.reply).await {
                         let err = RpcError::connection(format!("herdr-core write failed: {e}"));
-                        st.fail_all(&err);
+                        st.fail_all(&err, ev_tx);
+                        return true;
+                    }
+                }
+                Some(TransportCmd::PeekStart {
+                    stream_id,
+                    addr,
+                    cols,
+                    rows,
+                    history,
+                    use_size_control,
+                }) => {
+                    if let Some(p) = st.peek_pending.as_mut() {
+                        p.cancelled = true;
+                    }
+                    if let Err(e) = close_active_peek(&mut framed, &mut st).await {
+                        let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+                        st.fail_all(&err, ev_tx);
+                        return true;
+                    }
+                    let params = if use_size_control {
+                        json!({
+                            "terminal": addr,
+                            "cols": cols,
+                            "rows": rows,
+                            "history": history,
+                            "size_control": true,
+                            "resumed": true,
+                        })
+                    } else {
+                        json!({
+                            "terminal": addr,
+                            "cols": cols,
+                            "rows": rows,
+                            "history": history,
+                            "observe": true,
+                            "resize_notifications": true,
+                        })
+                    };
+                    match send_rpc_frame(&mut framed, &mut st, "terminal.attach", params, None).await {
+                        Ok(req_id) => {
+                            st.peek_pending = Some(PendingPeekAttach {
+                                req_id,
+                                stream_id,
+                                addr,
+                                cols,
+                                rows,
+                                interactive: use_size_control,
+                                cancelled: false,
+                            });
+                        }
+                        Err(e) => {
+                            let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+                            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::AttachFailed {
+                                stream_id,
+                                addr,
+                                error: err.clone(),
+                            }));
+                            st.fail_all(&err, ev_tx);
+                            return true;
+                        }
+                    }
+                }
+                Some(TransportCmd::PeekInput { stream_id, data }) => {
+                    if !data.is_empty()
+                        && let Some(active) = st.peek_active.as_ref()
+                        && active.stream_id == stream_id
+                        && let Err(e) = framed
+                            .send(Frame {
+                                channel: active.channel,
+                                kind: KIND_DATA,
+                                payload: data,
+                            })
+                            .await
+                    {
+                        let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+                        st.fail_all(&err, ev_tx);
+                        return true;
+                    }
+                }
+                Some(TransportCmd::PeekStop { stream_id }) => {
+                    if let Some(p) = st.peek_pending.as_mut()
+                        && (stream_id == 0 || p.stream_id == stream_id)
+                    {
+                        p.cancelled = true;
+                    }
+                    let should_close = st
+                        .peek_active
+                        .as_ref()
+                        .is_some_and(|a| stream_id == 0 || a.stream_id == stream_id);
+                    if should_close
+                        && let Err(e) = close_active_peek(&mut framed, &mut st).await
+                    {
+                        let err = RpcError::connection(format!("herdr-core write failed: {e}"));
+                        st.fail_all(&err, ev_tx);
                         return true;
                     }
                 }
                 None => {
-                    st.fail_all(&RpcError::connection("herdr-core transport closed"));
+                    let _ = close_active_peek(&mut framed, &mut st).await;
+                    st.fail_all(&RpcError::connection("herdr-core transport closed"), ev_tx);
                     return false;
                 }
             },
@@ -733,7 +980,7 @@ async fn run_framed_session(
                 } else {
                     "herdr-core events.subscribe timed out"
                 };
-                st.fail_all(&RpcError::timeout(msg));
+                st.fail_all(&RpcError::timeout(msg), ev_tx);
                 return true;
             }
         }
@@ -772,6 +1019,10 @@ async fn handle_incoming_frame(
         if Some(req_id) == st.sub_req_id {
             st.sub_req_id = None;
             handle_subscribe_reply(resp, framed, st, ev_tx, subscribed_once).await?;
+        } else if st.peek_pending.as_ref().is_some_and(|p| p.req_id == req_id) {
+            if let Some(pending) = st.peek_pending.take() {
+                handle_peek_attach_reply(pending, resp, framed, st, ev_tx).await?;
+            }
         } else if let Some(tx) = reply_tx {
             let out = match resp.get("error") {
                 Some(err) => Err(parse_rpc_error(err)),
@@ -784,7 +1035,13 @@ async fn handle_incoming_frame(
 
     if Some(frame.channel) == st.event_channel {
         handle_event_frame(frame.channel, frame.kind, &frame.payload, framed, st, ev_tx).await?;
-    } else if st.sub_req_id.is_some() {
+    } else if st
+        .peek_active
+        .as_ref()
+        .is_some_and(|a| a.channel == frame.channel)
+    {
+        handle_peek_frame(frame.channel, frame.kind, &frame.payload, framed, st, ev_tx).await?;
+    } else if st.sub_req_id.is_some() || st.peek_pending.is_some() {
         if st.unknown_bytes + frame.payload.len() > MAX_FRAME_PAYLOAD {
             return Err(RpcError::runtime("unknown channel buffer overflowed"));
         }
@@ -793,6 +1050,173 @@ async fn handle_incoming_frame(
             .entry(frame.channel)
             .or_default()
             .push((frame.kind, frame.payload));
+    }
+    Ok(())
+}
+
+async fn handle_peek_attach_reply(
+    pending: PendingPeekAttach,
+    resp: Value,
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+) -> Result<(), RpcError> {
+    if let Some(err_val) = resp.get("error") {
+        let _ = st.take_unknown_channel(0);
+        if !pending.cancelled {
+            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::AttachFailed {
+                stream_id: pending.stream_id,
+                addr: pending.addr,
+                error: parse_rpc_error(err_val),
+            }));
+        }
+        return Ok(());
+    }
+    let res = resp.get("result").and_then(Value::as_object);
+    let ch = res
+        .and_then(|r| r.get("channel"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let Some(ch) = ch else {
+        if !pending.cancelled {
+            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::AttachFailed {
+                stream_id: pending.stream_id,
+                addr: pending.addr,
+                error: RpcError::runtime("herdr-core terminal.attach returned invalid channel"),
+            }));
+        }
+        return Ok(());
+    };
+
+    let buffered = st.take_unknown_channel(ch);
+    if pending.cancelled {
+        framed
+            .send(Frame {
+                channel: ch,
+                kind: KIND_CLOSE,
+                payload: Bytes::from_static(b"{}"),
+            })
+            .await
+            .map_err(|e| RpcError::connection(format!("herdr-core write failed: {e}")))?;
+        return Ok(());
+    }
+
+    let cols = res
+        .and_then(|r| {
+            r.get("cols")
+                .or_else(|| r.get("size").and_then(|s| s.get("cols")))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(pending.cols);
+    let rows = res
+        .and_then(|r| {
+            r.get("rows")
+                .or_else(|| r.get("size").and_then(|s| s.get("rows")))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(pending.rows);
+
+    st.peek_active = Some(ActivePeek {
+        stream_id: pending.stream_id,
+        channel: ch,
+    });
+    let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::Opened {
+        stream_id: pending.stream_id,
+        addr: pending.addr,
+        cols,
+        rows,
+        interactive: pending.interactive,
+    }));
+
+    for (kind, payload) in buffered {
+        if st.peek_active.as_ref().is_some_and(|a| a.channel == ch) {
+            handle_peek_frame(ch, kind, &payload, framed, st, ev_tx).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_peek_frame(
+    ch: u32,
+    kind: u8,
+    payload: &[u8],
+    framed: &mut Framed<UnixStream, FrameCodec>,
+    st: &mut SessionState,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+) -> Result<(), RpcError> {
+    let Some(stream_id) = st
+        .peek_active
+        .as_ref()
+        .filter(|a| a.channel == ch)
+        .map(|a| a.stream_id)
+    else {
+        return Ok(());
+    };
+    match kind {
+        KIND_CLOSE => {
+            st.peek_active = None;
+            st.credit.remove(&ch);
+            let reason = serde_json::from_slice::<Value>(payload)
+                .ok()
+                .and_then(|v| {
+                    v.get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| v.as_str().map(str::to_owned))
+                })
+                .unwrap_or_else(|| "closed".to_owned());
+            let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::Closed {
+                stream_id,
+                reason,
+            }));
+        }
+        KIND_DATA => {
+            if !payload.is_empty() {
+                let entry = st.credit.entry(ch).or_insert(0);
+                *entry += payload.len();
+                let to_send = *entry;
+                *entry = 0;
+                send_credit(framed, ch, to_send).await?;
+                let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::Data {
+                    stream_id,
+                    bytes: Bytes::copy_from_slice(payload),
+                }));
+            }
+        }
+        KIND_SIZE_CONTROL | KIND_RESIZE if payload.len() >= 4 => {
+            let cols = u16::from_le_bytes([payload[0], payload[1]]);
+            let rows = u16::from_le_bytes([payload[2], payload[3]]);
+            if cols > 0 && rows > 0 {
+                let _ = ev_tx.send(TransportEvent::Peek(PeekStreamEvent::Resize {
+                    stream_id,
+                    cols,
+                    rows,
+                }));
+                if kind == KIND_SIZE_CONTROL {
+                    // Acknowledge leader's exact grid size via FACTS without sending RESIZE (0 SIGWINCH).
+                    let facts = serde_json::to_vec(&json!({
+                        "size": {"cols": cols, "rows": rows},
+                    }))
+                    .unwrap_or_default();
+                    framed
+                        .send(Frame {
+                            channel: ch,
+                            kind: KIND_FACTS,
+                            payload: Bytes::from(facts),
+                        })
+                        .await
+                        .map_err(|e| {
+                            RpcError::connection(format!("herdr-core write failed: {e}"))
+                        })?;
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -847,9 +1271,7 @@ async fn handle_subscribe_reply(
         is_reconnect,
     });
 
-    let buffered = st.unknown_frames.remove(&ch).unwrap_or_default();
-    st.unknown_frames.clear();
-    st.unknown_bytes = 0;
+    let buffered = st.take_unknown_channel(ch);
     for (kind, payload) in buffered {
         if st.event_channel == Some(ch) {
             handle_event_frame(ch, kind, &payload, framed, st, ev_tx).await?;
