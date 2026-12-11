@@ -48,12 +48,6 @@ pub struct BarTab {
     #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
     #[serde(default, deserialize_with = "null_to_default")]
-    pub app: String,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub cwd: String,
-    #[serde(default)]
-    pub progress: Option<u8>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub active: bool,
     #[serde(default, deserialize_with = "null_to_default")]
     pub status: String,
@@ -287,17 +281,13 @@ mod tests {
 
     #[test]
     fn decodes_bar_and_snapshot_messages() {
-        let bar_json = r#"{"herdr":"bar","session":"vps:dev","tabs":[{"tab_id":3,"title":"nvim","active":true,"status":"working","status_text":"42%"},{"tab_id":4,"title":"zsh","app":"claude","cwd":"/home/u/proj","progress":75,"active":false}],"errors":1,"blocked":2,"working":3,"done":4,"hub_open":true}"#;
+        let bar_json = r#"{"herdr":"bar","session":"vps:dev","tabs":[{"tab_id":3,"title":"nvim","active":true,"status":"working","status_text":"42%"}],"errors":1,"blocked":2,"working":3,"done":4,"hub_open":true}"#;
         let msg: BossMessage = serde_json::from_str(bar_json).unwrap();
         match msg {
             BossMessage::Bar(bar) => {
                 assert_eq!(bar.session, "vps:dev");
-                assert_eq!(bar.tabs.len(), 2);
+                assert_eq!(bar.tabs.len(), 1);
                 assert_eq!(bar.tabs[0].tab_id, 3);
-                assert_eq!(bar.tabs[0].progress, None);
-                assert_eq!(bar.tabs[1].app, "claude");
-                assert_eq!(bar.tabs[1].cwd, "/home/u/proj");
-                assert_eq!(bar.tabs[1].progress, Some(75));
                 assert!(bar.hub_open);
             }
             _ => panic!("expected Bar"),

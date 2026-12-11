@@ -90,11 +90,6 @@ class WindowRegistry:
         if cwd:
             self._window_cwds[window_id] = cwd
 
-    def cached_cwd(self, window: Any) -> str:
-        if window is None:
-            return ""
-        return self._window_cwds.get(int(window.id), "")
-
     def forget_window(self, window_id: int) -> None:
         self._window_cwds.pop(window_id, None)
 

@@ -159,12 +159,6 @@ def test_bar(bin_path: str) -> None:
         assert b"Sending file" in rendered, (
             f"expected status_notice pill in bar output: {rendered!r}"
         )
-        assert b"50%" not in rendered, (
-            f"progress percentage should render via SGR underline, not text: {rendered!r}"
-        )
-        assert b"\x1b[58;" in rendered, (
-            f"expected SGR 58 RGB underline color for working progress bar: {rendered!r}"
-        )
 
         # Left-click on session pill at col 3 (px = 35, py = 10) -> toggle_hub tree.
         os.write(fd, b"\x1b[<0;35;10M\x1b[<0;35;10m")
@@ -192,46 +186,6 @@ def test_bar(bin_path: str) -> None:
             and int(a.get("to_index", 0)) >= 1
             for a in acts
         ), f"missing move_tab during drag: {acts!r}"
-
-        # Glass Zen local session with an errored tab: prunes `local` badge and emits SGR 4:3m curly undercurl.
-        os.write(
-            fd,
-            encode_bar_state_dcs(
-                {
-                    "session": "herdr",
-                    "tabs": [
-                        {
-                            "tab_id": 11,
-                            "title": "user@box: ~/indesperate/kitty-herdr",
-                            "active": True,
-                            "status": "",
-                        },
-                        {
-                            "tab_id": 12,
-                            "title": "cargo test",
-                            "active": False,
-                            "status": "error",
-                        },
-                    ],
-                    "errors": 0,
-                    "blocked": 0,
-                    "working": 0,
-                    "done": 5,
-                    "hub_open": False,
-                    "status_notice": "",
-                }
-            ),
-        )
-        zen_frame = read_until_bytes(fd, b"cargo test", timeout=1.5)
-        assert b"\x1b[4:3m" in zen_frame, (
-            f"expected SGR 4:3m curly undercurl on errored tab: {zen_frame!r}"
-        )
-        assert b"local" not in zen_frame, (
-            f"expected local host badge pruned in Glass Zen: {zen_frame!r}"
-        )
-        assert b"user@box" not in zen_frame, (
-            f"expected user@host prompt stripped in Glass Zen: {zen_frame!r}"
-        )
 
         # Clean exit on Ctrl+C.
         os.write(fd, b"\x03")

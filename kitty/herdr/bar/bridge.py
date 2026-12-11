@@ -31,32 +31,24 @@ class _ToggleHubFn(Protocol):
     ) -> None: ...
 
 
-def _clamp_percent(raw: Any) -> int | None:
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return max(0, min(100, val))
-
-
-def _progress_status(win: Any) -> tuple[str, str, int | None] | None:
+def _progress_status(win: Any) -> tuple[str, str] | None:
     prog = getattr(win, "progress", None)
     state = getattr(prog, "state", None) if prog is not None else None
     pname = str(getattr(state, "name", "") or "")
     if pname == "error":
-        return "error", "", None
+        return "error", ""
     if pname == "indeterminate":
-        return "working", "", None
+        return "working", ""
     if pname == "paused":
-        return "blocked", "", _clamp_percent(getattr(prog, "percent", None))
+        return "blocked", f"{int(getattr(prog, 'percent', 0))}%"
     if pname == "set":
-        return "working", "", _clamp_percent(getattr(prog, "percent", None))
+        return "working", f"{int(getattr(prog, 'percent', 0))}%"
     return None
 
 
 def _tab_status_info(
     tab: Any, boss: Any, is_float: Callable[[Any], bool]
-) -> tuple[str, str, int | None, str]:
+) -> tuple[str, str]:
     items: list[tuple[Any, Any]] = []
     for win in tab:
         if is_float(win):
@@ -71,16 +63,12 @@ def _tab_status_info(
         best = max(items, key=lambda item: item[1])[0]
         raw_state = getattr(best, "state", "")
         state = str(getattr(raw_state, "value", raw_state) or "")
-        rec_app = str(getattr(best, "app", "") or "").strip()
         if state in _BAR_STATUS_STATES:
             count = sum(1 for rec, _ in items if rec.state == best.state)
-            extra = str(count) if count > 1 else ""
-            pct = (
-                _clamp_percent(best.progress)
-                if state in ("working", "blocked") and best.progress is not None
-                else None
-            )
-            return state, extra, pct, rec_app
+            extras = [str(count)] if count > 1 else []
+            if state == "working" and best.progress is not None:
+                extras.append(f"{best.progress}%")
+            return state, " ".join(extras)
 
     last_wid = getattr(tab, "last_focused_window_with_progress_id", 0)
     if last_wid:
@@ -90,50 +78,34 @@ def _tab_status_info(
             and not is_float(pwin)
             and (st := _progress_status(pwin)) is not None
         ):
-            return st[0], st[1], st[2], ""
+            return st
     for win in tab:
         if is_float(win):
             continue
         if (st := _progress_status(win)) is not None:
-            return st[0], st[1], st[2], ""
-    return "", "", None, ""
+            return st
+    return "", ""
 
 
-def _tab_primary_window(tab: Any, is_float: Callable[[Any], bool]) -> Any:
+def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
+    if name := str(getattr(tab, "name", "") or "").strip():
+        return name
     windows = getattr(tab, "windows", None)
     active_win = (
         getattr(windows, "active_main_window", None) if windows is not None else None
     ) or getattr(tab, "active_window", None)
-    if active_win is not None and not is_float(active_win):
-        return active_win
+    if (
+        active_win is not None
+        and not is_float(active_win)
+        and (title := str(getattr(active_win, "title", "") or "").strip())
+    ):
+        return title
     for win in tab:
-        if not is_float(win):
-            return win
-    return None
-
-
-def _tab_display_meta(
-    tab: Any, is_float: Callable[[Any], bool], windows: WindowRegistry, rec_app: str
-) -> tuple[str, str, str]:
-    win = _tab_primary_window(tab, is_float)
-    default_app = (
-        str(getattr(win, "default_title", "") or "").strip() if win is not None else ""
-    )
-    app = rec_app or default_app
-    if name := str(getattr(tab, "name", "") or "").strip():
-        return name, app, ""
-    title = ""
-    if win is not None:
-        title = str(getattr(win, "title", "") or "").strip()
-    if not title:
-        for candidate in tab:
-            if is_float(candidate):
-                continue
-            if cand_title := str(getattr(candidate, "title", "") or "").strip():
-                title = cand_title
-                break
-    cwd = windows.cached_cwd(win) if win is not None else ""
-    return title, app, cwd
+        if is_float(win):
+            continue
+        if title := str(getattr(win, "title", "") or "").strip():
+            return title
+    return ""
 
 
 class BarBridge:
@@ -208,32 +180,24 @@ class BarBridge:
         active_tab = getattr(tm, "active_tab", None)
         tabs: list[dict[str, Any]] = []
         for tab in tm.tabs:
-            status, status_text, progress, rec_app = _tab_status_info(
-                tab, self._windows.boss, is_float
-            )
-            title, app, cwd = _tab_display_meta(tab, is_float, self._windows, rec_app)
+            status, status_text = _tab_status_info(tab, self._windows.boss, is_float)
             layout = getattr(tab, "current_layout", None)
             layout_name = str(
                 getattr(tab, "_current_layout_name", "")
                 or getattr(layout, "name", "")
                 or ""
             )
-            entry: dict[str, Any] = {
-                "tab_id": int(tab.id),
-                "title": title,
-                "active": tab is active_tab,
-                "status": status,
-                "status_text": status_text,
-                "zoomed": layout_name == "stack",
-                "needs_attention": bool(getattr(tab, "needs_attention", False)),
-            }
-            if app:
-                entry["app"] = app
-            if cwd:
-                entry["cwd"] = cwd
-            if progress is not None:
-                entry["progress"] = progress
-            tabs.append(entry)
+            tabs.append(
+                {
+                    "tab_id": int(tab.id),
+                    "title": _tab_display_title(tab, is_float),
+                    "active": tab is active_tab,
+                    "status": status,
+                    "status_text": status_text,
+                    "zoomed": layout_name == "stack",
+                    "needs_attention": bool(getattr(tab, "needs_attention", False)),
+                }
+            )
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
