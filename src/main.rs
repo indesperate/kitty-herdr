@@ -30,14 +30,14 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
     },
-    /// Install embedded Kitty Boss files (launch_wrapper.py and herdr/) into Kitty's config dir.
+    /// Install embedded Kitty config (kitty.conf, conf.d/) and Boss files (launch_wrapper.py, herdr/).
     Install {
         /// Target Kitty config directory (defaults to $XDG_CONFIG_HOME/kitty or ~/.config/kitty).
         #[arg(long, value_name = "DIR")]
         kitty_dir: Option<PathBuf>,
-        /// Also write conf.d/herdr.conf (omit when dotfiles already manages conf.d/herdr.conf).
+        /// Only install launch_wrapper.py and herdr/ (skip kitty.conf and conf.d/).
         #[arg(long)]
-        with_conf: bool,
+        no_config: bool,
         /// Show planned changes without writing or pruning files.
         #[arg(long)]
         dry_run: bool,
@@ -63,8 +63,8 @@ fn main() -> io::Result<()> {
         }
         Command::Install {
             kitty_dir,
-            with_conf,
+            no_config,
             dry_run,
-        } => install::run(kitty_dir, with_conf, dry_run),
+        } => install::run(kitty_dir, no_config, dry_run),
     }
 }

@@ -9,7 +9,6 @@ mod embedded {
 }
 
 const BIN_PATH_REL: &str = "herdr/_bin_path";
-const CONF_REL: &str = "conf.d/herdr.conf";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct InstallReport {
@@ -18,12 +17,12 @@ pub struct InstallReport {
     pub pruned: Vec<String>,
 }
 
-pub fn run(kitty_dir: Option<PathBuf>, with_conf: bool, dry_run: bool) -> io::Result<()> {
+pub fn run(kitty_dir: Option<PathBuf>, no_config: bool, dry_run: bool) -> io::Result<()> {
     let target = resolve_kitty_dir(kitty_dir)?;
     let bin_path = env::current_exe()
         .ok()
         .map(|p| fs::canonicalize(&p).unwrap_or(p));
-    let report = install_to(&target, bin_path.as_deref(), with_conf, dry_run)?;
+    let report = install_to(&target, bin_path.as_deref(), !no_config, dry_run)?;
 
     let prefix = if dry_run { "[dry-run] " } else { "" };
     if dry_run {
@@ -64,16 +63,26 @@ pub fn resolve_kitty_dir(override_dir: Option<PathBuf>) -> io::Result<PathBuf> {
 pub fn install_to(
     kitty_dir: &Path,
     bin_path: Option<&Path>,
-    with_conf: bool,
+    install_config: bool,
     dry_run: bool,
 ) -> io::Result<InstallReport> {
     let mut report = InstallReport::default();
 
-    // Never follow a symlinked `herdr/` directory back into a source checkout.
+    // Never follow symlinked managed directories back into a source checkout.
     let herdr_dir = kitty_dir.join("herdr");
     let herdr_was_symlink = is_symlink(&herdr_dir)?;
     if herdr_was_symlink && !dry_run {
         fs::remove_file(&herdr_dir)?;
+    }
+
+    if install_config {
+        let conf_d = kitty_dir.join("conf.d");
+        if is_symlink(&conf_d)? && !dry_run {
+            fs::remove_file(&conf_d)?;
+        }
+        for &(rel, content) in embedded::CONFIG_FILES {
+            sync_file(kitty_dir, rel, content.as_bytes(), dry_run, &mut report)?;
+        }
     }
 
     let mut manifest: HashSet<&str> = HashSet::with_capacity(embedded::BOSS_FILES.len());
@@ -89,16 +98,6 @@ pub fn install_to(
             kitty_dir,
             BIN_PATH_REL,
             buf.as_bytes(),
-            dry_run,
-            &mut report,
-        )?;
-    }
-
-    if with_conf {
-        sync_file(
-            kitty_dir,
-            CONF_REL,
-            embedded::HERDR_CONF.as_bytes(),
             dry_run,
             &mut report,
         )?;
@@ -271,28 +270,49 @@ mod tests {
     }
 
     #[test]
-    fn install_is_complete_and_idempotent() {
+    fn install_is_complete_idempotent_and_preserves_local_conf() {
         let tmp = TempDir::new("idempotent");
         let bin = Path::new("/opt/bin/kitty-herdr");
+        let local_conf = tmp.0.join("local.conf");
+        let extra_conf = tmp.0.join("conf.d/custom.conf");
+        fs::create_dir_all(extra_conf.parent().unwrap()).unwrap();
+        fs::write(&local_conf, "font_size 14\n").unwrap();
+        fs::write(&extra_conf, "# user extra\n").unwrap();
 
-        let first = install_to(&tmp.0, Some(bin), false, false).unwrap();
-        assert_eq!(first.written.len(), embedded::BOSS_FILES.len() + 1);
+        let expected = embedded::CONFIG_FILES.len() + embedded::BOSS_FILES.len() + 1;
+        let first = install_to(&tmp.0, Some(bin), true, false).unwrap();
+        assert_eq!(first.written.len(), expected);
         assert_eq!(first.unchanged, 0);
         assert!(first.pruned.is_empty());
+        assert!(tmp.0.join("kitty.conf").is_file());
+        assert!(tmp.0.join("conf.d/herdr.conf").is_file());
+        assert!(tmp.0.join("conf.d/keybindings.conf").is_file());
+        assert!(tmp.0.join("conf.d/mocha.conf").is_file());
         assert!(tmp.0.join("launch_wrapper.py").is_file());
         assert!(tmp.0.join("herdr/hooks.py").is_file());
         assert!(tmp.0.join("herdr/hub/manager.py").is_file());
         assert!(tmp.0.join("herdr/bar/bridge.py").is_file());
-        assert!(!tmp.0.join(CONF_REL).exists());
         assert_eq!(
             fs::read_to_string(tmp.0.join(BIN_PATH_REL)).unwrap(),
             "/opt/bin/kitty-herdr\n"
         );
+        assert_eq!(fs::read_to_string(&local_conf).unwrap(), "font_size 14\n");
+        assert_eq!(fs::read_to_string(&extra_conf).unwrap(), "# user extra\n");
 
-        let second = install_to(&tmp.0, Some(bin), false, false).unwrap();
+        let second = install_to(&tmp.0, Some(bin), true, false).unwrap();
         assert!(second.written.is_empty());
-        assert_eq!(second.unchanged, embedded::BOSS_FILES.len() + 1);
+        assert_eq!(second.unchanged, expected);
         assert!(second.pruned.is_empty());
+    }
+
+    #[test]
+    fn install_no_config_skips_conf_files() {
+        let tmp = TempDir::new("no-config");
+        let report = install_to(&tmp.0, None, false, false).unwrap();
+        assert_eq!(report.written.len(), embedded::BOSS_FILES.len());
+        assert!(!tmp.0.join("kitty.conf").exists());
+        assert!(!tmp.0.join("conf.d").exists());
+        assert!(tmp.0.join("launch_wrapper.py").is_file());
     }
 
     #[test]
@@ -308,7 +328,7 @@ mod tests {
         fs::write(&stale_sub, "# legacy").unwrap();
         fs::write(pycache.join("stale.pyc"), b"pyc").unwrap();
 
-        let dry = install_to(&tmp.0, None, false, true).unwrap();
+        let dry = install_to(&tmp.0, None, true, true).unwrap();
         assert_eq!(dry.pruned, vec!["herdr/bar/app.py", "herdr/legacy/old.py"]);
         assert!(stale_bar.exists());
 
@@ -321,7 +341,7 @@ mod tests {
         assert!(!stale_sub.exists());
         assert!(!tmp.0.join("herdr/legacy").exists());
         assert!(!pycache.exists());
-        assert!(tmp.0.join(CONF_REL).is_file());
+        assert!(tmp.0.join("conf.d/herdr.conf").is_file());
     }
 
     #[test]
@@ -329,26 +349,36 @@ mod tests {
         let tmp = TempDir::new("symlink");
         let src_dir = tmp.0.join("src_checkout");
         let src_herdr = src_dir.join("herdr");
+        let src_conf_d = src_dir.join("conf.d");
         let kitty_dir = tmp.0.join("kitty_cfg");
         fs::create_dir_all(&src_herdr).unwrap();
+        fs::create_dir_all(&src_conf_d).unwrap();
         fs::create_dir_all(&kitty_dir).unwrap();
 
         let src_wrapper = src_dir.join("launch_wrapper.py");
         let src_sentinel = src_herdr.join("sentinel.py");
+        let src_conf = src_conf_d.join("herdr.conf");
         fs::write(&src_wrapper, "# untouched source wrapper\n").unwrap();
         fs::write(&src_sentinel, "# untouched source sentinel\n").unwrap();
+        fs::write(&src_conf, "# untouched source conf\n").unwrap();
 
         symlink(&src_wrapper, kitty_dir.join("launch_wrapper.py")).unwrap();
         symlink(&src_herdr, kitty_dir.join("herdr")).unwrap();
+        symlink(&src_conf_d, kitty_dir.join("conf.d")).unwrap();
 
-        install_to(&kitty_dir, None, false, false).unwrap();
+        install_to(&kitty_dir, None, true, false).unwrap();
 
         assert!(!is_symlink(&kitty_dir.join("launch_wrapper.py")).unwrap());
         assert!(!is_symlink(&kitty_dir.join("herdr")).unwrap());
+        assert!(!is_symlink(&kitty_dir.join("conf.d")).unwrap());
         assert_eq!(
             fs::read_to_string(&src_wrapper).unwrap(),
             "# untouched source wrapper\n"
         );
         assert!(src_sentinel.is_file());
+        assert_eq!(
+            fs::read_to_string(&src_conf).unwrap(),
+            "# untouched source conf\n"
+        );
     }
 }

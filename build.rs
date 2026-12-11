@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn collect_py_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+fn collect_ext_files(base: &Path, dir: &Path, ext: &str, out: &mut Vec<String>) {
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
@@ -19,8 +19,8 @@ fn collect_py_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
             continue;
         }
         if path.is_dir() {
-            collect_py_files(base, &path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("py") {
+            collect_ext_files(base, &path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             println!("cargo:rerun-if-changed={}", path.display());
             let rel = path
                 .strip_prefix(base)
@@ -33,32 +33,9 @@ fn collect_py_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let kitty_dir = manifest_dir.join("kitty");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-
-    println!("cargo:rerun-if-changed={}", kitty_dir.display());
-    let conf_path = kitty_dir.join("herdr.conf");
-    println!("cargo:rerun-if-changed={}", conf_path.display());
-
-    let mut files = Vec::new();
-    let launch_wrapper = kitty_dir.join("launch_wrapper.py");
-    assert!(
-        launch_wrapper.is_file(),
-        "missing {}",
-        launch_wrapper.display()
-    );
-    println!("cargo:rerun-if-changed={}", launch_wrapper.display());
-    files.push("launch_wrapper.py".to_string());
-
-    let herdr_dir = kitty_dir.join("herdr");
-    assert!(herdr_dir.is_dir(), "missing {}", herdr_dir.display());
-    collect_py_files(&kitty_dir, &herdr_dir, &mut files);
-    files.sort();
-
-    let mut code = String::from("pub const BOSS_FILES: &[(&str, &str)] = &[\n");
-    for rel in &files {
+fn write_table(code: &mut String, const_name: &str, files: &[String]) {
+    writeln!(code, "pub const {const_name}: &[(&str, &str)] = &[").unwrap();
+    for rel in files {
         writeln!(
             code,
             "    ({rel:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/kitty/{rel}\"))),"
@@ -66,9 +43,44 @@ fn main() {
         .unwrap();
     }
     code.push_str("];\n\n");
-    code.push_str(
-        "pub const HERDR_CONF: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/kitty/herdr.conf\"));\n",
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let kitty_dir = manifest_dir.join("kitty");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+
+    println!("cargo:rerun-if-changed={}", kitty_dir.display());
+
+    let mut boss_files = Vec::new();
+    let launch_wrapper = kitty_dir.join("launch_wrapper.py");
+    assert!(
+        launch_wrapper.is_file(),
+        "missing {}",
+        launch_wrapper.display()
     );
+    println!("cargo:rerun-if-changed={}", launch_wrapper.display());
+    boss_files.push("launch_wrapper.py".to_string());
+
+    let herdr_dir = kitty_dir.join("herdr");
+    assert!(herdr_dir.is_dir(), "missing {}", herdr_dir.display());
+    collect_ext_files(&kitty_dir, &herdr_dir, "py", &mut boss_files);
+    boss_files.sort();
+
+    let mut config_files = Vec::new();
+    let kitty_conf = kitty_dir.join("kitty.conf");
+    assert!(kitty_conf.is_file(), "missing {}", kitty_conf.display());
+    println!("cargo:rerun-if-changed={}", kitty_conf.display());
+    config_files.push("kitty.conf".to_string());
+
+    let conf_d = kitty_dir.join("conf.d");
+    assert!(conf_d.is_dir(), "missing {}", conf_d.display());
+    collect_ext_files(&kitty_dir, &conf_d, "conf", &mut config_files);
+    config_files.sort();
+
+    let mut code = String::new();
+    write_table(&mut code, "BOSS_FILES", &boss_files);
+    write_table(&mut code, "CONFIG_FILES", &config_files);
 
     fs::write(out_dir.join("embedded_kitty.rs"), code).expect("write embedded_kitty.rs");
 }
