@@ -78,16 +78,11 @@ fn tab_status_span(
             };
             Some(T::span_full(txt, Some(T::RED), Some(bg), bold, ul))
         }
-        "done" => {
+        "done" if !tab.active => {
             let txt = if tab.status_text.is_empty() {
-                T::ICON_CHECK.to_owned()
+                "•".to_owned()
             } else {
-                format!(
-                    "{}{}{}",
-                    T::ICON_CHECK,
-                    T::icon_gap(T::ICON_CHECK),
-                    tab.status_text
-                )
+                format!("• {}", tab.status_text)
             };
             Some(T::span_full(txt, Some(T::GREEN), Some(bg), bold, ul))
         }
@@ -121,140 +116,131 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
     } else {
         T::SUB1
     };
+    let hub_cap = format!(" {}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB));
+    let hub_cap_w = T::display_width(&hub_cap);
+
     if state.session.is_empty() {
-        let cap_bg = T::blend(
-            T::CYAN,
-            if hovered {
-                0.34
-            } else if state.hub_open {
-                0.26
-            } else {
-                0.18
-            },
-        );
+        let cap_bg = if hovered {
+            T::blend(T::CYAN, 0.34)
+        } else if state.hub_open {
+            T::blend(T::CYAN, 0.26)
+        } else {
+            T::SURFACE0
+        };
+        let body_bg = if hovered {
+            T::blend(T::CYAN, 0.16)
+        } else if state.hub_open {
+            T::blend(T::CYAN, 0.12)
+        } else {
+            T::TILE_BG
+        };
         return vec![
-            T::span_styled(
-                format!(" {}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB)),
-                Some(hub_fg),
-                Some(cap_bg),
-                true,
-            ),
-            T::span_styled("hub ", Some(T::TEXT), Some(cap_bg), true),
+            T::span_styled(hub_cap, Some(hub_fg), Some(cap_bg), true),
+            T::span_styled(" hub ", Some(T::TEXT), Some(body_bg), true),
         ];
     }
 
     let (machine, short_raw) = split_session_display(&state.session);
-    let is_remote = machine.is_some();
-    let mut host = machine.unwrap_or("local").to_owned();
-    let mut short = short_raw.to_owned();
-    let (host_icon, host_col) = if is_remote {
-        (T::ICON_REMOTE, T::MAUVE)
-    } else {
-        (T::ICON_LOCAL, T::CYAN)
-    };
+    if let Some(host_raw) = machine {
+        let cap_bg = if hovered {
+            T::blend(T::CYAN, 0.34)
+        } else if state.hub_open {
+            T::blend(T::CYAN, 0.26)
+        } else {
+            T::blend(T::MAUVE, 0.30)
+        };
+        let cap_fg = if hovered || state.hub_open {
+            T::CYAN
+        } else {
+            T::MAUVE
+        };
+        let body_bg = if hovered {
+            T::blend(T::CYAN, 0.16)
+        } else if state.hub_open {
+            T::blend(T::CYAN, 0.12)
+        } else {
+            T::blend(T::MAUVE, 0.14)
+        };
+
+        let host_prefix = format!(" {}{}", T::ICON_REMOTE, T::icon_gap(T::ICON_REMOTE));
+        let host_prefix_w = T::display_width(&host_prefix);
+        if max_w >= host_prefix_w + 7 {
+            let mut host = host_raw.to_owned();
+            let mut short = short_raw.to_owned();
+            let cap_need = host_prefix_w + T::display_width(&host) + 1;
+            let body_need = 1 + T::display_width(&short) + 1;
+            if cap_need + body_need > max_w {
+                let host_budget = T::display_width(&host)
+                    .min(max_w.saturating_sub(host_prefix_w + 5))
+                    .max(2);
+                host = T::truncate(&host, host_budget);
+                let cap_need = host_prefix_w + T::display_width(&host) + 1;
+                let short_budget = max_w.saturating_sub(cap_need + 2).max(2);
+                short = T::truncate(&short, short_budget);
+            }
+            return vec![
+                T::span_styled(host_prefix, Some(cap_fg), Some(cap_bg), true),
+                T::span_styled(format!("{host} "), Some(cap_fg), Some(cap_bg), true),
+                T::span_styled(format!(" {short} "), Some(T::TEXT), Some(body_bg), true),
+            ];
+        }
+    }
 
     let cap_bg = if hovered {
         T::blend(T::CYAN, 0.34)
     } else if state.hub_open {
         T::blend(T::CYAN, 0.26)
     } else {
-        T::blend(T::GREEN, 0.22)
+        T::SURFACE0
     };
     let body_bg = if hovered {
-        T::blend(T::CYAN, 0.18)
-    } else if is_remote {
-        T::blend(T::MAUVE, 0.12)
+        T::blend(T::CYAN, 0.16)
+    } else if state.hub_open {
+        T::blend(T::CYAN, 0.12)
     } else {
-        T::blend(T::GREEN, 0.12)
+        T::TILE_BG
     };
+    let short_budget = max_w.saturating_sub(hub_cap_w + 2).max(1);
+    let short = T::truncate(short_raw, short_budget);
 
-    let hub_prefix = format!(" {}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB));
-    let prefix_w = T::display_width(&hub_prefix) + 2; // + "● "
-    let host_prefix = format!(" {host_icon}{}", T::icon_gap(host_icon));
-    let host_prefix_w = T::display_width(&host_prefix);
-
-    let show_host = max_w >= prefix_w + 4 + host_prefix_w + 4;
-    if show_host {
-        let cap_need = prefix_w + T::display_width(&short) + 1;
-        let host_need = host_prefix_w + T::display_width(&host) + 1;
-        if cap_need + host_need > max_w {
-            let host_budget = T::display_width(&host)
-                .min(max_w.saturating_sub(prefix_w + host_prefix_w + 6))
-                .max(3);
-            host = T::truncate(&host, host_budget);
-            let host_need = host_prefix_w + T::display_width(&host) + 1;
-            let short_budget = max_w.saturating_sub(host_need + prefix_w + 1).max(2);
-            short = T::truncate(&short, short_budget);
-        }
-    } else {
-        let short_budget = max_w.saturating_sub(prefix_w + 1).max(2);
-        short = T::truncate(&short, short_budget);
-    }
-
-    let mut segs = vec![
-        T::span_styled(hub_prefix, Some(hub_fg), Some(cap_bg), true),
-        T::span_styled("● ", Some(T::GREEN), Some(cap_bg), true),
-        T::span_styled(format!("{short} "), Some(T::TEXT), Some(cap_bg), true),
-    ];
-    if show_host {
-        segs.push(T::span_styled(
-            host_prefix,
-            Some(host_col),
-            Some(body_bg),
-            false,
-        ));
-        segs.push(T::span_styled(
-            format!("{host} "),
-            Some(if hovered { T::TEXT } else { T::SUB1 }),
-            Some(body_bg),
-            hovered,
-        ));
-    }
-    segs
+    vec![
+        T::span_styled(hub_cap, Some(hub_fg), Some(cap_bg), true),
+        T::span_styled(format!(" {short} "), Some(T::TEXT), Some(body_bg), true),
+    ]
 }
 
 fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<'static>> {
-    let total = state.errors + state.blocked + state.working + state.done;
-    if total == 0 {
+    let live_total = state.errors + state.blocked + state.working;
+    if live_total == 0 {
         let bg = if hovered {
-            T::blend(T::CYAN, 0.18)
+            T::blend(T::CYAN, 0.22)
         } else {
             T::TILE_BG
         };
-        return vec![
-            T::span_styled(
-                format!(" {}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
-                Some(if hovered { T::CYAN } else { T::OV1 }),
-                Some(bg),
-                hovered,
-            ),
-            T::span_styled(
-                format!("{} ", T::ICON_CHECK),
-                Some(T::GREEN),
-                Some(bg),
-                false,
-            ),
-        ];
+        return vec![T::span_styled(
+            format!(" {}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
+            Some(if hovered { T::CYAN } else { T::OV0 }),
+            Some(bg),
+            hovered,
+        )];
     }
 
     let accent = if state.errors > 0 {
         T::RED
     } else if state.blocked > 0 {
         T::YELLOW
-    } else if state.working > 0 {
-        T::CYAN
     } else {
-        T::GREEN
+        T::CYAN
     };
     let cap_bg = if hovered {
         T::blend(T::CYAN, 0.32)
     } else {
-        T::blend(accent, 0.22)
+        T::blend(accent, 0.28)
     };
     let body_bg = if hovered {
-        T::blend(T::CYAN, 0.18)
+        T::blend(T::CYAN, 0.16)
     } else {
-        T::blend(accent, 0.11)
+        T::blend(accent, 0.14)
     };
     let num_fg = if hovered { T::TEXT } else { T::SUB1 };
 
@@ -291,17 +277,6 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
             T::span_styled(T::spinner_glyph(frame), Some(T::CYAN), Some(body_bg), false),
             T::span_styled(
                 state.working.to_string(),
-                Some(num_fg),
-                Some(body_bg),
-                hovered,
-            ),
-        ]);
-    }
-    if state.done > 0 {
-        items.push(vec![
-            T::span_styled(T::ICON_CHECK, Some(T::GREEN), Some(body_bg), false),
-            T::span_styled(
-                format!("{}{}", T::icon_gap(T::ICON_CHECK), state.done),
                 Some(num_fg),
                 Some(body_bg),
                 hovered,
@@ -359,8 +334,8 @@ fn fit_tab_body(
     (kept_status, T::truncate(title, remaining), kept_suffixes)
 }
 
-const CLOSE_SLOT: &str = " \u{00d7} ";
-const CLOSE_SLOT_BLANK: &str = "   ";
+const CLOSE_SLOT: &str = "\u{00d7} ";
+const CLOSE_SLOT_BLANK: &str = "  ";
 
 #[allow(clippy::too_many_arguments)]
 fn build_tab_pill(
@@ -377,14 +352,15 @@ fn build_tab_pill(
     let cap_w = idx_str.len() + 2;
 
     let ul = dragging.then_some(T::CYAN);
+    let accent = match tab.status.as_str() {
+        "error" => T::RED,
+        "blocked" => T::YELLOW,
+        "working" => T::CYAN,
+        _ => T::MAUVE,
+    };
     let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if dragging {
         (T::CYAN, T::BASE, T::blend(T::CYAN, 0.30), T::TEXT, true)
     } else if tab.active {
-        let accent = match tab.status.as_str() {
-            "blocked" => T::YELLOW,
-            "error" => T::RED,
-            _ => T::MAUVE,
-        };
         (
             T::blend(accent, if tab_hovered { 0.44 } else { 0.34 }),
             accent,
@@ -393,21 +369,14 @@ fn build_tab_pill(
             true,
         )
     } else if tab_hovered {
-        (
-            T::blend(T::PEACH, 0.28),
-            T::PEACH,
-            T::blend(T::CYAN, 0.13),
-            T::TEXT,
-            false,
-        )
+        (T::SURFACE1, T::TEXT, T::TILE_ACTIVE_BG, T::TEXT, false)
     } else {
-        (
-            T::blend(T::PEACH, 0.08),
-            T::blend(T::PEACH, 0.50),
-            T::TILE_BG,
-            T::SUB0,
-            false,
-        )
+        let inactive_cap_fg = match tab.status.as_str() {
+            "error" => T::RED,
+            "blocked" => T::pulse_yellow(frame),
+            _ => T::OV1,
+        };
+        (T::SURFACE0, inactive_cap_fg, T::TILE_BG, T::SUB0, false)
     };
 
     if budget < cap_w + 3 {
@@ -444,8 +413,8 @@ fn build_tab_pill(
     if tab.zoomed {
         suffixes.push((T::ICON_ZOOM, if tab.active { T::MAUVE } else { T::OV1 }));
     }
-    if tab.needs_attention && !tab.active {
-        suffixes.push((T::ICON_BELL, T::YELLOW));
+    if tab.needs_attention && !tab.active && tab.status != "done" {
+        suffixes.push(("•", T::YELLOW));
     }
 
     let has_close_slot = closable && budget >= cap_w + 6;
@@ -486,8 +455,17 @@ fn build_tab_pill(
 
     let mut close_offset = 0usize;
     if has_close_slot {
+        segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
         close_offset = T::spans_width(&segs);
-        if !dragging && close_hovered {
+        if dragging {
+            segs.push(T::span_full(
+                CLOSE_SLOT_BLANK,
+                None,
+                Some(body_bg),
+                false,
+                ul,
+            ));
+        } else if close_hovered {
             segs.push(T::span_full(
                 CLOSE_SLOT,
                 Some(T::RED),
@@ -495,18 +473,23 @@ fn build_tab_pill(
                 true,
                 ul,
             ));
-        } else if !dragging && tab_hovered {
+        } else if tab_hovered {
             segs.push(T::span_full(
                 CLOSE_SLOT,
-                Some(T::OV1),
+                Some(T::SUB1),
                 Some(body_bg),
                 false,
                 ul,
             ));
         } else {
+            let idle_x = if tab.active {
+                T::blend(accent, 0.42)
+            } else {
+                T::SURFACE1
+            };
             segs.push(T::span_full(
-                CLOSE_SLOT_BLANK,
-                None,
+                CLOSE_SLOT,
+                Some(idle_x),
                 Some(body_bg),
                 false,
                 ul,
@@ -945,7 +928,7 @@ mod tests {
         let close_text: String = (close1.x0..close1.x1)
             .map(|x| drag_buf[(x, 0)].symbol())
             .collect();
-        assert_eq!(close_text, "   ");
+        assert_eq!(close_text, CLOSE_SLOT_BLANK);
         assert!(!close_text.contains('×'));
     }
 
@@ -970,5 +953,78 @@ mod tests {
         assert_eq!(notice_cell.fg, T::BLUE);
         assert_eq!(notice_cell.bg, T::blend(T::BLUE, 0.22));
         assert!(notice_cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn refined_pills_prune_local_and_done_and_calm_inactive_caps() {
+        let state = BarState {
+            session: "dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "nvim".into(),
+                    active: true,
+                    status: "done".into(),
+                    status_text: String::new(),
+                    zoomed: false,
+                    needs_attention: false,
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "fish".into(),
+                    active: false,
+                    status: "done".into(),
+                    status_text: String::new(),
+                    zoomed: false,
+                    needs_attention: false,
+                },
+            ],
+            errors: 0,
+            blocked: 0,
+            working: 0,
+            done: 4,
+            hub_open: false,
+            status_notice: String::new(),
+        };
+        let area = Rect::new(0, 0, 100, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+        let line = row_text(&buf, area);
+
+        // Local session omits redundant `local` and static `●`; done-only alerts collapse to compact inbox chip.
+        assert!(!line.contains("local"), "bar line was: {line:?}");
+        assert!(!line.contains('●'), "bar line was: {line:?}");
+        assert!(!line.contains('4'), "done count should be omitted: {line:?}");
+        assert!(line.contains("dev"), "session name missing: {line:?}");
+
+        let sess = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
+        assert_eq!(buf[(sess.x0, 0)].bg, T::SURFACE0);
+
+        let tab1 = hits
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+            .unwrap();
+        let tab2 = hits
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+            .unwrap();
+        // Active idle tab uses Mauve cap; inactive tab uses calm neutral SURFACE0 cap + TILE_BG body.
+        assert_eq!(buf[(tab1.x0, 0)].fg, T::MAUVE);
+        assert_eq!(buf[(tab2.x0, 0)].bg, T::SURFACE0);
+        assert_eq!(buf[(tab2.x0, 0)].fg, T::OV1);
+        assert_eq!(buf[(tab2.x0 + 3, 0)].bg, T::TILE_BG);
+
+        // Subtle close glyph is visible at idle with SURFACE1 on inactive tab.
+        let close2 = hits
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
+            .unwrap();
+        assert_eq!(buf[(close2.x0, 0)].symbol(), "×");
+        assert_eq!(buf[(close2.x0, 0)].fg, T::SURFACE1);
+
+        // Alerts pill stays clickable on the right with compact 4-cell width.
+        let alerts = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+        assert_eq!(alerts.x1 - alerts.x0, 4);
+        assert_eq!(buf[(alerts.x0, 0)].bg, T::TILE_BG);
     }
 }
