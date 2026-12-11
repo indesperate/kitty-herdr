@@ -184,9 +184,54 @@ class WindowRegistry:
         window.on_drop = _wrapped_on_drop
         window._herdr_drop_wrapped = True
 
+    def _attach_desktop_notify_hook(self, window: Any) -> None:
+        """WORKAROUND(kitty upstream): normalize trailing semicolons in OSC 9;4.
+
+        Upstream `kovidgoyal/kitty` (`kitty/window.py`, `Window.desktop_notify`) parses
+        OSC 9;4 via `tuple(map(int, raw_data.split(';')))[1:]`, which raises `ValueError`
+        on the empty trailing field in `9;4;0;` (emitted by Cargo / `anstyle_progress`
+        and other ConEmu-spec clients to clear progress) and drops the clear, leaving
+        progress stuck at e.g. `99%` until Kitty's 60s `clear_timeout`.
+
+        Cleanup: once upstream Kitty accepts trailing semicolons in OSC 9;4 (verify in
+        plain Kitty with `printf '\\e]9;4;1;50\\e\\\\\\e]9;4;0;\\e\\\\'` clearing
+        progress immediately with no `Ignoring malformed OSC 9;4` log), delete this
+        method and its calls in `_attach_window_hooks` and `ensure_bound`.
+        """
+        if window is None or self.hub.is_float_window(window):
+            return
+        if getattr(window, "_herdr_osc94_wrapped", False):
+            return
+        orig = getattr(window, "desktop_notify", None)
+        if not callable(orig):
+            return
+        win_ref = weakref.ref(window)
+        if getattr(orig, "__self__", None) is window:
+            orig_func = orig.__func__
+
+            def _delegate(osc_code: int, raw_datab: Any) -> None:
+                w = win_ref()
+                if w is not None:
+                    orig_func(w, osc_code, raw_datab)
+        else:
+            _delegate = orig
+
+        def _wrapped_desktop_notify(osc_code: int, raw_datab: Any) -> None:
+            if osc_code == 9 and isinstance(raw_datab, (bytes, bytearray, memoryview)):
+                raw_bytes = bytes(raw_datab)
+                if raw_bytes.startswith(b"4;") and raw_bytes.endswith(b";"):
+                    stripped = raw_bytes.rstrip(b";")
+                    if stripped.startswith(b"4;"):
+                        raw_datab = memoryview(stripped)
+            _delegate(osc_code, raw_datab)
+
+        window.desktop_notify = _wrapped_desktop_notify
+        window._herdr_osc94_wrapped = True
+
     def _attach_window_hooks(self, window: Any) -> None:
         self._attach_open_url_handler(window)
         self._attach_drop_handler(window)
+        self._attach_desktop_notify_hook(window)
 
     def bind(self, window: Any, key: SessionKey, address: str) -> None:
         uv = window.user_vars
@@ -215,6 +260,7 @@ class WindowRegistry:
     def ensure_bound(self, window: Any) -> tuple[SessionKey | None, str | None]:
         if window is None:
             return None, None
+        self._attach_desktop_notify_hook(window)
         if int(window.id) in self._pending_tags:
             return self._apply_pending_tag(window)
         uv = window.user_vars
