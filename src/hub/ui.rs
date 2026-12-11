@@ -2291,9 +2291,9 @@ fn render_frame_at(
     let counts = snapshot_counts(&ctrl.snapshot);
 
     let (rail_w, left_w, right_w, right_x0) = if show_rail {
-        let rw = (((inner as usize * 14) / 100).clamp(14, 18)) as u16;
+        let rw = (((inner as usize * 22) / 100).clamp(20, 30)) as u16;
         let rem = inner.saturating_sub(rw + 1);
-        let lw = (((rem as usize * 30) / 100).clamp(20, 34)) as u16;
+        let lw = (((rem as usize * 42) / 100).clamp(26, 52)) as u16;
         let riw = rem.saturating_sub(lw + 1);
         hit_map.rail_x0 = 1;
         hit_map.rail_x1 = 1 + rw;
@@ -2303,7 +2303,7 @@ fn render_frame_at(
     } else {
         let show_split = (cols as usize) >= SPLIT_MIN_COLS;
         let lw = if show_split {
-            (((inner as usize * 30) / 100).clamp(20, 36)) as u16
+            (((inner as usize * 42) / 100).clamp(24, 46)) as u16
         } else {
             inner
         };
@@ -2808,10 +2808,14 @@ mod tests {
         );
         let right_text = buf_text(&buf, right_area);
 
-        // Detail pane is wide (~60%+ of inner Hub width).
+        // Balanced 3-column proportions (~22% rail / ~33% middle / ~45% detail).
+        let rail_w = layout.hit_map.rail_x1 - layout.hit_map.rail_x0;
+        let left_w = layout.hit_map.left_x1 - layout.hit_map.left_x0;
         assert!(
-            right_area.width >= 60,
-            "expected wider detail pane (>=60 cols at 104w), got {}",
+            (20..=24).contains(&rail_w)
+                && (31..=36).contains(&left_w)
+                && (43..=48).contains(&right_area.width),
+            "expected ~22:33:45 3-column split at 104w, got rail={rail_w} left={left_w} right={}",
             right_area.width
         );
 
