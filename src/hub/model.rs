@@ -106,6 +106,10 @@ pub struct HitMap {
     pub rail_x1: u16,
     pub left_x0: u16,
     pub left_x1: u16,
+    pub right_x0: u16,
+    pub right_x1: u16,
+    pub body_y1: u16,
+    pub inbox_div_y: Option<u16>,
     pub peek_view_h: u16,
 }
 

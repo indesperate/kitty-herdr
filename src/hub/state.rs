@@ -680,6 +680,8 @@ impl HubController {
         if pane_rows.is_empty() {
             if self.focus_col != FocusCol::Middle {
                 self.focus_col = FocusCol::Middle;
+                self.hover_btn = "";
+                self.status_note.clear();
                 return true;
             }
             return false;
@@ -2155,6 +2157,37 @@ impl HubController {
             return self.select_tile(ti, true);
         }
 
+        if !right && cy < self.hit_map.body_y1 {
+            if cx >= self.hit_map.rail_x0 && cx < self.hit_map.rail_x1 {
+                if self.focus_col != FocusCol::Rail {
+                    self.focus_col = FocusCol::Rail;
+                    self.hover_btn = "";
+                    self.status_note.clear();
+                    return true;
+                }
+                return false;
+            }
+            if cx >= self.hit_map.left_x0 && cx < self.hit_map.left_x1 {
+                let target = match self.hit_map.inbox_div_y {
+                    Some(div_y) if cy >= div_y => HUB_VIEW_INBOX,
+                    _ => HUB_VIEW_TREE,
+                };
+                return self.focus_section(target);
+            }
+            if cx >= self.hit_map.right_x0 && cx < self.hit_map.right_x1 {
+                if !self.hit_map.tiles.is_empty() {
+                    if self.focus_col != FocusCol::Right {
+                        let idx = self.detail_sel_idx.min(self.hit_map.tiles.len() - 1);
+                        return self.select_tile(idx, true);
+                    }
+                    return false;
+                }
+                if self.focus_col != FocusCol::Middle {
+                    return self.exit_rail();
+                }
+            }
+        }
+
         false
     }
 }
@@ -2740,5 +2773,50 @@ mod tests {
         assert_eq!(jump_acts[0]["action"], "peek_stop");
         assert_eq!(jump_acts[1]["action"], "focus");
         assert_eq!(jump_acts[1]["window_id"], 10);
+    }
+
+    #[test]
+    fn clicking_anywhere_in_column_switches_focus_col() {
+        let mut ctrl = HubController::new("tree");
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        render_and_commit(&mut ctrl, 120, 28);
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
+
+        let rail_x = ctrl.hit_map.rail_x0 + 2;
+        let left_x = ctrl.hit_map.left_x0 + 2;
+        let right_x = ctrl.hit_map.right_x0 + 2;
+        let empty_y = ctrl.hit_map.body_y1 - 2; // below cards/tiles, inside body
+        let inbox_div_y = ctrl.hit_map.inbox_div_y.expect("expected inbox divider");
+
+        // 1. Clicking empty space in Machines rail focuses Rail.
+        assert!(!ctrl.hit_map.rail_rows.contains_key(&empty_y));
+        assert!(ctrl.handle_click(rail_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Rail);
+
+        // 2. Clicking empty space in Details right column focuses Right.
+        assert!(ctrl.handle_click(right_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Right);
+
+        // 3. Clicking empty space in Middle (below inbox divider) focuses Middle + Inbox.
+        assert!(!ctrl.hit_map.left_rows.contains_key(&empty_y));
+        assert!(ctrl.handle_click(left_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+
+        // 4. Clicking Middle header row switches back to Sessions (tree) in Middle.
+        assert!(ctrl.handle_click(left_x, 0, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
+
+        // 5. Clicking Programs divider switches to Inbox in Middle.
+        assert!(ctrl.handle_click(left_x + 8, inbox_div_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+
+        // 6. Clicking empty space on the bottom action bar does NOT change focus_col.
+        let bar_y = ctrl.hit_map.body_y1 + 1;
+        assert!(!ctrl.handle_click(right_x, bar_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
     }
 }

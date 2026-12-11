@@ -958,6 +958,7 @@ fn render_left_pane(
             T::SURFACE2
         };
         let div_y = area.y + cur_y;
+        hit_map.inbox_div_y = Some(div_y);
         hit_map.top_tabs.push((
             div_y,
             hit_map.left_x0 + 2,
@@ -1973,6 +1974,11 @@ fn render_frame_at(buf: &mut Buffer, area: Rect, ctrl: &HubController, now_ms: u
         hit_map.left_x1 = 1 + lw;
         (0, lw, riw, 2 + lw)
     };
+    hit_map.body_y1 = 1 + body_h;
+    if right_w > 0 {
+        hit_map.right_x0 = right_x0;
+        hit_map.right_x1 = right_x0 + right_w;
+    }
 
     let active_col = if ctrl.focus_col == FocusCol::Rail && show_rail {
         FocusCol::Rail
