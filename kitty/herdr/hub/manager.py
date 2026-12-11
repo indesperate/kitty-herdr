@@ -45,11 +45,40 @@ _PEEK_BORDER_COLORS: dict[str, str] = {
 }
 
 
+def _recorded_bin_candidate() -> str | None:
+    herdr_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    path_file = os.path.join(herdr_root, "_bin_path")
+    with suppress(OSError):
+        with open(path_file, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if raw:
+            return os.path.expanduser(raw)
+    return None
+
+
+def _mise_shim_candidate() -> str:
+    data_dir = (os.environ.get("MISE_DATA_DIR") or "").strip()
+    if data_dir:
+        base = os.path.expanduser(data_dir)
+    else:
+        xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+        root = (
+            os.path.expanduser(xdg_data)
+            if xdg_data
+            else os.path.expanduser("~/.local/share")
+        )
+        base = os.path.join(root, "mise")
+    return os.path.join(base, "shims", "kitty-herdr")
+
+
 def find_ui_binary() -> str:
     if override := (os.environ.get("KITTY_HERDR_BIN") or "").strip():
         expanded = os.path.expanduser(override)
         if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
             return expanded
+    if recorded := _recorded_bin_candidate():
+        if os.path.isfile(recorded) and os.access(recorded, os.X_OK):
+            return recorded
     with suppress(ImportError):
         if found := importlib.import_module("kitty.utils").which("kitty-herdr"):
             return str(found)
@@ -59,6 +88,7 @@ def find_ui_binary() -> str:
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
     )
     for cand in (
+        _mise_shim_candidate(),
         os.path.expanduser("~/.local/bin/kitty-herdr"),
         os.path.expanduser("~/.cargo/bin/kitty-herdr"),
         os.path.join(repo_root, "target", "release", "kitty-herdr"),
@@ -67,7 +97,7 @@ def find_ui_binary() -> str:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     raise FileNotFoundError(
-        "Could not find `kitty-herdr` in PATH, ~/.local/bin, ~/.cargo/bin, or target/"
+        "Could not find `kitty-herdr` via KITTY_HERDR_BIN, herdr/_bin_path, PATH, mise shims, ~/.local/bin, ~/.cargo/bin, or target/"
     )
 
 

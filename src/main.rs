@@ -1,11 +1,13 @@
 mod bar;
 mod hub;
+mod install;
 mod protocol;
 mod terminal;
 mod theme;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +30,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
     },
+    /// Install embedded Kitty Boss files (launch_wrapper.py and herdr/) into Kitty's config dir.
+    Install {
+        /// Target Kitty config directory (defaults to $XDG_CONFIG_HOME/kitty or ~/.config/kitty).
+        #[arg(long, value_name = "DIR")]
+        kitty_dir: Option<PathBuf>,
+        /// Also write conf.d/herdr.conf (omit when dotfiles already manages conf.d/herdr.conf).
+        #[arg(long)]
+        with_conf: bool,
+        /// Show planned changes without writing or pruning files.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -47,5 +61,10 @@ fn main() -> io::Result<()> {
             };
             hub::run(v)
         }
+        Command::Install {
+            kitty_dir,
+            with_conf,
+            dry_run,
+        } => install::run(kitty_dir, with_conf, dry_run),
     }
 }
