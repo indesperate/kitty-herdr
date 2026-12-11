@@ -8,6 +8,8 @@ use unicode_width::UnicodeWidthChar;
 
 // Catppuccin Mocha Glass Minimal palette.
 pub const BASE: Color = Color::Rgb(0x11, 0x11, 0x1b);
+#[allow(dead_code)]
+pub const MANTLE: Color = Color::Rgb(0x15, 0x15, 0x22);
 pub const BLACK: Color = Color::Rgb(0x00, 0x00, 0x00);
 pub const TEXT: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
 pub const SUB1: Color = Color::Rgb(0xba, 0xc2, 0xde);
@@ -19,7 +21,9 @@ pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
 pub const TILE_ACTIVE_BG: Color = Color::Rgb(0x22, 0x22, 0x34);
+#[allow(dead_code)]
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
+#[allow(dead_code)]
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
 pub const GREEN: Color = Color::Rgb(0xa6, 0xe3, 0xa1);
@@ -35,10 +39,12 @@ pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"
 // Kitty allocates 2 cells and never clips the right half of the glyph.
 pub const ICON_SESSIONS: &str = "\u{f0e8} ";
 pub const ICON_PROGRAMS: &str = "\u{f06a9} ";
+#[allow(dead_code)]
 pub const ICON_BELL: &str = "\u{f009e} ";
 pub const ICON_LOCAL: &str = "\u{f0322} ";
 pub const ICON_REMOTE: &str = "\u{f048b} ";
 pub const ICON_OFFLINE: &str = "\u{f0319} ";
+#[allow(dead_code)]
 pub const ICON_TAB: &str = "\u{f04e9} ";
 pub const ICON_FOLDER: &str = "\u{f0256} ";
 pub const ICON_WARN: &str = "\u{f071} ";
@@ -48,10 +54,15 @@ pub const ICON_TERM: &str = "\u{e795} ";
 pub const ICON_CMD: &str = "\u{f120} ";
 pub const ICON_PLUS: &str = "\u{f457} ";
 pub const ICON_EDIT: &str = "\u{f044} ";
+#[allow(dead_code)]
 pub const ICON_TRASH: &str = "\u{f1f8} ";
+#[allow(dead_code)]
 pub const ICON_REFRESH: &str = "\u{f021} ";
+#[allow(dead_code)]
 pub const ICON_SPLIT_R: &str = "\u{eb56} ";
+#[allow(dead_code)]
 pub const ICON_SPLIT_D: &str = "\u{eb57} ";
+#[allow(dead_code)]
 pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
@@ -77,7 +88,6 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
 #[derive(Debug, Clone, Copy)]
 pub struct ActionBtn {
     pub key: &'static str,
-    pub icon: &'static str,
     pub label: &'static str,
     pub color: Color,
     pub primary: bool,
@@ -299,16 +309,35 @@ pub fn render_spans(
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
+pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return b;
+    };
+    let k = t.clamp(0.0, 1.0);
+    let inv = 1.0 - k;
+    Color::Rgb(
+        (ar as f64 * inv + br as f64 * k).round().clamp(0.0, 255.0) as u8,
+        (ag as f64 * inv + bg as f64 * k).round().clamp(0.0, 255.0) as u8,
+        (ab as f64 * inv + bb as f64 * k).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub fn pulse_wave(frame: usize, period_frames: usize) -> f64 {
+    let p = period_frames.max(2) as f64;
+    0.5 + 0.5 * ((frame as f64 / p) * std::f64::consts::TAU).cos()
+}
+
+pub fn spinner_char(frame: usize) -> &'static str {
+    SPINNER_FRAMES[(frame / 3) % SPINNER_FRAMES.len()]
+}
+
 pub fn spinner_glyph(frame: usize) -> String {
-    format!("{} ", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()])
+    format!("{} ", spinner_char(frame))
 }
 
 pub fn pulse_yellow(frame: usize) -> Color {
-    if (frame % 12) < 9 {
-        YELLOW
-    } else {
-        blend(YELLOW, 0.55)
-    }
+    let w = pulse_wave(frame, 42);
+    blend(YELLOW, 0.50 + 0.50 * w)
 }
 
 pub fn state_color(state: &str) -> Color {
@@ -404,19 +433,18 @@ pub fn box_gutter(
     if is_hov {
         return vec![span_full(
             format!(" {d} "),
-            Some(PEACH),
-            Some(blend(PEACH, 0.28)),
+            Some(TEXT),
+            Some(SURFACE1),
             true,
             seam,
         )];
     }
-    let fg = blend(PEACH, if col_focused { 0.62 } else { 0.34 });
-    let box_bg = blend(PEACH, if col_focused { 0.11 } else { 0.05 });
+    let fg = if col_focused { OV1 } else { OV0 };
     vec![span_full(
         format!(" {d} "),
         Some(fg),
-        Some(box_bg),
-        true,
+        Some(bg),
+        false,
         seam,
     )]
 }
@@ -481,40 +509,23 @@ pub fn chip_spans(
 }
 
 pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'static>> {
-    let (k_fg, k_bg, b_bg, ic_fg, bold) = if hovered {
-        (BASE, btn.color, blend(btn.color, 0.42), TEXT, true)
+    let (k_fg, k_bg, l_fg, l_bg, bold) = if hovered {
+        (BASE, btn.color, TEXT, Some(blend(btn.color, 0.22)), true)
     } else if btn.primary {
-        (
-            btn.color,
-            blend(btn.color, 0.36),
-            blend(btn.color, 0.22),
-            btn.color,
-            true,
-        )
+        (BASE, btn.color, SUB1, None, true)
     } else {
-        (
-            btn.color,
-            blend(btn.color, 0.25),
-            blend(btn.color, 0.14),
-            btn.color,
-            false,
-        )
+        (btn.color, SURFACE0, OV1, None, false)
     };
-    if compact {
-        return vec![
-            span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
-            span_styled(format!(" {} ", btn.label), Some(TEXT), Some(b_bg), bold),
-        ];
+    if compact || btn.label.is_empty() {
+        let mut segs = vec![span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true)];
+        if !btn.label.is_empty() {
+            segs.push(span_styled(format!(" {} ", btn.label), Some(l_fg), l_bg, bold));
+        }
+        return segs;
     }
     vec![
         span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
-        span_styled(format!(" {}", btn.icon), Some(ic_fg), Some(b_bg), false),
-        span_styled(
-            format!("{}{} ", icon_gap(btn.icon), btn.label),
-            Some(TEXT),
-            Some(b_bg),
-            bold,
-        ),
+        span_styled(format!(" {} ", btn.label), Some(l_fg), l_bg, bold),
     ]
 }
 

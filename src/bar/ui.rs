@@ -43,7 +43,7 @@ fn tab_status_span(
 ) -> Option<Span<'static>> {
     match tab.status.as_str() {
         "working" => {
-            let ch = T::SPINNER_FRAMES[frame % T::SPINNER_FRAMES.len()];
+            let ch = T::spinner_char(frame);
             let txt = if tab.status_text.is_empty() {
                 ch.to_owned()
             } else {
@@ -232,15 +232,16 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     } else {
         T::CYAN
     };
-    let cap_bg = if hovered {
-        T::blend(T::CYAN, 0.32)
+    let (cap_bg, body_bg) = if hovered {
+        (T::blend(T::CYAN, 0.32), T::blend(T::CYAN, 0.16))
+    } else if state.errors == 0 && state.blocked > 0 {
+        let bw = T::pulse_wave(frame, 42);
+        (
+            T::blend(T::YELLOW, 0.24 + 0.14 * bw),
+            T::blend(T::YELLOW, 0.10 + 0.10 * bw),
+        )
     } else {
-        T::blend(accent, 0.28)
-    };
-    let body_bg = if hovered {
-        T::blend(T::CYAN, 0.16)
-    } else {
-        T::blend(accent, 0.14)
+        (T::blend(accent, 0.28), T::blend(accent, 0.14))
     };
     let num_fg = if hovered { T::TEXT } else { T::SUB1 };
 
@@ -361,22 +362,46 @@ fn build_tab_pill(
     let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if dragging {
         (T::CYAN, T::BASE, T::blend(T::CYAN, 0.30), T::TEXT, true)
     } else if tab.active {
+        let (cap_a, body_a) = if tab_hovered {
+            (0.44, 0.20)
+        } else if tab.status == "blocked" {
+            let bw = T::pulse_wave(frame, 42);
+            (0.28 + 0.14 * bw, 0.11 + 0.09 * bw)
+        } else if tab.status == "working" {
+            let cw = T::pulse_wave(frame, 36);
+            (0.28 + 0.10 * cw, 0.11 + 0.06 * cw)
+        } else {
+            (0.34, 0.14)
+        };
         (
-            T::blend(accent, if tab_hovered { 0.44 } else { 0.34 }),
+            T::blend(accent, cap_a),
             accent,
-            T::blend(accent, if tab_hovered { 0.20 } else { 0.14 }),
+            T::blend(accent, body_a),
             T::TEXT,
             true,
         )
     } else if tab_hovered {
         (T::SURFACE1, T::TEXT, T::TILE_ACTIVE_BG, T::TEXT, false)
     } else {
-        let inactive_cap_fg = match tab.status.as_str() {
-            "error" => T::RED,
-            "blocked" => T::pulse_yellow(frame),
-            _ => T::OV1,
+        let (inactive_cap_fg, inactive_body_bg) = match tab.status.as_str() {
+            "error" => (T::RED, T::TILE_BG),
+            "blocked" => {
+                let bw = T::pulse_wave(frame, 42);
+                (
+                    T::pulse_yellow(frame),
+                    T::mix_rgb(T::TILE_BG, T::blend(T::YELLOW, 0.18), bw * 0.55),
+                )
+            }
+            "working" => {
+                let cw = T::pulse_wave(frame, 36);
+                (
+                    T::OV1,
+                    T::mix_rgb(T::TILE_BG, T::blend(T::CYAN, 0.14), cw * 0.45),
+                )
+            }
+            _ => (T::OV1, T::TILE_BG),
         };
-        (T::SURFACE0, inactive_cap_fg, T::TILE_BG, T::SUB0, false)
+        (T::SURFACE0, inactive_cap_fg, inactive_body_bg, T::SUB0, false)
     };
 
     if budget < cap_w + 3 {

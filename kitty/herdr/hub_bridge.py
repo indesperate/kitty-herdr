@@ -15,7 +15,6 @@ from .common import (
     log_kitty_error,
     normalize_hub_view,
     parse_session_spec,
-    validate_machine_name,
 )
 
 if TYPE_CHECKING:
@@ -349,39 +348,6 @@ class HubBridge:
         else:
             self._reply_hub_action(hub_wid, req_id, err)
 
-    def _start_add_machine(
-        self,
-        hub_wid: int,
-        req_id: int | None,
-        target: str,
-        *,
-        name: str | None = None,
-    ) -> None:
-        try:
-            clean_target = target.strip()
-            if not clean_target:
-                raise ValueError("SSH target cannot be empty.")
-            clean_name = validate_machine_name(name) if name else None
-        except RECOVERABLE_ERRORS as exc:
-            self._reply_hub_action(hub_wid, req_id, str(exc))
-            return
-
-        def _on_reply(res: Any) -> None:
-            added = str((res or {}).get("name") or clean_name or "") or None
-            self._finish_async_hub_action(hub_wid, req_id, machine=added)
-
-        try:
-            self._client.machine_add_async(
-                clean_target,
-                name=clean_name,
-                on_reply=_on_reply,
-                on_error=lambda exc: self._fail_async_hub_action(
-                    hub_wid, req_id, "add_machine", exc
-                ),
-            )
-        except RECOVERABLE_ERRORS as exc:
-            self._reply_hub_action(hub_wid, req_id, str(exc))
-
     def _start_async_hub_mutation(
         self, hub_wid: int, req_id: int | None, payload: dict[str, Any]
     ) -> bool:
@@ -411,14 +377,6 @@ class HubBridge:
                 title=str(payload.get("title") or "") or None,
                 on_done=self.sync_kitty_state,
                 on_error=on_err,
-            )
-            return True
-        if action == "add_machine" and payload.get("target"):
-            self._start_add_machine(
-                hub_wid,
-                req_id,
-                str(payload["target"]),
-                name=str(payload.get("name") or "") or None,
             )
             return True
         if action == "create" and payload.get("session"):
@@ -469,25 +427,6 @@ class HubBridge:
                 parse_session_spec(str(payload["session"])),
                 str(payload["new_name"]),
                 on_done=lambda _key: self._finish_async_hub_action(hub_wid, req_id),
-                on_error=on_err,
-            )
-            return True
-        if (
-            action == "rename_machine"
-            and payload.get("machine")
-            and payload.get("new_name")
-        ):
-            sessions.rename_machine_async(
-                str(payload["machine"]),
-                str(payload["new_name"]),
-                on_done=lambda: self._finish_async_hub_action(hub_wid, req_id),
-                on_error=on_err,
-            )
-            return True
-        if action == "rm_machine" and payload.get("machine"):
-            sessions.remove_machine_async(
-                str(payload["machine"]),
-                on_done=lambda: self._finish_async_hub_action(hub_wid, req_id),
                 on_error=on_err,
             )
             return True

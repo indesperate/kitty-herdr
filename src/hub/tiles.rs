@@ -1,6 +1,6 @@
 use crate::protocol::{SplitNode, StatusEntry, TabInfo};
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, text::Span};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::collections::{HashMap, HashSet};
 
 const MIN_TILE_W: u16 = 8;
@@ -248,6 +248,7 @@ fn draw_tile(
     is_hovered: bool,
     delete_hovered: bool,
     is_current: bool,
+    panel_bg: Option<Color>,
     frame: usize,
 ) -> Option<(u16, u16, u16)> {
     let r = tile.rect;
@@ -258,13 +259,20 @@ fn draw_tile(
     let th = r.height;
     let emph = is_current || tile.is_active;
     let hi = is_focused || is_hovered;
-    let bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
+    let is_working = matches!(tile.entry.state.as_str(), "working" | "running");
+    let is_blocked = tile.entry.state == "blocked";
+    let mut bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
+    if is_blocked && !is_focused && !is_hovered {
+        let bw = T::pulse_wave(frame, 42);
+        bg = T::mix_rgb(bg, T::blend(T::YELLOW, 0.22), bw * 0.65);
+    }
     let st_col = T::state_color(&tile.entry.state);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
     let reserve_close = can_delete && tw >= TILE_DELETE_RESERVE_W;
     let show_close = can_delete && (is_hovered || delete_hovered);
     let include_close_slot = reserve_close || show_close;
+    let wave_pos = ((frame % 28) as f64 / 28.0) * (th.max(1) as f64);
 
     for local_y in 0..th {
         let sy = r.y + local_y;
@@ -274,8 +282,8 @@ fn draw_tile(
                 r.x,
                 sy,
                 r.width,
-                vec![T::span_fg("▄".repeat(tw), bg)],
-                None,
+                vec![T::span_styled("▄".repeat(tw), Some(bg), panel_bg, false)],
+                panel_bg,
                 None,
             );
             continue;
@@ -286,13 +294,20 @@ fn draw_tile(
                 r.x,
                 sy,
                 r.width,
-                vec![T::span_fg("▀".repeat(tw), bg)],
-                None,
+                vec![T::span_styled("▀".repeat(tw), Some(bg), panel_bg, false)],
+                panel_bg,
                 None,
             );
             continue;
         }
-        let edge = if is_current && !is_focused {
+        let edge = if !is_focused && is_working {
+            let dist = ((local_y as f64) - wave_pos).abs();
+            let glow = (1.0 - dist / 1.4).max(0.0);
+            let fg = T::mix_rgb(T::blend(T::CYAN, 0.48), T::TEXT, glow * 0.85);
+            T::span_styled("▎", Some(fg), Some(bg), true)
+        } else if !is_focused && is_blocked {
+            T::span_styled("▎", Some(T::pulse_yellow(frame)), Some(bg), true)
+        } else if !is_focused && is_current {
             T::span_styled("▎", Some(T::blend(st_col, 0.72)), Some(bg), false)
         } else {
             T::span_styled(" ", None, Some(bg), false)
@@ -388,6 +403,7 @@ pub struct TileRenderParams<'a> {
     pub hover_key: &'a str,
     pub hover_delete_key: Option<&'a str>,
     pub highlight_hc_id: &'a str,
+    pub panel_bg: Option<Color>,
     pub frame: usize,
 }
 
@@ -461,8 +477,13 @@ pub fn render_tabs_tiles(
                 area.x,
                 area.y + cur_y,
                 area.width,
-                vec![T::span_fg("─".repeat(area.width as usize), T::SURFACE0)],
-                None,
+                vec![T::span_styled(
+                    "─".repeat(area.width as usize),
+                    Some(T::SURFACE0),
+                    params.panel_bg,
+                    false,
+                )],
+                params.panel_bg,
                 None,
             );
             cur_y += 1;
@@ -518,6 +539,7 @@ pub fn render_tabs_tiles(
                 is_hovered,
                 delete_hovered,
                 is_current,
+                params.panel_bg,
                 params.frame,
             ) {
                 delete_hits.push(TileDeleteHit {

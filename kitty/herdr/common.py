@@ -187,18 +187,6 @@ def validate_session_name(raw: str) -> str:
     return name
 
 
-_MACHINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-
-
-def validate_machine_name(raw: str) -> str:
-    name = raw.strip()
-    if not name or not _MACHINE_NAME_RE.match(name) or name == "local":
-        raise ValueError(
-            f"Invalid machine name {raw!r}: use 1-32 of a-z, 0-9, '.', '_', '-'."
-        )
-    return name
-
-
 def split_session_display(session: str) -> tuple[str | None, str]:
     if ":" in session:
         machine, name = session.split(":", 1)

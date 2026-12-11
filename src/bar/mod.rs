@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
-const ANIM_INTERVAL: Duration = Duration::from_millis(120);
+const ANIM_INTERVAL: Duration = Duration::from_millis(33);
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 const PENDING_MOVE_TTL: Duration = Duration::from_millis(150);
 
@@ -360,7 +360,7 @@ pub fn run() -> io::Result<()> {
         if let Some(deadline) = next_anim
             && Instant::now() >= deadline
         {
-            frame = (frame + 1) % 120;
+            frame = (frame + 1) % 1260;
             next_anim = Some(Instant::now() + ANIM_INTERVAL);
             ctrl.dirty = true;
         }

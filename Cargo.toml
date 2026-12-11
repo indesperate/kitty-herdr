@@ -18,6 +18,7 @@ rustix = { version = "1.0", features = ["event", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 signal-hook = "0.4"
+tachyonfx = { version = "0.25", default-features = false, features = ["std", "std-duration"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["codec"] }
