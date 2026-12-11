@@ -77,6 +77,21 @@ pub struct ConfirmState {
     pub ok_note: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Machine(String),
+    LeftRow(String),
+    Tile(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteHit {
+    pub y: u16,
+    pub x0: u16,
+    pub x1: u16,
+    pub target: DeleteTarget,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     pub top_tabs: Vec<(u16, u16, u16, String)>,
@@ -85,10 +100,20 @@ pub struct HitMap {
     pub session_chip: Option<(u16, u16, u16, String)>,
     pub tiles: Vec<Tile>,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
+    pub delete_hits: Vec<DeleteHit>,
     pub rail_x0: u16,
     pub rail_x1: u16,
     pub left_x0: u16,
     pub left_x1: u16,
+}
+
+impl HitMap {
+    pub fn hit_delete(&self, cx: u16, cy: u16) -> Option<&DeleteTarget> {
+        self.delete_hits
+            .iter()
+            .find(|h| cy == h.y && cx >= h.x0 && cx < h.x1)
+            .map(|h| &h.target)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

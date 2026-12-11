@@ -234,6 +234,11 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
     }
 }
 
+const CLOSE_SLOT: &str = " \u{00d7} ";
+const CLOSE_SLOT_BLANK: &str = "   ";
+const TILE_DELETE_MIN_W: usize = 10;
+const TILE_DELETE_RESERVE_W: usize = 22;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     buf: &mut Buffer,
@@ -241,12 +246,13 @@ fn draw_tile(
     detail_focus: bool,
     is_focused: bool,
     is_hovered: bool,
+    delete_hovered: bool,
     is_current: bool,
     frame: usize,
-) {
+) -> Option<(u16, u16, u16)> {
     let r = tile.rect;
     if r.width == 0 || r.height == 0 {
-        return;
+        return None;
     }
     let tw = r.width as usize;
     let th = r.height;
@@ -255,6 +261,10 @@ fn draw_tile(
     let bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
     let st_col = T::state_color(&tile.entry.state);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
+    let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
+    let reserve_close = can_delete && tw >= TILE_DELETE_RESERVE_W;
+    let show_close = can_delete && (is_hovered || delete_hovered);
+    let include_close_slot = reserve_close || show_close;
 
     for local_y in 0..th {
         let sy = r.y + local_y;
@@ -299,20 +309,36 @@ fn draw_tile(
             tile.entry.title.as_str()
         };
         let (icon, icon_col) = T::program_icon(prog_src);
-        let badge: Vec<Span<'static>> = if is_active_state(&tile.entry.state) && tw >= 16 {
+        let show_badge = is_active_state(&tile.entry.state)
+            && if include_close_slot {
+                tw >= TILE_DELETE_RESERVE_W
+            } else {
+                tw >= 16
+            };
+        let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
-            vec![
-                T::span_styled(
-                    format!(" {glyph}"),
-                    Some(gcol),
-                    Some(T::blend(st_col, 0.16)),
-                    false,
-                ),
-                T::span_styled(" ", None, Some(bg), false),
-            ]
+            let mut v = vec![T::span_styled(
+                format!(" {glyph}"),
+                Some(gcol),
+                Some(T::blend(st_col, 0.16)),
+                false,
+            )];
+            if !include_close_slot {
+                v.push(T::span_styled(" ", None, Some(bg), false));
+            }
+            v
         } else {
             Vec::new()
         };
+        if include_close_slot {
+            tail.push(if delete_hovered {
+                T::span_styled(CLOSE_SLOT, Some(T::RED), Some(bg), true)
+            } else if show_close {
+                T::span_styled(CLOSE_SLOT, Some(T::OV1), Some(bg), false)
+            } else {
+                T::span_styled(CLOSE_SLOT_BLANK, None, Some(bg), false)
+            });
+        }
 
         let mut left = vec![edge];
         left.extend(num);
@@ -323,8 +349,8 @@ fn draw_tile(
             Some(bg),
             false,
         ));
-        let badge_w = T::spans_width(&badge);
-        let reserve = if badge.is_empty() { 1 } else { badge_w + 1 };
+        let tail_w = T::spans_width(&tail);
+        let reserve = if tail.is_empty() { 1 } else { tail_w + 1 };
         let raw_title = if !tile.entry.title.is_empty() {
             tile.entry.title.as_str()
         } else {
@@ -340,13 +366,17 @@ fn draw_tile(
                 hi || emph,
             ));
         }
-        if !badge.is_empty() {
-            let gap = tw.saturating_sub(T::spans_width(&left) + badge_w).max(1);
-            left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
-            left.extend(badge);
+        if !tail.is_empty() {
+            let gap = tw.saturating_sub(T::spans_width(&left) + tail_w);
+            if gap > 0 {
+                left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+            }
+            left.extend(tail);
         }
         T::render_spans(buf, r.x, sy, r.width, left, Some(bg), None);
     }
+
+    can_delete.then_some((r.y + content_y, r.x + r.width - 3, r.x + r.width))
 }
 
 pub struct TileRenderParams<'a> {
@@ -356,18 +386,33 @@ pub struct TileRenderParams<'a> {
     pub detail_focus: bool,
     pub focus_idx: usize,
     pub hover_key: &'a str,
+    pub hover_delete_key: Option<&'a str>,
     pub highlight_hc_id: &'a str,
     pub frame: usize,
 }
 
-/// Renders tab split tiles into `area` and returns `(rows_used, placed_tiles)`.
+pub struct TileDeleteHit {
+    pub y: u16,
+    pub x0: u16,
+    pub x1: u16,
+    pub key: String,
+}
+
+#[derive(Default)]
+pub struct TileRenderOutput {
+    pub rows_used: u16,
+    pub tiles: Vec<Tile>,
+    pub delete_hits: Vec<TileDeleteHit>,
+}
+
+/// Renders tab split tiles into `area`.
 pub fn render_tabs_tiles(
     buf: &mut Buffer,
     area: Rect,
     params: &TileRenderParams<'_>,
-) -> (u16, Vec<Tile>) {
+) -> TileRenderOutput {
     if area.width < MIN_TILE_W || area.height == 0 || params.tabs.is_empty() {
-        return (0, Vec::new());
+        return TileRenderOutput::default();
     }
     let prepared: Vec<(&TabInfo, SplitNode, u16)> = params
         .tabs
@@ -379,7 +424,7 @@ pub fn render_tabs_tiles(
         })
         .collect();
     if prepared.is_empty() {
-        return (0, Vec::new());
+        return TileRenderOutput::default();
     }
 
     let sep_rows = (prepared.len() as u16).saturating_sub(1);
@@ -398,6 +443,7 @@ pub fn render_tabs_tiles(
     let use_half = unit_h == 3;
 
     let mut tiles: Vec<Tile> = Vec::new();
+    let mut delete_hits: Vec<TileDeleteHit> = Vec::new();
     let mut seq = 0usize;
     let mut cur_y = 0u16;
     let total_tabs = prepared.len();
@@ -461,23 +507,36 @@ pub fn render_tabs_tiles(
             };
             let is_focused = params.detail_focus && ti == params.focus_idx;
             let is_hovered = tile.key == params.hover_key;
+            let delete_hovered = params.hover_delete_key == Some(tile.key.as_str());
             let is_current =
                 !params.highlight_hc_id.is_empty() && tile.entry.hc_id == params.highlight_hc_id;
-            draw_tile(
+            if let Some((y, x0, x1)) = draw_tile(
                 buf,
                 &tile,
                 params.detail_focus,
                 is_focused,
                 is_hovered,
+                delete_hovered,
                 is_current,
                 params.frame,
-            );
+            ) {
+                delete_hits.push(TileDeleteHit {
+                    y,
+                    x0,
+                    x1,
+                    key: tile.key.clone(),
+                });
+            }
             tiles.push(tile);
         }
         cur_y += block_h;
     }
 
-    (cur_y, tiles)
+    TileRenderOutput {
+        rows_used: cur_y,
+        tiles,
+        delete_hits,
+    }
 }
 
 fn interval_gap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {

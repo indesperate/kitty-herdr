@@ -1,6 +1,6 @@
 use crate::hub::model::{
-    ConfirmState, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode, PromptKind,
-    PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
+    ConfirmState, DeleteTarget, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
+    PromptKind, PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
     has_animated_entries, random_session_name, validate_machine_name, validate_session_name,
 };
 use crate::hub::tiles::{Dir, Tile, spatial_move};
@@ -37,6 +37,7 @@ pub struct HubController {
     pub hover_left: String,
     pub hover_detail: String,
     pub hover_btn: &'static str,
+    pub hover_delete: Option<DeleteTarget>,
     last_hover_cell: Option<(u16, u16)>,
     pub hit_map: HitMap,
     pending_tile_key: String,
@@ -79,6 +80,7 @@ impl HubController {
             hover_left: String::new(),
             hover_detail: String::new(),
             hover_btn: "",
+            hover_delete: None,
             last_hover_cell: None,
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
@@ -206,6 +208,7 @@ impl HubController {
         self.hover_left.clear();
         self.hover_detail.clear();
         self.hover_btn = "";
+        self.hover_delete = None;
         self.last_hover_cell = None;
     }
 
@@ -762,6 +765,97 @@ impl HubController {
         true
     }
 
+    fn delete_machine(&mut self, machine: &str) -> bool {
+        if machine == MACHINE_LOCAL {
+            return false;
+        }
+        self.open_confirm(ConfirmState {
+            label: "delete".to_owned(),
+            target_name: machine.to_owned(),
+            payload: json!({ "action": "rm_machine", "machine": machine }),
+            ok_note: format!("removed {machine}"),
+        })
+    }
+
+    fn delete_tile(&mut self, tile: &Tile) -> bool {
+        if tile.entry.hc_id.is_empty() {
+            return false;
+        }
+        let name = if !tile.entry.title.is_empty() {
+            tile.entry.title.clone()
+        } else {
+            tile.entry.hc_id.clone()
+        };
+        self.open_confirm(ConfirmState {
+            label: "close pane".to_owned(),
+            target_name: name.clone(),
+            payload: json!({ "action": "rm_terminal", "hc_id": tile.entry.hc_id }),
+            ok_note: format!("closed {name}"),
+        })
+    }
+
+    fn delete_row(&mut self, row: &LeftRow) -> bool {
+        if row.kind == "task" && row.entry.state != "running" {
+            self.run_action(
+                json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+                format!("removed {}", row.entry.title),
+            );
+            return false;
+        }
+        if row.kind == "session" {
+            let s = row.entry.session.clone();
+            return self.open_confirm(ConfirmState {
+                label: "delete".to_owned(),
+                target_name: s.clone(),
+                payload: json!({ "action": "rm", "session": s }),
+                ok_note: format!("deleted {s}"),
+            });
+        }
+        if row.entry.hc_id.is_empty() {
+            return false;
+        }
+        let name = if !row.entry.app.is_empty() {
+            row.entry.app.clone()
+        } else if !row.entry.title.is_empty() {
+            row.entry.title.clone()
+        } else {
+            row.entry.hc_id.clone()
+        };
+        self.open_confirm(ConfirmState {
+            label: "delete".to_owned(),
+            target_name: name.clone(),
+            payload: json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+            ok_note: format!("killed {name}"),
+        })
+    }
+
+    fn trigger_delete_target(&mut self, target: DeleteTarget) -> bool {
+        match target {
+            DeleteTarget::Machine(m) => {
+                if m == MACHINE_LOCAL || !self.machines.iter().any(|item| item.key == m) {
+                    return false;
+                }
+                self.select_machine(&m, true);
+                self.delete_machine(&m)
+            }
+            DeleteTarget::LeftRow(row_key) => {
+                let Some(row) = self.rows.iter().find(|r| r.key == row_key).cloned() else {
+                    return false;
+                };
+                self.select_row_key(&row_key);
+                self.delete_row(&row)
+            }
+            DeleteTarget::Tile(tile_key) => {
+                let Some(ti) = self.hit_map.tiles.iter().position(|t| t.key == tile_key) else {
+                    return false;
+                };
+                let tile = self.hit_map.tiles[ti].clone();
+                self.select_tile(ti, true);
+                self.delete_tile(&tile)
+            }
+        }
+    }
+
     fn peek_entry(&mut self, e: &StatusEntry, session: &str) {
         if e.hc_id.is_empty() {
             return;
@@ -868,12 +962,7 @@ impl HubController {
                 }
                 "x" if self.active_machine != MACHINE_LOCAL => {
                     let m = self.active_machine.clone();
-                    self.open_confirm(ConfirmState {
-                        label: "delete".to_owned(),
-                        target_name: m.clone(),
-                        payload: json!({ "action": "rm_machine", "machine": m }),
-                        ok_note: format!("removed {m}"),
-                    })
+                    self.delete_machine(&m)
                 }
                 _ => false,
             };
@@ -976,47 +1065,9 @@ impl HubController {
             }
             "x" => {
                 if let Some(t) = tile {
-                    let name = if !t.entry.title.is_empty() {
-                        t.entry.title.clone()
-                    } else {
-                        t.entry.hc_id.clone()
-                    };
-                    return self.open_confirm(ConfirmState {
-                        label: "close pane".to_owned(),
-                        target_name: name.clone(),
-                        payload: json!({ "action": "rm_terminal", "hc_id": t.entry.hc_id }),
-                        ok_note: format!("closed {name}"),
-                    });
+                    return self.delete_tile(&t);
                 }
-                if row.kind == "task" && row.entry.state != "running" {
-                    self.run_action(
-                        json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
-                        format!("removed {}", row.entry.title),
-                    );
-                    return false;
-                }
-                if row.kind == "session" {
-                    let s = row.entry.session.clone();
-                    return self.open_confirm(ConfirmState {
-                        label: "delete".to_owned(),
-                        target_name: s.clone(),
-                        payload: json!({ "action": "rm", "session": s }),
-                        ok_note: format!("deleted {s}"),
-                    });
-                }
-                let name = if !row.entry.app.is_empty() {
-                    row.entry.app.clone()
-                } else if !row.entry.title.is_empty() {
-                    row.entry.title.clone()
-                } else {
-                    row.entry.hc_id.clone()
-                };
-                self.open_confirm(ConfirmState {
-                    label: "delete".to_owned(),
-                    target_name: name.clone(),
-                    payload: json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
-                    ok_note: format!("killed {name}"),
-                })
+                self.delete_row(&row)
             }
             "X" => {
                 let Some(t) = tile else {
@@ -1353,8 +1404,10 @@ impl HubController {
         let mut n_rail: Option<String> = None;
         let mut n_left = String::new();
         let mut n_detail = String::new();
+        let mut n_delete: Option<DeleteTarget> = None;
         let n_btn = self.hit_button(cx, cy);
         if self.mode == Mode::Normal && n_btn.is_empty() {
+            n_delete = self.hit_map.hit_delete(cx, cy).cloned();
             if cx >= self.hit_map.rail_x0
                 && cx < self.hit_map.rail_x1
                 && let Some(mkey) = self.hit_map.rail_rows.get(&cy)
@@ -1374,6 +1427,7 @@ impl HubController {
             && n_left == self.hover_left
             && n_detail == self.hover_detail
             && n_btn == self.hover_btn
+            && n_delete == self.hover_delete
         {
             return false;
         }
@@ -1381,6 +1435,7 @@ impl HubController {
         self.hover_left = n_left;
         self.hover_detail = n_detail;
         self.hover_btn = n_btn;
+        self.hover_delete = n_delete;
         true
     }
 
@@ -1430,6 +1485,10 @@ impl HubController {
             if !btn.is_empty() {
                 return self.trigger_action(btn);
             }
+        }
+
+        if !right && let Some(target) = self.hit_map.hit_delete(cx, cy).cloned() {
+            return self.trigger_delete_target(target);
         }
 
         if !right
@@ -1713,5 +1772,128 @@ mod tests {
         let acts = ctrl.take_actions();
         assert_eq!(acts[0]["action"], "rm");
         assert_eq!(acts[0]["session"], "dev");
+    }
+
+    #[test]
+    fn hover_and_click_delete_buttons_across_machine_session_inbox_and_pane() {
+        use crate::theme as T;
+        use ratatui::style::Modifier;
+
+        let mut ctrl = HubController::new("tree");
+        ctrl.apply_snapshot(sample_snapshot(true, Some("tree")));
+        let area = Rect::new(0, 0, 120, 26);
+
+        let render_buf = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let layout = render_frame(&mut buf, area, ctrl);
+            ctrl.commit_render(
+                layout.hit_map,
+                layout.rail_scroll,
+                layout.tree_scroll,
+                layout.agent_scroll,
+            );
+            buf
+        };
+
+        let buf = render_buf(&mut ctrl);
+        // `local` machine is never deletable; remote `vps`, session `dev`, inbox `osc:10:`, and pane tiles are.
+        assert!(
+            !ctrl
+                .hit_map
+                .delete_hits
+                .iter()
+                .any(|h| h.target == DeleteTarget::Machine(MACHINE_LOCAL.to_owned()))
+        );
+        let machine_hit = ctrl
+            .hit_map
+            .delete_hits
+            .iter()
+            .find(|h| h.target == DeleteTarget::Machine("vps".to_owned()))
+            .cloned()
+            .expect("expected delete hit on remote machine vps");
+        let sess_hit = ctrl
+            .hit_map
+            .delete_hits
+            .iter()
+            .find(|h| h.target == DeleteTarget::LeftRow("session:dev".to_owned()))
+            .cloned()
+            .expect("expected delete hit on session dev");
+        let inbox_hit = ctrl
+            .hit_map
+            .delete_hits
+            .iter()
+            .find(|h| h.target == DeleteTarget::LeftRow("osc:10:".to_owned()))
+            .cloned()
+            .expect("expected delete hit on inbox agent");
+        let tile_hit = ctrl
+            .hit_map
+            .delete_hits
+            .iter()
+            .find(|h| h.target == DeleteTarget::Tile("pane:t2".to_owned()))
+            .cloned()
+            .expect("expected delete hit on pane tile t2");
+
+        // Unhovered cards do not render the '×' glyph.
+        for h in [&machine_hit, &sess_hit, &inbox_hit, &tile_hit] {
+            assert_ne!(buf[(h.x0 + 1, h.y)].symbol(), "\u{00d7}");
+        }
+
+        // Hovering a tile body reveals muted '×'; hovering directly on '×' turns it bold red.
+        assert!(ctrl.handle_mouse_move(tile_hit.x0 - 2, tile_hit.y));
+        let buf_row_hov = render_buf(&mut ctrl);
+        let cell_muted = &buf_row_hov[(tile_hit.x0 + 1, tile_hit.y)];
+        assert_eq!(cell_muted.symbol(), "\u{00d7}");
+        assert_eq!(cell_muted.fg, T::OV1);
+
+        assert!(ctrl.handle_mouse_move(tile_hit.x0 + 1, tile_hit.y));
+        assert_eq!(
+            ctrl.hover_delete,
+            Some(DeleteTarget::Tile("pane:t2".to_owned()))
+        );
+        let buf_del_hov = render_buf(&mut ctrl);
+        let cell_red = &buf_del_hov[(tile_hit.x0 + 1, tile_hit.y)];
+        assert_eq!(cell_red.symbol(), "\u{00d7}");
+        assert_eq!(cell_red.fg, T::RED);
+        assert!(cell_red.modifier.contains(Modifier::BOLD));
+
+        // 1. Clicking '×' on pane tile t2 opens close-pane confirmation.
+        assert!(ctrl.handle_click(tile_hit.x0 + 1, tile_hit.y, false));
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        assert_eq!(
+            ctrl.confirm.as_ref().unwrap().payload["action"],
+            "rm_terminal"
+        );
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["hc_id"], "t2");
+        assert!(ctrl.confirm_delete(false));
+
+        // 2. Clicking '×' on session dev opens delete-session confirmation.
+        render_buf(&mut ctrl);
+        assert!(ctrl.handle_click(sess_hit.x0 + 1, sess_hit.y, false));
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["action"], "rm");
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["session"], "dev");
+        assert!(ctrl.confirm_delete(false));
+
+        // 3. Clicking '×' on inbox entry opens delete-terminal confirmation.
+        render_buf(&mut ctrl);
+        assert!(ctrl.handle_click(inbox_hit.x0 + 1, inbox_hit.y, false));
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        assert_eq!(
+            ctrl.confirm.as_ref().unwrap().payload["action"],
+            "rm_terminal"
+        );
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["hc_id"], "t1");
+        assert!(ctrl.confirm_delete(false));
+
+        // 4. Clicking '×' on remote machine vps selects it and opens rm_machine confirmation.
+        render_buf(&mut ctrl);
+        assert!(ctrl.handle_click(machine_hit.x0 + 1, machine_hit.y, false));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        assert_eq!(
+            ctrl.confirm.as_ref().unwrap().payload["action"],
+            "rm_machine"
+        );
+        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["machine"], "vps");
     }
 }

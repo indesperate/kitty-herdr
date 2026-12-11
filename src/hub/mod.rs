@@ -133,6 +133,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                         || !ctrl.hover_left.is_empty()
                         || !ctrl.hover_detail.is_empty()
                         || !ctrl.hover_btn.is_empty()
+                        || ctrl.hover_delete.is_some()
                     {
                         ctrl.clear_hover();
                         dirty = true;

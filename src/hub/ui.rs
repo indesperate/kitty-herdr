@@ -1,8 +1,8 @@
 use crate::hub::model::{
-    ConfirmState, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem,
-    Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS, actions_for, build_machine_items,
-    find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
-    snapshot_counts, sub_agents_for, tabs_and_panes_for_row,
+    ConfirmState, DeleteHit, DeleteTarget, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow,
+    MACHINE_LOCAL, MachineItem, Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS,
+    actions_for, build_machine_items, find_session_entry, frame_colors, highest_status,
+    host_visual, primary_inbox_entries, snapshot_counts, sub_agents_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, render_tabs_tiles};
@@ -513,6 +513,56 @@ fn draw_surface_card(
     drawn
 }
 
+const CLOSE_SLOT: &str = " \u{00d7} ";
+const CLOSE_SLOT_BLANK: &str = "   ";
+const CARD_DELETE_MIN_W: usize = 10;
+const CARD_DELETE_RESERVE_W: usize = 22;
+
+fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
+    let Some(last) = spans.last_mut() else {
+        return;
+    };
+    if let Some(trimmed) = last.content.strip_suffix(' ') {
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            let owned = trimmed.to_owned();
+            last.content = owned.into();
+        }
+    }
+}
+
+fn append_card_close_slot(
+    badge: &mut Vec<Span<'static>>,
+    cw: usize,
+    row_hovered: bool,
+    delete_hovered: bool,
+    bg: Color,
+    seam: Option<Color>,
+) -> bool {
+    if cw < CARD_DELETE_MIN_W {
+        return false;
+    }
+    let reserve = cw >= CARD_DELETE_RESERVE_W;
+    let show = row_hovered || delete_hovered;
+    if !show && !reserve {
+        return true;
+    }
+    if show && !reserve && cw < 16 {
+        badge.clear();
+    } else {
+        trim_trailing_space_span(badge);
+    }
+    badge.push(if delete_hovered {
+        T::span_full(CLOSE_SLOT, Some(T::RED), Some(bg), true, seam)
+    } else if show {
+        T::span_full(CLOSE_SLOT, Some(T::OV1), Some(bg), false, seam)
+    } else {
+        T::span_full(CLOSE_SLOT_BLANK, None, Some(bg), false, seam)
+    });
+    true
+}
+
 fn render_machine_rail(
     buf: &mut Buffer,
     area: Rect,
@@ -529,6 +579,7 @@ fn render_machine_rail(
     let r_scr = clamp_scroll(Some(sel_idx), ctrl.rail_scroll, machines.len(), vis_cap);
     let rail_focus = ctrl.focus_col == FocusCol::Rail;
     let seam = (card_h == 1).then_some(T::BLACK);
+    let cw = area.width.saturating_sub(2) as usize;
 
     let mut cur_y = 0u16;
     let end = (r_scr + vis_cap).min(machines.len());
@@ -539,12 +590,13 @@ fn render_machine_rail(
         let idx = r_scr + pos;
         let digit = (idx < 9).then_some(idx + 1);
         let is_sel = m.key == ctrl.active_machine;
-        let is_hov = ctrl.hover_rail.as_deref() == Some(m.key.as_str()) && !is_sel;
+        let row_hovered = ctrl.hover_rail.as_deref() == Some(m.key.as_str());
+        let is_hov = row_hovered && !is_sel;
         let offline = !matches!(m.state.as_str(), "connected" | "connecting");
         let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
         let bg = T::surface_bg(is_sel, rail_focus, is_hov, false, offline);
         let gutter = T::box_gutter(digit, is_sel, is_hov, rail_focus, bg, seam);
-        let badge = if m.state == "connecting" {
+        let mut badge = if m.state == "connecting" {
             vec![
                 T::span_full(
                     format!(" {}", T::spinner_glyph(ctrl.anim_frame)),
@@ -562,6 +614,13 @@ fn render_machine_rail(
         } else {
             Vec::new()
         };
+        let del_hovered = m.key != MACHINE_LOCAL
+            && matches!(
+                ctrl.hover_delete.as_ref(),
+                Some(DeleteTarget::Machine(k)) if k == &m.key
+            );
+        let has_delete = m.key != MACHINE_LOCAL
+            && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
         let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
         prefix.extend(gutter);
         prefix.push(T::span_full(" ", None, Some(bg), false, seam));
@@ -579,10 +638,11 @@ fn render_machine_rail(
         } else {
             T::SUB1
         };
+        let card_y = area.y + cur_y;
         let drawn = draw_surface_card(
             buf,
             area.x,
-            area.y + cur_y,
+            card_y,
             area.width,
             card_h,
             prefix,
@@ -596,9 +656,16 @@ fn render_machine_rail(
             area.bottom(),
         );
         for off in 0..drawn {
-            hit_map
-                .rail_rows
-                .insert(area.y + cur_y + off as u16, m.key.clone());
+            hit_map.rail_rows.insert(card_y + off as u16, m.key.clone());
+        }
+        let content_off = usize::from(card_h >= 3);
+        if has_delete && drawn > content_off {
+            hit_map.delete_hits.push(DeleteHit {
+                y: card_y + content_off as u16,
+                x0: area.x + area.width - 4,
+                x1: area.x + area.width - 1,
+                target: DeleteTarget::Machine(m.key.clone()),
+            });
         }
         cur_y += drawn as u16;
     }
@@ -667,6 +734,7 @@ fn render_left_pane(
     let left_active = ctrl.focus_col == FocusCol::Middle;
     let mut cur_y = 0u16;
     let s_limit_y = area.y + (s_cap as u16).min(area.height);
+    let cw = area.width.saturating_sub(2) as usize;
 
     let draw_row_card = |buf: &mut Buffer,
                          cur_y: &mut u16,
@@ -677,9 +745,17 @@ fn render_left_pane(
                          hit_map: &mut HitMap| {
         let e = &r.entry;
         let is_sel = r.key == ctrl.selected_key;
-        let is_hov = r.key == ctrl.hover_left && !is_sel;
+        let row_hovered = r.key == ctrl.hover_left;
+        let is_hov = row_hovered && !is_sel;
         let seam = (card_h == 1).then_some(T::BLACK);
-        let drawn = if r.kind == "session" {
+        let can_delete = r.kind == "session" || !e.hc_id.is_empty();
+        let del_hovered = can_delete
+            && matches!(
+                ctrl.hover_delete.as_ref(),
+                Some(DeleteTarget::LeftRow(k)) if k == &r.key
+            );
+        let card_y = area.y + *cur_y;
+        let (drawn, has_delete) = if r.kind == "session" {
             let is_open = e.state == "open";
             let bg = T::surface_bg(is_sel, left_active, is_hov, is_open, false);
             let gutter = T::box_gutter(r.digit, is_sel, is_hov, left_active && in_tree, bg, seam);
@@ -690,7 +766,7 @@ fn render_left_pane(
                     .map(|(st, _)| st.as_str()),
             );
             let has_unseen = session_has_unseen(&e.session, &ctrl.snapshot);
-            let badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
+            let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
                 .map(|seg| {
                     let mut b = Vec::new();
                     if has_unseen && (area.width as usize) >= 22 {
@@ -707,6 +783,8 @@ fn render_left_pane(
                     b
                 })
                 .unwrap_or_default();
+            let has_delete =
+                append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
             let (_, short) = split_session_display(&e.session);
             let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
             prefix.extend(gutter);
@@ -718,10 +796,10 @@ fn render_left_pane(
                 false,
                 seam,
             ));
-            draw_surface_card(
+            let drawn = draw_surface_card(
                 buf,
                 area.x,
-                area.y + *cur_y,
+                card_y,
                 area.width,
                 card_h,
                 prefix,
@@ -733,7 +811,8 @@ fn render_left_pane(
                 seam,
                 2,
                 limit_y,
-            )
+            );
+            (drawn, has_delete)
         } else {
             let bg = T::surface_bg(is_sel, left_active, is_hov, e.is_open(), false);
             let gutter = T::box_gutter(r.digit, is_sel, is_hov, left_active && !in_tree, bg, seam);
@@ -775,11 +854,16 @@ fn render_left_pane(
                 seam,
             ));
 
-            let inner_w = (area.width as usize).saturating_sub(2).max(4);
-            let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1);
+            let inner_w = cw.max(4);
+            let close_extra = if can_delete && (cw >= CARD_DELETE_RESERVE_W || row_hovered) {
+                2
+            } else {
+                0
+            };
+            let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1 + close_extra);
             let want_label = T::display_width(label).min(6);
             let dot_col = attention_color(&e.state, ctrl.anim_frame);
-            let badge = match (unseen, elapsed.as_deref()) {
+            let mut badge = match (unseen, elapsed.as_deref()) {
                 (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
                     T::span_full("● ", Some(dot_col), Some(bg), true, seam),
                     T::span_full(format!("{dur} "), Some(T::SUB0), Some(bg), false, seam),
@@ -798,12 +882,14 @@ fn render_left_pane(
                 }
                 _ => Vec::new(),
             };
+            let has_delete = can_delete
+                && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
 
             let emph = e.is_open() || is_sel || unseen;
-            draw_surface_card(
+            let drawn = draw_surface_card(
                 buf,
                 area.x,
-                area.y + *cur_y,
+                card_y,
                 area.width,
                 card_h,
                 prefix,
@@ -815,12 +901,20 @@ fn render_left_pane(
                 seam,
                 1,
                 limit_y,
-            )
+            );
+            (drawn, has_delete)
         };
         for off in 0..drawn {
-            hit_map
-                .left_rows
-                .insert(area.y + *cur_y + off as u16, row_idx);
+            hit_map.left_rows.insert(card_y + off as u16, row_idx);
+        }
+        let content_off = usize::from(card_h >= 3);
+        if has_delete && drawn > content_off {
+            hit_map.delete_hits.push(DeleteHit {
+                y: card_y + content_off as u16,
+                x0: area.x + area.width - 4,
+                x1: area.x + area.width - 1,
+                target: DeleteTarget::LeftRow(r.key.clone()),
+            });
         }
         *cur_y += drawn as u16;
     };
@@ -1311,7 +1405,11 @@ fn render_right_details(
         .max(tiles_min)
         .min(usable_h);
 
-    let (tile_rows_used, tiles) = render_tabs_tiles(
+    let hover_delete_tile = match ctrl.hover_delete.as_ref() {
+        Some(DeleteTarget::Tile(k)) => Some(k.as_str()),
+        _ => None,
+    };
+    let tile_out = render_tabs_tiles(
         buf,
         Rect::new(
             area.x + 1,
@@ -1326,11 +1424,21 @@ fn render_right_details(
             detail_focus,
             focus_idx: ctrl.detail_sel_idx,
             hover_key: &ctrl.hover_detail,
+            hover_delete_key: hover_delete_tile,
             highlight_hc_id: if is_sess { "" } else { &e.hc_id },
             frame: ctrl.anim_frame,
         },
     );
-    hit_map.tiles = tiles;
+    let tile_rows_used = tile_out.rows_used;
+    hit_map.tiles = tile_out.tiles;
+    for dh in tile_out.delete_hits {
+        hit_map.delete_hits.push(DeleteHit {
+            y: dh.y,
+            x0: dh.x0,
+            x1: dh.x1,
+            target: DeleteTarget::Tile(dh.key),
+        });
+    }
 
     let rem = usable_h.saturating_sub(tile_rows_used);
     if !status_lines.is_empty() && rem > 0 {
