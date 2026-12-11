@@ -24,7 +24,7 @@ from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
 from .store import WorkspaceStore
-from .transport import FramedTransport
+from .transport import DaemonTransport
 from .windows import WindowRegistry
 
 __all__ = ["HerdrEngine", "get_engine"]
@@ -41,7 +41,7 @@ class HerdrEngine:
         self,
         boss: Any,
         *,
-        transport: FramedTransport | None = None,
+        transport: DaemonTransport | None = None,
         client: HerdrClient | None = None,
         store: WorkspaceStore | None = None,
         subscriber: HcEventSubscriber | None = None,
@@ -52,7 +52,7 @@ class HerdrEngine:
 
         self.boss = boss
         self.transport = transport or (
-            client.transport if client is not None else FramedTransport()
+            client.transport if client is not None else DaemonTransport()
         )
         self.client = client or HerdrClient(self.transport)
         self.store = store or WorkspaceStore(self.client)
@@ -81,6 +81,7 @@ class HerdrEngine:
                 addr
             ),
             is_shutting_down=lambda: self._shutting_down,
+            on_pending_recovery_changed=self.client.set_pending_recovery,
         )
         self.sessions = SessionManager(
             self.windows,
@@ -112,13 +113,10 @@ class HerdrEngine:
         )
         self.subscriber = subscriber or HcEventSubscriber(
             self.client,
-            has_pending_recovery=self._recovery.has_pending_recovery,
             on_bell=self._on_urgent_bell,
             on_restarted=self._recovery.on_terminal_restarted,
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
-            on_doc_changed=self._hub_bridge.on_doc_changed,
-            on_docs_missed=self._hub_bridge.invalidate_all_detached_caches,
         )
 
     @property

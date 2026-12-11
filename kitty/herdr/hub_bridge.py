@@ -6,29 +6,18 @@ from typing import TYPE_CHECKING, Any
 
 from .common import (
     RECOVERABLE_ERRORS,
-    SESSIONS_DOC,
-    SessionKey,
     SessionSnapshot,
-    StatusSnapshot,
-    TabInfo,
     addr_machine,
     cancel_kitty_timer,
     encode_hub_hidden_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
-    listing_machine_states,
-    listing_terms_by_addr,
     log_kitty_error,
     normalize_hub_view,
     parse_session_spec,
     schedule_kitty_timer,
-    tab_info_from_snap,
-    term_is_restorable,
-    term_session_name,
     validate_machine_name,
 )
-from .snapshot import build_status_snapshot, snapshot_counts
-from .transport import FlowHandle, FramedTransport, Rpc, RpcFlow
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,10 +26,10 @@ if TYPE_CHECKING:
     from .rpc import HerdrClient
     from .sessions import SessionManager
     from .store import WorkspaceStore
+    from .transport import DaemonTransport
     from .windows import WindowRegistry
 
 _HUB_DEBOUNCE_SECONDS = 0.05
-_DETACHED_SNAPS_TTL_SECONDS = 10.0
 
 
 class HubBridge:
@@ -50,7 +39,7 @@ class HubBridge:
         self,
         windows: WindowRegistry,
         hub: HubWindowManager,
-        transport: FramedTransport,
+        transport: DaemonTransport,
         client: HerdrClient,
         store: WorkspaceStore,
         sessions: SessionManager,
@@ -71,16 +60,13 @@ class HubBridge:
         self._hub_debounce_timer: int | None = None
         self._last_hub_push_at = 0.0
         self._ready_hub_wids: set[int] = set()
-        self._hub_last_snapshot: StatusSnapshot | None = None
-        self._detached_snaps_cache: dict[
-            str | None, tuple[float, dict[str, SessionSnapshot]]
-        ] = {}
+        self._hub_last_snapshot: dict[str, Any] | None = None
         self._hub_push_in_flight = False
         self._hub_push_pending = False
         self._hub_push_shown = False
         self._hub_push_view: str | None = None
         self._hub_push_target_wid: int | None = None
-        self._hub_push_handle: FlowHandle[None] | None = None
+        self._hub_push_req_id: int | None = None
 
     @property
     def last_push_at(self) -> float:
@@ -96,14 +82,10 @@ class HubBridge:
         self._ready_hub_wids.discard(wid)
 
     def invalidate_detached_cache(self, machine: str | None) -> None:
-        self._detached_snaps_cache.pop(machine, None)
+        self._client.invalidate_detached_cache(machine)
 
     def invalidate_all_detached_caches(self) -> None:
-        self._detached_snaps_cache.clear()
-
-    def on_doc_changed(self, doc_name: str, machine: str | None) -> None:
-        if doc_name == SESSIONS_DOC:
-            self.invalidate_detached_cache(machine)
+        self._client.invalidate_detached_cache(all_machines=True)
 
     def _write_to_hub_window(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
@@ -120,7 +102,7 @@ class HubBridge:
         return key.display if key is not None else ""
 
     def _send_shown(
-        self, hub_wid: int, cached: StatusSnapshot | None, view: str
+        self, hub_wid: int, cached: dict[str, Any] | None, view: str
     ) -> None:
         # Replay the cached snapshot instantly; fall back to a fresh shown push.
         cur_sess = self._hub_session_for_wid(hub_wid)
@@ -370,70 +352,10 @@ class HubBridge:
                     open_snaps[os_sess] = windows.snapshot_tab_manager(tm)
         return open_sessions, win_by_hc_id, open_snaps
 
-    def _get_detached_snaps_flow(
-        self, machine: str | None
-    ) -> RpcFlow[dict[str, SessionSnapshot]]:
-        now = time.monotonic()
-        cached = self._detached_snaps_cache.get(machine)
-        if cached is not None and (
-            machine is None or now - cached[0] < _DETACHED_SNAPS_TTL_SECONDS
-        ):
-            return cached[1]
-        try:
-            snaps = yield from self._store.get_all_snapshots_flow(on=machine)
-        except RECOVERABLE_ERRORS:
-            return cached[1] if cached is not None else {}
-        self._detached_snaps_cache[machine] = (time.monotonic(), snaps)
-        return snaps
-
-    def _collect_session_tabs_flow(
-        self,
-        open_snaps: dict[str, SessionSnapshot],
-        hc_listing: dict[str, Any] | None,
-    ) -> RpcFlow[dict[str, list[TabInfo]]]:
-        terms_by_addr = listing_terms_by_addr(hc_listing)
-        restorable_ids = {
-            addr for addr, info in terms_by_addr.items() if term_is_restorable(info)
-        }
-        all_snaps: dict[str, SessionSnapshot] = dict(open_snaps)
-
-        detached_machines: set[str | None] = set()
-        for addr, info in terms_by_addr.items():
-            if not term_is_restorable(info):
-                continue
-            if sname := term_session_name(addr, terms_by_addr):
-                m = addr_machine(addr)
-                disp = SessionKey(m, sname).display
-                if disp not in all_snaps:
-                    detached_machines.add(m)
-
-        machine_states = listing_machine_states(hc_listing)
-        for m in detached_machines:
-            if m is not None and machine_states.get(m, "connected") != "connected":
-                continue
-            snaps = yield from self._get_detached_snaps_flow(m)
-            for name, snap in snaps.items():
-                disp = SessionKey(m, name).display
-                if disp not in all_snaps:
-                    all_snaps[disp] = snap
-
-        result: dict[str, list[TabInfo]] = {}
-        for sname, snap in all_snaps.items():
-            tabs: list[TabInfo] = []
-            for tab_snap in snap.get("tabs") or ():
-                tab_info = tab_info_from_snap(
-                    tab_snap,
-                    live_hc_ids=restorable_ids if hc_listing is not None else None,
-                )
-                if tab_info is not None:
-                    tabs.append(tab_info)
-            if tabs:
-                result[sname] = tabs
-        return result
-
     def broadcast_snapshot(
         self,
-        snapshot: StatusSnapshot,
+        snapshot: dict[str, Any],
+        counts: tuple[int, int, int, int],
         *,
         shown: bool = False,
         view: str | None = None,
@@ -441,7 +363,7 @@ class HubBridge:
     ) -> None:
         self._hub_last_snapshot = snapshot
         targets = list(self._ready_hub_wids)
-        self._on_snapshot_counts(snapshot_counts(snapshot))
+        self._on_snapshot_counts(counts)
         if not targets:
             return
         plain_frame: bytes | None = None
@@ -605,58 +527,56 @@ class HubBridge:
         self._last_hub_push_at = time.monotonic()
 
         def _finish() -> None:
-            self._hub_push_handle = None
+            self._hub_push_req_id = None
             self._hub_push_in_flight = False
             if self._hub_push_pending and not self._is_shutting_down():
                 self._hub_push_pending = False
                 self.push_hub_snapshot()
 
+        def _on_reply(res: Any) -> None:
+            try:
+                if self._is_shutting_down() or not isinstance(res, dict):
+                    return
+                snap = res.get("snapshot")
+                raw_counts = res.get("counts") or (0, 0, 0, 0)
+                if isinstance(snap, dict):
+                    counts = (
+                        int(raw_counts[0]),
+                        int(raw_counts[1]),
+                        int(raw_counts[2]),
+                        int(raw_counts[3]),
+                    )
+                    self.broadcast_snapshot(
+                        snap,
+                        counts,
+                        shown=use_shown,
+                        view=use_view,
+                        target_wid=use_target_wid,
+                    )
+            finally:
+                _finish()
+
         def _on_error(exc: Exception) -> None:
             log_kitty_error(f"herdr hub push failed: {exc!r}")
             _finish()
 
-        handle = self._client.spawn(
-            self._hub_push_flow(use_shown, use_view, use_target_wid),
-            on_done=lambda _res: _finish(),
-            on_error=_on_error,
-        )
-        if not handle.done:
-            self._hub_push_handle = handle
-
-    def _hub_push_flow(
-        self,
-        shown: bool,
-        view: str | None,
-        target_wid: int | None,
-    ) -> RpcFlow[None]:
-        hc_listing: dict[str, Any] | None = None
-        err = ""
         try:
-            hc_listing = yield Rpc("terminal.list", {"all": True})
-        except RECOVERABLE_ERRORS as exc:
-            err = f"hc: {exc}"
-        if self._is_shutting_down():
-            return
-        open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
-        session_tabs = yield from self._collect_session_tabs_flow(
-            open_snaps, hc_listing
-        )
-        if self._is_shutting_down():
-            return
-        snap = build_status_snapshot(
-            open_sessions,
-            win_by_hc_id,
-            hc_listing,
-            session_tabs=session_tabs,
-            error=err,
-        )
-        self.broadcast_snapshot(snap, shown=shown, view=view, target_wid=target_wid)
+            open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
+            self._hub_push_req_id = self._client.build_hub_snapshot_async(
+                sorted(open_sessions),
+                win_by_hc_id,
+                open_snaps,
+                on_reply=_on_reply,
+                on_error=_on_error,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _on_error(exc)
 
     def shutdown(self) -> None:
         cancel_kitty_timer(self._hub_debounce_timer)
         self._hub_debounce_timer = None
-        if self._hub_push_handle is not None:
-            self._hub_push_handle.cancel()
-            self._hub_push_handle = None
+        if self._hub_push_req_id is not None:
+            self._transport.cancel(self._hub_push_req_id)
+            self._hub_push_req_id = None
         self._hub_push_in_flight = False
         self._hub_push_pending = False

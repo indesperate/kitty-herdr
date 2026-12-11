@@ -20,9 +20,6 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "kitty"))
 
 from herdr.common import (  # noqa: E402
-    StatusEntry,
-    StatusSnapshot,
-    TabInfo,
     decode_hub_osc_value,
     encode_bar_state_dcs,
     encode_hub_hidden_dcs,
@@ -130,51 +127,59 @@ def test_hub(bin_path: str) -> None:
         assert acts and acts[0] == {"action": "ready"}, f"unexpected hub ready: {acts!r}"
         assert b"\x1b[>5u" in raw, "expected Kitty keyboard mode push"
 
-        snap = StatusSnapshot(
-            entries=[
-                StatusEntry(
-                    key="osc:10:",
-                    section="osc",
-                    state="blocked",
-                    app="claude",
-                    title="Claude",
-                    msg="Approve?",
-                    session="dev",
-                    window_id=10,
-                    hc_id="t1",
-                ),
-                StatusEntry(
-                    key="session:dev",
-                    section="session",
-                    state="open",
-                    session="dev",
-                    cwd="/tmp",
-                    status_counts=(("blocked", 1),),
-                ),
+        snap = {
+            "entries": [
+                {
+                    "key": "osc:10:",
+                    "section": "osc",
+                    "state": "blocked",
+                    "app": "claude",
+                    "title": "Claude",
+                    "msg": "Approve?",
+                    "session": "dev",
+                    "window_id": 10,
+                    "hc_id": "t1",
+                },
+                {
+                    "key": "session:dev",
+                    "section": "session",
+                    "state": "open",
+                    "session": "dev",
+                    "cwd": "/tmp",
+                    "status_counts": [["blocked", 1]],
+                },
             ],
-            session_panes={
+            "session_panes": {
                 "dev": [
-                    StatusEntry(
-                        key="pane:t1",
-                        section="pane",
-                        state="blocked",
-                        kind="terminal",
-                        app="claude",
-                        title="claude",
-                        session="dev",
-                        tab_title="main",
-                        cwd="/tmp",
-                        window_id=10,
-                        hc_id="t1",
-                    )
+                    {
+                        "key": "pane:t1",
+                        "section": "pane",
+                        "state": "blocked",
+                        "kind": "terminal",
+                        "app": "claude",
+                        "title": "claude",
+                        "session": "dev",
+                        "tab_title": "main",
+                        "cwd": "/tmp",
+                        "window_id": 10,
+                        "hc_id": "t1",
+                    }
                 ]
             },
-            session_tabs={
-                "dev": [TabInfo(title="main", panes=("t1",), active_hc_id="t1", splits="t1")]
+            "session_tabs": {
+                "dev": [
+                    {
+                        "title": "main",
+                        "panes": ["t1"],
+                        "active_hc_id": "t1",
+                        "splits": "t1",
+                    }
+                ]
             },
-            machines=(("vps", "connected"),),
-            current_session="dev",
-        )
+            "machines": [["vps", "connected"]],
+            "error": "",
+            "current_session": "dev",
+        }
         os.write(fd, encode_hub_snapshot_dcs(snap, shown=True, view="tree", current_session="dev"))
         time.sleep(0.08)
 

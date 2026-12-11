@@ -148,7 +148,7 @@ impl StatusEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum SplitNode {
     Leaf(String),
@@ -170,7 +170,7 @@ fn default_bias() -> f64 {
     0.5
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct TabInfo {
     #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
@@ -182,7 +182,7 @@ pub struct TabInfo {
     pub splits: Option<SplitNode>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct StatusSnapshot {
     pub entries: Vec<StatusEntry>,
     pub session_panes: HashMap<String, Vec<StatusEntry>>,

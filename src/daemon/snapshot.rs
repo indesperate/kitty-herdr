@@ -1,0 +1,772 @@
+use crate::daemon::store::{
+    display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_is_task,
+    term_session_name,
+};
+use crate::protocol::{
+    SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine, split_session_display,
+};
+use crate::theme::short_cwd;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+const OSC_STATE_ORDER: [&str; 5] = ["blocked", "error", "done", "working", "idle"];
+const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OpenWinInfo {
+    pub window_id: i64,
+    #[serde(default)]
+    pub tab_title: String,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default)]
+    pub session: String,
+}
+
+fn osc_urgency(state: &str) -> i32 {
+    match state {
+        "blocked" => 4,
+        "error" => 3,
+        "done" => 2,
+        "working" => 1,
+        _ => 0,
+    }
+}
+
+fn osc_bucket(urg: i32) -> i32 {
+    if urg >= 3 {
+        0
+    } else if urg == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+fn task_bucket(task_state: &str) -> (i32, i32) {
+    match task_state {
+        "running" => (1, 1),
+        "failed" => (2, 2),
+        _ => (2, 1),
+    }
+}
+
+fn task_order(state: &str) -> i32 {
+    match state {
+        "running" => 0,
+        "failed" => 1,
+        "finished" => 2,
+        _ => 9,
+    }
+}
+
+fn session_sort_key(session: &str) -> (i32, String, String) {
+    if session.is_empty() {
+        return (2, String::new(), String::new());
+    }
+    let (machine, name) = split_session_display(session);
+    match machine {
+        Some(m) => (1, m.to_owned(), name.to_owned()),
+        None => (0, String::new(), name.to_owned()),
+    }
+}
+
+fn basename(s: &str) -> &str {
+    Path::new(s)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(s)
+}
+
+fn format_cmd(term: &Value) -> String {
+    if let Some(fg) = term.get("foreground").and_then(Value::as_object) {
+        if let Some(arr) = fg.get("argv").and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            let mut parts: Vec<String> = arr
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| x.to_string())
+                })
+                .collect();
+            parts[0] = basename(&parts[0]).to_owned();
+            return parts.join(" ");
+        }
+        if let Some(name) = fg.get("name").and_then(Value::as_str)
+            && !name.is_empty()
+        {
+            return name.to_owned();
+        }
+    }
+    if let Some(arr) = term.get("argv").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        let mut parts: Vec<String> = arr
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| x.to_string())
+            })
+            .collect();
+        if parts.len() >= 3
+            && SHELL_BIN_NAMES.contains(&basename(&parts[0]))
+            && matches!(parts[1].as_str(), "-c" | "-lc")
+        {
+            return parts[2].clone();
+        }
+        parts[0] = basename(&parts[0]).to_owned();
+        return parts.join(" ");
+    }
+    term.get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn hc_term_osc_records(term: &Value) -> Vec<(String, &serde_json::Map<String, Value>)> {
+    let mut records = Vec::new();
+    let mut has_root = false;
+    if let Some(root) = term.get("status").and_then(Value::as_object)
+        && root
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        records.push((String::new(), root));
+        has_root = true;
+    }
+    if let Some(sub) = term.get("records").and_then(Value::as_object) {
+        for (rid, rec) in sub {
+            if rid.is_empty() && has_root {
+                continue;
+            }
+            if let Some(obj) = rec.as_object()
+                && obj
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                records.push((rid.clone(), obj));
+            }
+        }
+    }
+    records
+}
+
+fn resolve_app(rid: &str, app_by_id: &HashMap<&str, &str>) -> String {
+    let mut cur = rid;
+    loop {
+        if let Some(&app) = app_by_id.get(cur) {
+            return app.to_owned();
+        }
+        if cur.is_empty() {
+            return String::new();
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_osc_group(
+    records: &[(String, &serde_json::Map<String, Value>)],
+    key_prefix: &str,
+    session: &str,
+    tab_title: &str,
+    cwd: &str,
+    window_id: Option<i64>,
+    hc_id: &str,
+    fallback_title: &str,
+) -> (i32, i32, Vec<StatusEntry>) {
+    let urg = records
+        .iter()
+        .map(|(_, r)| osc_urgency(r.get("state").and_then(Value::as_str).unwrap_or("idle")))
+        .max()
+        .unwrap_or(0);
+    let bucket_ord = osc_bucket(urg);
+
+    let mut app_by_id: HashMap<&str, &str> = HashMap::new();
+    for (rid, rec) in records {
+        if let Some(app) = rec.get("app").and_then(Value::as_str)
+            && !app.is_empty()
+        {
+            app_by_id.insert(rid.as_str(), app);
+        }
+    }
+
+    let mut entries: Vec<StatusEntry> = records
+        .iter()
+        .map(|(rid, rec)| StatusEntry {
+            key: format!("osc:{key_prefix}:{rid}"),
+            section: "osc".to_owned(),
+            state: rec
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("idle")
+                .to_owned(),
+            kind: rec
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            progress: rec.get("progress").and_then(Value::as_i64),
+            app: resolve_app(rid, &app_by_id),
+            record_id: rid.clone(),
+            title: rec
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            msg: rec
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            session: session.to_owned(),
+            tab_title: tab_title.to_owned(),
+            cwd: cwd.to_owned(),
+            window_id,
+            hc_id: hc_id.to_owned(),
+            exit_code: None,
+            status_counts: Vec::new(),
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        (!a.record_id.is_empty())
+            .cmp(&(!b.record_id.is_empty()))
+            .then_with(|| osc_urgency(&b.state).cmp(&osc_urgency(&a.state)))
+            .then_with(|| a.record_id.cmp(&b.record_id))
+    });
+
+    if entries.len() > 1 && entries[0].record_id.is_empty() {
+        let best_urg = osc_urgency(&entries[1].state);
+        if best_urg > osc_urgency(&entries[0].state) {
+            let best_state = entries[1].state.clone();
+            let best_kind = if best_state == "blocked" {
+                entries[1].kind.clone()
+            } else {
+                entries[0].kind.clone()
+            };
+            entries[0].state = best_state;
+            entries[0].kind = best_kind;
+        }
+    }
+    if !fallback_title.is_empty()
+        && let Some(first) = entries.first_mut()
+        && first.app.is_empty()
+        && first.title.is_empty()
+    {
+        first.title = fallback_title.to_owned();
+    }
+
+    (bucket_ord, urg, entries)
+}
+
+fn session_cwd(panes: &[StatusEntry]) -> String {
+    type CwdRank = (i32, i32, usize, usize);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut best: HashMap<String, (CwdRank, String)> = HashMap::new();
+
+    for (idx, pane) in panes.iter().enumerate() {
+        let short = short_cwd(&pane.cwd, 32, pane.session.contains(':'));
+        if short.is_empty() {
+            continue;
+        }
+        *counts.entry(short.clone()).or_insert(0) += 1;
+        let rank = (
+            if pane.is_open() { 0 } else { 1 },
+            if pane.kind.as_deref() != Some("task") {
+                0
+            } else {
+                1
+            },
+            pane.cwd.trim_end_matches('/').len(),
+            idx,
+        );
+        match best.get(&short) {
+            Some((cur_rank, _)) if rank >= *cur_rank => {}
+            _ => {
+                best.insert(short, (rank, pane.cwd.clone()));
+            }
+        }
+    }
+
+    counts
+        .into_iter()
+        .min_by(|(s1, c1), (s2, c2)| c2.cmp(c1).then_with(|| best[s1].0.cmp(&best[s2].0)))
+        .map(|(winner, _)| best[&winner].1.clone())
+        .unwrap_or_default()
+}
+
+fn resolve_term_session(
+    addr: &str,
+    terms_by_addr: &HashMap<String, &Value>,
+    open_info: Option<&OpenWinInfo>,
+) -> String {
+    if let Some(info) = open_info
+        && !info.session.is_empty()
+    {
+        return info.session.clone();
+    }
+    if let Some(sess_name) = term_session_name(addr, terms_by_addr) {
+        return display_session(addr_machine(addr), &sess_name);
+    }
+    String::new()
+}
+
+fn rewrite_split_node(node: &Value, id_to_hc: &HashMap<i64, String>) -> Option<SplitNode> {
+    if let Some(id) = node.as_i64() {
+        return id_to_hc.get(&id).cloned().map(SplitNode::Leaf);
+    }
+    let obj = node.as_object()?;
+    let one = obj.get("one").and_then(|v| rewrite_split_node(v, id_to_hc));
+    let two = obj.get("two").and_then(|v| rewrite_split_node(v, id_to_hc));
+    match (one, two) {
+        (None, two) => two,
+        (one, None) => one,
+        (Some(one), Some(two)) => Some(SplitNode::Branch {
+            h: obj
+                .get("horizontal")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            bias: obj.get("bias").and_then(Value::as_f64).unwrap_or(0.5),
+            one: Box::new(one),
+            two: Box::new(two),
+        }),
+    }
+}
+
+pub fn tab_info_from_snap(
+    tab_snap: &Value,
+    live_hc_ids: Option<&HashSet<String>>,
+) -> Option<TabInfo> {
+    let raw_windows = tab_snap.get("windows").and_then(Value::as_array)?;
+    let windows: Vec<&Value> = raw_windows
+        .iter()
+        .filter(|w| {
+            let Some(hc_id) = w
+                .get("hc_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            live_hc_ids.is_none_or(|live| live.contains(hc_id))
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+
+    let panes: Vec<String> = windows
+        .iter()
+        .filter_map(|w| w.get("hc_id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut active_hc = tab_snap
+        .get("active_hc_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if !panes.contains(&active_hc) {
+        active_hc = panes[0].clone();
+    }
+
+    let mut splits = None;
+    if let Some(lstate) = tab_snap.get("layout_state").and_then(Value::as_object) {
+        let pairs = lstate.get("pairs").filter(|v| v.is_object()).or_else(|| {
+            lstate
+                .get("other_layouts")
+                .and_then(|o| o.get("splits"))
+                .and_then(|s| s.get("pairs"))
+                .filter(|v| v.is_object())
+        });
+        if let Some(pairs) = pairs {
+            let mut wid_to_hc: HashMap<i64, String> = HashMap::new();
+            for w in &windows {
+                if let Some(wid) = w.get("kitty_window_id").and_then(Value::as_i64)
+                    && wid != 0
+                    && let Some(hc) = w.get("hc_id").and_then(Value::as_str)
+                {
+                    wid_to_hc.insert(wid, hc.to_owned());
+                }
+            }
+            let mut id_to_hc = wid_to_hc.clone();
+            if let Some(groups) = lstate
+                .get("all_windows")
+                .and_then(|a| a.get("window_groups"))
+                .and_then(Value::as_array)
+            {
+                for grp in groups {
+                    let Some(gid) = grp.get("id").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    if let Some(wids) = grp.get("window_ids").and_then(Value::as_array) {
+                        for wid in wids.iter().filter_map(Value::as_i64) {
+                            if let Some(hc) = wid_to_hc.get(&wid) {
+                                id_to_hc.insert(gid, hc.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            splits = rewrite_split_node(pairs, &id_to_hc);
+        }
+    }
+
+    Some(TabInfo {
+        title: tab_snap
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        panes,
+        active_hc_id: active_hc,
+        splits,
+    })
+}
+
+pub fn build_status_snapshot(
+    open_sessions: &HashSet<String>,
+    win_by_hc_id: &HashMap<String, OpenWinInfo>,
+    hc_listing: Option<&Value>,
+    session_tabs: HashMap<String, Vec<TabInfo>>,
+    error: String,
+) -> StatusSnapshot {
+    let terms_by_addr = listing_terms_by_addr(hc_listing);
+
+    type SessionSortKey = (i32, String, String);
+    type InboxGroup = (i32, i32, SessionSortKey, i32, String, Vec<StatusEntry>);
+
+    let mut session_osc: HashMap<String, HashMap<&'static str, usize>> = HashMap::new();
+    let mut inbox_groups: Vec<InboxGroup> = Vec::new();
+    let mut session_panes: HashMap<String, Vec<StatusEntry>> = HashMap::new();
+    let mut sess_counts: HashMap<String, HashMap<&'static str, usize>> = HashMap::new();
+
+    for (addr, term) in &terms_by_addr {
+        let t_state = term.get("state").and_then(Value::as_str).unwrap_or("");
+        let is_task = term_is_task(term);
+        let cwd = term_cwd(term);
+        let exit_code = term.get("exit_code").and_then(Value::as_i64);
+        let task_state = if is_task {
+            if t_state == "live" {
+                "running"
+            } else if !matches!(exit_code, None | Some(0)) {
+                "failed"
+            } else {
+                "finished"
+            }
+        } else {
+            ""
+        };
+        let open_info = win_by_hc_id.get(addr);
+        let session = resolve_term_session(addr, &terms_by_addr, open_info);
+
+        let tab_title = open_info.map(|o| o.tab_title.as_str()).unwrap_or("");
+        let open_wid = open_info.map(|o| o.window_id);
+        let cmd = format_cmd(term);
+
+        let hc_recs = if t_state == "live" {
+            hc_term_osc_records(term)
+        } else {
+            Vec::new()
+        };
+        let mut primary_osc: Option<StatusEntry> = None;
+        if !hc_recs.is_empty() {
+            let key_prefix = open_wid
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| addr.clone());
+            let fallback = if cmd.is_empty() {
+                tab_title
+            } else {
+                cmd.as_str()
+            };
+            let (b_ord, urg, grp) = build_osc_group(
+                &hc_recs,
+                &key_prefix,
+                &session,
+                tab_title,
+                &cwd,
+                open_wid,
+                addr,
+                fallback,
+            );
+            if let Some(first) = grp.first() {
+                if !session.is_empty()
+                    && let Some(&known) = OSC_STATE_ORDER.iter().find(|&&s| s == first.state)
+                {
+                    *session_osc
+                        .entry(session.clone())
+                        .or_default()
+                        .entry(known)
+                        .or_insert(0) += 1;
+                }
+                primary_osc = Some(first.clone());
+            }
+            let sort_id = open_wid
+                .map(|w| format!("{w:08}"))
+                .unwrap_or_else(|| addr.clone());
+            inbox_groups.push((
+                b_ord,
+                -urg,
+                session_sort_key(&session),
+                if open_wid.is_some() { 0 } else { 1 },
+                sort_id,
+                grp,
+            ));
+        }
+
+        if !session.is_empty() {
+            let sc = sess_counts.entry(session.clone()).or_default();
+            if is_task && primary_osc.is_none() {
+                *sc.entry(task_state).or_insert(0) += 1;
+            } else if t_state == "live" {
+                *sc.entry("live").or_insert(0) += 1;
+            }
+        }
+
+        if is_task {
+            let title = if !cmd.is_empty() {
+                cmd.clone()
+            } else if !tab_title.is_empty() {
+                tab_title.to_owned()
+            } else {
+                addr.clone()
+            };
+            if primary_osc.is_none() {
+                let (b_ord, sub_ord) = task_bucket(task_state);
+                inbox_groups.push((
+                    b_ord,
+                    -sub_ord,
+                    session_sort_key(&session),
+                    if open_wid.is_some() { 0 } else { 1 },
+                    format!("task:{addr}"),
+                    vec![StatusEntry {
+                        key: format!("task:{addr}"),
+                        section: "task".to_owned(),
+                        state: task_state.to_owned(),
+                        title: title.clone(),
+                        session: session.clone(),
+                        tab_title: tab_title.to_owned(),
+                        cwd: cwd.clone(),
+                        window_id: open_wid,
+                        hc_id: addr.clone(),
+                        exit_code,
+                        ..Default::default()
+                    }],
+                ));
+            }
+            if !session.is_empty() {
+                let state = primary_osc
+                    .as_ref()
+                    .filter(|p| !p.state.is_empty())
+                    .map(|p| p.state.clone())
+                    .unwrap_or_else(|| task_state.to_owned());
+                let app = primary_osc
+                    .as_ref()
+                    .map(|p| p.app.clone())
+                    .unwrap_or_default();
+                session_panes
+                    .entry(session.clone())
+                    .or_default()
+                    .push(StatusEntry {
+                        key: format!("pane:{addr}"),
+                        section: "pane".to_owned(),
+                        state,
+                        kind: Some("task".to_owned()),
+                        app,
+                        title,
+                        session,
+                        tab_title: tab_title.to_owned(),
+                        cwd,
+                        window_id: open_wid,
+                        hc_id: addr.clone(),
+                        exit_code,
+                        ..Default::default()
+                    });
+            }
+        } else if t_state == "live" && !session.is_empty() {
+            let state = primary_osc
+                .as_ref()
+                .filter(|p| !p.state.is_empty())
+                .map(|p| p.state.clone())
+                .unwrap_or_else(|| "live".to_owned());
+            let app = primary_osc
+                .as_ref()
+                .map(|p| p.app.clone())
+                .unwrap_or_default();
+            let title = if !cmd.is_empty() {
+                cmd
+            } else if let Some(wt) = open_info.filter(|o| !o.window_title.is_empty()) {
+                wt.window_title.clone()
+            } else {
+                addr.clone()
+            };
+            session_panes
+                .entry(session.clone())
+                .or_default()
+                .push(StatusEntry {
+                    key: format!("pane:{addr}"),
+                    section: "pane".to_owned(),
+                    state,
+                    kind: Some("terminal".to_owned()),
+                    app,
+                    title,
+                    session,
+                    tab_title: tab_title.to_owned(),
+                    cwd,
+                    window_id: open_wid,
+                    hc_id: addr.clone(),
+                    ..Default::default()
+                });
+        }
+    }
+
+    for panes in session_panes.values_mut() {
+        panes.sort_by(|a, b| {
+            let ak = if a.kind.as_deref() != Some("task") {
+                0
+            } else {
+                1
+            };
+            let bk = if b.kind.as_deref() != Some("task") {
+                0
+            } else {
+                1
+            };
+            ak.cmp(&bk)
+                .then_with(|| (!a.is_open()).cmp(&(!b.is_open())))
+                .then_with(|| task_order(&a.state).cmp(&task_order(&b.state)))
+                .then_with(|| a.tab_title.cmp(&b.tab_title))
+                .then_with(|| a.hc_id.cmp(&b.hc_id))
+        });
+    }
+
+    inbox_groups.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    let mut entries: Vec<StatusEntry> = inbox_groups
+        .into_iter()
+        .flat_map(|(_, _, _, _, _, grp)| grp)
+        .collect();
+
+    let mut all_session_names: HashSet<String> = open_sessions.clone();
+    all_session_names.extend(sess_counts.keys().cloned());
+
+    type SessionRank = (i32, i32, i32, isize, String);
+    let mut ranked_sessions: Vec<(SessionRank, StatusEntry)> = Vec::new();
+    for sname in all_session_names {
+        let sc = sess_counts.get(&sname);
+        let osc = session_osc.get(&sname);
+        let get_sc = |k: &str| sc.and_then(|m| m.get(k)).copied().unwrap_or(0);
+        let get_osc = |k: &str| osc.and_then(|m| m.get(k)).copied().unwrap_or(0);
+
+        let is_open = open_sessions.contains(&sname);
+        let total_live = (get_sc("live") + get_sc("running")) as isize;
+        let blocked = get_osc("blocked");
+        let errors = get_osc("error") + get_sc("failed");
+        let done = get_osc("done") + get_sc("finished");
+        let working = get_osc("working") + get_sc("running");
+        let idle = get_osc("idle");
+
+        let counts_by_state = [
+            ("blocked", blocked),
+            ("error", errors),
+            ("done", done),
+            ("working", working),
+            ("idle", idle),
+        ];
+        let status_counts: Vec<(String, usize)> = counts_by_state
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(st, c)| (st.to_owned(), c))
+            .collect();
+        let has_urgent = blocked > 0 || errors > 0;
+        let (machine_key, _) = split_session_display(&sname);
+        let scwd = session_panes
+            .get(&sname)
+            .map(|p| session_cwd(p))
+            .unwrap_or_default();
+
+        ranked_sessions.push((
+            (
+                if has_urgent { 0 } else { 1 },
+                if is_open { 0 } else { 1 },
+                if machine_key.is_none() { 0 } else { 1 },
+                -total_live,
+                sname.clone(),
+            ),
+            StatusEntry {
+                key: format!("session:{sname}"),
+                section: "session".to_owned(),
+                state: if is_open { "open" } else { "detached" }.to_owned(),
+                session: sname,
+                cwd: scwd,
+                status_counts,
+                ..Default::default()
+            },
+        ));
+    }
+
+    ranked_sessions.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.extend(ranked_sessions.into_iter().map(|(_, e)| e));
+
+    let mut machines: Vec<(String, String)> =
+        listing_machine_states(hc_listing).into_iter().collect();
+    machines.sort_by(|a, b| {
+        let ao = if a.1 == "connected" { 0 } else { 1 };
+        let bo = if b.1 == "connected" { 0 } else { 1 };
+        ao.cmp(&bo).then_with(|| a.0.cmp(&b.0))
+    });
+
+    StatusSnapshot {
+        entries,
+        session_panes,
+        session_tabs,
+        machines,
+        error,
+        current_session: String::new(),
+    }
+}
+
+pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
+    let mut seen_hc: HashSet<&str> = HashSet::new();
+    let mut errors = 0usize;
+    let mut blocked = 0usize;
+    let mut working = 0usize;
+    let mut done = 0usize;
+
+    for e in &snapshot.entries {
+        if !matches!(e.section.as_str(), "osc" | "task") {
+            continue;
+        }
+        if !e.hc_id.is_empty() {
+            if !seen_hc.insert(e.hc_id.as_str()) {
+                continue;
+            }
+        } else if e.section == "osc" && !e.record_id.is_empty() {
+            continue;
+        }
+        match e.state.as_str() {
+            "error" | "failed" => errors += 1,
+            "blocked" => blocked += 1,
+            "working" | "running" => working += 1,
+            "done" | "finished" => done += 1,
+            _ => {}
+        }
+    }
+    [errors, blocked, working, done]
+}

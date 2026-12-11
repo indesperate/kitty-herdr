@@ -1,4 +1,5 @@
 mod bar;
+mod daemon;
 mod hub;
 mod install;
 mod protocol;
@@ -29,6 +30,12 @@ enum Command {
         /// Initial focused section in the middle column.
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
+    },
+    /// Run the Boss sidecar daemon owning the framed herdr-core socket, store, and snapshot engine.
+    Daemon {
+        /// Override herdr-core Unix socket path (used for testing).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
     },
     /// Install embedded Kitty config (kitty.conf, conf.d/) and Boss files (launch_wrapper.py, herdr/).
     Install {
@@ -61,6 +68,7 @@ fn main() -> io::Result<()> {
             };
             hub::run(v)
         }
+        Command::Daemon { socket } => daemon::run(socket),
         Command::Install {
             kitty_dir,
             no_config,

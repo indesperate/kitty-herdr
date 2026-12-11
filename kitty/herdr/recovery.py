@@ -21,7 +21,6 @@ from .common import (
     term_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
-from .transport import FlowHandle, Rpc, RpcFlow
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -47,6 +46,7 @@ class RecoveryManager:
         session_for_addr: Callable[[str], str | None],
         is_lost_or_restarted: Callable[[str], bool],
         is_shutting_down: Callable[[], bool],
+        on_pending_recovery_changed: Callable[[bool], None] | None = None,
     ) -> None:
         self._windows = windows
         self._client = client
@@ -55,14 +55,23 @@ class RecoveryManager:
         self._session_for_addr = session_for_addr
         self._is_lost_or_restarted = is_lost_or_restarted
         self._is_shutting_down = is_shutting_down
-        self._active_save_handles: dict[SessionKey, FlowHandle[bool]] = {}
+        self._on_pending_recovery_changed = on_pending_recovery_changed
+        self._last_pending_recovery = False
+        self._active_save_reqs: dict[SessionKey, int] = {}
         self._pending_saves: dict[SessionKey, SessionSnapshot] = {}
         self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
         self._autosave_timers: dict[int, int] = {}
         self._dropped_panes: dict[SessionKey, set[str]] = {}
         self._recently_dropped_sessions: dict[SessionKey, float] = {}
-        self._resync_handle: FlowHandle[None] | None = None
+        self._resync_req_id: int | None = None
         self._resync_pending = False
+
+    def _sync_pending_recovery(self) -> None:
+        pending = self.has_pending_recovery()
+        if pending != self._last_pending_recovery:
+            self._last_pending_recovery = pending
+            if self._on_pending_recovery_changed is not None:
+                self._on_pending_recovery_changed(pending)
 
     def invalidate_saved_layout(self, key: SessionKey) -> None:
         self._last_saved_layout.pop(key, None)
@@ -74,6 +83,7 @@ class RecoveryManager:
             self._dropped_panes.pop(key, None)
         for key in [k for k in self._recently_dropped_sessions if k.machine == machine]:
             self._recently_dropped_sessions.pop(key, None)
+        self._sync_pending_recovery()
 
     def cancel_autosave_timer(self, tm: Any) -> None:
         if tm is None:
@@ -135,19 +145,19 @@ class RecoveryManager:
             self._autosave_timers[os_wid] = tid
 
     def _kick_save(self, key: SessionKey) -> None:
-        if key in self._active_save_handles or self._is_shutting_down():
+        if key in self._active_save_reqs or self._is_shutting_down():
             return
         snap = self._pending_saves.pop(key, None)
         if snap is None:
             return
 
         def _on_done(_written: bool) -> None:
-            self._active_save_handles.pop(key, None)
+            self._active_save_reqs.pop(key, None)
             if key in self._pending_saves and not self._is_shutting_down():
                 self._kick_save(key)
 
         def _on_error(exc: Exception) -> None:
-            self._active_save_handles.pop(key, None)
+            self._active_save_reqs.pop(key, None)
             if key not in self._pending_saves:
                 self._last_saved_layout.pop(key, None)
             log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
@@ -155,8 +165,9 @@ class RecoveryManager:
                 self._kick_save(key)
 
         try:
-            handle = self._client.spawn(
-                self._store.save_snapshot_flow(key, snap),
+            req_id = self._store.save_snapshot_async(
+                key,
+                snap,
                 on_done=_on_done,
                 on_error=_on_error,
             )
@@ -164,14 +175,13 @@ class RecoveryManager:
             self._last_saved_layout.pop(key, None)
             log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
             return
-        if not handle.done:
-            self._active_save_handles[key] = handle
+        self._active_save_reqs[key] = req_id
 
     def cancel_pending_saves(self, keys: Iterable[SessionKey]) -> None:
         for key in keys:
             self._pending_saves.pop(key, None)
-            if (handle := self._active_save_handles.pop(key, None)) is not None:
-                handle.cancel()
+            if (req_id := self._active_save_reqs.pop(key, None)) is not None:
+                self._client.transport.cancel(req_id)
 
     def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
@@ -205,12 +215,14 @@ class RecoveryManager:
     def clear_session_recovery(self, key: SessionKey) -> None:
         self._recently_dropped_sessions.pop(key, None)
         self._dropped_panes.pop(key, None)
+        self._sync_pending_recovery()
 
     def discard_dropped_pane(self, key: SessionKey, hc_id: str) -> None:
         if dropped := self._dropped_panes.get(key):
             dropped.discard(hc_id)
             if not dropped:
                 self._dropped_panes.pop(key, None)
+            self._sync_pending_recovery()
 
     def record_stream_drop(
         self, tm: Any, key: SessionKey, hc_id: str, *, has_other_windows: bool
@@ -221,6 +233,7 @@ class RecoveryManager:
             self._windows.mark_detaching(tm)
             self._windows.forget_os_window(int(tm.os_window_id))
             self._recently_dropped_sessions[key] = time.monotonic()
+        self._sync_pending_recovery()
 
     def _prune_dropped_sessions(self) -> None:
         ts = time.monotonic()
@@ -229,6 +242,7 @@ class RecoveryManager:
                 self._recently_dropped_sessions.pop(key, None)
                 if self._windows.find_open_session_tm(key) is None:
                     self._dropped_panes.pop(key, None)
+        self._sync_pending_recovery()
 
     def is_stream_loss(self, key: SessionKey, hc_id: str) -> bool:
         if self._is_lost_or_restarted(hc_id):
@@ -313,35 +327,40 @@ class RecoveryManager:
         self._prune_dropped_sessions()
         if not (self._dropped_panes or self._recently_dropped_sessions):
             return
-        if self._resync_handle is not None:
+        if self._resync_req_id is not None:
             self._resync_pending = True
             return
 
         def _finish() -> None:
-            self._resync_handle = None
+            self._resync_req_id = None
             if self._resync_pending and not self._is_shutting_down():
                 self._resync_pending = False
                 self.on_missed_resync()
 
+        def _on_reply(listing: Any) -> None:
+            try:
+                if self._is_shutting_down() or not isinstance(listing, dict):
+                    return
+                self._apply_resync_listing(listing)
+            finally:
+                _finish()
+
         def _on_error(exc: Exception) -> None:
-            log_kitty_error(f"herdr recovery resync failed: {exc}")
+            if not isinstance(exc, RECOVERABLE_ERRORS):
+                log_kitty_error(f"herdr recovery resync failed: {exc}")
             _finish()
 
-        handle = self._client.spawn(
-            self._resync_flow(),
-            on_done=lambda _res: _finish(),
-            on_error=_on_error,
-        )
-        if not handle.done:
-            self._resync_handle = handle
-
-    def _resync_flow(self) -> RpcFlow[None]:
         try:
-            listing = yield Rpc("terminal.list", {"all": True})
-        except RECOVERABLE_ERRORS:
-            return
-        if self._is_shutting_down():
-            return
+            self._resync_req_id = self._client.call_async(
+                "terminal.list",
+                {"all": True},
+                on_reply=_on_reply,
+                on_error=_on_error,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _on_error(exc)
+
+    def _apply_resync_listing(self, listing: dict[str, Any]) -> None:
         self._windows.flush_pending_tags()
         self._prune_dropped_sessions()
         all_terms = listing_terms_by_addr(listing)
@@ -379,22 +398,24 @@ class RecoveryManager:
             if has_live:
                 self.clear_session_recovery(key)
                 self._open_session(key)
+        self._sync_pending_recovery()
 
     def shutdown(self) -> None:
         for tid in list(self._autosave_timers.values()):
             cancel_kitty_timer(tid)
         self._autosave_timers.clear()
-        if self._resync_handle is not None:
-            self._resync_handle.cancel()
-            self._resync_handle = None
+        if self._resync_req_id is not None:
+            self._client.transport.cancel(self._resync_req_id)
+            self._resync_req_id = None
         self._resync_pending = False
-        for handle in list(self._active_save_handles.values()):
-            handle.cancel()
-        self._active_save_handles.clear()
+        for req_id in list(self._active_save_reqs.values()):
+            self._client.transport.cancel(req_id)
+        self._active_save_reqs.clear()
         while self._pending_saves:
             key, snap = self._pending_saves.popitem()
             with suppress(*RECOVERABLE_ERRORS):
-                self._client.run_sync(
-                    self._store.save_snapshot_flow(key, snap),
+                self._store.save_snapshot(
+                    key,
+                    snap,
                     timeout=_SHUTDOWN_SAVE_TIMEOUT_SECONDS,
                 )

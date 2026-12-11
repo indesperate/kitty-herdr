@@ -5,16 +5,15 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 from contextlib import suppress
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
 HOME = os.path.expanduser("~")
-SESSIONS_DOC = "kitty-sessions"
 HUB_WIDTH_PCT = 80
 HUB_HEIGHT_PCT = 65
 PEEK_WIDTH_PCT = 82
@@ -40,8 +39,6 @@ RECOVERABLE_ERRORS = (
     subprocess.SubprocessError,
 )
 
-OSC_URGENT_STATES = frozenset({"blocked", "error"})
-INBOX_SECTIONS = frozenset({"osc", "task"})
 WRAPPER_BIN_NAMES = frozenset(
     {"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task", "herdr-hc-peek"}
 )
@@ -115,45 +112,60 @@ class SessionSnapshot(TypedDict):
     updated_ms: NotRequired[int]
 
 
-class TabInfo(NamedTuple):
-    title: str
-    panes: tuple[str, ...] = ()
-    active_hc_id: str = ""
-    # Recursive split tree: {"h": bool, "bias": float, "one": node, "two": node} or hc_id str.
-    splits: Any = None
+def _recorded_bin_candidate() -> str | None:
+    herdr_root = os.path.dirname(os.path.realpath(__file__))
+    path_file = os.path.join(herdr_root, "_bin_path")
+    with suppress(OSError):
+        with open(path_file, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if raw:
+            return os.path.expanduser(raw)
+    return None
 
 
-class StatusEntry(NamedTuple):
-    key: str
-    section: str  # "osc" | "task" | "session" | "pane"
-    state: str
-    kind: str | None = None
-    progress: int | None = None
-    app: str = ""
-    record_id: str = ""
-    title: str = ""
-    msg: str = ""
-    session: str = ""
-    tab_title: str = ""
-    cwd: str = ""
-    window_id: int | None = None
-    hc_id: str = ""
-    exit_code: int | None = None
-    status_counts: tuple[tuple[str, int], ...] = ()
-
-    @property
-    def is_open(self) -> bool:
-        return self.window_id is not None
+def _mise_shim_candidate() -> str:
+    data_dir = (os.environ.get("MISE_DATA_DIR") or "").strip()
+    if data_dir:
+        base = os.path.expanduser(data_dir)
+    else:
+        xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+        root = (
+            os.path.expanduser(xdg_data)
+            if xdg_data
+            else os.path.expanduser("~/.local/share")
+        )
+        base = os.path.join(root, "mise")
+    return os.path.join(base, "shims", "kitty-herdr")
 
 
-@dataclass(frozen=True)
-class StatusSnapshot:
-    entries: list[StatusEntry]
-    session_panes: dict[str, list[StatusEntry]]
-    session_tabs: dict[str, list[TabInfo]] = field(default_factory=dict)
-    machines: tuple[tuple[str, str], ...] = ()
-    error: str = ""
-    current_session: str = ""
+def find_ui_binary() -> str:
+    if override := (os.environ.get("KITTY_HERDR_BIN") or "").strip():
+        expanded = os.path.expanduser(override)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    if recorded := _recorded_bin_candidate():
+        if os.path.isfile(recorded) and os.access(recorded, os.X_OK):
+            return recorded
+    with suppress(ImportError):
+        if found := importlib.import_module("kitty.utils").which("kitty-herdr"):
+            return str(found)
+    if found := shutil.which("kitty-herdr"):
+        return str(found)
+    repo_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    )
+    for cand in (
+        _mise_shim_candidate(),
+        os.path.expanduser("~/.local/bin/kitty-herdr"),
+        os.path.expanduser("~/.cargo/bin/kitty-herdr"),
+        os.path.join(repo_root, "target", "release", "kitty-herdr"),
+        os.path.join(repo_root, "target", "debug", "kitty-herdr"),
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        "Could not find `kitty-herdr` via KITTY_HERDR_BIN, herdr/_bin_path, PATH, mise shims, ~/.local/bin, ~/.cargo/bin, or target/"
+    )
 
 
 def random_session_name() -> str:
@@ -198,110 +210,6 @@ def parse_session_spec(raw: str) -> SessionKey:
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
         ) from exc
     return SessionKey(machine, name)
-
-
-_CWD_MAX_LEN = 32
-_CWD_TRUNCATION_LEN = 2
-_CWD_FISH_DIR_LEN = 2
-_REMOTE_HOME_ROOTS = frozenset({"home", "Users"})
-
-
-def _fish_shorten_segment(seg: str, length: int = _CWD_FISH_DIR_LEN) -> str:
-    if not seg or seg == "~" or length <= 0:
-        return seg
-    dots = len(seg) - len(seg.lstrip("."))
-    if dots >= len(seg):
-        return seg
-    return seg[: dots + length]
-
-
-def _truncate_segment(seg: str, max_len: int) -> str:
-    if len(seg) <= max_len:
-        return seg
-    return seg[: max(1, max_len - 1)] + "…"
-
-
-def _split_cwd_home(path: str, *, remote: bool) -> tuple[bool, list[str], str]:
-    home = HOME.rstrip("/")
-    if path == "~" or path.startswith("~/"):
-        rel = path[1:].lstrip("/")
-        return True, [p for p in rel.split("/") if p], "~/"
-    if home and (path == home or path.startswith(home + "/")):
-        rel = path[len(home) :].lstrip("/")
-        return True, [p for p in rel.split("/") if p], "~/"
-    parts = [p for p in path.split("/") if p]
-    if (
-        remote
-        and path.startswith("/")
-        and len(parts) >= 2
-        and parts[0] in _REMOTE_HOME_ROOTS
-    ):
-        return True, parts[2:], "~/"
-    return False, parts, "/" if path.startswith("/") else ""
-
-
-def short_cwd(
-    cwd: str,
-    *,
-    max_len: int = _CWD_MAX_LEN,
-    remote: bool = False,
-) -> str:
-    if not cwd:
-        return ""
-    path = cwd.rstrip("/") or "/"
-    in_home, parts, lead = _split_cwd_home(path, remote=remote)
-    if in_home and not parts:
-        return "~"
-    if not parts:
-        return "/" if path == "/" else path
-
-    raw_parents = (
-        parts[:-_CWD_TRUNCATION_LEN] if len(parts) > _CWD_TRUNCATION_LEN else []
-    )
-    raw_tail = parts[-_CWD_TRUNCATION_LEN:]
-
-    def _join(
-        parents: Sequence[str], tail: Sequence[str], *, clipped: bool = False
-    ) -> str:
-        prefix = ("~/…/" if in_home else "…/") if clipped else lead
-        segs = [*parents, *tail]
-        return prefix + "/".join(segs)
-
-    # 1. Exact Starship style: fish-shorten hidden ancestors to fish_dir_len, keep last 2 full.
-    parents_2 = [_fish_shorten_segment(p) for p in raw_parents]
-    result = _join(parents_2, raw_tail)
-    if len(result) <= max_len:
-        return result
-
-    # 2. If tight, fold earlier tail segments into fish-shortened parents while keeping leaf full.
-    leaf = raw_tail[-1]
-    all_raw_parents = parts[:-1]
-    if len(raw_tail) > 1:
-        parents_2_all = [_fish_shorten_segment(p) for p in all_raw_parents]
-        result = _join(parents_2_all, (leaf,))
-        if len(result) <= max_len:
-            return result
-
-    # 3. Tighten ancestor segments to 1-char fish style before dropping any parent.
-    parents_1 = [_fish_shorten_segment(p, 1) for p in all_raw_parents]
-    result = _join(parents_1, (leaf,))
-    if len(result) <= max_len:
-        return result
-
-    # 4. Drop leftmost parents with `…/` only when doing so actually reduces length.
-    trimmed = list(parents_1)
-    while trimmed:
-        cand = _join(trimmed[1:], (leaf,), clipped=True)
-        if len(cand) >= len(result) and len(trimmed) == 1:
-            break
-        trimmed.pop(0)
-        result = cand
-        if len(result) <= max_len:
-            return result
-
-    # 5. Truncate the leaf itself to stay within max_len.
-    prefix_len = len(result) - len(leaf)
-    return result[:prefix_len] + _truncate_segment(leaf, max(2, max_len - prefix_len))
 
 
 def log_kitty_error(msg: str) -> None:
@@ -354,12 +262,6 @@ def addr_machine(address: str) -> str | None:
     return None
 
 
-def strip_machine_prefix(address: str, machine: str | None) -> str:
-    if machine and address.startswith(f"{machine}/"):
-        return address[len(machine) + 1 :]
-    return address
-
-
 def qualify_address(address: str, machine: str | None) -> str:
     if address and machine and "/" not in address:
         return f"{machine}/{address}"
@@ -377,11 +279,6 @@ def term_label_session(term: dict[str, Any]) -> str:
     if isinstance(labels, dict):
         return str(labels.get(LABEL_KITTY_SESSION) or "")
     return ""
-
-
-def term_root_state(term: dict[str, Any]) -> str:
-    root = term.get("status")
-    return str(root.get("state") or "") if isinstance(root, dict) else ""
 
 
 def term_is_task(term: dict[str, Any]) -> bool:
@@ -449,27 +346,6 @@ def session_restorable_terms(
     ]
 
 
-def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    has_root = False
-    root = term.get("status")
-    if isinstance(root, dict) and root.get("state"):
-        records.append({"id": "", **root})
-        has_root = True
-    raw_sub = term.get("records")
-    if isinstance(raw_sub, dict):
-        for rid, rec in raw_sub.items():
-            rid_s = str(rid)
-            if (
-                (not rid_s and has_root)
-                or not isinstance(rec, dict)
-                or not rec.get("state")
-            ):
-                continue
-            records.append({"id": rid_s, **rec})
-    return records
-
-
 def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
     return {
         "active_tab_index": snapshot["active_tab_index"],
@@ -500,106 +376,29 @@ def make_initial_snapshot(
     return snap
 
 
-def _rewrite_split_node(node: Any, id_to_hc: dict[int, str]) -> Any:
-    if isinstance(node, int):
-        return id_to_hc.get(node)
-    if not isinstance(node, dict):
-        return None
-    one = _rewrite_split_node(node.get("one"), id_to_hc)
-    two = _rewrite_split_node(node.get("two"), id_to_hc)
-    if one is None:
-        return two
-    if two is None:
-        return one
-    return {
-        "h": bool(node.get("horizontal", True)),
-        "bias": float(node.get("bias", 0.5)),
-        "one": one,
-        "two": two,
-    }
-
-
-def tab_info_from_snap(
-    tab_snap: TabSnap,
-    *,
-    live_hc_ids: set[str] | None = None,
-) -> TabInfo | None:
-    windows = [
-        w
-        for w in tab_snap.get("windows") or ()
-        if w.get("hc_id") and (live_hc_ids is None or w["hc_id"] in live_hc_ids)
-    ]
-    if not windows:
-        return None
-    panes = tuple(str(w["hc_id"]) for w in windows)
-    active_hc = str(tab_snap.get("active_hc_id") or "")
-    if active_hc not in panes:
-        active_hc = panes[0]
-
-    splits: Any = None
-    lstate = tab_snap.get("layout_state")
-    if isinstance(lstate, dict):
-        pairs = lstate.get("pairs")
-        if pairs is None and isinstance(lstate.get("other_layouts"), dict):
-            sp_state = lstate["other_layouts"].get("splits")
-            if isinstance(sp_state, dict):
-                pairs = sp_state.get("pairs")
-        if isinstance(pairs, dict):
-            wid_to_hc = {
-                int(w["kitty_window_id"]): str(w["hc_id"])
-                for w in windows
-                if w.get("kitty_window_id")
-            }
-            id_to_hc = dict(wid_to_hc)
-            all_wins = lstate.get("all_windows")
-            if isinstance(all_wins, dict):
-                for grp in all_wins.get("window_groups") or ():
-                    if not isinstance(grp, dict) or grp.get("id") is None:
-                        continue
-                    for wid in grp.get("window_ids") or ():
-                        if (hc := wid_to_hc.get(int(wid))) is not None:
-                            id_to_hc[int(grp["id"])] = hc
-                            break
-            splits = _rewrite_split_node(pairs, id_to_hc)
-
-    return TabInfo(
-        title=str(tab_snap.get("title") or ""),
-        panes=panes,
-        active_hc_id=active_hc,
-        splits=splits,
-    )
-
-
 def normalize_hub_view(raw: str | None) -> str:
     return HUB_VIEW_TREE if raw == HUB_VIEW_TREE else HUB_VIEW_INBOX
 
 
 def encode_hub_snapshot_dcs(
-    snapshot: StatusSnapshot,
+    snapshot: dict[str, Any],
     *,
     shown: bool = False,
     view: str | None = None,
     current_session: str | None = None,
 ) -> bytes:
-    # NamedTuple._asdict() is JSON-ready: nested tuples serialize as lists.
     payload: dict[str, Any] = {
+        **snapshot,
         "herdr": "snapshot",
-        "entries": [e._asdict() for e in snapshot.entries],
-        "session_panes": {
-            sname: [p._asdict() for p in panes]
-            for sname, panes in snapshot.session_panes.items()
-        },
-        "session_tabs": {
-            sname: [t._asdict() for t in tabs]
-            for sname, tabs in snapshot.session_tabs.items()
-        },
-        "machines": [[name, state] for name, state in snapshot.machines],
-        "error": snapshot.error,
         "shown": shown,
     }
     if view is not None:
         payload["view"] = normalize_hub_view(view)
-    cur_sess = snapshot.current_session if current_session is None else current_session
+    cur_sess = (
+        str(snapshot.get("current_session") or "")
+        if current_session is None
+        else current_session
+    )
     if cur_sess:
         payload["current_session"] = cur_sess
     return encode_hub_dcs(payload)
