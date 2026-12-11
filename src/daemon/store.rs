@@ -85,11 +85,62 @@ pub fn term_seen_ms(term: &Value) -> Option<u64> {
     term.get("labels").and_then(parse_seen_label)
 }
 
-pub fn term_root_state(term: &Value) -> &str {
-    term.get("status")
-        .and_then(|s| s.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
+pub fn osc_state_urgency(state: &str) -> u8 {
+    match state {
+        "blocked" => 4,
+        "error" => 3,
+        "done" => 2,
+        "working" => 1,
+        _ => 0,
+    }
+}
+
+/// Return the highest-urgency non-empty OSC 7501 status across root `status`
+/// and keyed `records` (preferring root on ties, then lexicographically
+/// smallest record id for determinism).
+pub fn term_effective_status(term: &Value) -> Option<(&str, &Map<String, Value>)> {
+    type StatusCandidate<'a> = (u8, bool, &'a str, &'a str, &'a Map<String, Value>);
+    let mut best: Option<StatusCandidate<'_>> = None;
+
+    if let Some(root) = term.get("status").and_then(Value::as_object)
+        && let Some(state) = root
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        best = Some((osc_state_urgency(state), true, "", state, root));
+    }
+
+    if let Some(records) = term.get("records").and_then(Value::as_object) {
+        for (rid, rec) in records {
+            let Some(obj) = rec.as_object() else {
+                continue;
+            };
+            let Some(state) = obj
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let urg = osc_state_urgency(state);
+            let is_better = match best {
+                None => true,
+                Some((b_urg, b_root, b_rid, _, _)) => {
+                    urg > b_urg || (urg == b_urg && !b_root && rid.as_str() < b_rid)
+                }
+            };
+            if is_better {
+                best = Some((urg, false, rid.as_str(), state, obj));
+            }
+        }
+    }
+
+    best.map(|(_, _, _, state, obj)| (state, obj))
+}
+
+pub fn term_effective_state(term: &Value) -> &str {
+    term_effective_status(term).map_or("", |(s, _)| s)
 }
 
 pub fn term_is_restorable(term: &Value) -> bool {

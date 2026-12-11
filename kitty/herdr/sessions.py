@@ -299,8 +299,11 @@ class SessionManager:
         boss = self._windows.boss
         os_wid = boss.set_active_window(window_id, switch_os_window_if_needed=False)
         if os_wid is not None:
-            self._windows.note_last_session_os_window(int(os_wid))
-            boss.focus_os_window(int(os_wid))
+            os_wid_int = int(os_wid)
+            self._windows.note_last_session_os_window(os_wid_int)
+            boss.focus_os_window(os_wid_int)
+            if (tm := boss.os_window_map.get(os_wid_int)) is not None:
+                self._notify_bar(tm)
 
     def _pick_session_for_machine(self, machine: str | None) -> SessionKey:
         for _, key in self._windows.iter_session_tms():

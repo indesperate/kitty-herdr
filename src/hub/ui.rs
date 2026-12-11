@@ -1388,17 +1388,6 @@ fn render_right_details(
     }
 }
 
-/// Clear a rectangular region to Kitty's native `Color::Reset` background so floating
-/// modals erase dimmed cells beneath them while matching the existing Hub canvas.
-pub(crate) fn clear_rect(buf: &mut Buffer, rect: Rect) {
-    let clipped = rect.intersection(buf.area);
-    for y in clipped.top()..clipped.bottom() {
-        for x in clipped.left()..clipped.right() {
-            buf[(x, y)].reset();
-        }
-    }
-}
-
 /// Dim rendered backdrop behind floating modals while preserving `Color::Reset` Kitty transparency.
 pub(crate) fn dim_buffer(buf: &mut Buffer, area: Rect) {
     let clipped = area.intersection(buf.area);
@@ -1421,53 +1410,16 @@ fn draw_modal_frame(
     border_col: Color,
     header_spans: Vec<Span<'static>>,
 ) {
-    if rect.width < 4 || rect.height < 3 {
-        return;
-    }
-    clear_rect(buf, rect);
-    let inner = rect.width.saturating_sub(2) as usize;
-
-    let mut top = vec![T::span_fg("╭", border_col)];
-    if !header_spans.is_empty() && inner >= T::spans_width(&header_spans) + 3 {
-        top.push(T::span_fg("─ ", border_col));
-        top.extend(header_spans);
-        top.push(Span::raw(" "));
-        let fill = inner.saturating_sub(T::spans_width(&top).saturating_sub(1));
-        top.push(T::span_fg("─".repeat(fill), border_col));
-    } else {
-        top.push(T::span_fg("─".repeat(inner), border_col));
-    }
-    top.push(T::span_fg("╮", border_col));
-    T::render_spans(buf, rect.x, rect.y, rect.width, top, None, None);
-
-    for y in rect.y + 1..rect.bottom().saturating_sub(1) {
-        T::render_spans(
-            buf,
-            rect.x,
-            y,
-            1,
-            vec![T::span_fg("│", border_col)],
-            None,
-            None,
-        );
-        T::render_spans(
-            buf,
-            rect.right() - 1,
-            y,
-            1,
-            vec![T::span_fg("│", border_col)],
-            None,
-            None,
-        );
-    }
-
-    let bot_y = rect.bottom() - 1;
-    let bot = vec![
-        T::span_fg("╰", border_col),
-        T::span_fg("─".repeat(inner), border_col),
-        T::span_fg("╯", border_col),
-    ];
-    T::render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
+    T::draw_glass_frame(
+        buf,
+        rect,
+        border_col,
+        header_spans,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
 }
 
 fn render_prompt_modal(

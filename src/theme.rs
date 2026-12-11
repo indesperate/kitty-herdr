@@ -1,5 +1,6 @@
 use ratatui::{
     buffer::Buffer,
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
@@ -296,6 +297,111 @@ pub fn render_spans(
     }
 
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
+}
+
+/// Clear a rectangular region to Kitty's native `Color::Reset` background so floating
+/// overlays erase dimmed cells beneath them while preserving Kitty's translucent canvas.
+pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
+    let clipped = rect.intersection(buf.area);
+    for y in clipped.top()..clipped.bottom() {
+        for x in clipped.left()..clipped.right() {
+            buf[(x, y)].reset();
+        }
+    }
+}
+
+fn build_frame_rule(
+    left_corner: &'static str,
+    right_corner: &'static str,
+    inner: usize,
+    border_col: Color,
+    left_spans: Vec<Span<'static>>,
+    right_spans: Vec<Span<'static>>,
+) -> Vec<Span<'static>> {
+    let lw = spans_width(&left_spans);
+    let rw = spans_width(&right_spans);
+    let has_left = lw > 0 && inner >= lw + 3;
+    let left_need = if has_left { 2 + lw + 1 } else { 0 };
+    let has_right = rw > 0 && inner >= left_need + rw + 3;
+
+    let mut rule = vec![span_fg(left_corner, border_col)];
+    if has_left {
+        rule.push(span_fg("─ ", border_col));
+        rule.extend(left_spans);
+        rule.push(Span::raw(" "));
+    }
+    let right_need = if has_right { 1 + rw + 2 } else { 0 };
+    let used = spans_width(&rule).saturating_sub(1);
+    let fill = inner.saturating_sub(used + right_need);
+    if fill > 0 {
+        rule.push(span_fg("─".repeat(fill), border_col));
+    }
+    if has_right {
+        rule.push(Span::raw(" "));
+        rule.extend(right_spans);
+        rule.push(span_fg(" ─", border_col));
+    }
+    rule.push(span_fg(right_corner, border_col));
+    rule
+}
+
+/// Draw the shared Catppuccin Glass Minimal rounded frame (`╭─ ... ─╮ / │ ... │ / ╰─ ... ─╯`)
+/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub modals and Toast).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass_frame(
+    buf: &mut Buffer,
+    rect: Rect,
+    border_col: Color,
+    header_left: Vec<Span<'static>>,
+    header_right: Vec<Span<'static>>,
+    footer_left: Vec<Span<'static>>,
+    footer_right: Vec<Span<'static>>,
+    inner_bg: Option<Color>,
+) {
+    if rect.width < 4 || rect.height < 3 {
+        return;
+    }
+    clear_rect(buf, rect);
+    let inner = rect.width.saturating_sub(2) as usize;
+
+    let top = build_frame_rule("╭", "╮", inner, border_col, header_left, header_right);
+    render_spans(buf, rect.x, rect.y, rect.width, top, None, None);
+
+    for y in rect.y + 1..rect.bottom().saturating_sub(1) {
+        render_spans(
+            buf,
+            rect.x,
+            y,
+            1,
+            vec![span_fg("│", border_col)],
+            None,
+            None,
+        );
+        if let Some(bg) = inner_bg {
+            render_spans(
+                buf,
+                rect.x + 1,
+                y,
+                rect.width - 2,
+                Vec::new(),
+                Some(bg),
+                None,
+            );
+        }
+        render_spans(
+            buf,
+            rect.right() - 1,
+            y,
+            1,
+            vec![span_fg("│", border_col)],
+            None,
+            None,
+        );
+    }
+
+    let bot_y = rect.bottom() - 1;
+    let bot = build_frame_rule("╰", "╯", inner, border_col, footer_left, footer_right);
+    render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
 }
 
 pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {

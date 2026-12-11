@@ -1,7 +1,7 @@
 use crate::daemon::events::is_attention_state;
 use crate::daemon::store::{
-    display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_seen_ms,
-    term_session_name,
+    display_session, listing_machine_states, listing_terms_by_addr, osc_state_urgency, term_cwd,
+    term_seen_ms, term_session_name,
 };
 use crate::protocol::{
     SHELL_BIN_NAMES, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
@@ -27,13 +27,7 @@ pub struct OpenWinInfo {
 }
 
 fn osc_urgency(state: &str) -> i32 {
-    match state {
-        "blocked" => 4,
-        "error" => 3,
-        "done" => 2,
-        "working" => 1,
-        _ => 0,
-    }
+    i32::from(osc_state_urgency(state))
 }
 
 fn osc_bucket(urg: i32) -> i32 {

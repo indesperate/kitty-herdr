@@ -2314,10 +2314,17 @@ mod tests {
             let dirty = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty" && v["bar"] == true).await;
             assert_eq!(dirty["bar"], true);
 
-            // After mark_seen, next_attention returns null
+            // After mark_seen, unseen_count drops to 0; active fallback still jumps to
+            // still-blocked t1 from another pane, while excluding t1 returns null.
             dispatch_line(&shared, r#"{"id":102,"op":"next_attention"}"#);
             let na_after = next_matching(&mut out_rx, |v| v["id"] == 102).await;
-            assert_eq!(na_after["result"], Value::Null);
+            assert_eq!(na_after["result"]["addr"], "t1");
+            assert_eq!(na_after["result"]["state"], "blocked");
+            assert_eq!(na_after["result"]["unseen_count"], 0);
+
+            dispatch_line(&shared, r#"{"id":103,"op":"next_attention","addr":"t1"}"#);
+            let na_after_excl = next_matching(&mut out_rx, |v| v["id"] == 103).await;
+            assert_eq!(na_after_excl["result"], Value::Null);
 
             // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes!
             dispatch_line(

@@ -25,15 +25,14 @@ from ..rpc import find_hc_binary
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-_FLOAT_SPEC = (
-    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center opacity=0.95 "
-    "border-style=none border-radius=8pt "
+_GLASS_FLOAT_CHROME = (
+    "opacity=0.95 border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
+_FLOAT_SPEC = f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
 _BAR_DOCK_SPEC = "edge=top size=1 focusable=no"
 _TOAST_FLOAT_SPEC = (
-    "size=44x3 anchor=bottom-right opacity=0.92 border-style=none "
-    "border-radius=8pt shadow=16px shadow-color=#000000@0.55 modal=no"
+    f"size=46x3 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
 )
 
 
@@ -115,6 +114,9 @@ class HubWindowManager:
 
     def note_bar_closed(self, os_wid: int) -> None:
         self._launching_bar_os_wids.discard(os_wid)
+
+    def is_toast_launching(self, os_wid: int) -> bool:
+        return os_wid in self._launching_toast_os_wids
 
     def note_toast_ready(self, os_wid: int) -> None:
         self._launching_toast_os_wids.discard(os_wid)

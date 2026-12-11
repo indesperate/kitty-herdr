@@ -339,7 +339,7 @@ def test_hub(bin_path: str) -> None:
 
 def test_toast(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "toast"], rows=3, cols=44, xpx=440, ypx=60
+        [bin_path, "toast"], rows=3, cols=46, xpx=460, ypx=60
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -356,7 +356,7 @@ def test_toast(bin_path: str) -> None:
             f"toast hints missing: {initial!r}"
         )
 
-        # Send Boss toast DCS via real encode_toast_dcs and verify clean 3-row render.
+        # Send Boss toast DCS via real encode_toast_dcs and verify glass-framed 3-row render.
         os.write(
             fd,
             encode_toast_dcs(
@@ -373,10 +373,11 @@ def test_toast(bin_path: str) -> None:
             ),
         )
         rendered = read_until_bytes(fd, b"Run cargo test?", timeout=1.5)
+        assert "╭─".encode() in rendered, f"toast glass top frame missing: {rendered!r}"
         assert b"claude" in rendered, f"toast app missing: {rendered!r}"
         assert b"vps:dev" in rendered, f"toast session missing: {rendered!r}"
         assert b"+2" in rendered, f"toast extra_count badge missing: {rendered!r}"
-        assert b"permission:" in rendered and b"Run cargo test?" in rendered, (
+        assert b"permission" in rendered and b"Run cargo test?" in rendered, (
             f"toast body missing: {rendered!r}"
         )
 

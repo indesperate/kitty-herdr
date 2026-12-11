@@ -1,6 +1,7 @@
 use crate::daemon::store::{
     LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, display_session, parse_seen_label, qualify_address,
-    term_cwd, term_is_live_with_pid, term_is_lost, term_label_session, term_root_state,
+    term_cwd, term_effective_state, term_effective_status, term_is_live_with_pid, term_is_lost,
+    term_label_session,
 };
 use crate::protocol::{addr_machine, collapse_ws};
 use serde::Serialize;
@@ -10,6 +11,27 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RECENT_RESTART_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusSig {
+    state: String,
+    kind: String,
+    app: String,
+    title: String,
+    msg: String,
+}
+
+fn effective_status_sig(term: &Value) -> Option<StatusSig> {
+    let (state, obj) = term_effective_status(term)?;
+    let field = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    Some(StatusSig {
+        state: state.to_owned(),
+        kind: field("kind"),
+        app: field("app"),
+        title: field("title"),
+        msg: field("msg"),
+    })
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -194,15 +216,20 @@ impl EventTracker {
         String::new()
     }
 
-    fn unseen_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
+    fn active_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
         if term.get("state").and_then(Value::as_str) != Some("live") {
             return None;
         }
-        let state = term_root_state(term);
+        let state = term_effective_state(term);
         if !is_attention_state(state) {
             return None;
         }
         let since_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+        Some((state, since_ms))
+    }
+
+    fn unseen_attention_state<'a>(&self, addr: &str, term: &'a Value) -> Option<(&'a str, u64)> {
+        let (state, since_ms) = self.active_attention_state(addr, term)?;
         let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
         if since_ms > wm {
             Some((state, since_ms))
@@ -221,37 +248,46 @@ impl EventTracker {
     pub fn pick_next_attention(&self, exclude_addr: Option<&str>) -> Option<AttentionTarget> {
         let exclude = exclude_addr.filter(|s| !s.is_empty());
         let mut total_unseen = 0usize;
-        let mut best: Option<(&str, &str, u64)> = None;
+        let mut best_unseen: Option<(&str, &str, u64)> = None;
+        let mut best_active: Option<(&str, &str, u64)> = None;
+
+        let rank_better = |cand: (&str, &str, u64), cur: Option<(&str, &str, u64)>| -> bool {
+            match cur {
+                None => true,
+                Some((b_addr, b_state, b_since)) => {
+                    (Reverse(attention_priority(cand.1)), Reverse(cand.2), cand.0)
+                        < (
+                            Reverse(attention_priority(b_state)),
+                            Reverse(b_since),
+                            b_addr,
+                        )
+                }
+            }
+        };
 
         for (addr, term) in &self.terminals {
-            let Some((state, since_ms)) = self.unseen_attention_state(addr, term) else {
+            let Some((state, since_ms)) = self.active_attention_state(addr, term) else {
                 continue;
             };
-            total_unseen += 1;
+            let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+            let is_unseen = since_ms > wm;
+            if is_unseen {
+                total_unseen += 1;
+            }
             if exclude == Some(addr.as_str()) {
                 continue;
             }
             let cand = (addr.as_str(), state, since_ms);
-            let is_better = match best {
-                None => true,
-                Some((b_addr, b_state, b_since)) => {
-                    (
-                        Reverse(attention_priority(state)),
-                        Reverse(since_ms),
-                        addr.as_str(),
-                    ) < (
-                        Reverse(attention_priority(b_state)),
-                        Reverse(b_since),
-                        b_addr,
-                    )
+            if is_unseen {
+                if rank_better(cand, best_unseen) {
+                    best_unseen = Some(cand);
                 }
-            };
-            if is_better {
-                best = Some(cand);
+            } else if rank_better(cand, best_active) {
+                best_active = Some(cand);
             }
         }
 
-        let (addr, state, _) = best?;
+        let (addr, state, _) = best_unseen.or(best_active)?;
         Some(AttentionTarget {
             addr: addr.to_owned(),
             session: self.resolved_session(addr),
@@ -397,7 +433,7 @@ impl EventTracker {
     }
 
     pub fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
-        let state = self.terminals.get(addr).map(term_root_state)?;
+        let state = self.terminals.get(addr).map(term_effective_state)?;
         if !is_attention_state(state) {
             return None;
         }
@@ -520,7 +556,10 @@ impl EventTracker {
             self.last_attention.remove(addr);
             return;
         }
-        let state = term_root_state(term);
+        let Some((state, status_obj)) = term_effective_status(term) else {
+            self.last_attention.remove(addr);
+            return;
+        };
         if !is_attention_state(state) {
             self.last_attention.remove(addr);
             return;
@@ -539,15 +578,22 @@ impl EventTracker {
         }
 
         let state_owned = state.to_owned();
-        let status_obj = term.get("status").and_then(Value::as_object);
         let status_str = |key: &str| -> String {
             status_obj
-                .and_then(|s| s.get(key))
+                .get(key)
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned()
         };
-        let app = status_str("app");
+        let mut app = status_str("app");
+        if app.is_empty() {
+            app = term
+                .get("status")
+                .and_then(|s| s.get("app"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+        }
         let kind = status_str("kind");
         let msg = status_str("msg");
         let mut title = status_str("title");
@@ -585,7 +631,7 @@ impl EventTracker {
         let prev_word = self
             .terminals
             .get(addr)
-            .map(term_root_state)
+            .map(term_effective_state)
             .unwrap_or("")
             .to_owned();
         let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
@@ -600,7 +646,7 @@ impl EventTracker {
             obj.insert("address".to_owned(), Value::String(addr.to_owned()));
         }
 
-        let new_word = term_root_state(&stored);
+        let new_word = term_effective_state(&stored);
         let rec_ms = stored.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
         let next_ms = if new_word.is_empty() {
             0
@@ -842,13 +888,17 @@ impl EventTracker {
                         let prev_word = self
                             .terminals
                             .get(addr)
-                            .map(term_root_state)
+                            .map(term_effective_state)
                             .unwrap_or("")
                             .to_owned();
                         let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
                         self.store_full_record(addr, rec, false, Some(now_ms));
-                        // Explicitly preserve status_since_ms if root status word is unchanged.
-                        let new_word = self.terminals.get(addr).map(term_root_state).unwrap_or("");
+                        // Explicitly preserve status_since_ms if effective status word is unchanged.
+                        let new_word = self
+                            .terminals
+                            .get(addr)
+                            .map(term_effective_state)
+                            .unwrap_or("");
                         if new_word == prev_word && !new_word.is_empty() && prev_ms > 0 {
                             self.set_status_since(addr, prev_ms);
                         }
@@ -879,20 +929,28 @@ impl EventTracker {
             }
             "status" => {
                 if !addr.is_empty() {
-                    let prev_word = self
-                        .terminals
-                        .get(addr)
-                        .map(term_root_state)
-                        .unwrap_or("")
-                        .to_owned();
+                    let prev_sig = self.terminals.get(addr).and_then(effective_status_sig);
+                    let prev_word = prev_sig.as_ref().map_or("", |s| s.state.as_str());
                     let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
-                    let new_word = term_root_state(data);
+                    let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+                    let new_sig = effective_status_sig(data);
+                    let new_word = new_sig.as_ref().map_or("", |s| s.state.as_str());
                     let data_ms = data.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
+                    // herdr-core only bumps status_ms when the root state word changes; keyed
+                    // record transitions and same-state re-reports arrive with null or stale ms.
                     let next_ms = if new_word.is_empty() {
                         0
-                    } else if data_ms > 0 {
+                    } else if new_word != prev_word {
+                        if data_ms > 0 && (prev_ms == 0 || data_ms != prev_ms) {
+                            data_ms
+                        } else {
+                            now_ms
+                        }
+                    } else if data_ms > prev_ms {
                         data_ms
-                    } else if new_word != prev_word || prev_ms == 0 {
+                    } else if prev_ms == 0 {
+                        if data_ms > 0 { data_ms } else { now_ms }
+                    } else if prev_ms <= wm && new_sig != prev_sig && now_ms > wm {
                         now_ms
                     } else {
                         prev_ms
@@ -1636,12 +1694,21 @@ mod tests {
             Some("vps/t_blk_a".to_owned())
         );
 
-        // Mark all others seen; when only one unseen remains and it is excluded -> None.
+        // Mark all others seen; excluding the only unseen pane falls back to still-active
+        // attention panes (`t_blk_0` is still blocked) while preserving accurate unseen_count.
         tr.mark_seen_at("t_done_new", 13000);
         tr.mark_seen_at("vps/t_err", 13000);
         tr.mark_seen_at("t_blk_0", 13000);
         assert_eq!(tr.unseen_attention_count(), 1);
-        assert_eq!(tr.pick_next_attention(Some("vps/t_blk_a")), None);
+        assert_eq!(
+            tr.pick_next_attention(Some("vps/t_blk_a")),
+            Some(AttentionTarget {
+                addr: "t_blk_0".to_owned(),
+                session: "local".to_owned(),
+                state: "blocked".to_owned(),
+                unseen_count: 1,
+            })
+        );
 
         // Leaving attention state and returning re-fires Attention.
         let work_acts = tr.handle_message_at(
@@ -1675,5 +1742,160 @@ mod tests {
         assert!(again_acts.iter().any(|a| {
             matches!(a, EventAction::Attention(ev) if ev.addr == "vps/t_blk_a" && ev.state == "done" && ev.unseen_count == 1)
         }));
+    }
+
+    #[test]
+    fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 1,
+                "terminals": [{
+                    "address": "t1",
+                    "state": "live",
+                    "pid": 100,
+                    "labels": {"kitty_session": "dev"}
+                }]
+            }
+        });
+        tr.handle_message_at(&sub, false, now, 1000);
+
+        // 1. Keyed record (`oscrun -i build sleep 2`) without root status fires Attention on done.
+        let work_acts = tr.handle_message_at(
+            &ev_msg(
+                2,
+                "status",
+                "t1",
+                json!({
+                    "status": null,
+                    "records": {"build": {"state": "working", "app": "sleep", "msg": "sleep 2"}},
+                    "reported": true,
+                    "status_ms": null
+                }),
+            ),
+            false,
+            now,
+            2000,
+        );
+        assert!(
+            !work_acts
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
+
+        let done_acts = tr.handle_message_at(
+            &ev_msg(
+                3,
+                "status",
+                "t1",
+                json!({
+                    "status": null,
+                    "records": {"build": {"state": "done", "app": "sleep", "msg": "sleep 2 (2.0s)"}},
+                    "reported": true,
+                    "status_ms": null
+                }),
+            ),
+            false,
+            now,
+            4000,
+        );
+        assert!(done_acts.contains(&EventAction::Attention(AttentionEvent {
+            addr: "t1".to_owned(),
+            state: "done".to_owned(),
+            kind: String::new(),
+            app: "sleep".to_owned(),
+            session: "dev".to_owned(),
+            title: String::new(),
+            msg: "sleep 2 (2.0s)".to_owned(),
+            unseen_count: 1,
+        })));
+        assert_eq!(tr.unseen_attention_count(), 1);
+        assert_eq!(
+            tr.pick_next_attention(None),
+            Some(AttentionTarget {
+                addr: "t1".to_owned(),
+                session: "dev".to_owned(),
+                state: "done".to_owned(),
+                unseen_count: 1,
+            })
+        );
+
+        // 2. After marking seen, active fallback still lets another pane jump to t1 (`unseen_count: 0`),
+        //    while focusing t1 (`exclude_addr: Some("t1")`) returns None.
+        assert_eq!(tr.mark_seen_at("t1", 5000), Some(5000));
+        assert_eq!(tr.unseen_attention_count(), 0);
+        assert_eq!(
+            tr.pick_next_attention(Some("t2")),
+            Some(AttentionTarget {
+                addr: "t1".to_owned(),
+                session: "dev".to_owned(),
+                state: "done".to_owned(),
+                unseen_count: 0,
+            })
+        );
+        assert_eq!(tr.pick_next_attention(Some("t1")), None);
+
+        // 3. Same-state re-report with stale status_ms (`oscrun --emit done -m "second run"`)
+        //    advances status_since_ms past seen watermark and re-fires Attention.
+        let replay_same = tr.handle_message_at(
+            &ev_msg(
+                4,
+                "status",
+                "t1",
+                json!({
+                    "status": null,
+                    "records": {"build": {"state": "done", "app": "sleep", "msg": "sleep 2 (2.0s)"}},
+                    "reported": true,
+                    "status_ms": 4000
+                }),
+            ),
+            false,
+            now,
+            6000,
+        );
+        assert!(
+            !replay_same
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_))),
+            "identical replay of seen status must not re-fire Attention"
+        );
+
+        let fresh_done = tr.handle_message_at(
+            &ev_msg(
+                5,
+                "status",
+                "t1",
+                json!({
+                    "status": {"state": "done", "app": "sleep", "msg": "second run"},
+                    "records": {},
+                    "reported": true,
+                    "status_ms": 4000
+                }),
+            ),
+            false,
+            now,
+            7000,
+        );
+        assert_eq!(tr.status_since_map().get("t1"), Some(&7000));
+        assert!(fresh_done.iter().any(|a| {
+            matches!(a, EventAction::Attention(ev) if ev.addr == "t1" && ev.msg == "second run")
+        }));
+
+        // 4. Clearing status removes it from fallback jump too.
+        tr.handle_message_at(
+            &ev_msg(
+                6,
+                "status",
+                "t1",
+                json!({"status": null, "records": {}, "reported": true, "status_ms": null}),
+            ),
+            false,
+            now,
+            8000,
+        );
+        assert_eq!(tr.pick_next_attention(None), None);
     }
 }

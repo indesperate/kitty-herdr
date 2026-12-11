@@ -113,18 +113,21 @@ class ToastController:
 
         os_wid = int(tm.os_window_id)
         toast_win = self._hub.show_toast_in_tm(tm)
-        if toast_win is None:
+        if toast_win is None and not self._hub.is_toast_launching(os_wid):
             return
 
         self._active_addr = addr
         self._active_os_wid = os_wid
         self._pending_payload_by_os_wid.clear()
 
-        toast_wid = int(toast_win.id)
-        if toast_wid in self._ready_wids and self._write_to_toast(
-            toast_wid, encode_toast_dcs(payload)
-        ):
-            pass
+        if toast_win is not None:
+            toast_wid = int(toast_win.id)
+            if toast_wid in self._ready_wids and self._write_to_toast(
+                toast_wid, encode_toast_dcs(payload)
+            ):
+                pass
+            else:
+                self._pending_payload_by_os_wid[os_wid] = payload
         else:
             self._pending_payload_by_os_wid[os_wid] = payload
 

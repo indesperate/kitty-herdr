@@ -43,6 +43,15 @@ pub enum BarAction {
     MoveTab { tab_id: i64, to_index: usize },
 }
 
+/// Outgoing Toast actions sent to Kitty Boss via OSC 1337.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ToastAction {
+    ToastReady,
+    JumpAttention { addr: String },
+    DismissToast,
+}
+
 /// Outgoing Hub actions sent to Kitty Boss via OSC 1337.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]

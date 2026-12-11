@@ -1101,11 +1101,29 @@ def main() -> None:
                 "state": "done",
                 "unseen_count": 1,
             }
-            assert client.next_attention(exclude_addr="t2") is None
+            # Excluding the only unseen pane falls back to still-active attention panes (`vps/t1`).
+            assert client.next_attention(exclude_addr="t2") == {
+                "addr": "vps/t1",
+                "session": "vps:api",
+                "state": "blocked",
+                "unseen_count": 1,
+            }
 
             client.mark_seen("t2")
             _wait_seen_label("t2")
-            assert client.next_attention() is None
+            # All attention panes are seen (`unseen_count: 0`), yet ctrl+; still jumps to active ones.
+            assert client.next_attention() == {
+                "addr": "vps/t1",
+                "session": "vps:api",
+                "state": "blocked",
+                "unseen_count": 0,
+            }
+            assert client.next_attention(exclude_addr="vps/t1") == {
+                "addr": "t1",
+                "session": "dev",
+                "state": "blocked",
+                "unseen_count": 0,
+            }
 
             # 6. 2A Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
             ok_file = td / "my shot's.png"
