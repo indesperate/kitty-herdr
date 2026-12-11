@@ -489,13 +489,29 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
     (ICON_TERM, OV1)
 }
 
+/// Return the status color for active OSC 7501 states so backgrounds, highlights,
+/// and selection bars stay color-synced across columns.
+pub fn status_accent(state: &str) -> Option<Color> {
+    matches!(state, "blocked" | "error" | "working" | "done").then(|| state_color(state))
+}
+
 pub fn surface_bg(
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
     is_active: bool,
     is_offline: bool,
+    accent: Option<Color>,
 ) -> Color {
+    if let Some(col) = accent {
+        if is_sel {
+            return blend(col, if col_focused { 0.25 } else { 0.16 });
+        }
+        if is_hov {
+            return blend(col, 0.20);
+        }
+        return blend(col, if is_active { 0.15 } else { 0.10 });
+    }
     if is_sel {
         return blend(CYAN, if col_focused { 0.22 } else { 0.10 });
     }
@@ -515,15 +531,16 @@ pub fn box_gutter(
     col_focused: bool,
     bg: Color,
     seam: Option<Color>,
+    accent: Option<Color>,
 ) -> Vec<Span<'static>> {
     if is_sel {
-        return vec![span_full(
-            " ▎ ",
-            Some(if col_focused { CYAN } else { SURFACE2 }),
-            Some(bg),
-            true,
-            seam,
-        )];
+        let bar = match accent {
+            Some(col) if col_focused => col,
+            Some(col) => blend(col, 0.58),
+            None if col_focused => CYAN,
+            None => SURFACE2,
+        };
+        return vec![span_full(" ▎ ", Some(bar), Some(bg), true, seam)];
     }
     let Some(d) = digit else {
         return vec![span_full("   ", None, Some(bg), false, seam)];

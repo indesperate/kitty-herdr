@@ -547,8 +547,9 @@ fn render_machine_rail(
         let is_hov = row_hovered && !is_sel;
         let offline = !matches!(m.state.as_str(), "connected" | "connecting");
         let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
-        let bg = T::surface_bg(is_sel, rail_focus, is_hov, false, offline);
-        let gutter = T::box_gutter(digit, is_sel, is_hov, rail_focus, bg, seam);
+        let accent = (!offline).then(|| T::status_accent(&m.status)).flatten();
+        let bg = T::surface_bg(is_sel, rail_focus, is_hov, false, offline, accent);
+        let gutter = T::box_gutter(digit, is_sel, is_hov, rail_focus, bg, seam, accent);
         let badge = if m.state == "connecting" {
             vec![
                 T::span_full(
@@ -694,13 +695,22 @@ fn render_left_pane(
         let card_y = area.y + *cur_y;
         let (drawn, has_delete) = if r.kind == "session" {
             let is_open = e.state == "open";
-            let bg = T::surface_bg(is_sel, left_active, is_hov, is_open, false);
-            let gutter = T::box_gutter(r.digit, is_sel, is_hov, left_active && in_tree, bg, seam);
             let sess_st = highest_status(
                 e.status_counts
                     .iter()
                     .filter(|(_, cnt)| *cnt > 0)
                     .map(|(st, _)| st.as_str()),
+            );
+            let accent = T::status_accent(sess_st);
+            let bg = T::surface_bg(is_sel, left_active, is_hov, is_open, false, accent);
+            let gutter = T::box_gutter(
+                r.digit,
+                is_sel,
+                is_hov,
+                left_active && in_tree,
+                bg,
+                seam,
+                accent,
             );
             let has_unseen = session_has_unseen(&e.session, &ctrl.snapshot);
             let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
@@ -751,8 +761,17 @@ fn render_left_pane(
             );
             (drawn, has_delete)
         } else {
-            let bg = T::surface_bg(is_sel, left_active, is_hov, e.is_open(), false);
-            let gutter = T::box_gutter(r.digit, is_sel, is_hov, left_active && !in_tree, bg, seam);
+            let accent = T::status_accent(&e.state);
+            let bg = T::surface_bg(is_sel, left_active, is_hov, e.is_open(), false, accent);
+            let gutter = T::box_gutter(
+                r.digit,
+                is_sel,
+                is_hov,
+                left_active && !in_tree,
+                bg,
+                seam,
+                accent,
+            );
             let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
             let unseen = is_unseen_attention(e);
             let elapsed = is_elapsed_state(&e.state)
@@ -998,6 +1017,7 @@ struct InspectedPane<'a> {
 
 struct InspectorView {
     divider_spans: Vec<Span<'static>>,
+    card_bg: Color,
     lines: Vec<StatusLine>,
 }
 
@@ -1126,16 +1146,19 @@ fn build_inspector_divider(
     let left_w = T::spans_width(&left);
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let cwd_max = width.saturating_sub(left_w + 8);
+    let cwd_max = width.saturating_sub(left_w + 11);
     if !cwd.is_empty() && cwd_max >= 4 {
         let short = T::short_cwd(cwd, cwd_max, is_remote);
         if !short.is_empty() {
             right.push(T::span_fg(" ", rule_col));
-            right.push(T::span_fg(
-                format!("{}{}", T::ICON_FOLDER, T::icon_gap(T::ICON_FOLDER)),
+            right.extend(T::chip_spans(
+                T::ICON_FOLDER,
+                &short,
                 T::PEACH,
+                "",
+                "",
+                None,
             ));
-            right.push(T::span_fg(short, T::PEACH));
             right.push(T::span_fg(" ─", rule_col));
         }
     }
@@ -1232,6 +1255,7 @@ fn build_inspector(
         ];
         return InspectorView {
             divider_spans,
+            card_bg,
             lines: vec![StatusLine {
                 spans,
                 width_trim: 1,
@@ -1484,6 +1508,7 @@ fn build_inspector(
 
     InspectorView {
         divider_spans,
+        card_bg,
         lines: out,
     }
 }
@@ -1546,18 +1571,23 @@ fn render_right_details(
 
     let detail_focus = ctrl.focus_col == FocusCol::Right;
     let usable_h = area.height;
-    let tiles_min: u16 = if !tabs.is_empty() && usable_h >= 4 {
+    let tiles_min: u16 = if !tabs.is_empty() && usable_h >= 6 {
+        3
+    } else if !tabs.is_empty() && usable_h >= 4 {
         2
     } else {
         0
     };
+    let card_w = area.width.saturating_sub(2) as usize;
+    // Reserve divider + rounded card caps (▄/▀) + content rows so even a single-line status
+    // renders as a 3-row rounded glass card matching the Session and Pane rows.
     let want_inspector: u16 = inspector
         .as_ref()
-        .map_or(0, |iv| 1 + iv.lines.len() as u16);
+        .map_or(0, |iv| 3 + iv.lines.len() as u16);
     let max_reserved: u16 = if tabs.is_empty() {
         usable_h
     } else {
-        let cap = ((usable_h as usize * 55) / 100).max(5) as u16;
+        let cap = ((usable_h as usize * 60) / 100).max(6) as u16;
         usable_h.saturating_sub(tiles_min).min(cap)
     };
     let reserved_inspector = want_inspector.min(max_reserved);
@@ -1607,24 +1637,56 @@ fn render_right_details(
         && rem > 0
     {
         let draw_divider = rem >= 2;
-        let max_card_lines = if draw_divider {
-            (rem - 1) as usize
-        } else {
-            1
-        };
+        let use_caps = draw_divider && rem >= 4 && card_w > 0;
+        let chrome_rows = usize::from(draw_divider) + if use_caps { 2 } else { 0 };
+        let max_card_lines = (rem as usize).saturating_sub(chrome_rows).max(1);
         let card_lines_to_draw = iv.lines.len().min(max_card_lines);
-        let block_h = (usize::from(draw_divider) + card_lines_to_draw) as u16;
+        let block_h = (chrome_rows + card_lines_to_draw) as u16;
         // Anchor Inspector to the bottom of the right pane (with clean breathing space when short,
         // or flush below tiles when tall).
-        let mut sy = area.bottom().saturating_sub(block_h).max(area.y + tile_rows_used);
+        let mut sy = area
+            .bottom()
+            .saturating_sub(block_h)
+            .max(area.y + tile_rows_used);
         if draw_divider {
             T::render_spans(buf, area.x, sy, area.width, iv.divider_spans, None, None);
+            sy += 1;
+        }
+        if use_caps {
+            T::render_spans(
+                buf,
+                area.x,
+                sy,
+                area.width,
+                vec![
+                    Span::raw(" "),
+                    T::span_fg("▄".repeat(card_w), iv.card_bg),
+                    Span::raw(" "),
+                ],
+                None,
+                None,
+            );
             sy += 1;
         }
         for sl in iv.lines.into_iter().take(card_lines_to_draw) {
             let draw_w = area.width.saturating_sub(sl.width_trim);
             T::render_spans(buf, area.x, sy, draw_w, sl.spans, sl.fill_bg, None);
             sy += 1;
+        }
+        if use_caps && sy < area.bottom() {
+            T::render_spans(
+                buf,
+                area.x,
+                sy,
+                area.width,
+                vec![
+                    Span::raw(" "),
+                    T::span_fg("▀".repeat(card_w), iv.card_bg),
+                    Span::raw(" "),
+                ],
+                None,
+                None,
+            );
         }
     }
 }
@@ -2229,9 +2291,9 @@ fn render_frame_at(
     let counts = snapshot_counts(&ctrl.snapshot);
 
     let (rail_w, left_w, right_w, right_x0) = if show_rail {
-        let rw = (((inner as usize * 20) / 100).clamp(20, 24)) as u16;
+        let rw = (((inner as usize * 14) / 100).clamp(14, 18)) as u16;
         let rem = inner.saturating_sub(rw + 1);
-        let lw = (((rem as usize * 36) / 100).clamp(20, 40)) as u16;
+        let lw = (((rem as usize * 30) / 100).clamp(20, 34)) as u16;
         let riw = rem.saturating_sub(lw + 1);
         hit_map.rail_x0 = 1;
         hit_map.rail_x1 = 1 + rw;
@@ -2241,7 +2303,7 @@ fn render_frame_at(
     } else {
         let show_split = (cols as usize) >= SPLIT_MIN_COLS;
         let lw = if show_split {
-            (((inner as usize * 36) / 100).clamp(24, 46)) as u16
+            (((inner as usize * 30) / 100).clamp(20, 36)) as u16
         } else {
             inner
         };
@@ -2746,12 +2808,19 @@ mod tests {
         );
         let right_text = buf_text(&buf, right_area);
 
+        // Detail pane is wide (~60%+ of inner Hub width).
+        assert!(
+            right_area.width >= 60,
+            "expected wider detail pane (>=60 cols at 104w), got {}",
+            right_area.width
+        );
+
         // No redundant `session | local` footer in right pane.
         assert!(
             !right_text.contains("local"),
             "right pane must not render redundant `local` footer:\n{right_text}"
         );
-        // Tree view auto-inspects the most urgent pane (`[2] claude` blocked) with full message & cwd.
+        // Tree view auto-inspects the most urgent pane (`[2] claude` blocked) with full message & cwd chip.
         assert!(
             right_text.contains("[2] claude")
                 && right_text.contains("BLOCKED")
@@ -2759,6 +2828,30 @@ mod tests {
                 && right_text.contains("app"),
             "expected Tree-view inspector to auto-show urgent blocked pane:\n{right_text}"
         );
+        // Inspector card renders with ▄ / ▀ rounded half-block caps matching session & pane cards.
+        assert!(
+            right_text.contains('▄') && right_text.contains('▀'),
+            "expected rounded half-block card caps in Inspector:\n{right_text}"
+        );
+
+        // Button-like cwd chip uses peach tinted background on the Inspector divider.
+        let mut found_cwd_chip_bg = false;
+        for y in right_area.top()..right_area.bottom() {
+            for x in right_area.left()..right_area.right() {
+                if buf[(x, y)].bg == T::blend(T::PEACH, 0.22) {
+                    found_cwd_chip_bg = true;
+                }
+            }
+        }
+        assert!(
+            found_cwd_chip_bg,
+            "expected two-tone peach cwd button chip on Inspector divider:\n{right_text}"
+        );
+
+        // Selected session row with error+blocked syncs highlight background to highest_status (RED, not cyan).
+        let left_mid_y = 2u16;
+        let left_cell = &buf[(layout.hit_map.left_x0 + 2, left_mid_y)];
+        assert_eq!(left_cell.bg, T::blend(T::RED, 0.25));
 
         // Blocked tile (`t2`) has a yellow-tinted glass background and yellow left accent bar.
         let t2_tile = layout
@@ -2767,11 +2860,16 @@ mod tests {
             .iter()
             .find(|t| t.entry.hc_id == "t2")
             .expect("t2 tile");
-        let cy = t2_tile.rect.y + if t2_tile.rect.height >= 3 { (t2_tile.rect.height - 1) / 2 } else { 0 };
+        let cy = t2_tile.rect.y
+            + if t2_tile.rect.height >= 3 {
+                (t2_tile.rect.height - 1) / 2
+            } else {
+                0
+            };
         let edge_cell = &buf[(t2_tile.rect.x, cy)];
         assert_eq!(edge_cell.symbol(), "▎");
         assert_eq!(edge_cell.fg, T::YELLOW);
-        assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.16));
+        assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.15));
 
         // Focusing tile 3 (`t3`, error) switches the Inspector live to cargo's error message.
         ctrl.focus_col = FocusCol::Right;
@@ -2786,7 +2884,7 @@ mod tests {
             "expected live Inspector to follow focused tile 3:\n{right_text2}"
         );
 
-        // Focusing quiet shell tile 1 (`t1`) switches Inspector to calm idle summary.
+        // Focusing quiet shell tile 1 (`t1`) switches Inspector to a 3-row rounded idle card (▄ / idle / ▀).
         ctrl.detail_sel_idx = 0;
         let mut buf3 = Buffer::empty(area);
         let _ = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
@@ -2794,6 +2892,13 @@ mod tests {
         assert!(
             right_text3.contains("[1] nvim") && right_text3.contains("idle"),
             "expected live Inspector to show idle summary for quiet shell tile 1:\n{right_text3}"
+        );
+        let bottom_row = (right_area.left()..right_area.right())
+            .map(|x| buf3[(x, right_area.bottom() - 1)].symbol())
+            .collect::<String>();
+        assert!(
+            bottom_row.contains('▀'),
+            "expected quiet 1-line status to render as 3-row rounded card ending in ▀:\n{right_text3}"
         );
     }
 }

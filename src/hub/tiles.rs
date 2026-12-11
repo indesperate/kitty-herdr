@@ -254,20 +254,9 @@ fn draw_tile(
     let emph = is_current || tile.is_active;
     let hi = is_focused || is_hovered;
     let is_alert = is_active_state(&tile.entry.state);
+    let accent = T::status_accent(&tile.entry.state);
     let st_col = T::state_color(&tile.entry.state);
-    let bg = if is_alert {
-        if is_focused {
-            T::blend(st_col, 0.25)
-        } else if is_hovered {
-            T::blend(st_col, 0.20)
-        } else if emph {
-            T::blend(st_col, 0.16)
-        } else {
-            T::blend(st_col, 0.11)
-        }
-    } else {
-        T::surface_bg(is_focused, true, is_hovered, emph, false)
-    };
+    let bg = T::surface_bg(is_focused, true, is_hovered, emph, false, accent);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
     let reserve_close = can_delete && tw >= TILE_DELETE_RESERVE_W;
@@ -323,7 +312,7 @@ fn draw_tile(
             continue;
         }
 
-        let num = T::box_gutter(tile.digit, is_focused, is_hovered, detail_focus, bg, None);
+        let num = T::box_gutter(tile.digit, is_focused, is_hovered, detail_focus, bg, None, accent);
         let prog_src = if !tile.entry.app.is_empty() {
             tile.entry.app.as_str()
         } else {
