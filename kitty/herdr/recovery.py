@@ -159,9 +159,28 @@ class RecoveryManager:
         self._store.save_snapshot(key, full_snap, touch=True)
         self._last_saved_layout[key] = layout_payload
 
+    def save_snapshot_notify(
+        self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
+    ) -> None:
+        self.cancel_autosave_timer(tm)
+        snap = self._windows.snapshot_tab_manager(tm)
+        if not snap["tabs"]:
+            return
+        layout_payload = snapshot_layout_payload(snap)
+        full_snap: SessionSnapshot = {
+            **snap,
+            "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
+        }
+        self._store.save_snapshot_notify(key, full_snap, touch=True)
+        self._last_saved_layout[key] = layout_payload
+
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
         self._store.drop_snapshot(key)
+
+    def drop_snapshot_notify(self, key: SessionKey) -> None:
+        self.invalidate_saved_layout(key)
+        self._store.drop_snapshot_notify(key)
 
     def has_pending_recovery(self) -> bool:
         now = time.monotonic()

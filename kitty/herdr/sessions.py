@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import secrets
-import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -11,16 +10,11 @@ from .common import (
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     SessionKey,
-    SessionSnapshot,
-    TabSnap,
     addr_machine,
     iter_tm_windows,
     make_attach_exec_prefix,
-    make_initial_snapshot,
-    make_single_tab_snap,
     parse_session_spec,
     random_session_name,
-    session_restorable_terms,
     term_label_session,
     term_window_titles,
     validate_machine_name,
@@ -161,20 +155,35 @@ class SessionManager:
     def create_session(self, key: SessionKey) -> str:
         if key in self._windows.open_session_keys():
             raise ValueError(f"Session {key.display!r} already exists.")
-        all_terms = self._client.terminals_by_addr()
-        if session_restorable_terms(key, all_terms):
-            raise ValueError(f"Session {key.display!r} already exists.")
-        created = self._client.terminal_run(
-            on=key.machine,
-            labels={LABEL_KITTY_SESSION: key.name},
-            keep=True,
-            rm=True,
+        res = self._client.transport.request_sync(
+            "create_session",
+            {
+                "machine": key.machine,
+                "name": key.name,
+                "open_sessions": sorted(
+                    k.display for k in self._windows.open_session_keys()
+                ),
+            },
         )
-        addr = str(created["address"])
-        snap = make_initial_snapshot(addr, updated_ms=int(time.time() * 1000))
-        self._store.save_snapshot(key, snap, touch=True)
-        self._invalidate_detached(key.machine)
-        return addr
+        return str((res or {}).get("address") or "")
+
+    def create_session_async(
+        self,
+        key: SessionKey,
+        *,
+        on_done: Callable[[str], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        open_keys = self._windows.open_session_keys()
+        if key in open_keys:
+            raise ValueError(f"Session {key.display!r} already exists.")
+        self._client.create_session_async(
+            key.machine,
+            key.name,
+            open_sessions=sorted(k.display for k in open_keys),
+            on_reply=lambda res: on_done(str((res or {}).get("address") or "")),
+            on_error=on_error,
+        )
 
     def open_session(self, key: SessionKey, *, hide_hub: bool = True) -> int:
         existing_tm = self._windows.find_open_session_tm(key)
@@ -261,51 +270,57 @@ class SessionManager:
             self._windows.note_last_session_os_window(os_wid)
             self._hub.focus_session_and_hide_hub(os_wid)
 
-    def _spawn_detached_tab(
+    def _finish_spawn_window(
         self,
         key: SessionKey,
+        tm: Any,
+        created: dict[str, Any],
         *,
-        line: str | None = None,
-        cwd: str | None = None,
-    ) -> str:
-        is_task = line is not None
-        created = self._client.terminal_run(
-            on=key.machine,
-            line=line,
-            cwd=cwd,
-            labels={LABEL_KITTY_SESSION: key.name},
-            keep=not is_task,
-            rm=not is_task,
-        )
-        addr = str(created["address"])
-        new_tab = make_single_tab_snap(addr, title=line[:40] if line else "")
-        existing = self._store.get_snapshot(key)
-        tabs: list[TabSnap] = list(existing["tabs"]) if existing is not None else []
-        if not tabs:
-            all_terms = self._client.terminals_by_addr()
-            prior = sorted(
-                a for a, _ in session_restorable_terms(key, all_terms) if a != addr
-            )
-            if prior:
-                tabs.append(
-                    {
-                        "title": "",
-                        "layout": "splits",
-                        "enabled_layouts": ["splits", "stack"],
-                        "layout_state": None,
-                        "active_hc_id": prior[0],
-                        "windows": [{"hc_id": a, "kitty_window_id": 0} for a in prior],
-                    }
+        is_task: bool,
+        eff_cwd: str | None,
+        location: str,
+        src_win: Any,
+        line: str | None,
+        hub_window_id: int | None,
+    ) -> Any:
+        created_addr = str(created["address"])
+        hub_win, hub_tm = self._hub_host.resolve_visible_hub(hub_window_id)
+        prev_tab = hub_tm.active_tab if (hub_tm is not None and hub_tm is tm) else None
+        boss = self._windows.boss
+        with self._hub_host.keep_open():
+            try:
+                new_win = self._windows.launch_hc_window(
+                    key,
+                    created_addr,
+                    is_task=is_task,
+                    cwd=eff_cwd,
+                    location=location,
+                    src_win=src_win,
+                    title=line[:40] if line else None,
+                    term=created,
+                    keep_focus=True,
                 )
-        tabs.append(new_tab)
-        updated: SessionSnapshot = {
-            "active_tab_index": len(tabs) - 1,
-            "tabs": tabs,
-            "updated_ms": int(time.time() * 1000),
-        }
-        self._store.save_snapshot(key, updated, touch=True)
-        self._invalidate_detached(key.machine)
-        return addr
+            except Exception:
+                with suppress(*RECOVERABLE_ERRORS):
+                    self._client.terminal_kill_async(
+                        created_addr, on_error=lambda _exc: None
+                    )
+                raise
+            if new_win is not None:
+                if tm is not hub_tm:
+                    boss.set_active_window(new_win.id, switch_os_window_if_needed=False)
+                self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
+            if hub_win is not None and hub_tm is not None:
+                if (
+                    prev_tab is not None
+                    and prev_tab in hub_tm.tabs
+                    and hub_tm.active_tab is not prev_tab
+                ):
+                    hub_tm.set_active_tab(prev_tab)
+                    hub_tm.sync_os_window_docks()
+                boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
+                self._hub_host.pin(int(hub_tm.os_window_id), int(hub_win.id))
+        return new_win
 
     def spawn_in_session(
         self,
@@ -322,12 +337,19 @@ class SessionManager:
         tm = self._windows.find_open_session_tm(key)
         if tm is None:
             if location == "tab":
-                return self._spawn_detached_tab(key, line=line, cwd=cwd)
+                res = self._client.transport.request_sync(
+                    "spawn_detached_tab",
+                    {
+                        "machine": key.machine,
+                        "name": key.name,
+                        "line": line,
+                        "cwd": cwd,
+                    },
+                )
+                return str((res or {}).get("address") or "")
             tm = self._ensure_open_session_tm(key)
             if tm is None:
                 return None
-        hub_win, hub_tm = self._hub_host.resolve_visible_hub(hub_window_id)
-        prev_tab = hub_tm.active_tab if (hub_tm is not None and hub_tm is tm) else None
         src_win = self._windows.anchor_window_in_tm(tm, window_id)
         eff_cwd = (
             self._windows.resolve_cwd(
@@ -345,40 +367,101 @@ class SessionManager:
             keep=not is_task,
             rm=not is_task,
         )
-        created_addr = str(created["address"])
-        boss = self._windows.boss
-        with self._hub_host.keep_open():
-            try:
-                new_win = self._windows.launch_hc_window(
-                    key,
-                    created_addr,
-                    is_task=is_task,
-                    cwd=eff_cwd,
-                    location=location,
-                    src_win=src_win,
-                    title=line[:40] if line else None,
-                    term=created,
-                    keep_focus=True,
+        return self._finish_spawn_window(
+            key,
+            tm,
+            created,
+            is_task=is_task,
+            eff_cwd=eff_cwd,
+            location=location,
+            src_win=src_win,
+            line=line,
+            hub_window_id=hub_window_id,
+        )
+
+    def spawn_in_session_async(
+        self,
+        key: SessionKey,
+        *,
+        line: str | None = None,
+        location: str = "tab",
+        window_id: int | None = None,
+        cwd: str | None = None,
+        hub_window_id: int | None = None,
+        on_done: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        if location not in ("tab", "split", "vsplit", "hsplit"):
+            raise ValueError(f"Unsupported pane location: {location!r}")
+        tm = self._windows.find_open_session_tm(key)
+        if tm is None:
+            if location == "tab":
+                self._client.spawn_detached_tab_async(
+                    key.machine,
+                    key.name,
+                    line=line,
+                    cwd=cwd,
+                    on_reply=lambda res: on_done(str((res or {}).get("address") or "")),
+                    on_error=on_error,
                 )
-            except Exception:
-                with suppress(*RECOVERABLE_ERRORS):
-                    self._client.terminal_kill(created_addr)
-                raise
-            if new_win is not None:
-                if tm is not hub_tm:
-                    boss.set_active_window(new_win.id, switch_os_window_if_needed=False)
-                self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
-            if hub_win is not None and hub_tm is not None:
-                if (
-                    prev_tab is not None
-                    and prev_tab in hub_tm.tabs
-                    and hub_tm.active_tab is not prev_tab
-                ):
-                    hub_tm.set_active_tab(prev_tab)
-                    hub_tm.sync_os_window_docks()
-                boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
-                self._hub_host.pin(int(hub_tm.os_window_id), int(hub_win.id))
-        return new_win
+                return
+            tm = self._ensure_open_session_tm(key)
+            if tm is None:
+                on_done(None)
+                return
+
+        tm_os_wid = int(tm.os_window_id)
+        src_win = self._windows.anchor_window_in_tm(tm, window_id)
+        src_wid = int(src_win.id) if src_win is not None else None
+        eff_cwd = (
+            self._windows.resolve_cwd(
+                src_win, target_machine=key.machine, fallback_cwd=cwd
+            )
+            or cwd
+        )
+        is_task = line is not None
+
+        def _on_created(raw: Any) -> None:
+            created = raw if isinstance(raw, dict) else {}
+            cur_tm = self._windows.boss.os_window_map.get(tm_os_wid)
+            if cur_tm is None or self._windows.is_detaching(cur_tm):
+                addr = str(created.get("address") or "")
+                if addr:
+                    with suppress(*RECOVERABLE_ERRORS):
+                        self._client.terminal_kill_async(
+                            addr, on_error=lambda _exc: None
+                        )
+                on_done(None)
+                return
+            cur_src = self._windows.anchor_window_in_tm(cur_tm, src_wid)
+            try:
+                new_win = self._finish_spawn_window(
+                    key,
+                    cur_tm,
+                    created,
+                    is_task=is_task,
+                    eff_cwd=eff_cwd,
+                    location=location,
+                    src_win=cur_src,
+                    line=line,
+                    hub_window_id=hub_window_id,
+                )
+            except Exception as exc:  # noqa: BLE001 — propagate to async caller
+                on_error(exc)
+                return
+            on_done(new_win)
+
+        self._client.terminal_run_async(
+            on=key.machine,
+            line=line,
+            cwd=eff_cwd,
+            labels={LABEL_KITTY_SESSION: key.name},
+            size=self._windows.screen_size(src_win),
+            keep=not is_task,
+            rm=not is_task,
+            on_reply=_on_created,
+            on_error=on_error,
+        )
 
     def run_task_in_session(
         self,
@@ -399,12 +482,32 @@ class SessionManager:
             hub_window_id=hub_window_id,
         )
 
-    def remove_terminals(
-        self, hc_ids: Sequence[str], *, hub_window_id: int | None = None
+    def run_task_in_session_async(
+        self,
+        line: str,
+        *,
+        key: SessionKey | None = None,
+        machine: str | None = None,
+        cwd: str | None = None,
+        hub_window_id: int | None = None,
+        on_done: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        cmd_line = line.strip()
+        if not cmd_line:
+            raise ValueError("Command cannot be empty.")
+        self.spawn_in_session_async(
+            key or self._pick_session_for_machine(machine),
+            line=cmd_line,
+            cwd=cwd,
+            hub_window_id=hub_window_id,
+            on_done=on_done,
+            on_error=on_error,
+        )
+
+    def _close_windows_for_terminals(
+        self, unique_ids: list[str], *, hub_window_id: int | None
     ) -> tuple[Any, str] | None:
-        unique_ids = list(dict.fromkeys(h for h in hc_ids if h))
-        if not unique_ids:
-            return None
         boss = self._windows.boss
         target_set = set(unique_ids)
         to_close: list[tuple[int, Any]] = []
@@ -469,26 +572,63 @@ class SessionManager:
                 self._recovery.clear_session_recovery(key)
                 self._windows.forget_os_window(os_wid)
                 with suppress(*RECOVERABLE_ERRORS):
-                    self._recovery.drop_snapshot_sync(key)
+                    self._recovery.drop_snapshot_notify(key)
                 boss.mark_os_window_for_close(tm.os_window_id)
         for os_wid, w in to_close:
             if os_wid not in closing_os_wids:
                 boss.mark_window_for_close(w)
-
-        first_err: Exception | None = None
-        for hc_id in unique_ids:
-            self._invalidate_detached(addr_machine(hc_id))
-            try:
-                self._client.terminal_kill(hc_id)
-            except RECOVERABLE_ERRORS as exc:
-                if first_err is None:
-                    first_err = exc
         for os_wid, (tm, key) in affected_tms.items():
             if remaining_by_tm[os_wid]:
                 self._recovery.schedule_autosave(tm, key_hint=key, reset=True)
-        if first_err is not None:
-            raise first_err
         return migrated
+
+    def remove_terminals(
+        self, hc_ids: Sequence[str], *, hub_window_id: int | None = None
+    ) -> tuple[Any, str] | None:
+        unique_ids = list(dict.fromkeys(h for h in hc_ids if h))
+        if not unique_ids:
+            return None
+        migrated = self._close_windows_for_terminals(
+            unique_ids, hub_window_id=hub_window_id
+        )
+        self._client.transport.request_sync(
+            "terminal_kill_many", {"terminals": unique_ids}
+        )
+        return migrated
+
+    def remove_terminals_async(
+        self,
+        hc_ids: Sequence[str],
+        *,
+        hub_window_id: int | None = None,
+        on_done: Callable[[tuple[Any, str] | None], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        unique_ids = list(dict.fromkeys(h for h in hc_ids if h))
+        if not unique_ids:
+            on_done(None)
+            return
+        migrated = self._close_windows_for_terminals(
+            unique_ids, hub_window_id=hub_window_id
+        )
+        self._client.terminal_kill_many_async(
+            unique_ids,
+            on_reply=lambda _r: on_done(migrated),
+            on_error=on_error,
+        )
+
+    def _apply_renamed_session_windows(
+        self, open_tm: Any, old_key: SessionKey, new_key: SessionKey
+    ) -> None:
+        self._recovery.clear_session_recovery(old_key)
+        self._recovery.invalidate_saved_layout(old_key)
+        if open_tm is None or self._windows.is_detaching(open_tm):
+            return
+        for w in iter_tm_windows(open_tm):
+            if self._windows.session_key(w) == old_key:
+                w.set_user_var(USER_VAR_HC_SESSION, new_key.display)
+        self._notify_bar(open_tm)
+        self._recovery.save_snapshot_notify(open_tm, new_key)
 
     def rename_session(self, old_key: SessionKey, new_name: str) -> SessionKey:
         new_key = SessionKey(old_key.machine, validate_session_name(new_name))
@@ -499,16 +639,43 @@ class SessionManager:
             self._recovery.cancel_autosave_timer(open_tm)
         open_keys = self._windows.open_session_keys()
         self._store.rename(old_key, new_key.name, open_sessions=open_keys)
-        self._recovery.clear_session_recovery(old_key)
-        self._recovery.invalidate_saved_layout(old_key)
-        self._invalidate_detached(old_key.machine)
-        if open_tm is not None:
-            for w in iter_tm_windows(open_tm):
-                if self._windows.session_key(w) == old_key:
-                    w.set_user_var(USER_VAR_HC_SESSION, new_key.display)
-            self._notify_bar(open_tm)
-            self._recovery.save_snapshot_sync(open_tm, new_key)
+        self._apply_renamed_session_windows(open_tm, old_key, new_key)
         return new_key
+
+    def rename_session_async(
+        self,
+        old_key: SessionKey,
+        new_name: str,
+        *,
+        on_done: Callable[[SessionKey], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        new_key = SessionKey(old_key.machine, validate_session_name(new_name))
+        if new_key == old_key:
+            on_done(old_key)
+            return
+        open_tm = self._windows.find_open_session_tm(old_key)
+        open_os_wid = int(open_tm.os_window_id) if open_tm is not None else None
+        if open_tm is not None:
+            self._recovery.cancel_autosave_timer(open_tm)
+        open_keys = self._windows.open_session_keys()
+
+        def _on_renamed(actual_key: SessionKey) -> None:
+            cur_tm = (
+                self._windows.boss.os_window_map.get(open_os_wid)
+                if open_os_wid is not None
+                else None
+            )
+            self._apply_renamed_session_windows(cur_tm, old_key, actual_key)
+            on_done(actual_key)
+
+        self._store.rename_async(
+            old_key,
+            new_key.name,
+            open_sessions=open_keys,
+            on_reply=_on_renamed,
+            on_error=on_error,
+        )
 
     def delete_session(
         self, key: SessionKey, *, hub_window_id: int | None = None
@@ -530,7 +697,6 @@ class SessionManager:
             self._recovery.cancel_autosave_timer(open_tm)
         self._recovery.clear_session_recovery(key)
         self._recovery.invalidate_saved_layout(key)
-        self._invalidate_detached(key.machine)
         try:
             self._store.delete(key)
         except BaseException:
@@ -547,16 +713,57 @@ class SessionManager:
             self._windows.boss.mark_os_window_for_close(open_tm.os_window_id)
         return migrated
 
-    def rename_machine(self, old_name: str, new_name: str) -> None:
-        old = old_name.strip()
-        new = validate_machine_name(new_name)
-        if not old or old == new:
-            return
-        res = self._client.machine_rename(old, new)
-        actual = str((res or {}).get("name") or new)
+    def delete_session_async(
+        self,
+        key: SessionKey,
+        *,
+        hub_window_id: int | None = None,
+        on_done: Callable[[tuple[Any, str] | None], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        open_tm = self._windows.find_open_session_tm(key)
+        open_os_wid = int(open_tm.os_window_id) if open_tm is not None else None
+        replacement = (
+            self._hub_host.prepare_host_replacement(
+                open_tm,
+                key,
+                hub_window_id=hub_window_id,
+                block_msg="Cannot delete the only remaining session",
+                open_session=lambda k: self.open_session(k, hide_hub=False),
+            )
+            if open_tm is not None
+            else None
+        )
+        if open_tm is not None:
+            self._windows.mark_detaching(open_tm)
+            self._recovery.cancel_autosave_timer(open_tm)
+        self._recovery.clear_session_recovery(key)
+        self._recovery.invalidate_saved_layout(key)
+
+        def _on_deleted(_res: Any) -> None:
+            migrated = (
+                self._hub_host.migrate_to_tm(replacement[0], view=replacement[1])
+                if replacement is not None
+                else None
+            )
+            if open_os_wid is not None:
+                cur_tm = self._windows.boss.os_window_map.get(open_os_wid)
+                self._windows.forget_os_window(open_os_wid)
+                if cur_tm is not None:
+                    self._windows.boss.mark_os_window_for_close(cur_tm.os_window_id)
+            on_done(migrated)
+
+        def _on_err(exc: Exception) -> None:
+            if open_os_wid is not None:
+                cur_tm = self._windows.boss.os_window_map.get(open_os_wid)
+                if cur_tm is not None:
+                    self._windows.unmark_detaching(cur_tm)
+            on_error(exc)
+
+        self._store.delete_async(key, on_reply=_on_deleted, on_error=_on_err)
+
+    def _apply_renamed_machine_windows(self, old: str, actual: str) -> None:
         self._recovery.clear_machine_state(old)
-        self._invalidate_detached(old)
-        self._invalidate_detached(actual)
         self._windows.flush_pending_tags()
         old_sess_prefix = f"{old}:"
         old_hc_prefix = f"{old}/"
@@ -582,13 +789,61 @@ class SessionManager:
                     tm.mark_tab_bar_dirty()
                 self._notify_bar(tm)
 
+    def rename_machine(self, old_name: str, new_name: str) -> None:
+        old = old_name.strip()
+        new = validate_machine_name(new_name)
+        if not old or old == new:
+            return
+        res = self._client.machine_rename(old, new)
+        actual = str((res or {}).get("name") or new)
+        self._apply_renamed_machine_windows(old, actual)
+
+    def rename_machine_async(
+        self,
+        old_name: str,
+        new_name: str,
+        *,
+        on_done: Callable[[], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        old = old_name.strip()
+        new = validate_machine_name(new_name)
+        if not old or old == new:
+            on_done()
+            return
+
+        def _on_renamed(res: Any) -> None:
+            actual = str((res or {}).get("name") or new)
+            self._apply_renamed_machine_windows(old, actual)
+            on_done()
+
+        self._client.machine_rename_async(
+            old, new, on_reply=_on_renamed, on_error=on_error
+        )
+
     def remove_machine(self, machine: str) -> None:
         name = machine.strip()
         if not name:
             raise ValueError("Machine name cannot be empty.")
         self._client.machine_rm(name)
         self._recovery.clear_machine_state(name)
-        self._invalidate_detached(name)
+
+    def remove_machine_async(
+        self,
+        machine: str,
+        *,
+        on_done: Callable[[], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        name = machine.strip()
+        if not name:
+            raise ValueError("Machine name cannot be empty.")
+
+        def _on_removed(_res: Any) -> None:
+            self._recovery.clear_machine_state(name)
+            on_done()
+
+        self._client.machine_rm_async(name, on_reply=_on_removed, on_error=on_error)
 
     def run_task(self, target_window_id: int, argv: list[str]) -> None:
         location = "tab"

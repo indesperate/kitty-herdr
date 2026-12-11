@@ -6,11 +6,11 @@ use crate::hub::model::{
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, ReplyMessage, SnapshotMessage, StatusEntry, StatusSnapshot,
-    normalize_hub_view, split_session_display,
+    addr_machine, normalize_hub_view, split_session_display,
 };
 use crate::terminal::{KeyCode, KeyEvent};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tui_input::{Input, InputRequest};
 
 pub fn printable_text(text: &str) -> String {
@@ -57,6 +57,8 @@ pub struct HubController {
     pub hiding: bool,
     next_req_id: u64,
     pending_action: Option<(u64, String)>,
+    optimistic_backup: Option<StatusSnapshot>,
+    optimistic_payload: Option<Value>,
     outgoing: Vec<Value>,
 }
 
@@ -98,6 +100,8 @@ impl HubController {
             hiding: false,
             next_req_id: 0,
             pending_action: None,
+            optimistic_backup: None,
+            optimistic_payload: None,
             outgoing: Vec::new(),
         }
     }
@@ -230,10 +234,319 @@ impl HubController {
         self.next_req_id += 1;
         let id = self.next_req_id;
         self.pending_action = Some((id, ok_note.into()));
+        if self.has_snapshot && self.is_optimistic_action(act) {
+            if self.optimistic_backup.is_none() {
+                self.optimistic_backup = Some(self.snapshot.clone());
+            }
+            self.optimistic_payload = Some(payload.clone());
+            if let Some(note) = self.optimistic_status_note(&payload) {
+                self.status_note = note;
+            }
+            if self.apply_optimistic_patch(&payload) {
+                self.rebuild_rows(false, false, false);
+            }
+        } else if let Some(note) = self.optimistic_status_note(&payload) {
+            self.status_note = note;
+        }
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("id".to_owned(), json!(id));
         }
         self.emit_action(payload);
+    }
+
+    fn is_optimistic_action(&self, act: &str) -> bool {
+        matches!(
+            act,
+            "rm_terminal"
+                | "rm_terminals"
+                | "rm"
+                | "rm_machine"
+                | "create"
+                | "rename"
+                | "rename_machine"
+        )
+    }
+
+    fn optimistic_status_note(&self, payload: &Value) -> Option<String> {
+        let act = payload.get("action").and_then(Value::as_str)?;
+        match act {
+            "rm_terminal" | "rm_terminals" => Some("removing…".to_owned()),
+            "rm" => payload
+                .get("session")
+                .and_then(Value::as_str)
+                .map(|s| format!("deleting {s}…")),
+            "rm_machine" => payload
+                .get("machine")
+                .and_then(Value::as_str)
+                .map(|m| format!("removing {m}…")),
+            "create" => payload
+                .get("session")
+                .and_then(Value::as_str)
+                .map(|s| format!("creating {s}…")),
+            "rename" => payload
+                .get("new_name")
+                .and_then(Value::as_str)
+                .map(|n| format!("renaming to {n}…")),
+            "rename_machine" => payload
+                .get("new_name")
+                .and_then(Value::as_str)
+                .map(|n| format!("renaming to {n}…")),
+            "new_pane" => match payload.get("location").and_then(Value::as_str) {
+                Some("vsplit") => Some("splitting right…".to_owned()),
+                Some("hsplit") => Some("splitting down…".to_owned()),
+                _ => Some("creating tab…".to_owned()),
+            },
+            "rerun_task" => Some("rerunning…".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn apply_optimistic_patch(&mut self, payload: &Value) -> bool {
+        let Some(act) = payload.get("action").and_then(Value::as_str) else {
+            return false;
+        };
+        match act {
+            "rm_terminal" | "rm_terminals" => {
+                let mut targets: HashSet<String> = HashSet::new();
+                if let Some(id) = payload.get("hc_id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    targets.insert(id.to_owned());
+                }
+                if let Some(arr) = payload.get("hc_ids").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(id) = v.as_str().filter(|s| !s.is_empty()) {
+                            targets.insert(id.to_owned());
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return false;
+                }
+                self.snapshot
+                    .entries
+                    .retain(|e| e.section == "session" || !targets.contains(&e.hc_id));
+                let mut emptied: HashSet<String> = HashSet::new();
+                self.snapshot.session_panes.retain(|sess, panes| {
+                    let had = !panes.is_empty();
+                    panes.retain(|p| !targets.contains(&p.hc_id));
+                    if had && panes.is_empty() {
+                        emptied.insert(sess.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.snapshot.session_tabs.retain(|sess, tabs| {
+                    if emptied.contains(sess) {
+                        return false;
+                    }
+                    for tab in tabs.iter_mut() {
+                        let before = tab.panes.len();
+                        tab.panes.retain(|id| !targets.contains(id));
+                        if tab.panes.len() != before {
+                            tab.splits = None;
+                            if targets.contains(&tab.active_hc_id) {
+                                tab.active_hc_id = tab.panes.first().cloned().unwrap_or_default();
+                            }
+                        }
+                    }
+                    tabs.retain(|t| !t.panes.is_empty());
+                    !tabs.is_empty()
+                });
+                if !emptied.is_empty() {
+                    self.snapshot
+                        .entries
+                        .retain(|e| !(e.section == "session" && emptied.contains(&e.session)));
+                }
+                true
+            }
+            "rm" => {
+                let Some(sess) = payload
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                self.snapshot.entries.retain(|e| e.session != sess);
+                self.snapshot.session_panes.remove(sess);
+                self.snapshot.session_tabs.remove(sess);
+                true
+            }
+            "rm_machine" => {
+                let Some(m) = payload
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                self.snapshot.machines.retain(|(name, _)| name != m);
+                self.snapshot.entries.retain(|e| {
+                    split_session_display(&e.session).0 != Some(m)
+                        && addr_machine(&e.hc_id) != Some(m)
+                });
+                self.snapshot
+                    .session_panes
+                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
+                self.snapshot
+                    .session_tabs
+                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
+                true
+            }
+            "create" => {
+                let Some(sess) = payload
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if !self
+                    .snapshot
+                    .entries
+                    .iter()
+                    .any(|e| e.section == "session" && e.session == sess)
+                {
+                    self.snapshot.entries.push(StatusEntry {
+                        key: format!("session:{sess}"),
+                        section: "session".to_owned(),
+                        state: "idle".to_owned(),
+                        title: "starting…".to_owned(),
+                        session: sess.to_owned(),
+                        ..StatusEntry::default()
+                    });
+                }
+                self.snapshot
+                    .session_panes
+                    .entry(sess.to_owned())
+                    .or_default();
+                self.pending_select_key = format!("session:{sess}");
+                true
+            }
+            "rename" => {
+                let Some(old_sess) = payload
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let Some(short_new) = payload
+                    .get("new_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let new_sess = format_session_key(split_session_display(old_sess).0, short_new);
+                if new_sess == old_sess {
+                    return false;
+                }
+                for e in &mut self.snapshot.entries {
+                    if e.session == old_sess {
+                        e.session = new_sess.clone();
+                        if e.section == "session" {
+                            e.key = format!("session:{new_sess}");
+                        }
+                    }
+                }
+                if let Some(mut panes) = self.snapshot.session_panes.remove(old_sess) {
+                    for p in &mut panes {
+                        p.session = new_sess.clone();
+                    }
+                    self.snapshot.session_panes.insert(new_sess.clone(), panes);
+                }
+                if let Some(tabs) = self.snapshot.session_tabs.remove(old_sess) {
+                    self.snapshot.session_tabs.insert(new_sess.clone(), tabs);
+                }
+                self.pending_select_key = format!("session:{new_sess}");
+                true
+            }
+            "rename_machine" => {
+                let Some(old_m) = payload
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let Some(new_m) = payload
+                    .get("new_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if old_m == new_m {
+                    return false;
+                }
+                let old_sess_p = format!("{old_m}:");
+                let new_sess_p = format!("{new_m}:");
+                let old_hc_p = format!("{old_m}/");
+                let new_hc_p = format!("{new_m}/");
+                let rewrite_sess = |s: &str| {
+                    s.strip_prefix(&old_sess_p)
+                        .map(|rest| format!("{new_sess_p}{rest}"))
+                        .unwrap_or_else(|| s.to_owned())
+                };
+                let rewrite_hc = |s: &str| {
+                    s.strip_prefix(&old_hc_p)
+                        .map(|rest| format!("{new_hc_p}{rest}"))
+                        .unwrap_or_else(|| s.to_owned())
+                };
+                for (name, _) in &mut self.snapshot.machines {
+                    if name == old_m {
+                        *name = new_m.to_owned();
+                    }
+                }
+                for e in &mut self.snapshot.entries {
+                    let next_s = rewrite_sess(&e.session);
+                    if next_s != e.session {
+                        e.session = next_s.clone();
+                        if e.section == "session" {
+                            e.key = format!("session:{next_s}");
+                        }
+                    }
+                    let next_hc = rewrite_hc(&e.hc_id);
+                    if next_hc != e.hc_id {
+                        e.hc_id = next_hc;
+                    }
+                }
+                self.snapshot.session_panes = self
+                    .snapshot
+                    .session_panes
+                    .drain()
+                    .map(|(sess, mut panes)| {
+                        let next_s = rewrite_sess(&sess);
+                        for p in &mut panes {
+                            p.session = next_s.clone();
+                            p.hc_id = rewrite_hc(&p.hc_id);
+                        }
+                        (next_s, panes)
+                    })
+                    .collect();
+                self.snapshot.session_tabs = self
+                    .snapshot
+                    .session_tabs
+                    .drain()
+                    .map(|(sess, mut tabs)| {
+                        let next_s = rewrite_sess(&sess);
+                        for t in &mut tabs {
+                            t.active_hc_id = rewrite_hc(&t.active_hc_id);
+                            for id in &mut t.panes {
+                                *id = rewrite_hc(id);
+                            }
+                        }
+                        (next_s, tabs)
+                    })
+                    .collect();
+                self.pending_machine = new_m.to_owned();
+                true
+            }
+            _ => false,
+        }
     }
 
     fn default_row(&self, pane: &'static str) -> Option<&LeftRow> {
@@ -524,6 +837,8 @@ impl HubController {
             self.hiding = false;
             self.pending_select_key.clear();
             self.pending_machine.clear();
+            self.optimistic_backup = None;
+            self.optimistic_payload = None;
             self.anim_frame = 0;
             self.rail_scroll = 0;
             self.tree_scroll = 0;
@@ -533,6 +848,16 @@ impl HubController {
             self.confirm = None;
             self.status_note.clear();
             self.clear_hover();
+        } else if self.pending_action.is_some()
+            && let Some(pending_payload) = self.optimistic_payload.clone()
+        {
+            // Keep the authoritative snapshot as rollback base and re-apply our
+            // in-flight optimistic mutation so unrelated `ui_dirty` pushes don't flicker.
+            self.optimistic_backup = Some(self.snapshot.clone());
+            self.apply_optimistic_patch(&pending_payload);
+        } else {
+            self.optimistic_backup = None;
+            self.optimistic_payload = None;
         }
         self.rebuild_rows(shown, pane_changed, returning_peek);
         !self.hiding
@@ -545,13 +870,21 @@ impl HubController {
             && msg.id == Some(pending_id)
         {
             self.pending_action = None;
+            self.optimistic_payload = None;
             if err.is_some() {
                 self.pending_select_key.clear();
                 self.pending_machine.clear();
-            } else if !added_m.is_empty() {
-                self.pending_machine = added_m.clone();
-                if ok_note.starts_with("added ") {
-                    ok_note = format!("added {added_m}");
+                if let Some(backup) = self.optimistic_backup.take() {
+                    self.snapshot = backup;
+                    self.rebuild_rows(false, false, false);
+                }
+            } else {
+                self.optimistic_backup = None;
+                if !added_m.is_empty() {
+                    self.pending_machine = added_m.clone();
+                    if ok_note.starts_with("added ") {
+                        ok_note = format!("added {added_m}");
+                    }
                 }
             }
             if !self.closing {
@@ -572,6 +905,11 @@ impl HubController {
         {
             self.pending_select_key.clear();
             self.pending_machine.clear();
+            self.optimistic_payload = None;
+            if let Some(backup) = self.optimistic_backup.take() {
+                self.snapshot = backup;
+                self.rebuild_rows(false, false, false);
+            }
             self.status_note = err;
             return !self.hiding;
         }
@@ -800,7 +1138,7 @@ impl HubController {
                 json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
                 format!("removed {}", row.entry.title),
             );
-            return false;
+            return true;
         }
         if row.kind == "session" {
             let s = row.entry.session.clone();
@@ -1033,7 +1371,7 @@ impl HubController {
                     payload["cwd"] = json!(t.entry.cwd);
                 }
                 self.run_action(payload, note);
-                false
+                true
             }
             "r" => {
                 if row.kind == "session" {
@@ -1060,6 +1398,7 @@ impl HubController {
                         }),
                         format!("reran {}", e.title),
                     );
+                    return true;
                 }
                 false
             }
@@ -1763,7 +2102,8 @@ mod tests {
         }));
         assert_eq!(ctrl.status_note, "created feature-x");
 
-        // Delete confirm flow (`x` -> `y`).
+        // Delete confirm flow (`x` -> `y`) targets the optimistically selected `feature-x`.
+        assert_eq!(ctrl.selected_key, "session:feature-x");
         assert!(ctrl.handle_char('x'));
         assert_eq!(ctrl.mode, Mode::ConfirmRm);
         render_and_commit(&mut ctrl, 100, 24);
@@ -1771,7 +2111,7 @@ mod tests {
         assert_eq!(ctrl.mode, Mode::Normal);
         let acts = ctrl.take_actions();
         assert_eq!(acts[0]["action"], "rm");
-        assert_eq!(acts[0]["session"], "dev");
+        assert_eq!(acts[0]["session"], "feature-x");
     }
 
     #[test]
@@ -1895,5 +2235,72 @@ mod tests {
             "rm_machine"
         );
         assert_eq!(ctrl.confirm.as_ref().unwrap().payload["machine"], "vps");
+    }
+
+    #[test]
+    fn optimistic_create_delete_rename_and_error_rollback() {
+        let mut ctrl = HubController::new("tree");
+        let base_snap = sample_snapshot(true, Some("tree"));
+        assert!(ctrl.apply_snapshot(base_snap.clone()));
+
+        // 1. Optimistic create inserts and selects the new session immediately on frame 0.
+        ctrl.run_action(
+            json!({ "action": "create", "session": "fresh" }),
+            "created fresh",
+        );
+        let acts = ctrl.take_actions();
+        let req_id = acts.last().unwrap()["id"].as_u64();
+        assert!(ctrl.rows.iter().any(|r| r.key == "session:fresh"));
+        assert_eq!(ctrl.selected_key, "session:fresh");
+        assert_eq!(ctrl.status_note, "creating fresh…");
+
+        // Error reply rolls back the optimistic session cleanly.
+        assert!(ctrl.apply_reply(ReplyMessage {
+            id: req_id,
+            error: Some("backend error".to_owned()),
+            machine: None,
+        }));
+        assert!(!ctrl.rows.iter().any(|r| r.key == "session:fresh"));
+        assert_eq!(ctrl.status_note, "backend error");
+
+        // 2. Optimistic delete removes session immediately AND survives a stale mid-flight snapshot.
+        ctrl.run_action(json!({ "action": "rm", "session": "dev" }), "deleted dev");
+        let acts2 = ctrl.take_actions();
+        let del_id = acts2.last().unwrap()["id"].as_u64();
+        assert!(!ctrl.rows.iter().any(|r| r.key == "session:dev"));
+        assert_eq!(ctrl.status_note, "deleting dev…");
+
+        let mut mid_flight = base_snap.clone();
+        mid_flight.shown = false;
+        mid_flight.view = None;
+        assert!(ctrl.apply_snapshot(mid_flight));
+        assert!(
+            !ctrl.rows.iter().any(|r| r.key == "session:dev"),
+            "mid-flight ui_dirty snapshot must not resurrect optimistically deleted session"
+        );
+
+        assert!(ctrl.apply_reply(ReplyMessage {
+            id: del_id,
+            error: None,
+            machine: None,
+        }));
+        assert_eq!(ctrl.status_note, "deleted dev");
+
+        // 3. Optimistic pane delete prunes pane from session_panes and session_tabs on frame 0.
+        assert!(ctrl.apply_snapshot(base_snap));
+        ctrl.run_action(
+            json!({ "action": "rm_terminal", "hc_id": "t2" }),
+            "closed t2",
+        );
+        let dev_panes = ctrl.snapshot.session_panes.get("dev").unwrap();
+        assert!(dev_panes.iter().all(|p| p.hc_id != "t2"));
+        assert!(dev_panes.iter().any(|p| p.hc_id == "t1"));
+
+        // 4. Optimistic machine delete drops vps immediately on frame 0.
+        ctrl.run_action(
+            json!({ "action": "rm_machine", "machine": "vps" }),
+            "removed vps",
+        );
+        assert!(ctrl.machines.iter().all(|m| m.key != "vps"));
     }
 }

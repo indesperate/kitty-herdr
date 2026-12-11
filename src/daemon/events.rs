@@ -298,6 +298,139 @@ impl EventTracker {
         }
     }
 
+    /// Eagerly reflect a freshly created terminal in the in-RAM mirror before the
+    /// asynchronous `created` event arrives from herdr-core.
+    pub fn apply_local_created(&mut self, term: &Value) {
+        if !self.seeded {
+            return;
+        }
+        let Some(addr) = term
+            .get("address")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+        else {
+            return;
+        };
+        let mut rec = term.clone();
+        if let Some(obj) = rec.as_object_mut()
+            && !obj.contains_key("state")
+        {
+            obj.insert("state".to_owned(), Value::String("live".to_owned()));
+        }
+        self.store_full_record(addr, &rec, true, Some(now_epoch_ms()));
+    }
+
+    /// Eagerly prune a killed/removed terminal from the in-RAM mirror so immediate
+    /// Hub snapshots never flash stale deleted panes.
+    pub fn apply_local_removed(&mut self, addr: &str) {
+        if !addr.is_empty() {
+            self.forget_addr(addr, true);
+        }
+    }
+
+    /// Eagerly update a terminal's `kitty_session` label in RAM on session rename.
+    pub fn apply_local_session_label(&mut self, addr: &str, session: &str) {
+        if addr.is_empty() || session.is_empty() {
+            return;
+        }
+        self.session_by_addr
+            .insert(addr.to_owned(), session.to_owned());
+        if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
+            let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
+            if !labels.is_object() {
+                *labels = json!({});
+            }
+            if let Some(lobj) = labels.as_object_mut() {
+                lobj.insert(
+                    LABEL_KITTY_SESSION.to_owned(),
+                    Value::String(session.to_owned()),
+                );
+            }
+        }
+    }
+
+    /// Eagerly drop a removed remote machine and its cached terminals from RAM.
+    pub fn apply_local_machine_removed(&mut self, machine: &str) {
+        if machine.is_empty() {
+            return;
+        }
+        self.machines
+            .retain(|m| m.get("name").and_then(Value::as_str) != Some(machine));
+        let stale: Vec<String> = self
+            .terminals
+            .keys()
+            .filter(|a| addr_machine(a) == Some(machine))
+            .cloned()
+            .collect();
+        for addr in stale {
+            self.forget_addr(&addr, true);
+        }
+    }
+
+    /// Eagerly rename a remote machine and re-key its cached terminal addresses in RAM.
+    pub fn apply_local_machine_renamed(&mut self, old: &str, new: &str) {
+        if old.is_empty() || new.is_empty() || old == new {
+            return;
+        }
+        for m in &mut self.machines {
+            if m.get("name").and_then(Value::as_str) == Some(old)
+                && let Some(obj) = m.as_object_mut()
+            {
+                obj.insert("name".to_owned(), Value::String(new.to_owned()));
+            }
+        }
+        let old_prefix = format!("{old}/");
+        let new_prefix = format!("{new}/");
+        let rekey = |a: &str| -> Option<String> {
+            a.strip_prefix(&old_prefix)
+                .map(|rest| format!("{new_prefix}{rest}"))
+        };
+
+        let old_terms: Vec<(String, Value)> = self.terminals.drain().collect();
+        for (addr, mut val) in old_terms {
+            let next_addr = rekey(&addr).unwrap_or(addr);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("address".to_owned(), Value::String(next_addr.clone()));
+            }
+            self.terminals.insert(next_addr, val);
+        }
+        self.status_since_ms = self
+            .status_since_ms
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+        self.seen_watermarks = self
+            .seen_watermarks
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+        self.task_addrs = self
+            .task_addrs
+            .drain()
+            .map(|a| rekey(&a).unwrap_or(a))
+            .collect();
+        self.session_by_addr = self
+            .session_by_addr
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+        self.last_urgent = self
+            .last_urgent
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+        self.lost_at = self
+            .lost_at
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+        self.recently_restarted = self
+            .recently_restarted
+            .drain()
+            .map(|(a, v)| (rekey(&a).unwrap_or(a), v))
+            .collect();
+    }
+
     fn note_restart(&mut self, addr: &str, now: Instant, out: &mut Vec<EventAction>) {
         self.recently_restarted
             .retain(|_, ts| now.duration_since(*ts) <= RECENT_RESTART_TTL);

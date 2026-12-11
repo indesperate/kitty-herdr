@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from .common import SessionKey, SessionSnapshot
 from .rpc import HerdrClient
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class WorkspaceStore:
@@ -68,6 +73,12 @@ class WorkspaceStore:
             {"machine": key.machine, "name": key.name},
         )
 
+    def drop_snapshot_notify(self, key: SessionKey) -> None:
+        self.client.transport.notify(
+            "store_drop_snapshot",
+            {"machine": key.machine, "name": key.name},
+        )
+
     def rename(
         self,
         old_key: SessionKey,
@@ -88,8 +99,49 @@ class WorkspaceStore:
         )
         return SessionKey(old_key.machine, str(res))
 
+    def rename_async(
+        self,
+        old_key: SessionKey,
+        new_name: str,
+        *,
+        open_sessions: set[SessionKey] | None = None,
+        on_reply: Callable[[SessionKey], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        def _wrap(res: Any) -> None:
+            if on_reply is not None:
+                on_reply(SessionKey(old_key.machine, str(res)))
+
+        return self.client.transport.request_async(
+            "store_rename",
+            {
+                "machine": old_key.machine,
+                "old_name": old_key.name,
+                "new_name": new_name,
+                "open_sessions": (
+                    sorted(k.display for k in open_sessions) if open_sessions else []
+                ),
+            },
+            on_reply=_wrap,
+            on_error=on_error,
+        )
+
     def delete(self, key: SessionKey) -> None:
         self.client.transport.request_sync(
             "store_delete",
             {"machine": key.machine, "name": key.name},
+        )
+
+    def delete_async(
+        self,
+        key: SessionKey,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.client.transport.request_async(
+            "store_delete",
+            {"machine": key.machine, "name": key.name},
+            on_reply=on_reply,
+            on_error=on_error,
         )

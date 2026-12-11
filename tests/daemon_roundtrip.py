@@ -486,6 +486,32 @@ class MockHerdrCore:
             )
             return
 
+        if method == "terminal.run":
+            self.runs.append(params)
+            on = params.get("on")
+            idx = 100 + len(self.runs)
+            addr = f"{on}/t{idx}" if on else f"t{idx}"
+            _send_frame(
+                conn,
+                0,
+                0,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "address": addr,
+                            "state": "live",
+                            "pid": 9000 + idx,
+                            "title": "shell",
+                            "labels": params.get("labels") or {},
+                            "argv": params.get("argv") or ["fish"],
+                        },
+                    }
+                ).encode(),
+            )
+            return
+
         if method == "terminal.put":
             raw = base64.b64decode(params["data"])
             name = params["name"]
@@ -929,6 +955,55 @@ def main() -> None:
             store.delete(SessionKey(None, "detached"))
             assert "t2" in srv.killed and "t2" in srv.removed
             assert "detached" not in srv.doc_val
+
+            # 8b. Fast async create_session + eager EventLines + parallel terminal_kill_many
+            list_calls_before = srv.terminal_list_calls
+            created_res: dict[str, Any] = {}
+            client.create_session_async(
+                None,
+                "alpha",
+                open_sessions=["work"],
+                on_reply=lambda r: created_res.update(r),
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not created_res:
+                fake_boss.pump_main_loop(0.05)
+            created_addr = created_res.get("address", "")
+            assert created_addr, f"create_session_async returned no address: {created_res}"
+            assert srv.terminal_list_calls == list_calls_before, (
+                "create_session_async should check EventLines in RAM with 0 terminal.list RPCs"
+            )
+            snap_after_create: dict[str, Any] = {}
+            client.build_hub_snapshot_async(
+                [], {}, {}, on_reply=lambda r: snap_after_create.update(r)
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not snap_after_create:
+                fake_boss.pump_main_loop(0.05)
+            parsed_create = json.loads(snap_after_create["snapshot_json"])
+            assert "alpha" in parsed_create["session_panes"], (
+                f"expected eager EventLines to include alpha immediately: {parsed_create['session_panes'].keys()}"
+            )
+
+            kill_done: list[bool] = []
+            client.terminal_kill_many_async(
+                [created_addr, "t4"], on_reply=lambda _r: kill_done.append(True)
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not kill_done:
+                fake_boss.pump_main_loop(0.05)
+            assert kill_done and created_addr in srv.killed and "t4" in srv.killed
+            snap_after_kill: dict[str, Any] = {}
+            client.build_hub_snapshot_async(
+                [], {}, {}, on_reply=lambda r: snap_after_kill.update(r)
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not snap_after_kill:
+                fake_boss.pump_main_loop(0.05)
+            parsed_kill = json.loads(snap_after_kill["snapshot_json"])
+            assert "alpha" not in parsed_kill["session_panes"], (
+                "expected eager EventLines removal to prune alpha immediately"
+            )
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
 
             # 9. First-launch sync-before-start & inject_peer fallback regressions

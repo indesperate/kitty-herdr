@@ -138,6 +138,40 @@ class HerdrClient:
             },
         )
 
+    def terminal_run_async(
+        self,
+        *,
+        argv: list[str] | None = None,
+        line: str | None = None,
+        cwd: str | None = None,
+        on: str | None = None,
+        labels: dict[str, str] | None = None,
+        size: tuple[int, int] | None = None,
+        keep: bool = False,
+        rm: bool = False,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        return self.call_async(
+            "terminal.run",
+            {
+                "no_parent": True,
+                "keep": keep,
+                "rm": rm,
+                "on": on,
+                "argv": argv or [],
+                "line": line,
+                "cwd": cwd,
+                "env": {},
+                "labels": labels or {},
+                "size": {"cols": size[0], "rows": size[1]} if size else None,
+            },
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=timeout,
+        )
+
     def terminal_kill(self, terminal: str) -> None:
         self.transport.request_sync("terminal_kill", {"terminal": terminal})
 
@@ -145,10 +179,70 @@ class HerdrClient:
         self,
         terminal: str,
         *,
+        on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> int:
         return self.transport.request_async(
-            "terminal_kill", {"terminal": terminal}, on_error=on_error
+            "terminal_kill",
+            {"terminal": terminal},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def terminal_kill_many_async(
+        self,
+        terminals: list[str],
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "terminal_kill_many",
+            {"terminals": list(terminals)},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def create_session_async(
+        self,
+        machine: str | None,
+        name: str,
+        *,
+        open_sessions: list[str] | None = None,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "create_session",
+            {
+                "machine": machine,
+                "name": name,
+                "open_sessions": open_sessions or [],
+            },
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def spawn_detached_tab_async(
+        self,
+        machine: str | None,
+        name: str,
+        *,
+        line: str | None = None,
+        cwd: str | None = None,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "spawn_detached_tab",
+            {
+                "machine": machine,
+                "name": name,
+                "line": line,
+                "cwd": cwd,
+            },
+            on_reply=on_reply,
+            on_error=on_error,
         )
 
     def terminal_rm(self, terminal: str) -> None:
@@ -182,8 +276,37 @@ class HerdrClient:
             "machine.rename", {"machine": machine, "new_name": new_name}
         )
 
+    def machine_rename_async(
+        self,
+        machine: str,
+        new_name: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.call_async(
+            "machine.rename",
+            {"machine": machine, "new_name": new_name},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
     def machine_rm(self, machine: str) -> dict[str, Any]:
         return self._call_dict("machine.rm", {"machine": machine})
+
+    def machine_rm_async(
+        self,
+        machine: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.call_async(
+            "machine.rm",
+            {"machine": machine},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
 
     def build_hub_snapshot_async(
         self,

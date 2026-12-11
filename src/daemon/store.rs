@@ -292,6 +292,25 @@ impl DetachedSnapsCache {
             .insert(machine.map(str::to_owned), (now, snaps));
     }
 
+    pub fn upsert(&mut self, machine: Option<&str>, name: &str, snap: Value, now: Instant) {
+        let key = machine.map(str::to_owned);
+        if let Some((ts, snaps)) = self.entries.get_mut(&key) {
+            *ts = now;
+            snaps.insert(name.to_owned(), snap);
+        } else {
+            let mut snaps = HashMap::new();
+            snaps.insert(name.to_owned(), snap);
+            self.entries.insert(key, (now, snaps));
+        }
+    }
+
+    pub fn remove(&mut self, machine: Option<&str>, name: &str) {
+        let key = machine.map(str::to_owned);
+        if let Some((_, snaps)) = self.entries.get_mut(&key) {
+            snaps.remove(name);
+        }
+    }
+
     pub fn invalidate(&mut self, machine: Option<&str>) {
         self.entries.remove(&machine.map(str::to_owned));
     }
@@ -533,18 +552,19 @@ impl MirrorSync {
     }
 
     /// Handle a `doc` event for `kitty-sessions` on `machine`.
-    /// Ignores the event if it echoes our already-cached version.
-    pub fn on_doc_changed(&mut self, machine: Option<&str>, version: Option<i64>) {
+    /// Returns `false` if the event echoes our already-cached version.
+    pub fn on_doc_changed(&mut self, machine: Option<&str>, version: Option<i64>) -> bool {
         let key = Self::machine_key(machine);
         let slot = self.slots.entry(key).or_default();
         if let Some(v) = version
             && slot.cached_doc.as_ref().is_some_and(|(_, cv)| *cv == v)
         {
-            return;
+            return false;
         }
         slot.cached_doc = None;
         slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
         slot.last_doc_event_version = version;
+        true
     }
 
     pub fn invalidate(&mut self, machine: Option<&str>) {

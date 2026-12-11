@@ -406,6 +406,40 @@ class HubBridge:
             hub_wid, encode_hub_reply_dcs(req_id, error=error, machine=machine)
         )
 
+    def _finish_async_hub_action(
+        self,
+        hub_wid: int,
+        req_id: int | None,
+        *,
+        migrated: tuple[Any, str] | None = None,
+        machine: str | None = None,
+    ) -> None:
+        if self._is_shutting_down():
+            return
+        self._reply_hub_action(hub_wid, req_id, None, machine=machine)
+        if migrated is not None:
+            new_hub_win, view = migrated
+            self.push_hub_snapshot(
+                shown=True,
+                view=view,
+                target_wid=int(new_hub_win.id) if new_hub_win is not None else None,
+            )
+            return
+        self.push_hub_snapshot()
+
+    def _fail_async_hub_action(
+        self, hub_wid: int, req_id: int | None, action: Any, exc: Exception
+    ) -> None:
+        if self._is_shutting_down():
+            return
+        if not isinstance(exc, RECOVERABLE_ERRORS):
+            log_kitty_error(f"herdr hub action {action!r} failed: {exc!r}")
+        err = str(exc) or type(exc).__name__
+        if req_id is None:
+            self._windows.boss.show_error(f"herdr-core ({action})", err)
+        else:
+            self._reply_hub_action(hub_wid, req_id, err)
+
     def _start_add_machine(
         self,
         hub_wid: int,
@@ -424,31 +458,153 @@ class HubBridge:
             return
 
         def _on_reply(res: Any) -> None:
-            if self._is_shutting_down():
-                return
             added = str((res or {}).get("name") or clean_name or "") or None
-            if added:
-                self.invalidate_detached_cache(added)
-            self._reply_hub_action(hub_wid, req_id, None, machine=added)
-            self.push_hub_snapshot()
-
-        def _on_error(exc: Exception) -> None:
-            if self._is_shutting_down():
-                return
-            if not isinstance(exc, RECOVERABLE_ERRORS):
-                log_kitty_error(f"herdr hub action 'add_machine' failed: {exc!r}")
-            err = str(exc) or type(exc).__name__
-            self._reply_hub_action(hub_wid, req_id, err)
+            self._finish_async_hub_action(hub_wid, req_id, machine=added)
 
         try:
             self._client.machine_add_async(
                 clean_target,
                 name=clean_name,
                 on_reply=_on_reply,
-                on_error=_on_error,
+                on_error=lambda exc: self._fail_async_hub_action(
+                    hub_wid, req_id, "add_machine", exc
+                ),
             )
         except RECOVERABLE_ERRORS as exc:
             self._reply_hub_action(hub_wid, req_id, str(exc))
+
+    def _start_async_hub_mutation(
+        self, hub_wid: int, req_id: int | None, payload: dict[str, Any]
+    ) -> bool:
+        sessions = self._sessions
+        action = payload.get("action")
+
+        def on_err(exc: Exception) -> None:
+            self._fail_async_hub_action(hub_wid, req_id, action, exc)
+
+        if action == "add_machine" and payload.get("target"):
+            self._start_add_machine(
+                hub_wid,
+                req_id,
+                str(payload["target"]),
+                name=str(payload.get("name") or "") or None,
+            )
+            return True
+        if action == "create" and payload.get("session"):
+            sessions.create_session_async(
+                parse_session_spec(str(payload["session"])),
+                on_done=lambda _addr: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if action == "rm" and payload.get("session"):
+            sessions.delete_session_async(
+                parse_session_spec(str(payload["session"])),
+                hub_window_id=hub_wid,
+                on_done=lambda migrated: self._finish_async_hub_action(
+                    hub_wid, req_id, migrated=migrated
+                ),
+                on_error=on_err,
+            )
+            return True
+        if action == "rm_terminal" and payload.get("hc_id"):
+            sessions.remove_terminals_async(
+                [str(payload["hc_id"])],
+                hub_window_id=hub_wid,
+                on_done=lambda migrated: self._finish_async_hub_action(
+                    hub_wid, req_id, migrated=migrated
+                ),
+                on_error=on_err,
+            )
+            return True
+        if action == "rm_terminals" and payload.get("hc_ids"):
+            raw_ids = payload["hc_ids"]
+            if not isinstance(raw_ids, list):
+                raise ValueError("hc_ids must be a list.")
+            hc_ids = [str(x) for x in raw_ids if x]
+            if not hc_ids:
+                raise ValueError("hc_ids cannot be empty.")
+            sessions.remove_terminals_async(
+                hc_ids,
+                hub_window_id=hub_wid,
+                on_done=lambda migrated: self._finish_async_hub_action(
+                    hub_wid, req_id, migrated=migrated
+                ),
+                on_error=on_err,
+            )
+            return True
+        if action == "rename" and payload.get("session") and payload.get("new_name"):
+            sessions.rename_session_async(
+                parse_session_spec(str(payload["session"])),
+                str(payload["new_name"]),
+                on_done=lambda _key: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if (
+            action == "rename_machine"
+            and payload.get("machine")
+            and payload.get("new_name")
+        ):
+            sessions.rename_machine_async(
+                str(payload["machine"]),
+                str(payload["new_name"]),
+                on_done=lambda: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if action == "rm_machine" and payload.get("machine"):
+            sessions.remove_machine_async(
+                str(payload["machine"]),
+                on_done=lambda: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if action == "new_pane" and payload.get("session"):
+            raw_wid = payload.get("window_id")
+            sessions.spawn_in_session_async(
+                parse_session_spec(str(payload["session"])),
+                location=str(payload.get("location") or "tab"),
+                window_id=int(raw_wid) if raw_wid is not None else None,
+                cwd=str(payload.get("cwd") or "") or None,
+                hub_window_id=hub_wid,
+                on_done=lambda _res: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if action == "rerun_task" and payload.get("line"):
+            old_hc = str(payload.get("hc_id") or "")
+            raw_sess = str(payload.get("session") or "")
+
+            def _after_rerun(_res: Any) -> None:
+                if not old_hc:
+                    self._finish_async_hub_action(hub_wid, req_id)
+                    return
+                try:
+                    sessions.remove_terminals_async(
+                        [old_hc],
+                        hub_window_id=hub_wid,
+                        on_done=lambda migrated: self._finish_async_hub_action(
+                            hub_wid, req_id, migrated=migrated
+                        ),
+                        on_error=lambda _exc: self._finish_async_hub_action(
+                            hub_wid, req_id
+                        ),
+                    )
+                except RECOVERABLE_ERRORS:
+                    self._finish_async_hub_action(hub_wid, req_id)
+
+            sessions.run_task_in_session_async(
+                str(payload["line"]),
+                key=parse_session_spec(raw_sess) if raw_sess else None,
+                machine=addr_machine(old_hc),
+                cwd=str(payload.get("cwd") or "") or None,
+                hub_window_id=hub_wid,
+                on_done=_after_rerun,
+                on_error=on_err,
+            )
+            return True
+        return False
 
     def handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
@@ -463,27 +619,17 @@ class HubBridge:
             return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
-        if action == "add_machine" and payload.get("target"):
-            self._start_add_machine(
-                hub_wid,
-                req_id,
-                str(payload["target"]),
-                name=str(payload.get("name") or "") or None,
-            )
-            return
-        err: str | None = None
         try:
+            if self._start_async_hub_mutation(hub_wid, req_id, payload):
+                return
             self.handle_hub_action({**payload, "hub_window_id": hub_wid})
         except RECOVERABLE_ERRORS as exc:
-            err = str(exc)
-        except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
-            log_kitty_error(f"herdr hub action {action!r} failed: {exc!r}")
-            err = str(exc) or type(exc).__name__
-        if req_id is None:
-            if err is not None:
-                self._windows.boss.show_error(f"herdr-core ({action})", err)
+            self._fail_async_hub_action(hub_wid, req_id, action, exc)
             return
-        self._reply_hub_action(hub_wid, req_id, err)
+        except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
+            self._fail_async_hub_action(hub_wid, req_id, action, exc)
+            return
+        self._reply_hub_action(hub_wid, req_id, None)
 
     def _arm_hub_cooldown(self) -> None:
         if self._hub_throttle_timer is not None or self._is_shutting_down():
