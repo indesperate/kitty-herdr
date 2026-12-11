@@ -1,11 +1,10 @@
 use crate::hub::tiles::Tile;
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
-    split_session_display,
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
+    addr_machine, split_session_display,
 };
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{layout::Rect, style::Color};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const SPLIT_MIN_COLS: usize = 64;
@@ -41,8 +40,6 @@ pub enum Mode {
 pub enum PromptKind {
     New,
     Rename,
-    AddMachine,
-    RenameMachine,
 }
 
 #[derive(Debug, Clone)]
@@ -74,13 +71,12 @@ pub struct PromptState {
 pub struct ConfirmState {
     pub label: String,
     pub target_name: String,
-    pub payload: Value,
+    pub action: HubAction,
     pub ok_note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
-    Machine(String),
     LeftRow(String),
     Tile(String),
 }
@@ -109,11 +105,8 @@ pub struct HitMap {
     pub right_x1: u16,
     pub body_y1: u16,
     pub inbox_div_y: Option<u16>,
-    pub selected_rail_rect: Option<Rect>,
-    pub selected_left_rect: Option<Rect>,
-    pub sep_y: u16,
-    pub bar_y: u16,
-    pub bot_y: u16,
+    pub modal_rect: Option<Rect>,
+    pub toast_rect: Option<Rect>,
     pub peek_view_h: u16,
 }
 
@@ -123,6 +116,18 @@ impl HitMap {
             .iter()
             .find(|h| cy == h.y && cx >= h.x0 && cx < h.x1)
             .map(|h| &h.target)
+    }
+
+    pub fn in_modal(&self, cx: u16, cy: u16) -> bool {
+        self.modal_rect.is_some_and(|r| {
+            cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+        })
+    }
+
+    pub fn hit_toast(&self, cx: u16, cy: u16) -> bool {
+        self.toast_rect.is_some_and(|r| {
+            cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+        })
     }
 }
 
@@ -197,22 +202,6 @@ pub fn random_session_name() -> String {
 pub fn validate_session_name(raw: &str) -> Result<String, ()> {
     let name = raw.trim();
     if name.is_empty() || name.contains([':', '\n', '\r']) {
-        return Err(());
-    }
-    Ok(name.to_owned())
-}
-
-pub fn validate_machine_name(raw: &str) -> Result<String, ()> {
-    let name = raw.trim();
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 || name == "local" {
-        return Err(());
-    }
-    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
-    let rest_ok = bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if !first_ok || !rest_ok {
         return Err(());
     }
     Ok(name.to_owned())
@@ -540,33 +529,9 @@ pub fn actions_for(
     row: Option<&LeftRow>,
     focus_col: FocusCol,
     snapshot: &StatusSnapshot,
-    active_machine: &str,
 ) -> Vec<ActionBtn> {
     if focus_col == FocusCol::Rail {
-        let mut btns = vec![ActionBtn {
-            key: "a",
-            icon: T::ICON_PLUS,
-            label: "add",
-            color: T::GREEN,
-            primary: true,
-        }];
-        if active_machine != MACHINE_LOCAL {
-            btns.push(ActionBtn {
-                key: "r",
-                icon: T::ICON_EDIT,
-                label: "rename",
-                color: T::MAUVE,
-                primary: false,
-            });
-            btns.push(ActionBtn {
-                key: "x",
-                icon: T::ICON_TRASH,
-                label: "delete",
-                color: T::RED,
-                primary: false,
-            });
-        }
-        return btns;
+        return Vec::new();
     }
 
     let Some(row) = row else {

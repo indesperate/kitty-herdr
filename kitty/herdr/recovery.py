@@ -72,15 +72,6 @@ class RecoveryManager:
     def invalidate_saved_layout(self, key: SessionKey) -> None:
         self._last_saved_layout.pop(key, None)
 
-    def clear_machine_state(self, machine: str) -> None:
-        for key in [k for k in self._last_saved_layout if k.machine == machine]:
-            self._last_saved_layout.pop(key, None)
-        for key in [k for k in self._dropped_panes if k.machine == machine]:
-            self._dropped_panes.pop(key, None)
-        for key in [k for k in self._recently_dropped_sessions if k.machine == machine]:
-            self._recently_dropped_sessions.pop(key, None)
-        self._sync_pending_recovery()
-
     def cancel_autosave_timer(self, tm: Any) -> None:
         if tm is None:
             return

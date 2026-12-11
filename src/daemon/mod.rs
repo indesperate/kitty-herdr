@@ -1390,43 +1390,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
                     "machine.list" => {
                         apply_machines(&shared, extract_machines(val));
                     }
-                    "machine.rm" => {
-                        if let Some(m) = params
-                            .get("machine")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            shared.events.borrow_mut().apply_local_machine_removed(m);
-                            shared.mirror.borrow_mut().invalidate(Some(m));
-                            shared.detached_cache.borrow_mut().invalidate(Some(m));
-                            notify_ui_dirty(&shared, true);
-                        }
-                        spawn_refresh_machines(Rc::clone(&shared));
-                    }
-                    "machine.rename" => {
-                        let old = params.get("machine").and_then(Value::as_str).unwrap_or("");
-                        let new = val
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| params.get("new_name").and_then(Value::as_str))
-                            .unwrap_or("");
-                        if !old.is_empty() && !new.is_empty() {
-                            shared
-                                .events
-                                .borrow_mut()
-                                .apply_local_machine_renamed(old, new);
-                            shared.mirror.borrow_mut().invalidate(Some(old));
-                            shared.mirror.borrow_mut().invalidate(Some(new));
-                            shared.detached_cache.borrow_mut().invalidate(Some(old));
-                            shared.detached_cache.borrow_mut().invalidate(Some(new));
-                            notify_ui_dirty(&shared, true);
-                        }
-                        spawn_refresh_machines(Rc::clone(&shared));
-                    }
-                    "machine.add" => {
-                        refresh_machines_now(&shared).await;
-                    }
                     m if m.starts_with("machine.") => {
                         spawn_refresh_machines(Rc::clone(&shared));
                     }

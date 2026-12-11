@@ -258,18 +258,7 @@ fn draw_tile(
     let th = r.height;
     let emph = is_current || tile.is_active;
     let hi = is_focused || is_hovered;
-    let is_working = matches!(tile.entry.state.as_str(), "working" | "running");
-    let is_blocked = tile.entry.state == "blocked";
-    let base_bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
-    let bg = if !hi && is_blocked {
-        let bw = T::pulse_wave(frame, 42);
-        T::mix_rgb(base_bg, T::blend(T::YELLOW, 0.24), bw * 0.55)
-    } else if !hi && is_working {
-        let cw = T::pulse_wave(frame, 36);
-        T::mix_rgb(base_bg, T::blend(T::CYAN, 0.14), cw * 0.35)
-    } else {
-        base_bg
-    };
+    let bg = T::surface_bg(is_focused, true, is_hovered, emph, false);
     let st_col = T::state_color(&tile.entry.state);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
@@ -303,15 +292,7 @@ fn draw_tile(
             );
             continue;
         }
-        let edge = if !is_focused && is_working {
-            let wave = T::pulse_wave(frame + (local_y as usize) * 8, 36);
-            let col = T::mix_rgb(T::blend(T::CYAN, 0.34), T::CYAN, wave);
-            T::span_styled("▎", Some(col), Some(bg), false)
-        } else if !is_focused && is_blocked {
-            let bw = T::pulse_wave(frame, 42);
-            let col = T::mix_rgb(T::blend(T::YELLOW, 0.42), T::YELLOW, bw);
-            T::span_styled("▎", Some(col), Some(bg), false)
-        } else if is_current && !is_focused {
+        let edge = if is_current && !is_focused {
             T::span_styled("▎", Some(T::blend(st_col, 0.72)), Some(bg), false)
         } else {
             T::span_styled(" ", None, Some(bg), false)
@@ -336,19 +317,10 @@ fn draw_tile(
             };
         let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
-            let badge_bg = if is_blocked {
-                let bw = T::pulse_wave(frame, 42);
-                T::blend(T::YELLOW, 0.14 + 0.14 * bw)
-            } else if is_working {
-                let cw = T::pulse_wave(frame, 36);
-                T::blend(T::CYAN, 0.12 + 0.10 * cw)
-            } else {
-                T::blend(st_col, 0.16)
-            };
             let mut v = vec![T::span_styled(
                 format!(" {glyph}"),
                 Some(gcol),
-                Some(badge_bg),
+                Some(T::blend(st_col, 0.16)),
                 false,
             )];
             if !include_close_slot {

@@ -1,38 +1,39 @@
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
     PromptKind, PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
-    has_animated_entries, random_session_name, validate_machine_name, validate_session_name,
+    has_animated_entries, random_session_name, validate_session_name,
 };
 use crate::hub::peek::{PeekState, encode_peek_key};
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, PeekMessage, ReplyMessage, SnapshotMessage, StatusEntry,
-    StatusSnapshot, addr_machine, normalize_hub_view, split_session_display,
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, PeekMessage, ReplyMessage,
+    SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view, split_session_display,
 };
 use crate::terminal::{KeyCode, KeyEvent};
-use crate::theme as T;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use ratatui::style::Color;
-use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tui_input::{Input, InputRequest};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HubFxEvent {
-    Open,
-    FocusCol { col: FocusCol, dir: i8 },
-    SectionSwitch { to_inbox: bool },
-    MachineSwitch { dir: i8 },
-    RowSelect { dir: i8 },
-    TileSelect { dir: i8 },
-    BarOpen { accent: Color },
-    BarError,
-    BarClose,
-    StatusNote { is_error: bool },
-    PeekEnter,
-    PeekTyping { entering: bool },
-    PeekExit,
-    OptimisticAction { accent: Color },
+pub const TOAST_SLIDE_MS: u64 = 120;
+pub const TOAST_SLIDE_STEP_MS: u64 = 30;
+pub const TOAST_OK_TTL_MS: u64 = 2_600;
+pub const TOAST_ERR_TTL_MS: u64 = 4_200;
+pub const TOAST_PENDING_TTL_MS: u64 = 10_000;
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
+impl ToastState {
+    pub fn slide_progress(&self, now: Instant) -> f64 {
+        let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis() as f64;
+        (elapsed_ms / TOAST_SLIDE_MS as f64).clamp(0.0, 1.0)
+    }
 }
 
 pub fn printable_text(text: &str) -> String {
@@ -64,7 +65,6 @@ pub struct HubController {
     pub hit_map: HitMap,
     pending_tile_key: String,
     pending_select_key: String,
-    pending_machine: String,
 
     pub mode: Mode,
     pub prompt: Option<PromptState>,
@@ -73,6 +73,7 @@ pub struct HubController {
     pub peek: Option<PeekState>,
 
     pub status_note: String,
+    pub toast: Option<ToastState>,
     pub anim_frame: usize,
     pub has_snapshot: bool,
     pub closing: bool,
@@ -80,9 +81,8 @@ pub struct HubController {
     next_req_id: u64,
     pending_action: Option<(u64, String)>,
     optimistic_backup: Option<StatusSnapshot>,
-    optimistic_payload: Option<Value>,
-    outgoing: Vec<Value>,
-    fx_events: Vec<HubFxEvent>,
+    optimistic_action: Option<HubAction>,
+    outgoing: Vec<HubOutgoing>,
 }
 
 impl HubController {
@@ -110,13 +110,13 @@ impl HubController {
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
             pending_select_key: String::new(),
-            pending_machine: String::new(),
             mode: Mode::Normal,
             prompt: None,
             prompt_input: Input::default(),
             confirm: None,
             peek: None,
             status_note: String::new(),
+            toast: None,
             anim_frame: 0,
             has_snapshot: false,
             closing: false,
@@ -124,28 +124,67 @@ impl HubController {
             next_req_id: 0,
             pending_action: None,
             optimistic_backup: None,
-            optimistic_payload: None,
+            optimistic_action: None,
             outgoing: Vec::new(),
-            fx_events: Vec::new(),
         }
     }
 
-    pub fn take_actions(&mut self) -> Vec<Value> {
+    pub fn take_actions(&mut self) -> Vec<HubOutgoing> {
         std::mem::take(&mut self.outgoing)
     }
 
-    pub fn take_fx_events(&mut self) -> Vec<HubFxEvent> {
-        std::mem::take(&mut self.fx_events)
-    }
-
-    fn push_fx(&mut self, ev: HubFxEvent) {
-        if !self.hiding && !self.closing {
-            self.fx_events.push(ev);
+    pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let text = text.into();
+        self.status_note = text.clone();
+        if text.is_empty() {
+            self.toast = None;
+            return;
         }
+        let ttl_ms = if is_error {
+            TOAST_ERR_TTL_MS
+        } else if text.ends_with('…') {
+            TOAST_PENDING_TTL_MS
+        } else {
+            TOAST_OK_TTL_MS
+        };
+        self.toast = Some(ToastState {
+            text,
+            is_error,
+            created_at: Instant::now(),
+            duration: Duration::from_millis(ttl_ms),
+        });
     }
 
-    fn emit_action(&mut self, payload: Value) {
-        self.outgoing.push(payload);
+    pub fn clear_toast(&mut self) {
+        self.status_note.clear();
+        self.toast = None;
+    }
+
+    pub fn tick_toast(&mut self, now: Instant) -> bool {
+        let Some(t) = self.toast.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(t.created_at) >= t.duration {
+            self.clear_toast();
+            return true;
+        }
+        false
+    }
+
+    pub fn toast_next_deadline(&self, now: Instant) -> Option<Instant> {
+        let t = self.toast.as_ref()?;
+        let elapsed = now.saturating_duration_since(t.created_at);
+        if elapsed >= t.duration {
+            return Some(now);
+        }
+        if elapsed < Duration::from_millis(TOAST_SLIDE_MS) {
+            return Some(now + Duration::from_millis(TOAST_SLIDE_STEP_MS));
+        }
+        Some(t.created_at + t.duration)
+    }
+
+    fn emit_action(&mut self, action: HubAction) {
+        self.outgoing.push(HubOutgoing::from(action));
     }
 
     pub fn split_prompt_at_cursor(&self) -> (&str, &str) {
@@ -181,13 +220,13 @@ impl HubController {
             return self
                 .peek
                 .as_ref()
-                .is_some_and(|p| (!p.connected || p.typing) && !p.closed && p.error.is_empty());
+                .is_some_and(|p| !p.connected && p.error.is_empty());
         }
         self.mode == Mode::Normal && has_animated_entries(&self.snapshot)
     }
 
     pub fn advance_anim(&mut self) {
-        self.anim_frame = (self.anim_frame + 1) % 1260;
+        self.anim_frame = (self.anim_frame + 3) % 1260;
     }
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
@@ -251,7 +290,9 @@ impl HubController {
         self.pane_last_key.insert(row.pane, row.key);
         if row.pane != self.focused_pane {
             self.focused_pane = row.pane;
-            self.emit_action(json!({ "action": "set_view", "view": self.focused_pane }));
+            self.emit_action(HubAction::SetView {
+                view: self.focused_pane,
+            });
         }
     }
 
@@ -267,351 +308,185 @@ impl HubController {
     pub fn begin_hide(&mut self) {
         if self.peek.take().is_some() || self.mode == Mode::Peek {
             self.mode = Mode::Normal;
-            self.emit_action(json!({ "action": "peek_stop" }));
+            self.emit_action(HubAction::PeekStop);
         }
         self.hiding = true;
-        self.fx_events.clear();
+        self.clear_toast();
         self.clear_hover();
     }
 
-    pub fn run_action(&mut self, mut payload: Value, ok_note: impl Into<String>) {
-        let act = payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if matches!(act, "back" | "focus" | "open" | "attach") {
+    pub fn run_action(&mut self, action: HubAction, ok_note: impl Into<String>) {
+        if matches!(
+            action,
+            HubAction::Back
+                | HubAction::Focus { .. }
+                | HubAction::Open { .. }
+                | HubAction::Attach { .. }
+        ) {
             self.begin_hide();
-            self.emit_action(payload);
+            self.emit_action(action);
             return;
         }
         self.next_req_id += 1;
         let id = self.next_req_id;
         self.pending_action = Some((id, ok_note.into()));
-        let mut mutated = false;
-        if self.has_snapshot && self.is_optimistic_action(act) {
+        if self.has_snapshot && Self::is_optimistic_action(&action) {
             if self.optimistic_backup.is_none() {
                 self.optimistic_backup = Some(self.snapshot.clone());
             }
-            self.optimistic_payload = Some(payload.clone());
-            if let Some(note) = self.optimistic_status_note(&payload) {
-                self.status_note = note;
-                self.push_fx(HubFxEvent::StatusNote { is_error: false });
+            self.optimistic_action = Some(action.clone());
+            if let Some(note) = Self::optimistic_status_note(&action) {
+                self.set_toast(note, false);
             }
-            if self.apply_optimistic_patch(&payload) {
+            if self.apply_optimistic_patch(&action) {
                 self.rebuild_rows(false, false);
-                mutated = true;
             }
-        } else if let Some(note) = self.optimistic_status_note(&payload) {
-            self.status_note = note;
-            self.push_fx(HubFxEvent::StatusNote { is_error: false });
+        } else if let Some(note) = Self::optimistic_status_note(&action) {
+            self.set_toast(note, false);
         }
-        if mutated || matches!(act, "new_pane" | "rerun_task" | "add_machine") {
-            let accent = match act {
-                "rm" | "rm_terminal" | "rm_terminals" | "rm_machine" => T::RED,
-                "rename" | "rename_machine" => T::MAUVE,
-                _ => T::GREEN,
-            };
-            self.push_fx(HubFxEvent::OptimisticAction { accent });
-        }
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("id".to_owned(), json!(id));
-        }
-        self.emit_action(payload);
+        self.outgoing.push(HubOutgoing {
+            id: Some(id),
+            action,
+        });
     }
 
-    fn is_optimistic_action(&self, act: &str) -> bool {
+    fn is_optimistic_action(action: &HubAction) -> bool {
         matches!(
-            act,
-            "rm_terminal"
-                | "rm_terminals"
-                | "rm"
-                | "rm_machine"
-                | "create"
-                | "rename"
-                | "rename_machine"
+            action,
+            HubAction::RmTerminal { .. }
+                | HubAction::RmTerminals { .. }
+                | HubAction::Rm { .. }
+                | HubAction::Create { .. }
+                | HubAction::Rename { .. }
         )
     }
 
-    fn optimistic_status_note(&self, payload: &Value) -> Option<String> {
-        let act = payload.get("action").and_then(Value::as_str)?;
-        match act {
-            "rm_terminal" | "rm_terminals" => Some("removing…".to_owned()),
-            "rm" => payload
-                .get("session")
-                .and_then(Value::as_str)
-                .map(|s| format!("deleting {s}…")),
-            "rm_machine" => payload
-                .get("machine")
-                .and_then(Value::as_str)
-                .map(|m| format!("removing {m}…")),
-            "create" => payload
-                .get("session")
-                .and_then(Value::as_str)
-                .map(|s| format!("creating {s}…")),
-            "rename" => payload
-                .get("new_name")
-                .and_then(Value::as_str)
-                .map(|n| format!("renaming to {n}…")),
-            "rename_machine" => payload
-                .get("new_name")
-                .and_then(Value::as_str)
-                .map(|n| format!("renaming to {n}…")),
-            "new_pane" => match payload.get("location").and_then(Value::as_str) {
-                Some("vsplit") => Some("splitting right…".to_owned()),
-                Some("hsplit") => Some("splitting down…".to_owned()),
+    fn optimistic_status_note(action: &HubAction) -> Option<String> {
+        match action {
+            HubAction::RmTerminal { .. } | HubAction::RmTerminals { .. } => {
+                Some("removing…".to_owned())
+            }
+            HubAction::Rm { session } => Some(format!("deleting {session}…")),
+            HubAction::Create { session } => Some(format!("creating {session}…")),
+            HubAction::Rename { new_name, .. } => Some(format!("renaming to {new_name}…")),
+            HubAction::NewPane { location, .. } => match *location {
+                "vsplit" => Some("splitting right…".to_owned()),
+                "hsplit" => Some("splitting down…".to_owned()),
                 _ => Some("creating tab…".to_owned()),
             },
-            "rerun_task" => Some("rerunning…".to_owned()),
+            HubAction::RerunTask { .. } => Some("rerunning…".to_owned()),
             _ => None,
         }
     }
 
-    fn apply_optimistic_patch(&mut self, payload: &Value) -> bool {
-        let Some(act) = payload.get("action").and_then(Value::as_str) else {
-            return false;
-        };
-        match act {
-            "rm_terminal" | "rm_terminals" => {
-                let mut targets: HashSet<String> = HashSet::new();
-                if let Some(id) = payload.get("hc_id").and_then(Value::as_str)
-                    && !id.is_empty()
-                {
-                    targets.insert(id.to_owned());
-                }
-                if let Some(arr) = payload.get("hc_ids").and_then(Value::as_array) {
-                    for v in arr {
-                        if let Some(id) = v.as_str().filter(|s| !s.is_empty()) {
-                            targets.insert(id.to_owned());
-                        }
-                    }
-                }
-                if targets.is_empty() {
-                    return false;
-                }
-                self.snapshot
-                    .entries
-                    .retain(|e| e.section == "session" || !targets.contains(&e.hc_id));
-                let mut emptied: HashSet<String> = HashSet::new();
-                self.snapshot.session_panes.retain(|sess, panes| {
-                    let had = !panes.is_empty();
-                    panes.retain(|p| !targets.contains(&p.hc_id));
-                    if had && panes.is_empty() {
-                        emptied.insert(sess.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                self.snapshot.session_tabs.retain(|sess, tabs| {
-                    if emptied.contains(sess) {
-                        return false;
-                    }
-                    for tab in tabs.iter_mut() {
-                        let before = tab.panes.len();
-                        tab.panes.retain(|id| !targets.contains(id));
-                        if tab.panes.len() != before {
-                            tab.splits = None;
-                            if targets.contains(&tab.active_hc_id) {
-                                tab.active_hc_id = tab.panes.first().cloned().unwrap_or_default();
-                            }
-                        }
-                    }
-                    tabs.retain(|t| !t.panes.is_empty());
-                    !tabs.is_empty()
-                });
-                if !emptied.is_empty() {
-                    self.snapshot
-                        .entries
-                        .retain(|e| !(e.section == "session" && emptied.contains(&e.session)));
-                }
+    fn apply_optimistic_patch(&mut self, action: &HubAction) -> bool {
+        match action {
+            HubAction::RmTerminal { hc_id } => self.prune_optimistic_terminals([hc_id.as_str()]),
+            HubAction::RmTerminals { hc_ids } => {
+                self.prune_optimistic_terminals(hc_ids.iter().map(String::as_str))
+            }
+            HubAction::Rm { session } if !session.is_empty() => {
+                self.snapshot.entries.retain(|e| e.session != *session);
+                self.snapshot.session_panes.remove(session);
+                self.snapshot.session_tabs.remove(session);
                 true
             }
-            "rm" => {
-                let Some(sess) = payload
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                self.snapshot.entries.retain(|e| e.session != sess);
-                self.snapshot.session_panes.remove(sess);
-                self.snapshot.session_tabs.remove(sess);
-                true
-            }
-            "rm_machine" => {
-                let Some(m) = payload
-                    .get("machine")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                self.snapshot.machines.retain(|(name, _)| name != m);
-                self.snapshot.entries.retain(|e| {
-                    split_session_display(&e.session).0 != Some(m)
-                        && addr_machine(&e.hc_id) != Some(m)
-                });
-                self.snapshot
-                    .session_panes
-                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
-                self.snapshot
-                    .session_tabs
-                    .retain(|sess, _| split_session_display(sess).0 != Some(m));
-                true
-            }
-            "create" => {
-                let Some(sess) = payload
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
+            HubAction::Create { session } if !session.is_empty() => {
                 if !self
                     .snapshot
                     .entries
                     .iter()
-                    .any(|e| e.section == "session" && e.session == sess)
+                    .any(|e| e.section == "session" && e.session == *session)
                 {
                     self.snapshot.entries.push(StatusEntry {
-                        key: format!("session:{sess}"),
+                        key: format!("session:{session}"),
                         section: "session".to_owned(),
                         state: "idle".to_owned(),
                         title: "starting…".to_owned(),
-                        session: sess.to_owned(),
+                        session: session.clone(),
                         ..StatusEntry::default()
                     });
                 }
                 self.snapshot
                     .session_panes
-                    .entry(sess.to_owned())
+                    .entry(session.clone())
                     .or_default();
-                self.pending_select_key = format!("session:{sess}");
+                self.pending_select_key = format!("session:{session}");
                 true
             }
-            "rename" => {
-                let Some(old_sess) = payload
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                let Some(short_new) = payload
-                    .get("new_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                let new_sess = format_session_key(split_session_display(old_sess).0, short_new);
-                if new_sess == old_sess {
+            HubAction::Rename { session, new_name }
+                if !session.is_empty() && !new_name.is_empty() =>
+            {
+                let new_sess = format_session_key(split_session_display(session).0, new_name);
+                if new_sess == *session {
                     return false;
                 }
                 for e in &mut self.snapshot.entries {
-                    if e.session == old_sess {
+                    if e.session == *session {
                         e.session = new_sess.clone();
                         if e.section == "session" {
                             e.key = format!("session:{new_sess}");
                         }
                     }
                 }
-                if let Some(mut panes) = self.snapshot.session_panes.remove(old_sess) {
+                if let Some(mut panes) = self.snapshot.session_panes.remove(session) {
                     for p in &mut panes {
                         p.session = new_sess.clone();
                     }
                     self.snapshot.session_panes.insert(new_sess.clone(), panes);
                 }
-                if let Some(tabs) = self.snapshot.session_tabs.remove(old_sess) {
+                if let Some(tabs) = self.snapshot.session_tabs.remove(session) {
                     self.snapshot.session_tabs.insert(new_sess.clone(), tabs);
                 }
                 self.pending_select_key = format!("session:{new_sess}");
                 true
             }
-            "rename_machine" => {
-                let Some(old_m) = payload
-                    .get("machine")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                let Some(new_m) = payload
-                    .get("new_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                if old_m == new_m {
-                    return false;
-                }
-                let old_sess_p = format!("{old_m}:");
-                let new_sess_p = format!("{new_m}:");
-                let old_hc_p = format!("{old_m}/");
-                let new_hc_p = format!("{new_m}/");
-                let rewrite_sess = |s: &str| {
-                    s.strip_prefix(&old_sess_p)
-                        .map(|rest| format!("{new_sess_p}{rest}"))
-                        .unwrap_or_else(|| s.to_owned())
-                };
-                let rewrite_hc = |s: &str| {
-                    s.strip_prefix(&old_hc_p)
-                        .map(|rest| format!("{new_hc_p}{rest}"))
-                        .unwrap_or_else(|| s.to_owned())
-                };
-                for (name, _) in &mut self.snapshot.machines {
-                    if name == old_m {
-                        *name = new_m.to_owned();
-                    }
-                }
-                for e in &mut self.snapshot.entries {
-                    let next_s = rewrite_sess(&e.session);
-                    if next_s != e.session {
-                        e.session = next_s.clone();
-                        if e.section == "session" {
-                            e.key = format!("session:{next_s}");
-                        }
-                    }
-                    let next_hc = rewrite_hc(&e.hc_id);
-                    if next_hc != e.hc_id {
-                        e.hc_id = next_hc;
-                    }
-                }
-                self.snapshot.session_panes = self
-                    .snapshot
-                    .session_panes
-                    .drain()
-                    .map(|(sess, mut panes)| {
-                        let next_s = rewrite_sess(&sess);
-                        for p in &mut panes {
-                            p.session = next_s.clone();
-                            p.hc_id = rewrite_hc(&p.hc_id);
-                        }
-                        (next_s, panes)
-                    })
-                    .collect();
-                self.snapshot.session_tabs = self
-                    .snapshot
-                    .session_tabs
-                    .drain()
-                    .map(|(sess, mut tabs)| {
-                        let next_s = rewrite_sess(&sess);
-                        for t in &mut tabs {
-                            t.active_hc_id = rewrite_hc(&t.active_hc_id);
-                            for id in &mut t.panes {
-                                *id = rewrite_hc(id);
-                            }
-                        }
-                        (next_s, tabs)
-                    })
-                    .collect();
-                self.pending_machine = new_m.to_owned();
-                true
-            }
             _ => false,
         }
+    }
+
+    fn prune_optimistic_terminals<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> bool {
+        let targets: HashSet<&str> = ids.into_iter().filter(|s| !s.is_empty()).collect();
+        if targets.is_empty() {
+            return false;
+        }
+        self.snapshot
+            .entries
+            .retain(|e| e.section == "session" || !targets.contains(e.hc_id.as_str()));
+        let mut emptied: HashSet<String> = HashSet::new();
+        self.snapshot.session_panes.retain(|sess, panes| {
+            let had = !panes.is_empty();
+            panes.retain(|p| !targets.contains(p.hc_id.as_str()));
+            if had && panes.is_empty() {
+                emptied.insert(sess.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.snapshot.session_tabs.retain(|sess, tabs| {
+            if emptied.contains(sess) {
+                return false;
+            }
+            for tab in tabs.iter_mut() {
+                let before = tab.panes.len();
+                tab.panes.retain(|id| !targets.contains(id.as_str()));
+                if tab.panes.len() != before {
+                    tab.splits = None;
+                    if targets.contains(tab.active_hc_id.as_str()) {
+                        tab.active_hc_id = tab.panes.first().cloned().unwrap_or_default();
+                    }
+                }
+            }
+            tabs.retain(|t| !t.panes.is_empty());
+            !tabs.is_empty()
+        });
+        if !emptied.is_empty() {
+            self.snapshot
+                .entries
+                .retain(|e| !(e.section == "session" && emptied.contains(&e.session)));
+        }
+        true
     }
 
     fn default_row(&self, pane: &'static str) -> Option<&LeftRow> {
@@ -627,38 +502,20 @@ impl HubController {
         }
         self.focus_col = FocusCol::Middle;
         self.hover_btn = "";
-        self.status_note.clear();
         self.sync_focused_pane();
-        self.push_fx(HubFxEvent::FocusCol {
-            col: FocusCol::Middle,
-            dir: 1,
-        });
         true
     }
 
-    fn select_machine_with_dir(
-        &mut self,
-        machine_key: &str,
-        keep_rail_focus: bool,
-        explicit_dir: Option<i8>,
-    ) -> bool {
-        let Some(new_idx) = self.machines.iter().position(|m| m.key == machine_key) else {
+    pub fn select_machine(&mut self, machine_key: &str, keep_rail_focus: bool) -> bool {
+        if !self.machines.iter().any(|m| m.key == machine_key) {
             return false;
-        };
-        let old_idx = self
-            .machines
-            .iter()
-            .position(|m| m.key == self.active_machine)
-            .unwrap_or(0);
-        let old_col = self.focus_col;
+        }
         let target_col = if keep_rail_focus {
             FocusCol::Rail
         } else {
             FocusCol::Middle
         };
-        let machine_changed = self.active_machine != machine_key;
-        let col_changed = old_col != target_col;
-        let changed = machine_changed || col_changed;
+        let changed = self.active_machine != machine_key || self.focus_col != target_col;
         self.active_machine = machine_key.to_owned();
         self.focus_col = target_col;
         self.detail_sel_idx = 0;
@@ -668,7 +525,6 @@ impl HubController {
         self.hover_left.clear();
         self.hover_detail.clear();
         self.hover_btn = "";
-        self.status_note.clear();
         self.rows = build_left_rows(&self.snapshot, &self.active_machine);
         self.selected_key = self
             .default_row(self.focused_pane)
@@ -677,22 +533,7 @@ impl HubController {
         if !keep_rail_focus {
             self.sync_focused_pane();
         }
-        if machine_changed {
-            let dir = explicit_dir.unwrap_or(if new_idx >= old_idx { 1 } else { -1 });
-            self.push_fx(HubFxEvent::MachineSwitch { dir });
-        }
-        if col_changed {
-            let dir = if target_col == FocusCol::Rail { -1 } else { 1 };
-            self.push_fx(HubFxEvent::FocusCol {
-                col: target_col,
-                dir,
-            });
-        }
         changed
-    }
-
-    pub fn select_machine(&mut self, machine_key: &str, keep_rail_focus: bool) -> bool {
-        self.select_machine_with_dir(machine_key, keep_rail_focus, None)
     }
 
     pub fn move_machine(&mut self, delta: isize, keep_rail_focus: bool, wrap: bool) -> bool {
@@ -717,20 +558,13 @@ impl HubController {
         };
         if nxt != idx || self.focus_col != target_col {
             let key = self.machines[nxt].key.clone();
-            let dir = if delta >= 0 { 1 } else { -1 };
-            return self.select_machine_with_dir(&key, keep_rail_focus, Some(dir));
+            return self.select_machine(&key, keep_rail_focus);
         }
         false
     }
 
     pub fn select_row_key(&mut self, key: &str) -> bool {
-        let old_idx = self.rows.iter().position(|r| r.key == self.selected_key);
-        let new_idx = self.rows.iter().position(|r| r.key == key);
-        let old_col = self.focus_col;
-        let old_pane = self.focused_pane;
-        let row_changed = self.selected_key != key;
-        let col_changed = old_col != FocusCol::Middle;
-        let changed = row_changed || col_changed;
+        let changed = self.selected_key != key || self.focus_col != FocusCol::Middle;
         self.selected_key = key.to_owned();
         self.focus_col = FocusCol::Middle;
         self.detail_sel_idx = 0;
@@ -738,37 +572,14 @@ impl HubController {
         self.hover_rail = None;
         self.hover_detail.clear();
         self.hover_btn = "";
-        self.status_note.clear();
         self.sync_focused_pane();
-        if self.focused_pane != old_pane {
-            self.push_fx(HubFxEvent::SectionSwitch {
-                to_inbox: self.focused_pane == HUB_VIEW_INBOX,
-            });
-        }
-        if col_changed {
-            let dir = if old_col == FocusCol::Rail { 1 } else { -1 };
-            self.push_fx(HubFxEvent::FocusCol {
-                col: FocusCol::Middle,
-                dir,
-            });
-        }
-        if row_changed {
-            let dir = match (old_idx, new_idx) {
-                (Some(a), Some(b)) if b > a => 1,
-                (Some(a), Some(b)) if b < a => -1,
-                _ => 0,
-            };
-            self.push_fx(HubFxEvent::RowSelect { dir });
-        }
         changed
     }
 
-    fn select_tile_with_dir(&mut self, idx: usize, update_nav_x: bool, dir: i8) -> bool {
+    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
         let Some(tile) = self.hit_map.tiles.get(idx) else {
             return false;
         };
-        let old_col = self.focus_col;
-        let old_idx = self.detail_sel_idx;
         self.focus_col = FocusCol::Right;
         self.detail_sel_idx = idx;
         if update_nav_x {
@@ -776,37 +587,16 @@ impl HubController {
         }
         self.hover_rail = None;
         self.hover_btn = "";
-        self.status_note.clear();
-        if old_col != FocusCol::Right {
-            self.push_fx(HubFxEvent::FocusCol {
-                col: FocusCol::Right,
-                dir: 1,
-            });
-            self.push_fx(HubFxEvent::TileSelect { dir: 1 });
-        } else if idx != old_idx {
-            self.push_fx(HubFxEvent::TileSelect { dir });
-        }
         true
-    }
-
-    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
-        let dir = if idx >= self.detail_sel_idx { 1 } else { -1 };
-        self.select_tile_with_dir(idx, update_nav_x, dir)
     }
 
     pub fn focus_section(&mut self, target_pane: &str) -> bool {
         let norm = normalize_hub_view(target_pane);
         let pane_rows: Vec<&LeftRow> = self.rows.iter().filter(|r| r.pane == norm).collect();
         if pane_rows.is_empty() {
-            let old_col = self.focus_col;
-            if old_col != FocusCol::Middle {
+            if self.focus_col != FocusCol::Middle {
                 self.focus_col = FocusCol::Middle;
                 self.hover_btn = "";
-                self.status_note.clear();
-                self.push_fx(HubFxEvent::FocusCol {
-                    col: FocusCol::Middle,
-                    dir: if old_col == FocusCol::Rail { 1 } else { -1 },
-                });
                 return true;
             }
             return false;
@@ -847,11 +637,7 @@ impl HubController {
         else {
             return false;
         };
-        let sweep = match dir {
-            Dir::Left | Dir::Up => -1,
-            Dir::Right | Dir::Down => 1,
-        };
-        self.select_tile_with_dir(nxt, matches!(dir, Dir::Left | Dir::Right), sweep)
+        self.select_tile(nxt, matches!(dir, Dir::Left | Dir::Right))
     }
 
     pub fn toggle_section(&mut self) -> bool {
@@ -891,8 +677,6 @@ impl HubController {
             } else if !has_machine(&self.active_machine) {
                 self.active_machine = MACHINE_LOCAL.to_owned();
             }
-        } else if !self.pending_machine.is_empty() && has_machine(&self.pending_machine) {
-            self.active_machine = std::mem::take(&mut self.pending_machine);
         } else if !has_machine(&self.active_machine) {
             self.active_machine = MACHINE_LOCAL.to_owned();
         }
@@ -982,13 +766,12 @@ impl HubController {
         }
         if shown || pane_changed {
             if self.peek.take().is_some() || self.mode == Mode::Peek {
-                self.emit_action(json!({ "action": "peek_stop" }));
+                self.emit_action(HubAction::PeekStop);
             }
             self.hiding = false;
             self.pending_select_key.clear();
-            self.pending_machine.clear();
             self.optimistic_backup = None;
-            self.optimistic_payload = None;
+            self.optimistic_action = None;
             self.anim_frame = 0;
             self.rail_scroll = 0;
             self.tree_scroll = 0;
@@ -996,29 +779,22 @@ impl HubController {
             self.mode = Mode::Normal;
             self.prompt = None;
             self.confirm = None;
-            self.status_note.clear();
+            self.clear_toast();
             self.clear_hover();
-            if shown {
-                self.fx_events.clear();
-                self.push_fx(HubFxEvent::Open);
-            } else if pane_changed {
-                self.push_fx(HubFxEvent::SectionSwitch {
-                    to_inbox: self.focused_pane == HUB_VIEW_INBOX,
-                });
-            }
         } else if self.pending_action.is_some()
-            && let Some(pending_payload) = self.optimistic_payload.clone()
+            && let Some(pending_action) = self.optimistic_action.clone()
         {
             // Keep the authoritative snapshot as rollback base and re-apply our
             // in-flight optimistic mutation so unrelated `ui_dirty` pushes don't flicker.
             self.optimistic_backup = Some(self.snapshot.clone());
-            self.apply_optimistic_patch(&pending_payload);
+            self.apply_optimistic_patch(&pending_action);
         } else {
             self.optimistic_backup = None;
-            self.optimistic_payload = None;
+            self.optimistic_action = None;
         }
-        if !shown && !self.snapshot.error.is_empty() && self.snapshot.error != prev_err {
-            self.push_fx(HubFxEvent::StatusNote { is_error: true });
+        if !self.snapshot.error.is_empty() && (shown || self.snapshot.error != prev_err) {
+            let err = self.snapshot.error.clone();
+            self.set_toast(err, true);
         }
         if let Some(peek) = self.peek.as_mut() {
             let hc_id = peek.entry.hc_id.as_str();
@@ -1092,41 +868,23 @@ impl HubController {
 
     pub fn apply_reply(&mut self, msg: ReplyMessage) -> bool {
         let err = msg.error.filter(|s| !s.is_empty());
-        let added_m = msg.machine.unwrap_or_default();
-        if let Some((pending_id, mut ok_note)) = self.pending_action.clone()
+        if let Some((pending_id, ok_note)) = self.pending_action.clone()
             && msg.id == Some(pending_id)
         {
             self.pending_action = None;
-            self.optimistic_payload = None;
+            self.optimistic_action = None;
             let is_err = err.is_some();
             if is_err {
                 self.pending_select_key.clear();
-                self.pending_machine.clear();
                 if let Some(backup) = self.optimistic_backup.take() {
                     self.snapshot = backup;
                     self.rebuild_rows(false, false);
                 }
             } else {
                 self.optimistic_backup = None;
-                if !added_m.is_empty() {
-                    self.pending_machine = added_m.clone();
-                    if ok_note.starts_with("added ") {
-                        ok_note = format!("added {added_m}");
-                    }
-                }
             }
             if !self.closing {
-                if !is_err
-                    && !added_m.is_empty()
-                    && self.machines.iter().any(|m| m.key == added_m)
-                {
-                    self.pending_machine.clear();
-                    self.select_machine(&added_m, self.focus_col == FocusCol::Rail);
-                }
-                self.status_note = err.unwrap_or(ok_note);
-                if !self.status_note.is_empty() {
-                    self.push_fx(HubFxEvent::StatusNote { is_error: is_err });
-                }
+                self.set_toast(err.unwrap_or(ok_note), is_err);
                 return !self.hiding;
             }
             return false;
@@ -1135,51 +893,38 @@ impl HubController {
             && !self.closing
         {
             self.pending_select_key.clear();
-            self.pending_machine.clear();
-            self.optimistic_payload = None;
+            self.optimistic_action = None;
             if let Some(backup) = self.optimistic_backup.take() {
                 self.snapshot = backup;
                 self.rebuild_rows(false, false);
             }
-            self.status_note = err;
-            self.push_fx(HubFxEvent::StatusNote { is_error: true });
+            self.set_toast(err, true);
             return !self.hiding;
         }
         false
     }
 
     pub fn cancel_mode(&mut self) -> bool {
-        let prev = self.mode;
-        if self.peek.take().is_some() || prev == Mode::Peek {
-            self.emit_action(json!({ "action": "peek_stop" }));
+        if self.peek.take().is_some() || self.mode == Mode::Peek {
+            self.emit_action(HubAction::PeekStop);
         }
         self.mode = Mode::Normal;
         self.prompt = None;
         self.confirm = None;
         self.hover_btn = "";
-        if prev == Mode::Peek {
-            self.push_fx(HubFxEvent::PeekExit);
-        } else if matches!(prev, Mode::Prompt | Mode::ConfirmRm) {
-            self.push_fx(HubFxEvent::BarClose);
-        }
         true
     }
 
     pub fn open_prompt(&mut self, prompt: PromptState, initial_text: &str) -> bool {
-        let accent = match prompt.kind {
-            PromptKind::New | PromptKind::AddMachine => T::GREEN,
-            PromptKind::Rename | PromptKind::RenameMachine => T::MAUVE,
-        };
         self.mode = Mode::Prompt;
         self.prompt = Some(prompt);
         self.confirm = None;
         if self.focus_col == FocusCol::Right {
             self.focus_col = FocusCol::Middle;
         }
-        self.status_note.clear();
+        self.clear_toast();
         self.prompt_input = Input::new(initial_text.to_owned());
         self.clear_hover();
-        self.push_fx(HubFxEvent::BarOpen { accent });
         true
     }
 
@@ -1228,65 +973,10 @@ impl HubController {
             if let Some(p) = this.prompt.as_mut() {
                 p.error = msg;
             }
-            this.push_fx(HubFxEvent::BarError);
             true
         };
 
         match pr.kind {
-            PromptKind::AddMachine => {
-                let parts: Vec<&str> = raw.split_whitespace().collect();
-                if parts.is_empty() {
-                    return set_err(self, "SSH target required".to_owned());
-                }
-                if parts.len() > 2 {
-                    return set_err(self, "Use: <ssh-target> [name]".to_owned());
-                }
-                let target = parts[0].to_owned();
-                let mut name: Option<String> = None;
-                if parts.len() == 2 {
-                    let Ok(valid) = validate_machine_name(parts[1]) else {
-                        return set_err(self, "Invalid machine name".to_owned());
-                    };
-                    if self.machines.iter().any(|m| m.key == valid) {
-                        return set_err(self, format!("{valid} already exists"));
-                    }
-                    name = Some(valid);
-                }
-                self.mode = Mode::Normal;
-                self.prompt = None;
-                self.pending_machine = name.clone().unwrap_or_default();
-                let label = name.as_deref().unwrap_or(&target).to_owned();
-                self.status_note = format!("adding {label}…");
-                let mut payload = json!({ "action": "add_machine", "target": target });
-                if let Some(n) = name {
-                    payload["name"] = json!(n);
-                }
-                self.push_fx(HubFxEvent::BarClose);
-                self.push_fx(HubFxEvent::StatusNote { is_error: false });
-                self.run_action(payload, format!("added {label}"));
-                true
-            }
-            PromptKind::RenameMachine => {
-                let old_m = pr.machine.unwrap_or_default();
-                let Ok(new_m) = validate_machine_name(&raw) else {
-                    return set_err(self, "Invalid machine name".to_owned());
-                };
-                if new_m == old_m {
-                    return self.cancel_mode();
-                }
-                if self.machines.iter().any(|m| m.key == new_m) {
-                    return set_err(self, format!("{new_m} already exists"));
-                }
-                self.mode = Mode::Normal;
-                self.prompt = None;
-                self.pending_machine = new_m.clone();
-                self.push_fx(HubFxEvent::BarClose);
-                self.run_action(
-                    json!({ "action": "rename_machine", "machine": old_m, "new_name": new_m }),
-                    format!("renamed to {new_m}"),
-                );
-                true
-            }
             PromptKind::New => {
                 let machine = pr.machine.as_deref();
                 if self.is_machine_offline(machine) {
@@ -1307,9 +997,10 @@ impl HubController {
                 self.mode = Mode::Normal;
                 self.prompt = None;
                 self.pending_select_key = format!("session:{full}");
-                self.push_fx(HubFxEvent::BarClose);
                 self.run_action(
-                    json!({ "action": "create", "session": full }),
+                    HubAction::Create {
+                        session: full.clone(),
+                    },
                     format!("created {full}"),
                 );
                 true
@@ -1328,9 +1019,11 @@ impl HubController {
                 self.mode = Mode::Normal;
                 self.prompt = None;
                 self.pending_select_key = format!("session:{full}");
-                self.push_fx(HubFxEvent::BarClose);
                 self.run_action(
-                    json!({ "action": "rename", "session": pr.session_key, "new_name": short }),
+                    HubAction::Rename {
+                        session: pr.session_key,
+                        new_name: short,
+                    },
                     format!("renamed to {full}"),
                 );
                 true
@@ -1342,9 +1035,8 @@ impl HubController {
         let cf = self.confirm.take();
         self.mode = Mode::Normal;
         self.hover_btn = "";
-        self.push_fx(HubFxEvent::BarClose);
         if yes && let Some(cf) = cf {
-            self.run_action(cf.payload, cf.ok_note);
+            self.run_action(cf.action, cf.ok_note);
         }
         true
     }
@@ -1352,21 +1044,9 @@ impl HubController {
     fn open_confirm(&mut self, cf: ConfirmState) -> bool {
         self.mode = Mode::ConfirmRm;
         self.confirm = Some(cf);
+        self.clear_toast();
         self.clear_hover();
-        self.push_fx(HubFxEvent::BarOpen { accent: T::RED });
         true
-    }
-
-    fn delete_machine(&mut self, machine: &str) -> bool {
-        if machine == MACHINE_LOCAL {
-            return false;
-        }
-        self.open_confirm(ConfirmState {
-            label: "delete".to_owned(),
-            target_name: machine.to_owned(),
-            payload: json!({ "action": "rm_machine", "machine": machine }),
-            ok_note: format!("removed {machine}"),
-        })
     }
 
     fn delete_tile(&mut self, tile: &Tile) -> bool {
@@ -1381,7 +1061,9 @@ impl HubController {
         self.open_confirm(ConfirmState {
             label: "close pane".to_owned(),
             target_name: name.clone(),
-            payload: json!({ "action": "rm_terminal", "hc_id": tile.entry.hc_id }),
+            action: HubAction::RmTerminal {
+                hc_id: tile.entry.hc_id.clone(),
+            },
             ok_note: format!("closed {name}"),
         })
     }
@@ -1389,7 +1071,9 @@ impl HubController {
     fn delete_row(&mut self, row: &LeftRow) -> bool {
         if row.kind == "task" && row.entry.state != "running" {
             self.run_action(
-                json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+                HubAction::RmTerminal {
+                    hc_id: row.entry.hc_id.clone(),
+                },
                 format!("removed {}", row.entry.title),
             );
             return true;
@@ -1399,7 +1083,7 @@ impl HubController {
             return self.open_confirm(ConfirmState {
                 label: "delete".to_owned(),
                 target_name: s.clone(),
-                payload: json!({ "action": "rm", "session": s }),
+                action: HubAction::Rm { session: s.clone() },
                 ok_note: format!("deleted {s}"),
             });
         }
@@ -1416,20 +1100,15 @@ impl HubController {
         self.open_confirm(ConfirmState {
             label: "delete".to_owned(),
             target_name: name.clone(),
-            payload: json!({ "action": "rm_terminal", "hc_id": row.entry.hc_id }),
+            action: HubAction::RmTerminal {
+                hc_id: row.entry.hc_id.clone(),
+            },
             ok_note: format!("killed {name}"),
         })
     }
 
     fn trigger_delete_target(&mut self, target: DeleteTarget) -> bool {
         match target {
-            DeleteTarget::Machine(m) => {
-                if m == MACHINE_LOCAL || !self.machines.iter().any(|item| item.key == m) {
-                    return false;
-                }
-                self.select_machine(&m, true);
-                self.delete_machine(&m)
-            }
             DeleteTarget::LeftRow(row_key) => {
                 let Some(row) = self.rows.iter().find(|r| r.key == row_key).cloned() else {
                     return false;
@@ -1475,13 +1154,11 @@ impl HubController {
         self.mode = Mode::Peek;
         self.prompt = None;
         self.confirm = None;
-        self.status_note.clear();
+        self.clear_toast();
         self.clear_hover();
-        self.push_fx(HubFxEvent::PeekEnter);
-        self.emit_action(json!({
-            "action": "peek_start",
-            "hc_id": e.hc_id,
-        }));
+        self.emit_action(HubAction::PeekStart {
+            hc_id: e.hc_id.clone(),
+        });
         true
     }
 
@@ -1491,8 +1168,7 @@ impl HubController {
         }
         self.mode = Mode::Normal;
         self.clear_hover();
-        self.push_fx(HubFxEvent::PeekExit);
-        self.emit_action(json!({ "action": "peek_stop" }));
+        self.emit_action(HubAction::PeekStop);
         true
     }
 
@@ -1503,7 +1179,7 @@ impl HubController {
         };
         self.mode = Mode::Normal;
         self.clear_hover();
-        self.emit_action(json!({ "action": "peek_stop" }));
+        self.emit_action(HubAction::PeekStop);
         self.activate_pane(&peek.entry, &peek.session);
         false
     }
@@ -1518,7 +1194,6 @@ impl HubController {
         peek.typing = true;
         peek.scrollback = 0;
         peek.sync_scrollback();
-        self.push_fx(HubFxEvent::PeekTyping { entering: true });
         true
     }
 
@@ -1531,7 +1206,6 @@ impl HubController {
         }
         peek.typing = false;
         peek.sync_scrollback();
-        self.push_fx(HubFxEvent::PeekTyping { entering: false });
         true
     }
 
@@ -1546,16 +1220,15 @@ impl HubController {
             return false;
         }
         let snapped = peek.scroll_to_bottom();
-        self.emit_action(json!({
-            "action": "peek_input",
-            "data_b64": B64.encode(bytes),
-        }));
+        self.emit_action(HubAction::PeekInput {
+            data_b64: B64.encode(bytes),
+        });
         snapped
     }
 
     fn activate_pane(&mut self, e: &StatusEntry, session: &str) {
         if let Some(wid) = e.window_id {
-            self.run_action(json!({ "action": "focus", "window_id": wid }), "");
+            self.run_action(HubAction::Focus { window_id: wid }, "");
         } else if !e.hc_id.is_empty() {
             let sess = if session.is_empty() {
                 e.session.as_str()
@@ -1568,14 +1241,13 @@ impl HubController {
                 e.app.as_str()
             };
             self.run_action(
-                json!({
-                    "action": "attach",
-                    "hc_id": e.hc_id,
-                    "session": sess,
-                    "is_task": e.section == "task" || e.kind.as_deref() == Some("task"),
-                    "cwd": e.cwd,
-                    "title": title,
-                }),
+                HubAction::Attach {
+                    hc_id: e.hc_id.clone(),
+                    session: sess.to_owned(),
+                    is_task: e.section == "task" || e.kind.as_deref() == Some("task"),
+                    cwd: e.cwd.clone(),
+                    title: title.to_owned(),
+                },
                 "",
             );
         }
@@ -1584,54 +1256,24 @@ impl HubController {
     pub fn trigger_action(&mut self, key: &str) -> bool {
         let row = self.current_row().cloned();
         if key != "↵"
-            && !actions_for(
-                row.as_ref(),
-                self.focus_col,
-                &self.snapshot,
-                &self.active_machine,
-            )
-            .iter()
-            .any(|a| a.key == key)
+            && !actions_for(row.as_ref(), self.focus_col, &self.snapshot)
+                .iter()
+                .any(|a| a.key == key)
         {
             return false;
         }
 
         if self.focus_col == FocusCol::Rail {
-            return match key {
-                "↵" => self.exit_rail(),
-                "a" => self.open_prompt(
-                    PromptState {
-                        kind: PromptKind::AddMachine,
-                        machine: None,
-                        session_key: String::new(),
-                        error: String::new(),
-                    },
-                    "",
-                ),
-                "r" if self.active_machine != MACHINE_LOCAL => {
-                    let m = self.active_machine.clone();
-                    self.open_prompt(
-                        PromptState {
-                            kind: PromptKind::RenameMachine,
-                            machine: Some(m.clone()),
-                            session_key: String::new(),
-                            error: String::new(),
-                        },
-                        &m,
-                    )
-                }
-                "x" if self.active_machine != MACHINE_LOCAL => {
-                    let m = self.active_machine.clone();
-                    self.delete_machine(&m)
-                }
-                _ => false,
-            };
+            return key == "↵" && self.exit_rail();
         }
 
         if key == "a" {
             let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
             if self.is_machine_offline(machine.as_deref()) {
-                self.status_note = format!("{} is offline", machine.as_deref().unwrap_or(""));
+                self.set_toast(
+                    format!("{} is offline", machine.as_deref().unwrap_or("")),
+                    true,
+                );
                 return true;
             }
             return self.open_prompt(
@@ -1656,7 +1298,9 @@ impl HubController {
                     self.activate_pane(&t.entry, &t.session);
                 } else if row.kind == "session" {
                     self.run_action(
-                        json!({ "action": "open", "session": row.entry.session }),
+                        HubAction::Open {
+                            session: row.entry.session,
+                        },
                         "",
                     );
                 } else {
@@ -1677,23 +1321,20 @@ impl HubController {
                 let Some(t) = tile else {
                     return false;
                 };
-                let (loc, note) = match key {
+                let (location, note) = match key {
                     "t" => ("tab", "created tab"),
                     "|" => ("vsplit", "split right"),
                     _ => ("hsplit", "split down"),
                 };
-                let mut payload = json!({
-                    "action": "new_pane",
-                    "session": t.session,
-                    "location": loc,
-                });
-                if let Some(wid) = t.entry.window_id {
-                    payload["window_id"] = json!(wid);
-                }
-                if !t.entry.cwd.is_empty() {
-                    payload["cwd"] = json!(t.entry.cwd);
-                }
-                self.run_action(payload, note);
+                self.run_action(
+                    HubAction::NewPane {
+                        session: t.session,
+                        location,
+                        window_id: t.entry.window_id,
+                        cwd: (!t.entry.cwd.is_empty()).then_some(t.entry.cwd),
+                    },
+                    note,
+                );
                 true
             }
             "r" => {
@@ -1712,13 +1353,12 @@ impl HubController {
                 if row.kind == "task" && row.entry.state != "running" {
                     let e = &row.entry;
                     self.run_action(
-                        json!({
-                            "action": "rerun_task",
-                            "hc_id": e.hc_id,
-                            "line": e.title,
-                            "session": e.session,
-                            "cwd": e.cwd,
-                        }),
+                        HubAction::RerunTask {
+                            hc_id: e.hc_id.clone(),
+                            line: e.title.clone(),
+                            session: e.session.clone(),
+                            cwd: e.cwd.clone(),
+                        },
                         format!("reran {}", e.title),
                     );
                     return true;
@@ -1748,7 +1388,7 @@ impl HubController {
                 self.open_confirm(ConfirmState {
                     label: "close tab".to_owned(),
                     target_name: t.tab_title.clone(),
-                    payload: json!({ "action": "rm_terminals", "hc_ids": hc_ids }),
+                    action: HubAction::RmTerminals { hc_ids },
                     ok_note: format!("closed tab {}", t.tab_title),
                 })
             }
@@ -1766,7 +1406,7 @@ impl HubController {
         if self.mode != Mode::Normal {
             return self.cancel_mode();
         }
-        self.run_action(json!({ "action": "back" }), "");
+        self.run_action(HubAction::Back, "");
         false
     }
 
@@ -1785,7 +1425,7 @@ impl HubController {
             self.prompt_input.handle(InputRequest::DeleteNextChar);
             return self.prompt_edited();
         }
-        self.run_action(json!({ "action": "back" }), "");
+        self.run_action(HubAction::Back, "");
         false
     }
 
@@ -1806,7 +1446,7 @@ impl HubController {
 
         match ev.code {
             KeyCode::Escape => {
-                self.run_action(json!({ "action": "back" }), "");
+                self.run_action(HubAction::Back, "");
                 false
             }
             KeyCode::Tab | KeyCode::BackTab => self.toggle_section(),
@@ -1924,7 +1564,7 @@ impl HubController {
             return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
         }
         if ch == 'q' {
-            self.run_action(json!({ "action": "back" }), "");
+            self.run_action(HubAction::Back, "");
             return false;
         }
         if !self.has_snapshot {
@@ -1953,9 +1593,6 @@ impl HubController {
                     }
                     false
                 }
-                'a' => self.trigger_action("a"),
-                'r' => self.trigger_action("r"),
-                'x' => self.trigger_action("x"),
                 _ => false,
             },
             FocusCol::Right => match ch {
@@ -1965,10 +1602,6 @@ impl HubController {
                     }
                     self.focus_col = FocusCol::Middle;
                     self.hover_btn = "";
-                    self.push_fx(HubFxEvent::FocusCol {
-                        col: FocusCol::Middle,
-                        dir: -1,
-                    });
                     true
                 }
                 'j' => self.move_tile(Dir::Down),
@@ -1997,10 +1630,6 @@ impl HubController {
                     if self.hit_map.rail_x1 > self.hit_map.rail_x0 {
                         self.focus_col = FocusCol::Rail;
                         self.hover_btn = "";
-                        self.push_fx(HubFxEvent::FocusCol {
-                            col: FocusCol::Rail,
-                            dir: -1,
-                        });
                         return true;
                     }
                     false
@@ -2241,6 +1870,9 @@ impl HubController {
                     "esc" | "close" => return self.close_peek(),
                     _ => {}
                 }
+                if self.hit_map.modal_rect.is_some() && !self.hit_map.in_modal(cx, cy) {
+                    return self.close_peek();
+                }
             }
             return false;
         }
@@ -2251,14 +1883,29 @@ impl HubController {
                     "esc" => return self.cancel_mode(),
                     _ => {}
                 }
+                if self.hit_map.modal_rect.is_some() && !self.hit_map.in_modal(cx, cy) {
+                    return self.cancel_mode();
+                }
             }
             return false;
         }
         if self.mode == Mode::ConfirmRm {
             if !right {
-                return self.confirm_delete(self.hit_button(cx, cy) == "y");
+                match self.hit_button(cx, cy) {
+                    "y" => return self.confirm_delete(true),
+                    "n" => return self.confirm_delete(false),
+                    _ => {}
+                }
+                if self.hit_map.modal_rect.is_some() && !self.hit_map.in_modal(cx, cy) {
+                    return self.confirm_delete(false);
+                }
             }
             return false;
+        }
+
+        if !right && self.hit_map.hit_toast(cx, cy) {
+            self.clear_toast();
+            return true;
         }
 
         if !right {
@@ -2328,11 +1975,6 @@ impl HubController {
                 if self.focus_col != FocusCol::Rail {
                     self.focus_col = FocusCol::Rail;
                     self.hover_btn = "";
-                    self.status_note.clear();
-                    self.push_fx(HubFxEvent::FocusCol {
-                        col: FocusCol::Rail,
-                        dir: -1,
-                    });
                     return true;
                 }
                 return false;
@@ -2512,9 +2154,15 @@ mod tests {
         ctrl.handle_char('|');
         let acts = ctrl.take_actions();
         assert_eq!(acts.len(), 1);
-        assert_eq!(acts[0]["action"], "new_pane");
-        assert_eq!(acts[0]["location"], "vsplit");
-        assert_eq!(acts[0]["window_id"], 11);
+        assert_eq!(
+            acts[0].action,
+            HubAction::NewPane {
+                session: "dev".into(),
+                location: "vsplit",
+                window_id: Some(11),
+                cwd: Some("/tmp/proj".into()),
+            }
+        );
 
         // Move back left twice -> Rail, switch to remote machine `vps`.
         assert!(ctrl.handle_char('h'));
@@ -2587,15 +2235,18 @@ mod tests {
         assert!(ctrl.submit_prompt());
         assert_eq!(ctrl.mode, Mode::Normal);
         let acts = ctrl.take_actions();
-        assert_eq!(acts[0]["action"], "create");
-        assert_eq!(acts[0]["session"], "feature-x");
-        let req_id = acts[0]["id"].as_u64().unwrap();
+        assert_eq!(
+            acts[0].action,
+            HubAction::Create {
+                session: "feature-x".into(),
+            }
+        );
+        let req_id = acts[0].id.unwrap();
 
         // Boss reply updates status_note.
         assert!(ctrl.apply_reply(ReplyMessage {
             id: Some(req_id),
             error: None,
-            machine: None,
         }));
         assert_eq!(ctrl.status_note, "created feature-x");
 
@@ -2607,12 +2258,16 @@ mod tests {
         assert!(ctrl.handle_char('y'));
         assert_eq!(ctrl.mode, Mode::Normal);
         let acts = ctrl.take_actions();
-        assert_eq!(acts[0]["action"], "rm");
-        assert_eq!(acts[0]["session"], "feature-x");
+        assert_eq!(
+            acts[0].action,
+            HubAction::Rm {
+                session: "feature-x".into(),
+            }
+        );
     }
 
     #[test]
-    fn hover_and_click_delete_buttons_across_machine_session_inbox_and_pane() {
+    fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
         use crate::theme as T;
         use ratatui::style::Modifier;
 
@@ -2633,21 +2288,7 @@ mod tests {
         };
 
         let buf = render_buf(&mut ctrl);
-        // `local` machine is never deletable; remote `vps`, session `dev`, inbox `osc:10:`, and pane tiles are.
-        assert!(
-            !ctrl
-                .hit_map
-                .delete_hits
-                .iter()
-                .any(|h| h.target == DeleteTarget::Machine(MACHINE_LOCAL.to_owned()))
-        );
-        let machine_hit = ctrl
-            .hit_map
-            .delete_hits
-            .iter()
-            .find(|h| h.target == DeleteTarget::Machine("vps".to_owned()))
-            .cloned()
-            .expect("expected delete hit on remote machine vps");
+        // Session `dev`, inbox `osc:10:`, and pane tiles expose hover delete targets.
         let sess_hit = ctrl
             .hit_map
             .delete_hits
@@ -2671,7 +2312,7 @@ mod tests {
             .expect("expected delete hit on pane tile t2");
 
         // Unhovered cards do not render the '×' glyph.
-        for h in [&machine_hit, &sess_hit, &inbox_hit, &tile_hit] {
+        for h in [&sess_hit, &inbox_hit, &tile_hit] {
             assert_ne!(buf[(h.x0 + 1, h.y)].symbol(), "\u{00d7}");
         }
 
@@ -2697,18 +2338,21 @@ mod tests {
         assert!(ctrl.handle_click(tile_hit.x0 + 1, tile_hit.y, false));
         assert_eq!(ctrl.mode, Mode::ConfirmRm);
         assert_eq!(
-            ctrl.confirm.as_ref().unwrap().payload["action"],
-            "rm_terminal"
+            ctrl.confirm.as_ref().unwrap().action,
+            HubAction::RmTerminal { hc_id: "t2".into() }
         );
-        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["hc_id"], "t2");
         assert!(ctrl.confirm_delete(false));
 
         // 2. Clicking '×' on session dev opens delete-session confirmation.
         render_buf(&mut ctrl);
         assert!(ctrl.handle_click(sess_hit.x0 + 1, sess_hit.y, false));
         assert_eq!(ctrl.mode, Mode::ConfirmRm);
-        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["action"], "rm");
-        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["session"], "dev");
+        assert_eq!(
+            ctrl.confirm.as_ref().unwrap().action,
+            HubAction::Rm {
+                session: "dev".into()
+            }
+        );
         assert!(ctrl.confirm_delete(false));
 
         // 3. Clicking '×' on inbox entry opens delete-terminal confirmation.
@@ -2716,22 +2360,10 @@ mod tests {
         assert!(ctrl.handle_click(inbox_hit.x0 + 1, inbox_hit.y, false));
         assert_eq!(ctrl.mode, Mode::ConfirmRm);
         assert_eq!(
-            ctrl.confirm.as_ref().unwrap().payload["action"],
-            "rm_terminal"
+            ctrl.confirm.as_ref().unwrap().action,
+            HubAction::RmTerminal { hc_id: "t1".into() }
         );
-        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["hc_id"], "t1");
         assert!(ctrl.confirm_delete(false));
-
-        // 4. Clicking '×' on remote machine vps selects it and opens rm_machine confirmation.
-        render_buf(&mut ctrl);
-        assert!(ctrl.handle_click(machine_hit.x0 + 1, machine_hit.y, false));
-        assert_eq!(ctrl.active_machine, "vps");
-        assert_eq!(ctrl.mode, Mode::ConfirmRm);
-        assert_eq!(
-            ctrl.confirm.as_ref().unwrap().payload["action"],
-            "rm_machine"
-        );
-        assert_eq!(ctrl.confirm.as_ref().unwrap().payload["machine"], "vps");
     }
 
     #[test]
@@ -2742,11 +2374,13 @@ mod tests {
 
         // 1. Optimistic create inserts and selects the new session immediately on frame 0.
         ctrl.run_action(
-            json!({ "action": "create", "session": "fresh" }),
+            HubAction::Create {
+                session: "fresh".into(),
+            },
             "created fresh",
         );
         let acts = ctrl.take_actions();
-        let req_id = acts.last().unwrap()["id"].as_u64();
+        let req_id = acts.last().unwrap().id;
         assert!(ctrl.rows.iter().any(|r| r.key == "session:fresh"));
         assert_eq!(ctrl.selected_key, "session:fresh");
         assert_eq!(ctrl.status_note, "creating fresh…");
@@ -2755,15 +2389,19 @@ mod tests {
         assert!(ctrl.apply_reply(ReplyMessage {
             id: req_id,
             error: Some("backend error".to_owned()),
-            machine: None,
         }));
         assert!(!ctrl.rows.iter().any(|r| r.key == "session:fresh"));
         assert_eq!(ctrl.status_note, "backend error");
 
         // 2. Optimistic delete removes session immediately AND survives a stale mid-flight snapshot.
-        ctrl.run_action(json!({ "action": "rm", "session": "dev" }), "deleted dev");
+        ctrl.run_action(
+            HubAction::Rm {
+                session: "dev".into(),
+            },
+            "deleted dev",
+        );
         let acts2 = ctrl.take_actions();
-        let del_id = acts2.last().unwrap()["id"].as_u64();
+        let del_id = acts2.last().unwrap().id;
         assert!(!ctrl.rows.iter().any(|r| r.key == "session:dev"));
         assert_eq!(ctrl.status_note, "deleting dev…");
 
@@ -2779,26 +2417,15 @@ mod tests {
         assert!(ctrl.apply_reply(ReplyMessage {
             id: del_id,
             error: None,
-            machine: None,
         }));
         assert_eq!(ctrl.status_note, "deleted dev");
 
         // 3. Optimistic pane delete prunes pane from session_panes and session_tabs on frame 0.
         assert!(ctrl.apply_snapshot(base_snap));
-        ctrl.run_action(
-            json!({ "action": "rm_terminal", "hc_id": "t2" }),
-            "closed t2",
-        );
+        ctrl.run_action(HubAction::RmTerminal { hc_id: "t2".into() }, "closed t2");
         let dev_panes = ctrl.snapshot.session_panes.get("dev").unwrap();
         assert!(dev_panes.iter().all(|p| p.hc_id != "t2"));
         assert!(dev_panes.iter().any(|p| p.hc_id == "t1"));
-
-        // 4. Optimistic machine delete drops vps immediately on frame 0.
-        ctrl.run_action(
-            json!({ "action": "rm_machine", "machine": "vps" }),
-            "removed vps",
-        );
-        assert!(ctrl.machines.iter().all(|m| m.key != "vps"));
     }
 
     #[test]
@@ -2815,14 +2442,24 @@ mod tests {
         assert!(ctrl.needs_animation()); // spinner active until reset arrives
         let acts = ctrl.take_actions();
         assert_eq!(acts.len(), 1);
-        assert_eq!(acts[0]["action"], "peek_start");
-        assert_eq!(acts[0]["hc_id"], "t1");
+        assert_eq!(
+            acts[0].action,
+            HubAction::PeekStart { hc_id: "t1".into() }
+        );
 
-        // Render connecting state (must not panic) and clamp peek_view_h = 16.
+        // Render connecting state in floating Peek modal (100x20 -> pad_y=1 -> modal_h=18 -> body_h=14).
         let area = Rect::new(0, 0, 100, 20);
         let mut buf = Buffer::empty(area);
         let layout = render_frame(&mut buf, area, &ctrl);
-        assert_eq!(layout.hit_map.peek_view_h, 16);
+        let modal = layout
+            .hit_map
+            .modal_rect
+            .expect("floating Peek must record modal_rect");
+        assert!(modal.x > 0 && modal.y > 0);
+        assert!(modal.right() < area.width && modal.bottom() < area.height);
+        assert_eq!(layout.hit_map.peek_view_h, 14);
+        // Dimmed 3-column Hub outer corner remains visible behind the floating Peek modal.
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
         ctrl.clamp_after_render(&layout.hit_map);
         ctrl.commit_render(
             layout.hit_map,
@@ -2831,7 +2468,7 @@ mod tests {
             layout.agent_scroll,
         );
 
-        // Daemon pushes `reset` with real target dims 120x30 (larger than modal 98x16 -> 0 resize!).
+        // Daemon pushes `reset` with real target dims 120x30 (larger than modal -> 0 resize!).
         assert!(ctrl.apply_peek(PeekMessage {
             hc_id: "t1".into(),
             op: "reset".into(),
@@ -2904,7 +2541,11 @@ mod tests {
             typing_txt.contains("TYPING"),
             "typing badge visible:\n{typing_txt}"
         );
-        assert!(typing_cur.is_some(), "typing mode exposes cursor position");
+        let (cx, cy) = typing_cur.expect("typing mode exposes cursor position");
+        assert!(
+            cx > modal.x && cx < modal.right() && cy > modal.y && cy < modal.bottom(),
+            "cursor ({cx},{cy}) must lie inside floating Peek modal {modal:?}"
+        );
 
         // Type text + Enter + Ctrl+C -> forwarded as `peek_input` base64 without closing Peek.
         ctrl.take_actions();
@@ -2916,22 +2557,13 @@ mod tests {
         assert!(!ctrl.handle_interrupt());
         let in_acts = ctrl.take_actions();
         assert_eq!(in_acts.len(), 3);
-        assert_eq!(in_acts[0]["action"], "peek_input");
-        assert_eq!(
-            B64.decode(in_acts[0]["data_b64"].as_str().unwrap())
-                .unwrap(),
-            b"ls"
-        );
-        assert_eq!(
-            B64.decode(in_acts[1]["data_b64"].as_str().unwrap())
-                .unwrap(),
-            b"\r"
-        );
-        assert_eq!(
-            B64.decode(in_acts[2]["data_b64"].as_str().unwrap())
-                .unwrap(),
-            b"\x03"
-        );
+        let decode_peek = |a: &HubAction| match a {
+            HubAction::PeekInput { data_b64 } => B64.decode(data_b64).unwrap(),
+            other => panic!("expected PeekInput, got {other:?}"),
+        };
+        assert_eq!(decode_peek(&in_acts[0].action), b"ls");
+        assert_eq!(decode_peek(&in_acts[1].action), b"\r");
+        assert_eq!(decode_peek(&in_acts[2].action), b"\x03");
 
         // Ctrl+] exits typing mode back to Peek view mode; Esc closes Peek in 0ms!
         assert!(ctrl.handle_key(KeyEvent {
@@ -2952,7 +2584,15 @@ mod tests {
         assert_eq!(ctrl.selected_key, "osc:10:"); // exact selection preserved
         let close_acts = ctrl.take_actions();
         assert_eq!(close_acts.len(), 1);
-        assert_eq!(close_acts[0]["action"], "peek_stop");
+        assert_eq!(close_acts[0].action, HubAction::PeekStop);
+
+        // Re-open Peek and click outside the floating modal -> closes Peek cleanly!
+        assert!(ctrl.handle_char('p'));
+        render_and_commit(&mut ctrl, 100, 20);
+        ctrl.take_actions();
+        assert!(ctrl.handle_click(0, 0, false));
+        assert_eq!(ctrl.mode, Mode::Normal);
+        assert!(ctrl.peek.is_none());
 
         // Re-open Peek and press Enter -> emits `peek_stop` then `focus` window 10!
         assert!(ctrl.handle_char('p'));
@@ -2964,9 +2604,85 @@ mod tests {
         assert!(ctrl.hiding);
         let jump_acts = ctrl.take_actions();
         assert_eq!(jump_acts.len(), 2);
-        assert_eq!(jump_acts[0]["action"], "peek_stop");
-        assert_eq!(jump_acts[1]["action"], "focus");
-        assert_eq!(jump_acts[1]["window_id"], 10);
+        assert_eq!(jump_acts[0].action, HubAction::PeekStop);
+        assert_eq!(jump_acts[1].action, HubAction::Focus { window_id: 10 });
+    }
+
+    #[test]
+    fn floating_modals_slide_in_toasts_and_bracket_machine_jump() {
+        use ratatui::style::Color;
+
+        let mut ctrl = HubController::new("tree");
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        render_and_commit(&mut ctrl, 110, 24);
+
+        // 1. `[` and `]` wrap-around machine jump works from any column.
+        assert_eq!(ctrl.active_machine, "");
+        assert!(ctrl.handle_char(']'));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert!(ctrl.handle_char('['));
+        assert_eq!(ctrl.active_machine, "");
+
+        // 2. Prompt opens as a floating centered modal preserving Reset backdrop; outside click cancels.
+        assert!(ctrl.handle_char('a'));
+        assert_eq!(ctrl.mode, Mode::Prompt);
+        let area = Rect::new(0, 0, 110, 24);
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame(&mut buf, area, &ctrl);
+        let modal = layout.hit_map.modal_rect.expect("prompt modal_rect");
+        assert!(modal.x > 10 && modal.y > 4);
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        let cur = layout.cursor_xy.expect("prompt cursor");
+        assert!(cur.0 > modal.x && cur.0 < modal.right() && cur.1 > modal.y && cur.1 < modal.bottom());
+        ctrl.commit_render(
+            layout.hit_map,
+            layout.rail_scroll,
+            layout.tree_scroll,
+            layout.agent_scroll,
+        );
+        assert!(ctrl.handle_click(0, 0, false));
+        assert_eq!(ctrl.mode, Mode::Normal);
+
+        // 3. Confirm opens as a floating centered modal; outside click cancels.
+        assert!(ctrl.handle_char('x'));
+        assert_eq!(ctrl.mode, Mode::ConfirmRm);
+        render_and_commit(&mut ctrl, 110, 24);
+        assert!(ctrl.hit_map.modal_rect.is_some());
+        assert!(ctrl.handle_click(0, 0, false));
+        assert_eq!(ctrl.mode, Mode::Normal);
+
+        // 4. Floating top-right slide-in toast renders inside right border, click dismisses, and TTL auto-dismisses.
+        ctrl.set_toast("created fresh", false);
+        assert!(ctrl.toast.is_some());
+        // Force settled timestamp so toast sits at final resting spot inside right border.
+        if let Some(t) = ctrl.toast.as_mut() {
+            t.created_at = Instant::now() - Duration::from_millis(TOAST_SLIDE_MS + 50);
+        }
+        let mut toast_buf = Buffer::empty(area);
+        let t_layout = render_frame(&mut toast_buf, area, &ctrl);
+        let tr = t_layout.hit_map.toast_rect.expect("floating toast_rect");
+        assert_eq!(tr.y, 1);
+        assert!(tr.right() < area.width);
+        // Outer right border stays intact.
+        assert_eq!(toast_buf[(area.width - 1, 1)].symbol(), "│");
+        ctrl.commit_render(
+            t_layout.hit_map,
+            t_layout.rail_scroll,
+            t_layout.tree_scroll,
+            t_layout.agent_scroll,
+        );
+        // Clicking toast dismisses it immediately.
+        assert!(ctrl.handle_click(tr.x + 1, tr.y, false));
+        assert!(ctrl.toast.is_none());
+        assert!(ctrl.status_note.is_empty());
+
+        // Auto-dismiss after TTL expires.
+        ctrl.set_toast("renamed to dev2", false);
+        let expired = ctrl.toast.as_ref().unwrap().created_at
+            + Duration::from_millis(TOAST_OK_TTL_MS + 10);
+        assert!(ctrl.tick_toast(expired));
+        assert!(ctrl.toast.is_none());
     }
 
     #[test]

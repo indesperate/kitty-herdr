@@ -333,11 +333,6 @@ pub fn pulse_yellow(frame: usize) -> Color {
     mix_rgb(blend(YELLOW, 0.52), YELLOW, w)
 }
 
-pub fn pulse_green(frame: usize) -> Color {
-    let w = pulse_wave(frame, 42);
-    mix_rgb(blend(GREEN, 0.52), GREEN, w)
-}
-
 pub fn state_color(state: &str) -> Color {
     match state {
         "blocked" => YELLOW,

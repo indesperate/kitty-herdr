@@ -2,7 +2,7 @@ use crate::protocol::{BossMessage, encode_hub_osc};
 use crossterm::terminal::{self, WindowSize};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use serde_json::Value;
+use serde::Serialize;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::low_level::pipe as signal_pipe;
 use std::collections::VecDeque;
@@ -566,7 +566,7 @@ impl TuiHost {
         })
     }
 
-    pub fn emit_action(&mut self, payload: &Value) -> io::Result<()> {
+    pub fn emit_action<T: Serialize>(&mut self, payload: &T) -> io::Result<()> {
         let osc = encode_hub_osc(payload);
         let mut out = io::stdout().lock();
         out.write_all(osc.as_bytes())?;

@@ -1,6 +1,5 @@
 use crate::hub::model::{HUB_MIN_ROWS, HitMap};
 use crate::hub::state::HubController;
-use crate::hub::ui::FrameLayout;
 use crate::protocol::StatusEntry;
 use crate::terminal::{KeyCode, KeyEvent, Modifiers};
 use crate::theme::{self as T, ActionBtn};
@@ -340,12 +339,14 @@ fn peek_accent(peek: &PeekState) -> Color {
 
 fn render_peek_top_border(
     buf: &mut Buffer,
-    cols: u16,
+    modal: Rect,
     peek: &PeekState,
     accent: Color,
     frame: usize,
 ) {
+    let cols = modal.width;
     let inner = cols.saturating_sub(2) as usize;
+    let bg = Some(T::BASE);
     let prog_src = if !peek.entry.app.is_empty() {
         peek.entry.app.as_str()
     } else {
@@ -353,78 +354,85 @@ fn render_peek_top_border(
     };
     let (pi, pc) = T::program_icon(prog_src);
 
-    let mut right = vec![Span::raw(" ")];
+    let mut right = vec![T::span_styled(" ", None, bg, false)];
     if peek.scrollback > 0 {
         right.push(T::span_styled(
             format!("↑{}/{} ", peek.scrollback, peek.max_scroll),
             Some(T::YELLOW),
-            None,
+            bg,
             true,
         ));
     }
-    right.push(T::span_fg(format!("{}×{}", peek.cols, peek.rows), T::OV0));
-    right.push(T::span_fg(" ─", accent));
+    right.push(T::span_styled(
+        format!("{}×{}", peek.cols, peek.rows),
+        Some(T::OV0),
+        bg,
+        false,
+    ));
+    right.push(T::span_styled(" ─", Some(accent), bg, false));
     let right_w = T::spans_width(&right);
 
     let badge: Vec<Span<'static>> = if !peek.error.is_empty() {
         vec![
-            Span::raw(" "),
-            T::span_styled("ERR", Some(T::RED), None, true),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled("ERR", Some(T::RED), bg, true),
         ]
     } else if !peek.connected {
         vec![
-            Span::raw(" "),
-            T::span_fg(T::spinner_glyph(frame), T::CYAN),
-            T::span_fg("connecting", T::SUB0),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled(T::spinner_glyph(frame), Some(T::CYAN), bg, false),
+            T::span_styled("connecting", Some(T::SUB0), bg, false),
         ]
     } else if peek.typing {
         vec![
-            Span::raw(" "),
-            T::span_styled("● ", Some(T::pulse_green(frame)), None, true),
-            T::span_styled("TYPING", Some(T::GREEN), None, true),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled("● TYPING", Some(T::GREEN), bg, true),
         ]
     } else if peek.closed && peek.finished {
         vec![
-            Span::raw(" "),
-            T::span_fg(T::ICON_CHECK, T::GREEN),
-            T::span_fg("finished", T::SUB0),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled(T::ICON_CHECK, Some(T::GREEN), bg, false),
+            T::span_styled("finished", Some(T::SUB0), bg, false),
         ]
     } else if peek.closed {
         vec![
-            Span::raw(" "),
-            T::span_styled("closed", Some(T::YELLOW), None, true),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled("closed", Some(T::YELLOW), bg, true),
         ]
     } else if peek.interactive {
         vec![
-            Span::raw(" "),
-            T::span_styled("● LIVE", Some(T::CYAN), None, true),
+            T::span_styled(" ", None, bg, false),
+            T::span_styled("● LIVE", Some(T::CYAN), bg, true),
         ]
     } else {
-        vec![Span::raw(" "), T::span_fg("READ-ONLY", T::OV1)]
+        vec![
+            T::span_styled(" ", None, bg, false),
+            T::span_styled("READ-ONLY", Some(T::OV1), bg, false),
+        ]
     };
 
     let prefix_w = 2 + T::display_width(pi) + T::spans_width(&badge) + 2;
     let title_budget = inner.saturating_sub(prefix_w + right_w + 2).max(4);
     let mut left = vec![
-        T::span_fg("─ ", accent),
-        T::span_fg(pi, pc),
+        T::span_styled("─ ", Some(accent), bg, false),
+        T::span_styled(pi, Some(pc), bg, false),
         T::span_styled(
             T::truncate(&peek.title, title_budget),
             Some(T::TEXT),
-            None,
+            bg,
             true,
         ),
     ];
     left.extend(badge);
-    left.push(Span::raw(" "));
+    left.push(T::span_styled(" ", None, bg, false));
 
-    let mut line = vec![T::span_fg("╭", accent)];
+    let mut line = vec![T::span_styled("╭", Some(accent), bg, false)];
     let fill = inner.saturating_sub(T::spans_width(&left) + right_w);
     line.extend(left);
-    line.push(T::span_fg("─".repeat(fill), accent));
+    line.push(T::span_styled("─".repeat(fill), Some(accent), bg, false));
     line.extend(right);
-    line.push(T::span_fg("╮", accent));
-    T::render_spans(buf, 0, 0, cols, line, None, None);
+    line.push(T::span_styled("╮", Some(accent), bg, false));
+    T::render_spans(buf, modal.x, modal.y, cols, line, bg, None);
 }
 
 fn render_peek_body(
@@ -591,6 +599,7 @@ fn render_peek_body(
 #[allow(clippy::too_many_arguments)]
 fn render_peek_action_bar(
     buf: &mut Buffer,
+    modal: Rect,
     ctrl: &HubController,
     peek: &PeekState,
     accent: Color,
@@ -600,67 +609,88 @@ fn render_peek_action_bar(
     hit_map: &mut HitMap,
 ) {
     let iw = inner_w as usize;
+    let bg = Some(T::BASE);
     T::render_spans(
         buf,
-        0,
+        modal.x,
         sep_y,
-        inner_w + 2,
-        vec![T::span_fg(
+        modal.width,
+        vec![T::span_styled(
             format!("├{}┤", "─".repeat(iw)),
-            T::blend(accent, 0.55),
+            Some(T::blend(accent, 0.55)),
+            bg,
+            false,
         )],
-        None,
+        bg,
         None,
     );
 
-    let mut btns: Vec<ActionBtn> = Vec::new();
+    let mut btns: Vec<(&'static str, ActionBtn)> = Vec::new();
     if peek.typing {
-        btns.push(ActionBtn {
-            key: "exit_type",
-            icon: T::ICON_CLOSE,
-            label: "exit typing (^])",
-            color: T::GREEN,
-            primary: true,
-        });
-        btns.push(ActionBtn {
-            key: "jump",
-            icon: T::ICON_TERM,
-            label: "jump",
-            color: T::CYAN,
-            primary: false,
-        });
-        btns.push(ActionBtn {
-            key: "close",
-            icon: T::ICON_CLOSE,
-            label: "back",
-            color: T::OV1,
-            primary: false,
-        });
+        btns.push((
+            "exit_type",
+            ActionBtn {
+                key: "^]",
+                icon: T::ICON_CLOSE,
+                label: "stop typing",
+                color: T::GREEN,
+                primary: true,
+            },
+        ));
+        btns.push((
+            "jump",
+            ActionBtn {
+                key: "↵",
+                icon: T::ICON_TERM,
+                label: "jump",
+                color: T::CYAN,
+                primary: false,
+            },
+        ));
+        btns.push((
+            "close",
+            ActionBtn {
+                key: "×",
+                icon: T::ICON_CLOSE,
+                label: "back",
+                color: T::OV1,
+                primary: false,
+            },
+        ));
     } else {
         let can_type = peek.interactive && !peek.closed && peek.error.is_empty();
         if can_type {
-            btns.push(ActionBtn {
-                key: "i",
-                icon: T::ICON_TERM,
-                label: "type",
-                color: T::GREEN,
-                primary: true,
-            });
+            btns.push((
+                "i",
+                ActionBtn {
+                    key: "i",
+                    icon: T::ICON_TERM,
+                    label: "type",
+                    color: T::GREEN,
+                    primary: true,
+                },
+            ));
         }
-        btns.push(ActionBtn {
-            key: "↵",
-            icon: T::ICON_CHECK,
-            label: "jump",
-            color: T::CYAN,
-            primary: !can_type,
-        });
-        btns.push(ActionBtn {
-            key: "esc",
-            icon: T::ICON_CLOSE,
-            label: "back",
-            color: T::OV1,
-            primary: false,
-        });
+        btns.push((
+            "↵",
+            ActionBtn {
+                key: "↵",
+                icon: T::ICON_CHECK,
+                label: "jump",
+                color: T::CYAN,
+                primary: !can_type,
+            },
+        ));
+        btns.push((
+            "esc",
+            ActionBtn {
+                key: "esc",
+                icon: T::ICON_CLOSE,
+                label: "back",
+                color: T::OV1,
+                primary: false,
+            },
+        ));
     }
 
     let hint_txt = if peek.typing {
@@ -670,141 +700,185 @@ fn render_peek_action_bar(
     } else {
         "0-resize live view "
     };
-    let hint_span = T::span_fg(hint_txt, T::OV0);
+    let hint_span = T::span_styled(hint_txt, Some(T::OV0), bg, false);
     let hw = T::display_width(hint_txt);
 
     let full_need: usize = btns
         .iter()
-        .map(|&b| T::spans_width(&T::button_spans(b, false, false)))
+        .map(|(_, b)| T::spans_width(&T::button_spans(*b, false, false)))
         .sum::<usize>()
         + btns.len().saturating_sub(1);
     let compact = full_need > iw.saturating_sub(hw + 1).max(1);
 
-    let mut segs = vec![Span::raw(" ")];
-    let mut x = 2u16;
-    for (i, btn) in btns.into_iter().enumerate() {
-        let bs = T::button_spans(btn, ctrl.hover_btn == btn.key, compact);
+    let mut segs = vec![T::span_styled(" ", None, bg, false)];
+    let mut x = modal.x + 2;
+    for (i, (hit_key, btn)) in btns.into_iter().enumerate() {
+        let bs = T::button_spans(btn, ctrl.hover_btn == hit_key, compact);
         let bw = T::spans_width(&bs);
         if T::spans_width(&segs) + usize::from(i > 0) + bw > iw {
             break;
         }
         if i > 0 {
-            segs.push(Span::raw(" "));
+            segs.push(T::span_styled(" ", None, bg, false));
             x += 1;
         }
-        hit_map.buttons.push((bar_y, x, x + bw as u16, btn.key));
+        hit_map.buttons.push((bar_y, x, x + bw as u16, hit_key));
         segs.extend(bs);
         x += bw as u16;
     }
     let used = T::spans_width(&segs);
     if used + hw <= iw {
-        segs.push(Span::raw(" ".repeat(iw - used - hw)));
+        segs.push(T::span_styled(" ".repeat(iw - used - hw), None, bg, false));
         segs.push(hint_span);
     }
-    T::render_spans(buf, 1, bar_y, inner_w, segs, None, None);
+    T::render_spans(buf, modal.x + 1, bar_y, inner_w, segs, bg, None);
 }
 
-fn render_peek_bottom_border(buf: &mut Buffer, y: u16, cols: u16, accent: Color, note: &str) {
+fn render_peek_bottom_border(
+    buf: &mut Buffer,
+    modal: Rect,
+    y: u16,
+    accent: Color,
+    note: &str,
+) {
+    let cols = modal.width;
     let inner = cols.saturating_sub(2) as usize;
+    let bg = Some(T::BASE);
     let clean = T::ensure_pua_spacing(&note.split_whitespace().collect::<Vec<_>>().join(" "));
     if clean.is_empty() || inner < 6 {
         T::render_spans(
             buf,
-            0,
+            modal.x,
             y,
             cols,
-            vec![T::span_fg(format!("╰{}╯", "─".repeat(inner)), accent)],
-            None,
+            vec![T::span_styled(
+                format!("╰{}╯", "─".repeat(inner)),
+                Some(accent),
+                bg,
+                false,
+            )],
+            bg,
             None,
         );
         return;
     }
     let mut segs = vec![
-        T::span_fg("╰─ ", accent),
-        T::span_fg(T::truncate(&clean, inner.saturating_sub(4).max(2)), T::SUB1),
-        Span::raw(" "),
+        T::span_styled("╰─ ", Some(accent), bg, false),
+        T::span_styled(
+            T::truncate(&clean, inner.saturating_sub(4).max(2)),
+            Some(T::SUB1),
+            bg,
+            false,
+        ),
+        T::span_styled(" ", None, bg, false),
     ];
     let fill = (cols as usize).saturating_sub(T::spans_width(&segs) + 1);
-    segs.push(T::span_fg("─".repeat(fill), accent));
-    segs.push(T::span_fg("╯", accent));
-    T::render_spans(buf, 0, y, cols, segs, None, None);
+    segs.push(T::span_styled("─".repeat(fill), Some(accent), bg, false));
+    segs.push(T::span_styled("╯", Some(accent), bg, false));
+    T::render_spans(buf, modal.x, y, cols, segs, bg, None);
 }
 
-pub fn render_peek_frame(
+/// Render Live Peek as a floating centered modal over the dimmed 3-column Hub.
+pub fn render_peek_modal(
     buf: &mut Buffer,
     area: Rect,
     ctrl: &HubController,
     peek: &PeekState,
-) -> FrameLayout {
-    let cols = area.width.max(8);
-    let term_rows = area.height.max(HUB_MIN_ROWS);
-    let inner_w = cols.saturating_sub(2).max(1);
-    let body_h = term_rows.saturating_sub(4).max(1);
-    let accent = peek_accent(peek);
+    hit_map: &mut HitMap,
+) -> Option<(u16, u16)> {
+    hit_map.buttons.clear();
+    hit_map.delete_hits.clear();
+    crate::hub::ui::dim_buffer(buf, area);
 
-    let mut hit_map = HitMap {
-        peek_view_h: body_h,
-        ..HitMap::default()
+    let (mw, mh) = if area.width >= 36 && area.height >= 10 {
+        let pad_x = (area.width / 16).clamp(2, 6);
+        let pad_y = if area.height >= 24 { 2 } else { 1 };
+        (
+            area.width.saturating_sub(pad_x * 2).max(20),
+            area.height.saturating_sub(pad_y * 2).max(6),
+        )
+    } else {
+        (area.width.max(8), area.height.max(HUB_MIN_ROWS))
     };
+    let mx = area.x + area.width.saturating_sub(mw) / 2;
+    let my = area.y + area.height.saturating_sub(mh) / 2;
+    let modal = Rect::new(mx, my, mw, mh);
 
-    render_peek_top_border(buf, cols, peek, accent, ctrl.anim_frame);
+    let inner_w = modal.width.saturating_sub(2).max(1);
+    let body_h = modal.height.saturating_sub(4).max(1);
+    let accent = peek_accent(peek);
+    let bg = Some(T::BASE);
 
-    let body = Rect::new(1, 1, inner_w, body_h);
+    hit_map.modal_rect = Some(modal);
+    hit_map.peek_view_h = body_h;
+
+    render_peek_top_border(buf, modal, peek, accent, ctrl.anim_frame);
+
+    let body = Rect::new(modal.x + 1, modal.y + 1, inner_w, body_h);
     let cursor_xy = render_peek_body(buf, body, peek, ctrl.anim_frame);
 
     for row in 0..body_h {
-        let y = 1 + row;
-        T::render_spans(buf, 0, y, 1, vec![T::span_fg("│", accent)], None, None);
-        if cols >= 2 {
+        let y = modal.y + 1 + row;
+        T::render_spans(
+            buf,
+            modal.x,
+            y,
+            1,
+            vec![T::span_styled("│", Some(accent), bg, false)],
+            bg,
+            None,
+        );
+        if modal.width >= 2 {
             T::render_spans(
                 buf,
-                cols - 1,
+                modal.right() - 1,
                 y,
                 1,
-                vec![T::span_fg("│", accent)],
-                None,
+                vec![T::span_styled("│", Some(accent), bg, false)],
+                bg,
                 None,
             );
         }
     }
 
-    let sep_y = 1 + body_h;
+    let sep_y = modal.y + 1 + body_h;
     let bar_y = sep_y + 1;
     let bot_y = bar_y + 1;
-    hit_map.sep_y = sep_y;
-    hit_map.bar_y = bar_y;
-    hit_map.bot_y = bot_y;
-    render_peek_action_bar(buf, ctrl, peek, accent, inner_w, sep_y, bar_y, &mut hit_map);
+    render_peek_action_bar(
+        buf, modal, ctrl, peek, accent, inner_w, sep_y, bar_y, hit_map,
+    );
 
-    if bar_y < term_rows {
-        T::render_spans(buf, 0, bar_y, 1, vec![T::span_fg("│", accent)], None, None);
-        if cols >= 2 {
+    if bar_y < modal.bottom() {
+        T::render_spans(
+            buf,
+            modal.x,
+            bar_y,
+            1,
+            vec![T::span_styled("│", Some(accent), bg, false)],
+            bg,
+            None,
+        );
+        if modal.width >= 2 {
             T::render_spans(
                 buf,
-                cols - 1,
+                modal.right() - 1,
                 bar_y,
                 1,
-                vec![T::span_fg("│", accent)],
-                None,
+                vec![T::span_styled("│", Some(accent), bg, false)],
+                bg,
                 None,
             );
         }
     }
 
-    if bot_y < term_rows {
+    if bot_y < modal.bottom() {
         let note = if peek.closed && !peek.close_reason.is_empty() && !peek.finished {
             format!("stream closed: {}", peek.close_reason)
         } else {
             String::new()
         };
-        render_peek_bottom_border(buf, bot_y, cols, accent, &note);
+        render_peek_bottom_border(buf, modal, bot_y, accent, &note);
     }
 
-    FrameLayout {
-        hit_map,
-        rail_scroll: ctrl.rail_scroll,
-        tree_scroll: ctrl.tree_scroll,
-        agent_scroll: ctrl.agent_scroll,
-        cursor_xy,
-    }
+    cursor_xy
 }

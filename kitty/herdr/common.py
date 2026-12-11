@@ -187,18 +187,6 @@ def validate_session_name(raw: str) -> str:
     return name
 
 
-_MACHINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-
-
-def validate_machine_name(raw: str) -> str:
-    name = raw.strip()
-    if not name or not _MACHINE_NAME_RE.match(name) or name == "local":
-        raise ValueError(
-            f"Invalid machine name {raw!r}: use 1-32 of a-z, 0-9, '.', '_', '-'."
-        )
-    return name
-
-
 def split_session_display(session: str) -> tuple[str | None, str]:
     if ":" in session:
         machine, name = session.split(":", 1)
@@ -397,14 +385,10 @@ def encode_hub_hidden_dcs() -> bytes:
     return encode_hub_dcs({"herdr": "hidden"})
 
 
-def encode_hub_reply_dcs(
-    req_id: int, *, error: str | None = None, machine: str | None = None
-) -> bytes:
+def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
     payload: dict[str, Any] = {"herdr": "reply", "id": req_id}
     if error is not None:
         payload["error"] = error
-    if machine:
-        payload["machine"] = machine
     return encode_hub_dcs(payload)
 
 

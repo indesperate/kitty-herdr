@@ -1,19 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const USER_VAR_HC_ACTION: &str = "hc_act";
 pub const HUB_VIEW_INBOX: &str = "inbox";
 pub const HUB_VIEW_TREE: &str = "tree";
-
-fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 pub fn normalize_hub_view(raw: &str) -> &'static str {
     if raw == HUB_VIEW_TREE {
@@ -23,11 +14,100 @@ pub fn normalize_hub_view(raw: &str) -> &'static str {
     }
 }
 
-/// Encode an outgoing JSON action as Kitty OSC 1337 `SetUserVar=hc_act=<b64>\x07`.
-pub fn encode_hub_osc(payload: &Value) -> String {
+/// Encode an outgoing action payload as Kitty OSC 1337 `SetUserVar=hc_act=<b64>\x07`.
+pub fn encode_hub_osc<T: Serialize>(payload: &T) -> String {
     let raw = serde_json::to_vec(payload).unwrap_or_default();
     let encoded = B64.encode(raw);
     format!("\x1b]1337;SetUserVar={USER_VAR_HC_ACTION}={encoded}\x07")
+}
+
+/// Outgoing Dock Bar actions sent to Kitty Boss via OSC 1337.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BarAction {
+    BarReady,
+    ToggleHub { view: &'static str },
+    NewTab,
+    FocusTab { tab_id: i64 },
+    CloseTab { tab_id: i64 },
+    CycleTab { delta: i32 },
+    MoveTab { tab_id: i64, to_index: usize },
+}
+
+/// Outgoing Hub actions sent to Kitty Boss via OSC 1337.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum HubAction {
+    Ready,
+    Back,
+    SetView {
+        view: &'static str,
+    },
+    PeekStart {
+        hc_id: String,
+    },
+    PeekInput {
+        data_b64: String,
+    },
+    PeekStop,
+    Focus {
+        window_id: i64,
+    },
+    Open {
+        session: String,
+    },
+    Attach {
+        hc_id: String,
+        session: String,
+        is_task: bool,
+        cwd: String,
+        title: String,
+    },
+    Create {
+        session: String,
+    },
+    Rename {
+        session: String,
+        new_name: String,
+    },
+    Rm {
+        session: String,
+    },
+    RmTerminal {
+        hc_id: String,
+    },
+    RmTerminals {
+        hc_ids: Vec<String>,
+    },
+    NewPane {
+        session: String,
+        location: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    RerunTask {
+        hc_id: String,
+        line: String,
+        session: String,
+        cwd: String,
+    },
+}
+
+/// Outgoing Hub action envelope with optional request correlation `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HubOutgoing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub action: HubAction,
+}
+
+impl From<HubAction> for HubOutgoing {
+    fn from(action: HubAction) -> Self {
+        Self { id: None, action }
+    }
 }
 
 /// Incoming DCS `@kitty-cmd{...}` messages pushed from Kitty Boss.
@@ -42,132 +122,84 @@ pub enum BossMessage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct BarTab {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub tab_id: i64,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub active: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status_text: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub zoomed: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub needs_attention: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct BarState {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub session: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub tabs: Vec<BarTab>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub errors: usize,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub blocked: usize,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub working: usize,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub done: usize,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub hub_open: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status_notice: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct SnapshotMessage {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub entries: Vec<StatusEntry>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub session_panes: HashMap<String, Vec<StatusEntry>>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub session_tabs: HashMap<String, Vec<TabInfo>>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub machines: Vec<(String, String)>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub error: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub shown: bool,
-    #[serde(default)]
     pub view: Option<String>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub current_session: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ReplyMessage {
-    #[serde(default)]
     pub id: Option<u64>,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
-    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct PeekMessage {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub hc_id: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub op: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub data_b64: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub cols: u16,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub rows: u16,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub interactive: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub reason: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub finished: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct StatusEntry {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub key: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub section: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub state: String,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub progress: Option<i64>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub app: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub record_id: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub msg: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub session: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub tab_title: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub cwd: String,
-    #[serde(default)]
     pub window_id: Option<i64>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub hc_id: String,
-    #[serde(default)]
     pub exit_code: Option<i64>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status_counts: Vec<(String, usize)>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status_since_ms: u64,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub unseen: bool,
 }
 
@@ -200,14 +232,11 @@ fn default_bias() -> f64 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct TabInfo {
-    #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub panes: Vec<String>,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub active_hc_id: String,
-    #[serde(default)]
     pub splits: Option<SplitNode>,
 }
 
@@ -266,17 +295,29 @@ pub fn addr_machine(address: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn encodes_osc_1337_user_var() {
-        let payload = json!({"action": "bar_ready"});
-        let osc = encode_hub_osc(&payload);
+        let osc = encode_hub_osc(&BarAction::BarReady);
         assert!(osc.starts_with("\x1b]1337;SetUserVar=hc_act="));
         assert!(osc.ends_with('\x07'));
         let b64 = &osc["\x1b]1337;SetUserVar=hc_act=".len()..osc.len() - 1];
         let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
-        assert_eq!(decoded, payload);
+        assert_eq!(decoded, json!({"action": "bar_ready"}));
+
+        let hub_osc = encode_hub_osc(&HubOutgoing {
+            id: Some(7),
+            action: HubAction::Create {
+                session: "vps:dev".into(),
+            },
+        });
+        let b64 = &hub_osc["\x1b]1337;SetUserVar=hc_act=".len()..hub_osc.len() - 1];
+        let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            json!({"id": 7, "action": "create", "session": "vps:dev"})
+        );
     }
 
     #[test]

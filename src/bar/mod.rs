@@ -1,9 +1,8 @@
 pub mod ui;
 
 use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar};
-use crate::protocol::{BarState, BarTab, BossMessage};
+use crate::protocol::{BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_TREE};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
@@ -35,7 +34,7 @@ pub struct BarController {
     last_empty_click: Option<Instant>,
     pub pointer_hand: bool,
     pub dirty: bool,
-    outgoing: Vec<Value>,
+    outgoing: Vec<BarAction>,
 }
 
 impl BarController {
@@ -50,7 +49,7 @@ impl BarController {
         self.drag.filter(|d| d.active).map(|d| d.tab_id)
     }
 
-    pub fn take_actions(&mut self) -> Vec<Value> {
+    pub fn take_actions(&mut self) -> Vec<BarAction> {
         std::mem::take(&mut self.outgoing)
     }
 
@@ -69,10 +68,9 @@ impl BarController {
             TermEvent::MouseDrag { x, btn, .. } => self.handle_mouse_drag(x, btn, now),
             TermEvent::MouseUp { x, y, btn } => self.handle_mouse_up(x, y, btn),
             TermEvent::MouseWheel { up, .. } => {
-                self.outgoing.push(json!({
-                    "action": "cycle_tab",
-                    "delta": if up { -1 } else { 1 },
-                }));
+                self.outgoing.push(BarAction::CycleTab {
+                    delta: if up { -1 } else { 1 },
+                });
             }
             TermEvent::MouseClick { x, y, btn } => self.handle_mouse_click(x, y, btn, now),
             TermEvent::Key(_) | TermEvent::Text { .. } => {}
@@ -237,11 +235,10 @@ impl BarController {
                 expected_order,
                 at: now,
             });
-            self.outgoing.push(json!({
-                "action": "move_tab",
-                "tab_id": drag_tab_id,
-                "to_index": target_idx,
-            }));
+            self.outgoing.push(BarAction::MoveTab {
+                tab_id: drag_tab_id,
+                to_index: target_idx,
+            });
             self.dirty = true;
         }
     }
@@ -256,7 +253,7 @@ impl BarController {
                     .is_some_and(|t| now.saturating_duration_since(t) <= DOUBLE_CLICK_WINDOW)
                 {
                     self.last_empty_click = None;
-                    self.outgoing.push(json!({ "action": "new_tab" }));
+                    self.outgoing.push(BarAction::NewTab);
                 } else {
                     self.last_empty_click = Some(now);
                 }
@@ -268,44 +265,42 @@ impl BarController {
             HitKind::Session => {
                 self.clear_drag();
                 match btn {
-                    MouseBtn::Right => self
-                        .outgoing
-                        .push(json!({ "action": "toggle_hub", "view": "inbox" })),
-                    MouseBtn::Left => self
-                        .outgoing
-                        .push(json!({ "action": "toggle_hub", "view": "tree" })),
+                    MouseBtn::Right => self.outgoing.push(BarAction::ToggleHub {
+                        view: HUB_VIEW_INBOX,
+                    }),
+                    MouseBtn::Left => self.outgoing.push(BarAction::ToggleHub {
+                        view: HUB_VIEW_TREE,
+                    }),
                     _ => {}
                 }
             }
             HitKind::Alerts => {
                 self.clear_drag();
                 if matches!(btn, MouseBtn::Left | MouseBtn::Right) {
-                    self.outgoing
-                        .push(json!({ "action": "toggle_hub", "view": "inbox" }));
+                    self.outgoing.push(BarAction::ToggleHub {
+                        view: HUB_VIEW_INBOX,
+                    });
                 }
             }
             HitKind::NewTab => {
                 self.clear_drag();
                 if btn == MouseBtn::Left {
-                    self.outgoing.push(json!({ "action": "new_tab" }));
+                    self.outgoing.push(BarAction::NewTab);
                 }
             }
             HitKind::Close => {
                 self.clear_drag();
                 if matches!(btn, MouseBtn::Left | MouseBtn::Middle) {
-                    self.outgoing
-                        .push(json!({ "action": "close_tab", "tab_id": h.tab_id }));
+                    self.outgoing.push(BarAction::CloseTab { tab_id: h.tab_id });
                 }
             }
             HitKind::Tab => match btn {
                 MouseBtn::Middle => {
                     self.clear_drag();
-                    self.outgoing
-                        .push(json!({ "action": "close_tab", "tab_id": h.tab_id }));
+                    self.outgoing.push(BarAction::CloseTab { tab_id: h.tab_id });
                 }
                 MouseBtn::Left => {
-                    self.outgoing
-                        .push(json!({ "action": "focus_tab", "tab_id": h.tab_id }));
+                    self.outgoing.push(BarAction::FocusTab { tab_id: h.tab_id });
                     if self.state.tabs.len() > 1 {
                         self.drag = Some(TabDrag {
                             tab_id: h.tab_id,
@@ -328,7 +323,7 @@ pub fn run() -> io::Result<()> {
     let mut frame: usize = 0;
     let mut next_anim: Option<Instant> = None;
 
-    host.emit_action(&json!({ "action": "bar_ready" }))?;
+    host.emit_action(&BarAction::BarReady)?;
 
     loop {
         if ctrl.dirty {
@@ -527,10 +522,7 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(
-            ctrl.take_actions(),
-            vec![json!({ "action": "focus_tab", "tab_id": 1 })]
-        );
+        assert_eq!(ctrl.take_actions(), vec![BarAction::FocusTab { tab_id: 1 }]);
         assert!(ctrl.drag.is_none());
 
         // Multiple tabs: click arms drag inactive; 0-cell drag stays inactive; >=1 cell activates.
@@ -551,10 +543,7 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(
-            ctrl.take_actions(),
-            vec![json!({ "action": "focus_tab", "tab_id": 1 })]
-        );
+        assert_eq!(ctrl.take_actions(), vec![BarAction::FocusTab { tab_id: 1 }]);
         assert_eq!(
             ctrl.drag,
             Some(TabDrag {
@@ -619,10 +608,7 @@ mod tests {
             t0,
         );
         assert!(ctrl.drag.is_none());
-        assert_eq!(
-            ctrl.take_actions(),
-            vec![json!({ "action": "close_tab", "tab_id": 1 })]
-        );
+        assert_eq!(ctrl.take_actions(), vec![BarAction::CloseTab { tab_id: 1 }]);
     }
 
     #[test]
@@ -680,7 +666,10 @@ mod tests {
         assert_eq!(tab_ids(&ctrl), vec![20, 10, 30]);
         assert_eq!(
             ctrl.take_actions(),
-            vec![json!({ "action": "move_tab", "tab_id": 10, "to_index": 1 })]
+            vec![BarAction::MoveTab {
+                tab_id: 10,
+                to_index: 1,
+            }]
         );
         assert!(ctrl.dirty);
 
@@ -696,7 +685,10 @@ mod tests {
         assert_eq!(tab_ids(&ctrl), vec![20, 30, 10]);
         assert_eq!(
             ctrl.take_actions(),
-            vec![json!({ "action": "move_tab", "tab_id": 10, "to_index": 2 })]
+            vec![BarAction::MoveTab {
+                tab_id: 10,
+                to_index: 2,
+            }]
         );
 
         // Re-render and drag left all the way past tab 20's midpoint back to index 0.
@@ -714,7 +706,10 @@ mod tests {
         assert_eq!(tab_ids(&ctrl), vec![10, 20, 30]);
         assert_eq!(
             ctrl.take_actions(),
-            vec![json!({ "action": "move_tab", "tab_id": 10, "to_index": 0 })]
+            vec![BarAction::MoveTab {
+                tab_id: 10,
+                to_index: 0,
+            }]
         );
     }
 
@@ -954,7 +949,10 @@ mod tests {
         assert_eq!(ctrl.hover, BarHover::default());
         assert_eq!(
             ctrl.take_actions(),
-            vec![json!({ "action": "move_tab", "tab_id": 1, "to_index": 1 })]
+            vec![BarAction::MoveTab {
+                tab_id: 1,
+                to_index: 1,
+            }]
         );
 
         // Micro-jitter 1 cell left at mid2 - 1 must NOT oscillate back to [1, 2]!
