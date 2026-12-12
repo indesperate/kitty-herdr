@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -7,12 +8,15 @@ from typing import TYPE_CHECKING, Any
 from .common import (
     RECOVERABLE_ERRORS,
     SessionSnapshot,
+    cancel_kitty_timer,
     encode_hub_hidden_dcs,
+    encode_hub_preview_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     log_kitty_error,
     normalize_hub_view,
     parse_session_spec,
+    schedule_kitty_timer,
 )
 
 if TYPE_CHECKING:
@@ -22,6 +26,32 @@ if TYPE_CHECKING:
     from .rpc import HerdrClient
     from .sessions import SessionManager
     from .windows import WindowRegistry
+
+_PREVIEW_MAX_LINES = 40
+_PREVIEW_LINE_MAX_CHARS = 2048
+_PREVIEW_REFRESH_SECS = 0.25
+_ANSI_STRIP_RE = re.compile(
+    r"\x1b(?:\[[0-9:;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|.)"
+)
+
+
+def capture_window_preview(
+    win: Any, *, max_lines: int = _PREVIEW_MAX_LINES
+) -> list[str]:
+    if win is None or max_lines <= 0:
+        return []
+    try:
+        raw = str(win.as_text(as_ansi=True, add_history=False) or "")
+    except (AttributeError, RuntimeError, TypeError):
+        return []
+    if not raw:
+        return []
+    lines = [line.rstrip("\r") for line in raw.splitlines()]
+    while lines and not _ANSI_STRIP_RE.sub("", lines[-1]).strip():
+        lines.pop()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
 
 
 class HubBridge:
@@ -50,6 +80,9 @@ class HubBridge:
         self._last_hub_push_at = 0.0
         self._ready_hub_wids: set[int] = set()
         self._hub_last_snapshot: str | None = None
+        self._inspect_targets: dict[int, int] = {}
+        self._last_preview: dict[int, tuple[int, list[str]]] = {}
+        self._preview_timer_id: int | None = None
         self._last_synced_kitty_state: (
             tuple[
                 list[str],
@@ -70,12 +103,70 @@ class HubBridge:
 
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_hub_wids.discard(wid)
+        self._clear_hub_inspect_target(wid)
 
     def _write_to_hub_window(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
         if not ok:
             self._ready_hub_wids.discard(wid)
+            self._clear_hub_inspect_target(wid)
         return ok
+
+    def _stop_preview_timer(self) -> None:
+        timer_id = self._preview_timer_id
+        self._preview_timer_id = None
+        cancel_kitty_timer(timer_id)
+
+    def _ensure_preview_timer(self) -> None:
+        if self._preview_timer_id is None and self._inspect_targets and not self._is_shutting_down():
+            self._preview_timer_id = schedule_kitty_timer(
+                _PREVIEW_REFRESH_SECS, self._on_preview_timer, repeats=True
+            )
+
+    def _clear_hub_inspect_target(self, hub_wid: int) -> None:
+        self._inspect_targets.pop(hub_wid, None)
+        self._last_preview.pop(hub_wid, None)
+        if not self._inspect_targets:
+            self._stop_preview_timer()
+
+    def _push_preview(self, hub_wid: int, target_wid: int, *, force: bool) -> None:
+        if self._is_shutting_down() or hub_wid not in self._ready_hub_wids:
+            self._clear_hub_inspect_target(hub_wid)
+            return
+        win = self._windows.boss.window_id_map.get(target_wid)
+        lines = (
+            capture_window_preview(win)
+            if win is not None and not self._hub.is_float_window(win)
+            else []
+        )
+        key = (target_wid, lines)
+        if not force and self._last_preview.get(hub_wid) == key:
+            return
+        if self._write_to_hub_window(
+            hub_wid, encode_hub_preview_dcs(target_wid, lines)
+        ):
+            self._last_preview[hub_wid] = key
+
+    def _set_hub_inspect_target(self, hub_wid: int, target_wid: int | None) -> None:
+        if target_wid is None:
+            self._clear_hub_inspect_target(hub_wid)
+            return
+        self._inspect_targets[hub_wid] = target_wid
+        self._push_preview(hub_wid, target_wid, force=True)
+        self._ensure_preview_timer()
+
+    def _on_preview_timer(self, _timer_id: int | None) -> None:
+        if self._is_shutting_down() or not self._inspect_targets:
+            self._stop_preview_timer()
+            return
+        for hub_wid, target_wid in list(self._inspect_targets.items()):
+            hub_win = self._windows.boss.window_id_map.get(hub_wid)
+            if hub_win is None or not self._hub.is_float_visible(hub_win):
+                self._clear_hub_inspect_target(hub_wid)
+                continue
+            self._push_preview(hub_wid, target_wid, force=False)
+        if not self._inspect_targets:
+            self._stop_preview_timer()
 
     def _hub_session_for_wid(self, hub_wid: int | None) -> str:
         if hub_wid is None:
@@ -112,6 +203,7 @@ class HubBridge:
         if self._is_shutting_down() or hub_win is None:
             return
         hub_wid = int(hub_win.id)
+        self._clear_hub_inspect_target(hub_wid)
         if hub_wid in self._ready_hub_wids:
             self._write_to_hub_window(hub_wid, encode_hub_hidden_dcs())
         self.sync_kitty_state()
@@ -417,6 +509,12 @@ class HubBridge:
                 int(hub_win.os_window_id), str(payload["view"])
             )
             return
+        if action == "inspect":
+            raw_wid = payload.get("window_id")
+            self._set_hub_inspect_target(
+                hub_wid, int(raw_wid) if raw_wid is not None else None
+            )
+            return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
         try:
@@ -485,4 +583,7 @@ class HubBridge:
         )
 
     def shutdown(self) -> None:
+        self._stop_preview_timer()
+        self._inspect_targets.clear()
+        self._last_preview.clear()
         self._last_synced_kitty_state = None

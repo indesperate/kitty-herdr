@@ -158,12 +158,16 @@ def kitty_fdt() -> Any:
 
 
 def schedule_kitty_timer(
-    interval: float, callback: Callable[[int | None], None]
+    interval: float,
+    callback: Callable[[int | None], None],
+    *,
+    repeats: bool = False,
 ) -> int | None:
     try:
-        return int(kitty_fdt().add_timer(callback, interval, False))
+        return int(kitty_fdt().add_timer(callback, interval, repeats))
     except (ImportError, RuntimeError):
-        callback(None)
+        if not repeats:
+            callback(None)
         return None
 
 
@@ -253,6 +257,12 @@ def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
     if error is not None:
         payload["error"] = error
     return encode_hub_dcs(payload)
+
+
+def encode_hub_preview_dcs(window_id: int, lines: list[str]) -> bytes:
+    return encode_hub_dcs(
+        {"herdr": "preview", "window_id": int(window_id), "lines": lines}
+    )
 
 
 def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:

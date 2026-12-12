@@ -1,3 +1,4 @@
+pub mod ansi;
 pub mod model;
 pub mod state;
 pub mod tiles;
@@ -34,9 +35,9 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 }
                 ctrl.commit_render(
                     layout.hit_map,
-                    layout.rail_scroll,
                     layout.tree_scroll,
                     layout.agent_scroll,
+                    layout.inspected_window_id,
                 );
                 layout.cursor_xy
             })?;
@@ -137,7 +138,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 }
                 TermEvent::MouseDrag { .. } | TermEvent::MouseUp { .. } => {}
                 TermEvent::MouseLeave => {
-                    if ctrl.hover_rail.is_some()
+                    if ctrl.hover_host.is_some()
                         || !ctrl.hover_left.is_empty()
                         || !ctrl.hover_detail.is_empty()
                         || !ctrl.hover_btn.is_empty()
@@ -147,8 +148,8 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                         dirty = true;
                     }
                 }
-                TermEvent::MouseWheel { x, up, .. } => {
-                    if ctrl.handle_mouse_wheel(x, up) {
+                TermEvent::MouseWheel { x, y, up } => {
+                    if ctrl.handle_mouse_wheel(x, y, up) {
                         dirty = true;
                     }
                 }
@@ -162,6 +163,11 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 TermEvent::Boss(msg) => match *msg {
                     BossMessage::Snapshot(snap) => {
                         if ctrl.apply_snapshot(*snap) {
+                            dirty = true;
+                        }
+                    }
+                    BossMessage::Preview(preview) => {
+                        if ctrl.apply_preview(preview) {
                             dirty = true;
                         }
                     }
@@ -184,7 +190,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
 
 fn render_into(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> FrameLayout {
     if !ctrl.has_snapshot {
-        render_loading_frame(buf, area, ctrl.focused_pane, ctrl.anim_frame)
+        render_loading_frame(buf, area, ctrl.anim_frame)
     } else {
         render_frame(buf, area, ctrl)
     }

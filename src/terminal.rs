@@ -118,6 +118,7 @@ pub enum TermEvent {
     },
     MouseWheel {
         x: u16,
+        y: u16,
         up: bool,
     },
     Resize,
@@ -300,8 +301,16 @@ impl InputPerformer {
 
         if (cb & WHEEL_INDICATOR) != 0 {
             match cb & 3 {
-                0 => self.push_event(TermEvent::MouseWheel { x: cx, up: true }),
-                1 => self.push_event(TermEvent::MouseWheel { x: cx, up: false }),
+                0 => self.push_event(TermEvent::MouseWheel {
+                    x: cx,
+                    y: cy,
+                    up: true,
+                }),
+                1 => self.push_event(TermEvent::MouseWheel {
+                    x: cx,
+                    y: cy,
+                    up: false,
+                }),
                 _ => {}
             }
             return;
@@ -759,11 +768,11 @@ mod tests {
         ));
         assert!(matches!(
             events[3],
-            TermEvent::MouseWheel { x: 10, up: true }
+            TermEvent::MouseWheel { x: 10, y: _, up: true }
         ));
         assert!(matches!(
             events[4],
-            TermEvent::MouseWheel { x: 10, up: false }
+            TermEvent::MouseWheel { x: 10, y: _, up: false }
         ));
         assert!(matches!(events[5], TermEvent::MouseLeave));
     }

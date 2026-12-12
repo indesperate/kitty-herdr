@@ -8,8 +8,6 @@ use crate::theme::{self as T, ActionBtn};
 use ratatui::{layout::Rect, style::Color};
 use std::collections::HashMap;
 
-pub const SPLIT_MIN_COLS: usize = 64;
-pub const RAIL_MIN_COLS: usize = 76;
 pub const HUB_MIN_ROWS: u16 = 4;
 pub const MACHINE_LOCAL: &str = "";
 pub const CLOSE_SLOT: &str = " \u{00d7} ";
@@ -19,7 +17,6 @@ pub const DELETE_RESERVE_W: usize = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusCol {
-    Rail,
     Middle,
     Right,
 }
@@ -90,17 +87,17 @@ pub struct DeleteHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
-    pub rail_rows: HashMap<u16, String>,
+    pub host_pills: Vec<(u16, u16, u16, String)>,
+    pub host_bar_y: Option<u16>,
     pub left_rows: HashMap<u16, usize>,
     pub tiles: Vec<Tile>,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
     pub delete_hits: Vec<DeleteHit>,
-    pub rail_x0: u16,
-    pub rail_x1: u16,
     pub left_x0: u16,
     pub left_x1: u16,
     pub right_x0: u16,
     pub right_x1: u16,
+    pub body_y0: u16,
     pub body_y1: u16,
     pub inbox_div_y: Option<u16>,
     pub modal_rect: Option<Rect>,
@@ -108,6 +105,13 @@ pub struct HitMap {
 }
 
 impl HitMap {
+    pub fn hit_host_pill(&self, cx: u16, cy: u16) -> Option<&str> {
+        self.host_pills
+            .iter()
+            .find(|(y, x0, x1, _)| cy == *y && cx >= *x0 && cx < *x1)
+            .map(|(_, _, _, k)| k.as_str())
+    }
+
     pub fn hit_delete(&self, cx: u16, cy: u16) -> Option<&DeleteTarget> {
         self.delete_hits
             .iter()
@@ -130,45 +134,23 @@ impl HitMap {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameColors {
-    pub outer_l: Color,
-    pub sep_r: Color,
+    pub mid: Color,
     pub sep_v: Color,
-    pub outer_r: Color,
-    pub h_rail: Color,
-    pub h_mid: Color,
-    pub h_right: Color,
-    pub f_rail: bool,
+    pub right: Color,
     pub f_mid: bool,
+    pub f_right: bool,
 }
 
-pub fn frame_colors(
-    active_col: FocusCol,
-    show_rail: bool,
-    show_right: bool,
-    in_normal: bool,
-) -> FrameColors {
-    let f_rail = in_normal && show_rail && active_col == FocusCol::Rail;
+pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
     let f_mid = in_normal && active_col == FocusCol::Middle;
-    let f_right = in_normal && show_right && active_col == FocusCol::Right;
+    let f_right = in_normal && active_col == FocusCol::Right;
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
-        outer_l: if if show_rail { f_rail } else { f_mid } {
-            fc
-        } else {
-            bc
-        },
-        sep_r: if f_rail || f_mid { fc } else { bc },
+        mid: if f_mid { fc } else { bc },
         sep_v: if f_mid || f_right { fc } else { bc },
-        outer_r: if if show_right { f_right } else { f_mid } {
-            fc
-        } else {
-            bc
-        },
-        h_rail: if f_rail { fc } else { bc },
-        h_mid: if f_mid { fc } else { bc },
-        h_right: if f_right { fc } else { bc },
-        f_rail,
+        right: if f_right { fc } else { bc },
         f_mid,
+        f_right,
     }
 }
 
@@ -477,10 +459,6 @@ pub fn actions_for(
     focus_col: FocusCol,
     snapshot: &StatusSnapshot,
 ) -> Vec<ActionBtn> {
-    if focus_col == FocusCol::Rail {
-        return Vec::new();
-    }
-
     let Some(row) = row else {
         return vec![ActionBtn {
             key: "a",

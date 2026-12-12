@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kitty"))
@@ -114,6 +115,87 @@ class PasteTests(unittest.TestCase):
         reply = client.put_files_async.call_args.kwargs["on_reply"]
         reply({"paths": ["/remote/it's here.png"], "refused": []})
         win.paste_text.assert_called_once_with("'/remote/it'\\''s here.png' ")
+
+
+class PreviewTests(unittest.TestCase):
+    def test_capture_window_preview_trims_trailing_blank_lines_and_keeps_ansi(self) -> None:
+        from herdr.hub_bridge import capture_window_preview
+
+        win = Mock()
+        win.as_text.return_value = (
+            "\x1b[32mline1\x1b[0m\r\n"
+            "\x1b[1;31mline2\x1b[0m\n"
+            "\x1b[0m   \n"
+            "\n"
+        )
+        self.assertEqual(
+            capture_window_preview(win, max_lines=5),
+            ["\x1b[32mline1\x1b[0m", "\x1b[1;31mline2\x1b[0m"],
+        )
+        self.assertEqual(
+            capture_window_preview(win, max_lines=1),
+            ["\x1b[1;31mline2\x1b[0m"],
+        )
+
+    def test_hub_bridge_streams_deduplicated_preview_and_cancels_timer_on_hide(self) -> None:
+        from herdr.common import encode_hub_preview_dcs
+        from herdr.hub_bridge import HubBridge
+
+        hub_win = SimpleNamespace(id=99, os_window_id=1)
+        pane_win = SimpleNamespace(id=10, as_text=Mock(return_value="\x1b[36mhi\x1b[0m\n\n"))
+        windows = Mock()
+        windows.boss.window_id_map = {99: hub_win, 10: pane_win}
+        windows.boss.child_monitor.needs_write.return_value = True
+        windows.window_tm.return_value = None
+        hub = Mock()
+        hub.is_float_window.return_value = False
+        hub.is_float_visible.return_value = True
+        hub.view_for_os_window.return_value = "tree"
+        bridge = HubBridge(
+            windows,
+            hub,
+            Mock(),
+            Mock(),
+            on_bar_dirty=Mock(),
+            on_snapshot_counts=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+        bridge._ready_hub_wids.add(99)
+
+        scheduled: list[Any] = []
+
+        def fake_schedule(_interval: float, cb: Any, *, repeats: bool = False) -> int:
+            self.assertTrue(repeats)
+            scheduled.append(cb)
+            return 777
+
+        with (
+            patch("herdr.hub_bridge.schedule_kitty_timer", side_effect=fake_schedule),
+            patch("herdr.hub_bridge.cancel_kitty_timer") as cancel_timer,
+        ):
+            bridge.handle_hub_osc(hub_win, {"action": "inspect", "window_id": 10})
+            windows.boss.child_monitor.needs_write.assert_called_once_with(
+                99, encode_hub_preview_dcs(10, ["\x1b[36mhi\x1b[0m"])
+            )
+            self.assertEqual(len(scheduled), 1)
+
+            # Unchanged screen content on timer tick writes nothing.
+            scheduled[0](777)
+            self.assertEqual(windows.boss.child_monitor.needs_write.call_count, 1)
+
+            # Changed screen content pushes updated preview.
+            pane_win.as_text.return_value = "\x1b[32mdone\x1b[0m\n"
+            scheduled[0](777)
+            self.assertEqual(windows.boss.child_monitor.needs_write.call_count, 2)
+            self.assertEqual(
+                windows.boss.child_monitor.needs_write.call_args.args,
+                (99, encode_hub_preview_dcs(10, ["\x1b[32mdone\x1b[0m"])),
+            )
+
+            # Hiding Hub cancels timer and clears inspect target.
+            bridge.notify_hub_hidden(hub_win)
+            cancel_timer.assert_called_once_with(777)
 
 
 if __name__ == "__main__":

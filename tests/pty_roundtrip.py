@@ -25,6 +25,7 @@ from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
     encode_hub_hidden_dcs,
+    encode_hub_preview_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     encode_toast_dcs,
@@ -265,6 +266,19 @@ def test_hub(bin_path: str) -> None:
             },
             separators=(",", ":"),
         )
+        def wait_for_action(prior: bytes, expected: dict) -> None:
+            seen = [
+                decode_hub_osc_value(base64.b64decode(m).decode("utf-8"))
+                for m in OSC_RE.findall(prior)
+            ]
+            deadline = time.monotonic() + 1.5
+            while expected not in seen and time.monotonic() < deadline:
+                _, more = read_osc_actions(
+                    fd, wait_count=1, timeout=max(0.05, deadline - time.monotonic())
+                )
+                seen.extend(more)
+            assert expected in seen, f"expected {expected!r} in {seen!r}"
+
         os.write(
             fd,
             encode_hub_snapshot_dcs(
@@ -272,7 +286,16 @@ def test_hub(bin_path: str) -> None:
             ),
         )
         rendered = read_until_bytes(fd, b"vps", timeout=1.5)
-        assert b"vps" in rendered, f"expected machine rail to render: {rendered!r}"
+        assert b"vps" in rendered, f"expected top host bar to render: {rendered!r}"
+        wait_for_action(rendered, {"action": "inspect", "window_id": 10})
+        os.write(
+            fd,
+            encode_hub_preview_dcs(10, ["\x1b[32mLIVE_PEEK_OK\x1b[0m"]),
+        )
+        preview_rendered = read_until_bytes(fd, b"LIVE_PEEK_OK", timeout=1.5)
+        assert b"LIVE_PEEK_OK" in preview_rendered, (
+            f"expected live ANSI preview to render: {preview_rendered!r}"
+        )
 
         # Press 'a', type 'new-sx', press raw Backspace (0x7f), press Enter -> emits `create` for 'new-s'.
         os.write(fd, b"anew-sx\x7f\x1b[13u")
@@ -298,17 +321,15 @@ def test_hub(bin_path: str) -> None:
         assert b"Approve?" in rendered, (
             f"expected inbox entry to render: {rendered!r}"
         )
+        wait_for_action(rendered, {"action": "inspect", "window_id": 10})
 
-        # Read-only machine rail: moving into rail ('h') and pressing a/r/x emits no machine CRUD.
-        os.write(fd, b"harxl")
-        time.sleep(0.05)
-
-        # Native float Peek: pressing 'p' on inbox row emits `{"action":"peek","hc_id":"t1"}` and hides Hub.
+        # Native float Peek: pressing 'p' on inbox row clears inspect and emits `peek` for `t1`.
         os.write(fd, b"p")
-        _, acts = read_osc_actions(fd, wait_count=1)
-        assert acts == [{"action": "peek", "hc_id": "t1"}], (
-            f"expected native peek action (and no machine CRUD): {acts!r}"
-        )
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert acts == [
+            {"action": "inspect", "window_id": None},
+            {"action": "peek", "hc_id": "t1"},
+        ], f"expected inspect clear + native peek action: {acts!r}"
 
         # Re-show Hub via Hidden + shown=True snapshot, then Escape emits `back`.
         os.write(fd, encode_hub_hidden_dcs())
@@ -319,12 +340,14 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="inbox", current_session="dev"
             ),
         )
-        read_until_bytes(fd, b"Approve?", timeout=1.5)
+        rendered = read_until_bytes(fd, b"Approve?", timeout=1.5)
+        wait_for_action(rendered, {"action": "inspect", "window_id": 10})
         os.write(fd, b"\x1b[27u")
-        _, acts = read_osc_actions(fd, wait_count=1)
-        assert acts and acts[0] == {"action": "back"}, (
-            f"expected back on Escape: {acts!r}"
-        )
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert acts == [
+            {"action": "inspect", "window_id": None},
+            {"action": "back"},
+        ], f"expected inspect clear + back on Escape: {acts!r}"
 
         # Clean exit on SIGTERM.
         proc.send_signal(signal.SIGTERM)
@@ -419,7 +442,7 @@ def main() -> None:
     test_bar(bin_path)
     print("  bar PTY roundtrip (clicks + status_notice + tab drag): OK")
     test_hub(bin_path)
-    print("  hub PTY roundtrip (snapshot + elapsed/unseen + read-only rail + native Peek): OK")
+    print("  hub PTY roundtrip (snapshot + live ANSI preview + top host bar + native Peek): OK")
     test_toast(bin_path)
     print("  toast PTY roundtrip (toast_ready + render + hover + jump/dismiss + hidden): OK")
 

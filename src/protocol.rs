@@ -68,6 +68,9 @@ pub enum HubAction {
     SetView {
         view: &'static str,
     },
+    Inspect {
+        window_id: Option<i64>,
+    },
     Peek {
         hc_id: String,
     },
@@ -127,9 +130,17 @@ impl From<HubAction> for HubOutgoing {
 pub enum BossMessage {
     Bar(BarState),
     Snapshot(Box<SnapshotMessage>),
+    Preview(PreviewMessage),
     Reply(ReplyMessage),
     Toast(ToastMessage),
     Hidden,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PreviewMessage {
+    pub window_id: i64,
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

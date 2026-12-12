@@ -1,9 +1,10 @@
+use crate::hub::ansi::parse_ansi_line;
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, ConfirmState, DELETE_MIN_W, DELETE_RESERVE_W, DeleteHit,
     DeleteTarget, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem,
-    Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS, actions_for, build_machine_items,
-    counts_from_primary, find_session_entry, frame_colors, highest_status, host_visual,
-    primary_inbox_entries, sub_agents_for, tabs_and_panes_for_row,
+    Mode, PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
+    find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
+    sub_agents_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, ordered_tile_hc_ids, render_tabs_tiles};
@@ -17,10 +18,10 @@ use std::time::{Duration, Instant};
 
 pub struct FrameLayout {
     pub hit_map: HitMap,
-    pub rail_scroll: usize,
     pub tree_scroll: usize,
     pub agent_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
+    pub inspected_window_id: Option<i64>,
 }
 
 fn is_elapsed_state(state: &str) -> bool {
@@ -126,31 +127,12 @@ fn global_status_spans(
     out
 }
 
-fn machine_badge_spans(m: &MachineItem, max_lbl: usize) -> Vec<Span<'static>> {
-    let offline = !matches!(m.state.as_str(), "connected" | "connecting");
-    let (m_icon, m_col) = host_visual(m.key == MACHINE_LOCAL, offline);
-    vec![
-        T::span_fg(m_icon, m_col),
-        T::span_styled(
-            format!(
-                "{}{} ",
-                T::icon_gap(m_icon),
-                T::truncate(&m.label, max_lbl.max(1))
-            ),
-            Some(if offline { T::OV1 } else { T::SUB1 }),
-            None,
-            !offline,
-        ),
-    ]
-}
-
 fn icon_rule_spans(
     width: usize,
     icon: &'static str,
     icon_col: Color,
     icon_bold: bool,
     rule_col: Color,
-    extra: Vec<Span<'static>>,
 ) -> Vec<Span<'static>> {
     let iw = T::display_width(icon);
     if width < 3 + iw {
@@ -161,7 +143,6 @@ fn icon_rule_spans(
         T::span_styled(icon, Some(icon_col), None, icon_bold),
         Span::raw(" "),
     ];
-    segs.extend(extra);
     let fill = width.saturating_sub(T::spans_width(&segs));
     segs.push(T::span_fg("─".repeat(fill), rule_col));
     segs
@@ -188,21 +169,71 @@ fn status_rule_spans(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_top_border(
+fn icon_status_rule_spans(
+    width: usize,
+    icon: &'static str,
+    icon_col: Color,
+    icon_bold: bool,
+    status: Option<Vec<Span<'static>>>,
+    rule_col: Color,
+) -> Vec<Span<'static>> {
+    let Some(st) = status else {
+        return icon_rule_spans(width, icon, icon_col, icon_bold, rule_col);
+    };
+    let mut left = Vec::new();
+    let iw = T::display_width(icon);
+    if width >= 3 + iw {
+        left.push(T::span_fg("─ ", rule_col));
+        left.push(T::span_styled(icon, Some(icon_col), None, icon_bold));
+        left.push(Span::raw(" "));
+    }
+    let mut right = vec![Span::raw(" ")];
+    right.extend(st);
+    right.push(T::span_fg(" ─", rule_col));
+    let lw = T::spans_width(&left);
+    let rw = T::spans_width(&right);
+    if lw + rw <= width {
+        let fill = width - lw - rw;
+        left.push(T::span_fg("─".repeat(fill), rule_col));
+        left.extend(right);
+        left
+    } else if rw <= width {
+        let mut out = vec![T::span_fg("─".repeat(width - rw), rule_col)];
+        out.extend(right);
+        out
+    } else {
+        right
+    }
+}
+
+fn render_top_outer_border(
     buf: &mut Buffer,
     cols: u16,
-    focused_pane: &str,
     counts: (usize, usize, usize, usize),
     frame: usize,
-    rail_w: u16,
+) {
+    let inner = cols.saturating_sub(2) as usize;
+    let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, frame);
+    let mut line = vec![T::span_fg("╭", T::BORDER)];
+    line.extend(status_rule_spans(inner, status, T::BORDER));
+    line.push(T::span_fg("╮", T::BORDER));
+    T::render_spans(buf, 0, 0, cols, line, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_column_header_border(
+    buf: &mut Buffer,
+    y: u16,
+    cols: u16,
+    focused_pane: &str,
     left_w: u16,
-    right_w: u16,
+    panes_w: u16,
+    peek_w: u16,
     fc: FrameColors,
-    machine_badge: Option<&MachineItem>,
+    is_top: bool,
+    status: Option<Vec<Span<'static>>>,
 ) {
     let in_tree = focused_pane == HUB_VIEW_TREE;
-    let mach_col = if fc.f_rail { T::CYAN } else { T::SUB1 };
     let sess_col = if fc.f_mid && in_tree {
         T::CYAN
     } else if in_tree {
@@ -210,80 +241,36 @@ fn render_top_border(
     } else {
         T::SURFACE2
     };
-    let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, frame);
+    let panes_col = if fc.f_right { T::CYAN } else { T::SUB1 };
+    let (l_corner, r_corner) = if is_top { ("╭", "╮") } else { ("├", "┤") };
 
-    let mut line = Vec::new();
-    if rail_w > 0 && right_w > 0 {
-        line.push(T::span_fg("╭", fc.outer_l));
-        line.extend(icon_rule_spans(
-            rail_w as usize,
-            T::ICON_REMOTE,
-            mach_col,
-            fc.f_rail,
-            fc.h_rail,
-            Vec::new(),
-        ));
-        line.push(T::span_fg("┬", fc.sep_r));
-        line.extend(icon_rule_spans(
-            left_w as usize,
-            T::ICON_SESSIONS,
-            sess_col,
-            in_tree,
-            fc.h_mid,
-            Vec::new(),
-        ));
-        line.push(T::span_fg("┬", fc.sep_v));
-        line.extend(status_rule_spans(right_w as usize, status, fc.h_right));
-        line.push(T::span_fg("╮", fc.outer_r));
-    } else if right_w > 0 {
-        let extra = if let Some(mb) = machine_badge
-            && left_w >= 14
-        {
-            machine_badge_spans(mb, (left_w as usize).saturating_sub(10).max(3))
-        } else {
-            Vec::new()
-        };
-        line.push(T::span_fg("╭", fc.outer_l));
-        line.extend(icon_rule_spans(
-            left_w as usize,
-            T::ICON_SESSIONS,
-            sess_col,
-            in_tree,
-            fc.h_mid,
-            extra,
-        ));
-        line.push(T::span_fg("┬", fc.sep_v));
-        line.extend(status_rule_spans(right_w as usize, status, fc.h_right));
-        line.push(T::span_fg("╮", fc.outer_r));
-    } else {
-        let inner = cols.saturating_sub(2) as usize;
-        line.push(T::span_fg("╭", fc.outer_l));
-        let mut left = vec![T::span_fg("─ ", fc.h_mid)];
-        let iw = T::display_width(T::ICON_SESSIONS);
-        if inner >= 3 + iw {
-            left.push(T::span_styled(
-                T::ICON_SESSIONS,
-                Some(sess_col),
-                None,
-                in_tree,
-            ));
-            left.push(Span::raw(" "));
-        }
-        if let Some(mb) = machine_badge
-            && inner >= 18
-        {
-            left.extend(machine_badge_spans(mb, 10));
-        }
-        let mut right = vec![Span::raw(" ")];
-        right.extend(status);
-        right.push(T::span_fg(" ─", fc.h_mid));
-        let fill = inner.saturating_sub(T::spans_width(&left) + T::spans_width(&right));
-        line.extend(left);
-        line.push(T::span_fg("─".repeat(fill), fc.h_mid));
-        line.extend(right);
-        line.push(T::span_fg("╮", fc.outer_r));
-    }
-    T::render_spans(buf, 0, 0, cols, line, None, None);
+    let mut line = vec![T::span_fg(l_corner, fc.mid)];
+    line.extend(icon_rule_spans(
+        left_w as usize,
+        T::ICON_SESSIONS,
+        sess_col,
+        in_tree,
+        fc.mid,
+    ));
+    line.push(T::span_fg("┬", fc.sep_v));
+    line.extend(icon_rule_spans(
+        panes_w as usize,
+        T::ICON_TAB,
+        panes_col,
+        fc.f_right,
+        fc.right,
+    ));
+    line.push(T::span_fg("┬", fc.right));
+    line.extend(icon_status_rule_spans(
+        peek_w as usize,
+        T::ICON_TERM,
+        T::SUB1,
+        false,
+        status,
+        T::BORDER,
+    ));
+    line.push(T::span_fg(r_corner, T::BORDER));
+    T::render_spans(buf, 0, y, cols, line, None, None);
 }
 
 fn render_bottom_border(buf: &mut Buffer, y: u16, cols: u16) {
@@ -508,97 +495,144 @@ fn append_card_close_slot(
     true
 }
 
-fn render_machine_rail(
-    buf: &mut Buffer,
-    area: Rect,
-    machines: &[MachineItem],
-    ctrl: &HubController,
-    hit_map: &mut HitMap,
-) -> usize {
-    let sel_idx = machines
-        .iter()
-        .position(|m| m.key == ctrl.active_machine)
-        .unwrap_or(0);
-    let height = area.height as usize;
-    let (card_h, vis_cap) = card_layout(height, height >= 4);
-    let r_scr = clamp_scroll(Some(sel_idx), ctrl.rail_scroll, machines.len(), vis_cap);
-    let rail_focus = ctrl.focus_col == FocusCol::Rail;
-    let seam = (card_h == 1).then_some(T::BLACK);
-
-    let mut cur_y = 0u16;
-    let end = (r_scr + vis_cap).min(machines.len());
-    for (pos, m) in machines[r_scr..end].iter().enumerate() {
-        if cur_y >= area.height {
-            break;
-        }
-        let idx = r_scr + pos;
-        let digit = (idx < 9).then_some(idx + 1);
-        let is_sel = m.key == ctrl.active_machine;
-        let row_hovered = ctrl.hover_rail.as_deref() == Some(m.key.as_str());
-        let is_hov = row_hovered && !is_sel;
-        let offline = !matches!(m.state.as_str(), "connected" | "connecting");
-        let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
-        let accent = (!offline).then(|| T::status_accent(&m.status)).flatten();
-        let bg = T::surface_bg(is_sel, rail_focus, is_hov, false, offline, accent);
-        let gutter = T::box_gutter(digit, is_sel, is_hov, rail_focus, bg, seam, accent);
-        let badge = if m.state == "connecting" {
-            vec![
-                T::span_full(
-                    format!(" {}", T::spinner_glyph(ctrl.anim_frame)),
-                    Some(T::YELLOW),
-                    Some(bg),
-                    false,
-                    seam,
-                ),
-                T::span_full(" ", None, Some(bg), false, seam),
-            ]
-        } else if !offline
-            && let Some(st_seg) = summary_icon_span(&m.status, bg, ctrl.anim_frame, seam)
-        {
-            vec![st_seg, T::span_full(" ", None, Some(bg), false, seam)]
+fn build_host_pill(
+    m: &MachineItem,
+    is_sel: bool,
+    is_hov: bool,
+    anim_frame: usize,
+) -> Vec<Span<'static>> {
+    let offline = !matches!(m.state.as_str(), "connected" | "connecting");
+    let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
+    let bg = if is_sel {
+        T::blend(icon_col, 0.24)
+    } else if is_hov {
+        T::blend(icon_col, 0.14)
+    } else if offline {
+        T::blend(T::RED, 0.08)
+    } else {
+        T::TILE_BG
+    };
+    let label_fg = if is_sel {
+        T::TEXT
+    } else if offline {
+        T::OV1
+    } else {
+        T::SUB1
+    };
+    let mut segs = vec![
+        if is_sel {
+            T::span_styled("▎ ", Some(icon_col), Some(bg), true)
         } else {
-            Vec::new()
-        };
-        let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
-        prefix.extend(gutter);
-        prefix.push(T::span_full(" ", None, Some(bg), false, seam));
-        prefix.push(T::span_full(
+            T::span_styled(" ", None, Some(bg), false)
+        },
+        T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
             Some(bg),
             false,
-            seam,
+        ),
+        T::span_styled(T::truncate(&m.label, 16), Some(label_fg), Some(bg), is_sel),
+    ];
+    if m.state == "connecting" {
+        segs.push(T::span_styled(
+            format!(" {}", T::spinner_glyph(anim_frame)),
+            Some(T::YELLOW),
+            Some(bg),
+            false,
         ));
-        let label_fg = if is_sel {
-            T::TEXT
-        } else if offline {
-            T::OV1
-        } else {
-            T::SUB1
-        };
-        let card_y = area.y + cur_y;
-        let drawn = draw_surface_card(
-            buf,
-            area.x,
-            card_y,
-            area.width,
-            card_h,
-            prefix,
-            &m.label,
-            label_fg,
-            is_sel,
-            badge,
-            bg,
-            seam,
-            1,
-            area.bottom(),
-        );
-        for off in 0..drawn {
-            hit_map.rail_rows.insert(card_y + off as u16, m.key.clone());
-        }
-        cur_y += drawn as u16;
+    } else if !offline
+        && let Some(st_seg) = summary_icon_span(&m.status, bg, anim_frame, None)
+    {
+        segs.push(st_seg);
     }
-    r_scr
+    segs.push(T::span_styled(" ", None, Some(bg), false));
+    segs
+}
+
+fn render_host_bar(
+    buf: &mut Buffer,
+    y: u16,
+    inner_w: u16,
+    machines: &[MachineItem],
+    ctrl: &HubController,
+    hit_map: &mut HitMap,
+) {
+    hit_map.host_bar_y = Some(y);
+    let iw = inner_w as usize;
+    if iw < 10 || machines.is_empty() {
+        return;
+    }
+
+    let sel_idx = machines
+        .iter()
+        .position(|m| m.key == ctrl.active_machine)
+        .unwrap_or(0);
+    let cap_span = |key: &str, hov: bool| {
+        let (fg, bg) = if hov {
+            (T::BASE, T::BLUE)
+        } else {
+            (T::BLUE, T::blend(T::BLUE, 0.25))
+        };
+        T::span_styled(format!(" {key} "), Some(fg), Some(bg), true)
+    };
+
+    let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
+        .iter()
+        .map(|m| {
+            let is_sel = m.key == ctrl.active_machine;
+            let is_hov = ctrl.hover_host.as_deref() == Some(m.key.as_str()) && !is_sel;
+            let spans = build_host_pill(m, is_sel, is_hov, ctrl.anim_frame);
+            let w = T::spans_width(&spans);
+            (m.key.clone(), spans, w)
+        })
+        .collect();
+
+    // Reserve `" "` + `" [ "` (3) + `" "` + pills + `" "` + `" ] "` (3) + `" "` = 10 cols chrome.
+    let pill_budget = iw.saturating_sub(10);
+    let mut start = sel_idx;
+    let mut end = sel_idx + 1;
+    let mut used = all_pills[sel_idx].2;
+    loop {
+        let mut grew = false;
+        if end < all_pills.len() && used + 1 + all_pills[end].2 <= pill_budget {
+            used += 1 + all_pills[end].2;
+            end += 1;
+            grew = true;
+        }
+        if start > 0 && used + 1 + all_pills[start - 1].2 <= pill_budget {
+            start -= 1;
+            used += 1 + all_pills[start].2;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let mut segs = vec![Span::raw(" ")];
+    let mut x = 2u16;
+    segs.push(cap_span("[", ctrl.hover_btn == "["));
+    hit_map.buttons.push((y, x, x + 3, "["));
+    x += 3;
+
+    for (key, spans, w) in all_pills.into_iter().skip(start).take(end - start) {
+        segs.push(Span::raw(" "));
+        x += 1;
+        hit_map.host_pills.push((y, x, x + w as u16, key));
+        segs.extend(spans);
+        x += w as u16;
+    }
+
+    segs.push(Span::raw(" "));
+    x += 1;
+    segs.push(cap_span("]", ctrl.hover_btn == "]"));
+    hit_map.buttons.push((y, x, x + 3, "]"));
+
+    let tail = iw.saturating_sub(T::spans_width(&segs));
+    if tail > 0 {
+        segs.push(Span::raw(" ".repeat(tail)));
+    }
+    T::render_spans(buf, 1, y, inner_w, segs, None, None);
 }
 
 fn render_left_pane(
@@ -1103,9 +1137,8 @@ fn resolve_inspected_pane<'a>(
     })
 }
 
-fn build_inspector_divider(
+fn build_inspector_header(
     width: usize,
-    rule_col: Color,
     hc_id: &str,
     is_open: bool,
     cwd: &str,
@@ -1114,85 +1147,120 @@ fn build_inspector_divider(
     let mut left: Vec<Span<'static>> = Vec::new();
     let hc_max = (width / 2).saturating_sub(8).max(4);
     if !hc_id.is_empty() && width >= 14 {
-        let short_hc = T::truncate(hc_id, hc_max);
         let (st_icon, st_col) = if is_open {
             ("●", T::GREEN)
         } else {
             ("○", T::OV1)
         };
-        left.push(T::span_fg("─ ", rule_col));
-        left.extend(T::chip_spans(st_icon, &short_hc, st_col));
-        left.push(T::span_fg(" ", rule_col));
+        left.push(Span::raw(" "));
+        left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
     }
     let left_w = T::spans_width(&left);
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let cwd_max = width.saturating_sub(left_w + 11);
+    let cwd_max = width.saturating_sub(left_w + 9);
     if !cwd.is_empty() && cwd_max >= 4 {
         let short = T::short_cwd(cwd, cwd_max, is_remote);
         if !short.is_empty() {
-            right.push(T::span_fg(" ", rule_col));
             right.extend(T::chip_spans(T::ICON_FOLDER, &short, T::PEACH));
-            right.push(T::span_fg(" ─", rule_col));
+            right.push(Span::raw(" "));
         }
     }
-    let right_w = T::spans_width(&right);
-    let fill = width.saturating_sub(left_w + right_w);
+    let fill = width.saturating_sub(left_w + T::spans_width(&right));
     if fill > 0 {
-        left.push(T::span_fg("─".repeat(fill), rule_col));
+        left.push(Span::raw(" ".repeat(fill)));
     }
     left.extend(right);
     left
 }
 
-fn push_cmd_lines(
+#[allow(clippy::too_many_arguments)]
+fn push_peek_tail(
     out: &mut Vec<Vec<Span<'static>>>,
-    cmd_text: &str,
-    inner_w: usize,
+    preview_lines: Option<&[String]>,
+    is_open: bool,
+    max_lines: usize,
+    content_w: usize,
     bar_col: Color,
     card_bg: Color,
     is_alert: bool,
 ) {
-    let icon_prefix = format!("{}{}", T::ICON_TERM, T::icon_gap(T::ICON_TERM));
-    let icon_w = T::display_width(&icon_prefix);
-    let wrap_w = inner_w.saturating_sub(4 + icon_w).max(8);
-    let wrapped = wrap_text(cmd_text, wrap_w);
-    for (i, wl) in wrapped.into_iter().take(2).enumerate() {
-        let mut segs = vec![
+    let prefix = || {
+        vec![
             Span::raw(" "),
             T::span_styled("▎", Some(bar_col), Some(card_bg), is_alert),
             T::span_styled(" ", None, Some(card_bg), false),
-        ];
-        if i == 0 {
-            segs.push(T::span_styled(
-                icon_prefix.clone(),
-                Some(T::CYAN),
+        ]
+    };
+    if let Some(lines) = preview_lines
+        && !lines.is_empty()
+    {
+        let avail = max_lines.saturating_sub(out.len());
+        let need_sep = !out.is_empty() && avail >= 3;
+        if need_sep {
+            let mut sep = prefix();
+            sep.push(T::span_styled(
+                "─".repeat(content_w),
+                Some(T::SURFACE1),
                 Some(card_bg),
                 false,
             ));
-        } else {
-            segs.push(T::span_styled(
-                " ".repeat(icon_w),
-                None,
-                Some(card_bg),
-                false,
-            ));
+            out.push(sep);
         }
-        segs.push(T::span_styled(wl, Some(T::TEXT), Some(card_bg), false));
-        out.push(segs);
+        let rows = avail.saturating_sub(usize::from(need_sep));
+        if rows == 0 {
+            return;
+        }
+        let skip = lines.len().saturating_sub(rows);
+        for raw in &lines[skip..] {
+            let mut segs = prefix();
+            segs.extend(parse_ansi_line(raw, content_w, card_bg));
+            out.push(segs);
+        }
+        for _ in (lines.len() - skip)..rows {
+            out.push(prefix());
+        }
+    } else if out.is_empty() && preview_lines.is_some() {
+        let mut row = prefix();
+        row.push(T::span_styled("(empty)", Some(T::OV1), Some(card_bg), false));
+        out.push(row);
+    } else if out.is_empty() && is_open {
+        let mut row = prefix();
+        row.push(T::span_styled(
+            "loading preview…",
+            Some(T::OV1),
+            Some(card_bg),
+            false,
+        ));
+        out.push(row);
+    } else if !is_open && out.len() < max_lines {
+        let mut hint = prefix();
+        hint.push(T::span_styled(
+            "detached · press ",
+            Some(T::OV1),
+            Some(card_bg),
+            false,
+        ));
+        hint.push(T::span_styled("p", Some(T::CYAN), Some(card_bg), true));
+        hint.push(T::span_styled(" to peek", Some(T::OV1), Some(card_bg), false));
+        out.push(hint);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_inspector(
     inspected: &InspectedPane<'_>,
+    inspected_wid: Option<i64>,
     row: &LeftRow,
     ctrl: &HubController,
     width: usize,
+    max_lines: usize,
     now_ms: u64,
     is_remote: bool,
     fallback_cwd: &str,
 ) -> Option<InspectorView> {
     let inner_w = width.saturating_sub(2).max(4);
+    let content_w = width.saturating_sub(5).max(4);
     let cwd = inspected
         .osc
         .map(|e| e.cwd.as_str())
@@ -1204,35 +1272,29 @@ fn build_inspector(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(fallback_cwd);
-    let is_open = inspected.osc.is_some_and(StatusEntry::is_open)
-        || inspected.pane.is_some_and(StatusEntry::is_open);
-    let pane_cmd = inspected
-        .pane
-        .map(|p| p.title.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
+    let is_open = inspected_wid.is_some();
+    let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
+    let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
 
     let Some(e) = inspected.osc else {
-        if inspected.hc_id.is_empty() && cwd.is_empty() && pane_cmd.is_empty() {
+        if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
             return None;
         }
-        let divider_spans = build_inspector_divider(
-            width,
-            T::DIVIDER,
-            &inspected.hc_id,
-            is_open,
-            cwd,
-            is_remote,
-        );
-        let card_bg = T::TILE_BG;
+        let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
         let mut out = Vec::new();
-        if !pane_cmd.is_empty() {
-            push_cmd_lines(&mut out, pane_cmd, inner_w, T::SURFACE2, card_bg, false);
-        }
+        push_peek_tail(
+            &mut out,
+            preview_lines,
+            is_open,
+            max_lines,
+            content_w,
+            T::SURFACE2,
+            T::TILE_BG,
+            false,
+        );
         return Some(InspectorView {
             divider_spans,
-            card_bg,
+            card_bg: T::TILE_BG,
             lines: out,
         });
     };
@@ -1245,19 +1307,7 @@ fn build_inspector(
         T::TILE_BG
     };
     let bar_col = if is_alert { scol } else { T::SURFACE2 };
-    let rule_col = if is_alert {
-        T::blend(scol, 0.48)
-    } else {
-        T::DIVIDER
-    };
-    let divider_spans = build_inspector_divider(
-        width,
-        rule_col,
-        &inspected.hc_id,
-        is_open,
-        cwd,
-        is_remote,
-    );
+    let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
 
     let card_prefix = || -> Vec<Span<'static>> {
         vec![
@@ -1279,6 +1329,14 @@ fn build_inspector(
         e.state.clone()
     };
 
+    let detail = if !e.msg.is_empty() {
+        e.msg.as_str()
+    } else if e.title != e.app {
+        e.title.as_str()
+    } else {
+        ""
+    };
+
     let mut st_segs = card_prefix();
     st_segs.extend(T::chip_spans(&g, &state_label, scol));
     if let Some(kind) = e.kind.as_deref()
@@ -1287,27 +1345,59 @@ fn build_inspector(
         st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
         st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW));
     }
-    if unseen && T::spans_width(&st_segs) + 2 <= width.saturating_sub(1) {
-        st_segs.push(T::span_styled(
-            " ●",
+
+    let mut right_meta: Vec<Span<'static>> = Vec::new();
+    if unseen {
+        right_meta.push(T::span_styled(
+            "●",
             Some(attention_color(&e.state, ctrl.anim_frame)),
             Some(card_bg),
             true,
         ));
     }
-    if let Some(ref dur) = elapsed
-        && T::spans_width(&st_segs) + 1 + T::display_width(dur) <= width.saturating_sub(1)
-    {
-        st_segs.push(T::span_styled(
-            format!(" {dur}"),
+    if let Some(ref dur) = elapsed {
+        if !right_meta.is_empty() {
+            right_meta.push(T::span_styled(" ", None, Some(card_bg), false));
+        }
+        right_meta.push(T::span_styled(
+            dur.clone(),
             Some(if unseen { scol } else { T::SUB0 }),
             Some(card_bg),
             unseen,
         ));
     }
+    let meta_w = T::spans_width(&right_meta);
+    let mut inline_detail_used = false;
+    if has_live_preview && !detail.is_empty() {
+        let cur_w = T::spans_width(&st_segs);
+        let avail_msg = width
+            .saturating_sub(1 + cur_w + 1 + meta_w + usize::from(meta_w > 0) + 1);
+        if avail_msg >= 10 {
+            let short = T::truncate(&collapse_ws(detail), avail_msg);
+            st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
+            st_segs.push(T::span_styled(
+                short,
+                Some(T::TEXT),
+                Some(card_bg),
+                e.state == "blocked",
+            ));
+            inline_detail_used = true;
+        }
+    }
+    if meta_w > 0 {
+        let cur_w = T::spans_width(&st_segs);
+        if cur_w + 1 + meta_w < width.saturating_sub(1) {
+            let gap = if inline_detail_used {
+                width.saturating_sub(1 + cur_w + meta_w + 1).max(1)
+            } else {
+                1
+            };
+            st_segs.push(T::span_styled(" ".repeat(gap), None, Some(card_bg), false));
+            st_segs.extend(right_meta);
+        }
+    }
 
-    // In Tree view, surface compact summary badges for other active programs in this session.
-    if row.is_session() {
+    if !inline_detail_used && row.is_session() {
         let mut other_counts: Vec<(&str, usize)> = Vec::new();
         for (st, c) in &row.entry.status_counts {
             if st == "idle" || *c == 0 {
@@ -1349,15 +1439,10 @@ fn build_inspector(
 
     out.push(st_segs);
 
-    let detail = if !e.msg.is_empty() {
-        e.msg.as_str()
-    } else if e.title != e.app {
-        e.title.as_str()
-    } else {
-        ""
-    };
-    if !detail.is_empty() {
-        for wl in wrap_text(detail, inner_w.saturating_sub(4).max(8)) {
+    if !detail.is_empty() && !inline_detail_used {
+        let detail_lines = wrap_text(detail, inner_w.saturating_sub(4).max(8));
+        let limit = if has_live_preview { 1 } else { detail_lines.len() };
+        for wl in detail_lines.into_iter().take(limit) {
             let mut segs = card_prefix();
             segs.push(T::span_styled(
                 wl,
@@ -1392,7 +1477,8 @@ fn build_inspector(
 
     let subs = sub_agents_for(e, &ctrl.snapshot);
     if !subs.is_empty() {
-        let shown = &subs[..subs.len().min(4)];
+        let sub_cap = if has_live_preview { 2 } else { 4 };
+        let shown = &subs[..subs.len().min(sub_cap)];
         for (i, sub) in shown.iter().enumerate() {
             let (sg, sgc) = T::state_glyph(&sub.state, ctrl.anim_frame);
             let raw_label = if !sub.title.is_empty() {
@@ -1462,12 +1548,16 @@ fn build_inspector(
         }
     }
 
-    if !pane_cmd.is_empty()
-        && !pane_cmd.eq_ignore_ascii_case(&e.app)
-        && pane_cmd != detail
-    {
-        push_cmd_lines(&mut out, pane_cmd, inner_w, bar_col, card_bg, is_alert);
-    }
+    push_peek_tail(
+        &mut out,
+        preview_lines,
+        is_open,
+        max_lines,
+        content_w,
+        bar_col,
+        card_bg,
+        is_alert,
+    );
 
     Some(InspectorView {
         divider_spans,
@@ -1476,15 +1566,83 @@ fn build_inspector(
     })
 }
 
+fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
+    let rem = area.height;
+    if rem == 0 {
+        return;
+    }
+    let card_w = area.width.saturating_sub(2) as usize;
+    if iv.lines.is_empty() {
+        if !iv.divider_spans.is_empty() {
+            T::render_spans(buf, area.x, area.y, area.width, iv.divider_spans, None, None);
+        }
+        return;
+    }
+    let draw_divider = rem >= 2;
+    let use_caps = draw_divider && rem >= 4 && card_w > 0;
+    let chrome_rows = usize::from(draw_divider) + if use_caps { 2 } else { 0 };
+    let max_card_lines = (rem as usize).saturating_sub(chrome_rows).max(1);
+    let mut sy = area.y;
+    if draw_divider {
+        T::render_spans(buf, area.x, sy, area.width, iv.divider_spans, None, None);
+        sy += 1;
+    }
+    if use_caps {
+        T::render_spans(
+            buf,
+            area.x,
+            sy,
+            area.width,
+            vec![
+                Span::raw(" "),
+                T::span_fg("▄".repeat(card_w), iv.card_bg),
+                Span::raw(" "),
+            ],
+            None,
+            None,
+        );
+        sy += 1;
+    }
+    for sl in iv.lines.into_iter().take(max_card_lines) {
+        T::render_spans(
+            buf,
+            area.x,
+            sy,
+            area.width.saturating_sub(1),
+            sl,
+            Some(iv.card_bg),
+            None,
+        );
+        sy += 1;
+    }
+    if use_caps && sy < area.bottom() {
+        T::render_spans(
+            buf,
+            area.x,
+            sy,
+            area.width,
+            vec![
+                Span::raw(" "),
+                T::span_fg("▀".repeat(card_w), iv.card_bg),
+                Span::raw(" "),
+            ],
+            None,
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_right_details(
     buf: &mut Buffer,
-    area: Rect,
+    panes_area: Rect,
+    peek_area: Rect,
     row: Option<&LeftRow>,
     ctrl: &HubController,
     primary_osc: &[&StatusEntry],
     now_ms: u64,
     hit_map: &mut HitMap,
-) {
+) -> Option<i64> {
     let Some(row) = row else {
         let msg = vec![
             T::span_fg("Press ", T::OV0),
@@ -1493,19 +1651,19 @@ fn render_right_details(
             T::span_styled("new", Some(T::GREEN), None, true),
             T::span_fg(" below to create a session", T::OV0),
         ];
-        let pad = (area.width as usize).saturating_sub(T::spans_width(&msg)) / 2;
+        let pad = (peek_area.width as usize).saturating_sub(T::spans_width(&msg)) / 2;
         let mut line = vec![Span::raw(" ".repeat(pad))];
         line.extend(msg);
         T::render_spans(
             buf,
-            area.x,
-            area.y + area.height / 2,
-            area.width,
+            peek_area.x,
+            peek_area.y + peek_area.height / 2,
+            peek_area.width,
             line,
             None,
             None,
         );
-        return;
+        return None;
     };
 
     let e = &row.entry;
@@ -1528,62 +1686,30 @@ fn render_right_details(
         &active_hc_ids,
         &panes_by_hc,
     );
-    let inspector = inspected.as_ref().and_then(|ins| {
-        build_inspector(
-            ins,
-            row,
-            ctrl,
-            area.width as usize,
-            now_ms,
-            machine.is_some(),
-            fallback_cwd,
-        )
+    let inspected_wid = inspected.as_ref().and_then(|ins| {
+        ins.pane
+            .and_then(|p| p.window_id)
+            .or_else(|| ins.osc.and_then(|o| o.window_id))
     });
 
     let detail_focus = ctrl.focus_col == FocusCol::Right;
-    let usable_h = area.height;
-    let tiles_min: u16 = if !tabs.is_empty() && usable_h >= 6 {
-        3
-    } else if !tabs.is_empty() && usable_h >= 4 {
-        2
-    } else {
-        0
-    };
-    let card_w = area.width.saturating_sub(2) as usize;
-    // Reserve divider + rounded card caps (▄/▀) + content rows so even a single-line status
-    // renders as a 3-row rounded glass card matching the Session and Pane rows.
-    let want_inspector: u16 = inspector.as_ref().map_or(0, |iv| {
-        if iv.lines.is_empty() {
-            1
-        } else {
-            3 + iv.lines.len() as u16
-        }
-    });
-    let max_reserved: u16 = if tabs.is_empty() {
-        usable_h
-    } else {
-        let cap = ((usable_h as usize * 60) / 100).max(6) as u16;
-        usable_h.saturating_sub(tiles_min).min(cap)
-    };
-    let reserved_inspector = want_inspector.min(max_reserved);
-    let tiles_avail = usable_h.saturating_sub(reserved_inspector);
-
     let hover_delete_tile = match ctrl.hover_delete.as_ref() {
         Some(DeleteTarget::Tile(k)) => Some(k.as_str()),
         _ => None,
     };
-    let highlight_hc = if inspector.is_some() || !row.is_session() {
+    let highlight_hc = if inspected.is_some() || !row.is_session() {
         inspected.as_ref().map_or("", |ins| ins.hc_id.as_str())
     } else {
         ""
     };
+
     let tile_out = render_tabs_tiles(
         buf,
         Rect::new(
-            area.x + 1,
-            area.y,
-            area.width.saturating_sub(2),
-            tiles_avail,
+            panes_area.x + 1,
+            panes_area.y,
+            panes_area.width.saturating_sub(2),
+            panes_area.height,
         ),
         &TileRenderParams {
             tabs: &tabs,
@@ -1597,7 +1723,6 @@ fn render_right_details(
             frame: ctrl.anim_frame,
         },
     );
-    let tile_rows_used = tile_out.rows_used;
     hit_map.tiles = tile_out.tiles;
     for dh in tile_out.delete_hits {
         hit_map.delete_hits.push(DeleteHit {
@@ -1607,81 +1732,23 @@ fn render_right_details(
             target: DeleteTarget::Tile(dh.key),
         });
     }
-
-    let rem = usable_h.saturating_sub(tile_rows_used);
-    if let Some(iv) = inspector
-        && rem > 0
-    {
-        if iv.lines.is_empty() {
-            if !iv.divider_spans.is_empty() {
-                let sy = area
-                    .bottom()
-                    .saturating_sub(1)
-                    .max(area.y + tile_rows_used);
-                T::render_spans(buf, area.x, sy, area.width, iv.divider_spans, None, None);
-            }
-            return;
-        }
-        let draw_divider = rem >= 2;
-        let use_caps = draw_divider && rem >= 4 && card_w > 0;
-        let chrome_rows = usize::from(draw_divider) + if use_caps { 2 } else { 0 };
-        let max_card_lines = (rem as usize).saturating_sub(chrome_rows).max(1);
-        let card_lines_to_draw = iv.lines.len().min(max_card_lines);
-        let block_h = (chrome_rows + card_lines_to_draw) as u16;
-        // Anchor Inspector to the bottom of the right pane (with clean breathing space when short,
-        // or flush below tiles when tall).
-        let mut sy = area
-            .bottom()
-            .saturating_sub(block_h)
-            .max(area.y + tile_rows_used);
-        if draw_divider {
-            T::render_spans(buf, area.x, sy, area.width, iv.divider_spans, None, None);
-            sy += 1;
-        }
-        if use_caps {
-            T::render_spans(
-                buf,
-                area.x,
-                sy,
-                area.width,
-                vec![
-                    Span::raw(" "),
-                    T::span_fg("▄".repeat(card_w), iv.card_bg),
-                    Span::raw(" "),
-                ],
-                None,
-                None,
-            );
-            sy += 1;
-        }
-        for sl in iv.lines.into_iter().take(card_lines_to_draw) {
-            T::render_spans(
-                buf,
-                area.x,
-                sy,
-                area.width.saturating_sub(1),
-                sl,
-                Some(iv.card_bg),
-                None,
-            );
-            sy += 1;
-        }
-        if use_caps && sy < area.bottom() {
-            T::render_spans(
-                buf,
-                area.x,
-                sy,
-                area.width,
-                vec![
-                    Span::raw(" "),
-                    T::span_fg("▀".repeat(card_w), iv.card_bg),
-                    Span::raw(" "),
-                ],
-                None,
-                None,
-            );
-        }
+    let max_lines = (peek_area.height as usize).saturating_sub(3).max(1);
+    if let Some(iv) = inspected.as_ref().and_then(|ins| {
+        build_inspector(
+            ins,
+            inspected_wid,
+            row,
+            ctrl,
+            peek_area.width as usize,
+            max_lines,
+            now_ms,
+            machine.is_some(),
+            fallback_cwd,
+        )
+    }) {
+        draw_inspector_block(buf, peek_area, iv);
     }
+    inspected_wid
 }
 
 /// Dim rendered backdrop behind floating modals while preserving `Color::Reset` Kitty transparency.
@@ -1994,6 +2061,7 @@ fn render_confirm_modal(
 fn render_toast(
     buf: &mut Buffer,
     cols: u16,
+    y: u16,
     ctrl: &HubController,
     now: Instant,
     hit_map: &mut HitMap,
@@ -2007,7 +2075,7 @@ fn render_toast(
     };
     let joined = collapse_ws(raw_text);
     let clean = T::ensure_pua_spacing(&joined);
-    if clean.is_empty() || cols < 16 || buf.area.height < 3 {
+    if clean.is_empty() || cols < 16 || y >= buf.area.bottom().saturating_sub(1) {
         return;
     }
 
@@ -2047,7 +2115,6 @@ fn render_toast(
         return;
     }
     let vis_w = (right_limit - draw_x).min(toast_w);
-    let y = 1u16;
     T::render_spans(buf, draw_x, y, vis_w, segs, Some(bg), None);
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }
@@ -2057,85 +2124,35 @@ fn render_action_bar(
     buf: &mut Buffer,
     ctrl: &HubController,
     cur: Option<&LeftRow>,
-    machines: &[MachineItem],
     inner_w: u16,
     sep_y: u16,
     bar_y: u16,
-    rail_w: u16,
     left_w: u16,
-    right_w: u16,
+    panes_w: u16,
+    peek_w: u16,
     fc: FrameColors,
     hit_map: &mut HitMap,
 ) {
-    let sep = if rail_w > 0 && right_w > 0 {
-        vec![
-            T::span_fg("├", fc.outer_l),
-            T::span_fg("─".repeat(rail_w as usize), fc.h_rail),
-            T::span_fg("┴", fc.sep_r),
-            T::span_fg("─".repeat(left_w as usize), fc.h_mid),
-            T::span_fg("┴", fc.sep_v),
-            T::span_fg("─".repeat(right_w as usize), fc.h_right),
-            T::span_fg("┤", fc.outer_r),
-        ]
-    } else if right_w > 0 {
-        vec![
-            T::span_fg("├", fc.outer_l),
-            T::span_fg("─".repeat(left_w as usize), fc.h_mid),
-            T::span_fg("┴", fc.sep_v),
-            T::span_fg("─".repeat(right_w as usize), fc.h_right),
-            T::span_fg("┤", fc.outer_r),
-        ]
-    } else {
-        vec![
-            T::span_fg("├", fc.outer_l),
-            T::span_fg("─".repeat(inner_w as usize), fc.h_mid),
-            T::span_fg("┤", fc.outer_r),
-        ]
-    };
+    let sep = vec![
+        T::span_fg("├", fc.mid),
+        T::span_fg("─".repeat(left_w as usize), fc.mid),
+        T::span_fg("┴", fc.sep_v),
+        T::span_fg("─".repeat(panes_w as usize), fc.right),
+        T::span_fg("┴", fc.right),
+        T::span_fg("─".repeat(peek_w as usize), T::BORDER),
+        T::span_fg("┤", T::BORDER),
+    ];
     T::render_spans(buf, 0, sep_y, inner_w + 2, sep, None, None);
 
     let actions = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
-    let has_host_btn = machines.len() > 1;
     let iw = inner_w as usize;
-    let host_parts = |compact_host: bool| {
-        T::split_button_spans(
-            "[",
-            "]",
-            T::ICON_REMOTE,
-            "host",
-            T::BLUE,
-            ctrl.hover_btn == "[",
-            ctrl.hover_btn == "]",
-            compact_host,
-        )
-    };
-    let host_full_w = if has_host_btn {
-        let (l, m, r) = host_parts(false);
-        T::spans_width(&l) + T::spans_width(&m) + T::spans_width(&r)
-    } else {
-        0
-    };
     let full_need: usize = actions
         .iter()
         .map(|&b| T::spans_width(&T::button_spans(b, false, false)))
         .sum::<usize>()
         + actions.len().saturating_sub(1);
-    let full_right = if has_host_btn { host_full_w + 2 } else { 1 };
-    let compact = 1 + full_need + full_right > iw;
-
-    let host_btn = has_host_btn.then(|| {
-        let (l, m, r) = host_parts(compact);
-        let lw = T::spans_width(&l);
-        let mw = T::spans_width(&m);
-        let rw = T::spans_width(&r);
-        (l, m, r, lw, mw, rw)
-    });
-    let host_w = host_btn.as_ref().map_or(0, |h| h.3 + h.4 + h.5);
-    let left_limit = if host_w > 0 {
-        iw.saturating_sub(host_w + 2)
-    } else {
-        iw.saturating_sub(1)
-    };
+    let compact = 1 + full_need + 1 > iw;
+    let left_limit = iw.saturating_sub(1);
 
     let mut segs = vec![Span::raw(" ")];
     let mut x = 2u16;
@@ -2154,32 +2171,9 @@ fn render_action_bar(
         x += bw as u16;
     }
 
-    let used = T::spans_width(&segs);
-    let min_gap = usize::from(used > 1);
-    if let Some((hl, hm, hr, lw, mw, rw)) = host_btn
-        && used + min_gap + host_w < iw
-    {
-        let gap = iw - used - host_w - 1;
-        let host_x = 1 + (used + gap) as u16;
-        hit_map.buttons.push((bar_y, host_x, host_x + lw as u16, "["));
-        hit_map.buttons.push((
-            bar_y,
-            host_x + lw as u16,
-            host_x + (lw + mw + rw) as u16,
-            "]",
-        ));
-        if gap > 0 {
-            segs.push(Span::raw(" ".repeat(gap)));
-        }
-        segs.extend(hl);
-        segs.extend(hm);
-        segs.extend(hr);
-        segs.push(Span::raw(" "));
-    } else {
-        let gap = iw.saturating_sub(used);
-        if gap > 0 {
-            segs.push(Span::raw(" ".repeat(gap)));
-        }
+    let gap = iw.saturating_sub(T::spans_width(&segs));
+    if gap > 0 {
+        segs.push(Span::raw(" ".repeat(gap)));
     }
     T::render_spans(buf, 1, bar_y, inner_w, segs, None, None);
 }
@@ -2202,28 +2196,10 @@ fn draw_outer_borders(buf: &mut Buffer, y: u16, cols: u16, left_col: Color, righ
     }
 }
 
-pub fn render_loading_frame(
-    buf: &mut Buffer,
-    area: Rect,
-    focused_pane: &str,
-    frame: usize,
-) -> FrameLayout {
-    let cols = area.width.max(8);
+pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> FrameLayout {
+    let cols = area.width.max(7);
     let rows = area.height.max(HUB_MIN_ROWS);
-    let hit_map = HitMap::default();
-    let fc = frame_colors(FocusCol::Middle, false, false, false);
-    render_top_border(
-        buf,
-        cols,
-        focused_pane,
-        (0, 0, 0, 0),
-        frame,
-        0,
-        0,
-        0,
-        fc,
-        None,
-    );
+    render_top_outer_border(buf, cols, (0, 0, 0, 0), frame);
     if rows >= 2 {
         draw_outer_borders(buf, 1, cols, T::BORDER, T::BORDER);
         T::render_spans(
@@ -2243,11 +2219,11 @@ pub fn render_loading_frame(
         render_bottom_border(buf, rows - 1, cols);
     }
     FrameLayout {
-        hit_map,
-        rail_scroll: 0,
+        hit_map: HitMap::default(),
         tree_scroll: 0,
         agent_scroll: 0,
         cursor_xy: None,
+        inspected_window_id: None,
     }
 }
 
@@ -2262,10 +2238,9 @@ fn render_frame_at(
     now_ms: u64,
     now: Instant,
 ) -> FrameLayout {
-    let cols = area.width.max(8);
+    let cols = area.width.max(7);
     let term_rows = area.height.max(HUB_MIN_ROWS);
-    let inner = cols.saturating_sub(2).max(1);
-    let body_h = term_rows.saturating_sub(4).max(1);
+    let inner = cols - 2;
     let mut hit_map = HitMap::default();
 
     let owned_machines;
@@ -2275,142 +2250,104 @@ fn render_frame_at(
     } else {
         &ctrl.machines
     };
-    let show_rail = (cols as usize) >= RAIL_MIN_COLS;
-    let active_m = machines
-        .iter()
-        .find(|m| m.key == ctrl.active_machine)
-        .unwrap_or(&machines[0]);
+    let has_host_bar = machines.len() > 1 && term_rows >= 7;
+    let body_y0: u16 = if has_host_bar { 3 } else { 1 };
+    let body_h = term_rows.saturating_sub(body_y0 + 3).max(1);
     let primary_osc = primary_inbox_entries(&ctrl.snapshot);
     let counts = counts_from_primary(&primary_osc);
 
-    let (rail_w, left_w, right_w, right_x0) = if show_rail {
-        let rw = (((inner as usize * 22) / 100).clamp(20, 30)) as u16;
-        let rem = inner.saturating_sub(rw + 1);
-        let lw = (((rem as usize * 42) / 100).clamp(26, 52)) as u16;
-        let riw = rem.saturating_sub(lw + 1);
-        hit_map.rail_x0 = 1;
-        hit_map.rail_x1 = 1 + rw;
-        hit_map.left_x0 = 2 + rw;
-        hit_map.left_x1 = 2 + rw + lw;
-        (rw, lw, riw, 3 + rw + lw)
+    let avail = (inner - 2) as usize;
+    let left_w = ((avail * 24) / 100).clamp(1, 34) as u16;
+    let panes_w = ((avail * 28) / 100).clamp(1, 42) as u16;
+    let peek_w = (avail as u16).saturating_sub(left_w + panes_w).max(1);
+    let panes_x0 = 2 + left_w;
+    let peek_x0 = 3 + left_w + panes_w;
+
+    hit_map.left_x0 = 1;
+    hit_map.left_x1 = 1 + left_w;
+    hit_map.right_x0 = panes_x0;
+    hit_map.right_x1 = peek_x0 + peek_w;
+    hit_map.body_y0 = body_y0;
+    hit_map.body_y1 = body_y0 + body_h;
+
+    let fc = frame_colors(ctrl.focus_col, ctrl.mode == Mode::Normal);
+
+    if has_host_bar {
+        render_top_outer_border(buf, cols, counts, ctrl.anim_frame);
+        draw_outer_borders(buf, 1, cols, T::BORDER, T::BORDER);
+        render_host_bar(buf, 1, inner, machines, ctrl, &mut hit_map);
+        render_column_header_border(
+            buf,
+            2,
+            cols,
+            ctrl.focused_pane,
+            left_w,
+            panes_w,
+            peek_w,
+            fc,
+            false,
+            None,
+        );
     } else {
-        let show_split = (cols as usize) >= SPLIT_MIN_COLS;
-        let lw = if show_split {
-            (((inner as usize * 42) / 100).clamp(24, 46)) as u16
-        } else {
-            inner
-        };
-        let riw = if show_split {
-            inner.saturating_sub(lw + 1)
-        } else {
-            0
-        };
-        hit_map.left_x0 = 1;
-        hit_map.left_x1 = 1 + lw;
-        (0, lw, riw, 2 + lw)
-    };
-    hit_map.body_y1 = 1 + body_h;
-    if right_w > 0 {
-        hit_map.right_x0 = right_x0;
-        hit_map.right_x1 = right_x0 + right_w;
+        let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame);
+        render_column_header_border(
+            buf,
+            0,
+            cols,
+            ctrl.focused_pane,
+            left_w,
+            panes_w,
+            peek_w,
+            fc,
+            true,
+            Some(status),
+        );
     }
 
-    let active_col = if ctrl.focus_col == FocusCol::Rail && show_rail {
-        FocusCol::Rail
-    } else if ctrl.focus_col == FocusCol::Right && right_w > 0 {
-        FocusCol::Right
-    } else {
-        FocusCol::Middle
-    };
-    let fc = frame_colors(
-        active_col,
-        show_rail,
-        right_w > 0,
-        ctrl.mode == Mode::Normal,
-    );
-
-    render_top_border(
-        buf,
-        cols,
-        ctrl.focused_pane,
-        counts,
-        ctrl.anim_frame,
-        rail_w,
-        left_w,
-        right_w,
-        fc,
-        (!show_rail && machines.len() > 1).then_some(active_m),
-    );
-
-    let r_scr = if show_rail {
-        render_machine_rail(
-            buf,
-            Rect::new(1, 1, rail_w, body_h),
-            machines,
-            ctrl,
-            &mut hit_map,
-        )
-    } else {
-        0
-    };
     let (t_scr, a_scr) = render_left_pane(
         buf,
-        Rect::new(hit_map.left_x0, 1, left_w, body_h),
+        Rect::new(hit_map.left_x0, body_y0, left_w, body_h),
         ctrl,
         &primary_osc,
         now_ms,
         &mut hit_map,
     );
     let cur = ctrl.current_row();
-    if right_w > 0 {
-        render_right_details(
+    let inspected_window_id = render_right_details(
+        buf,
+        Rect::new(panes_x0, body_y0, panes_w, body_h),
+        Rect::new(peek_x0, body_y0, peek_w, body_h),
+        cur,
+        ctrl,
+        &primary_osc,
+        now_ms,
+        &mut hit_map,
+    );
+
+    for row in 0..body_h {
+        let y = body_y0 + row;
+        draw_outer_borders(buf, y, cols, fc.mid, T::BORDER);
+        T::render_spans(
             buf,
-            Rect::new(right_x0, 1, right_w, body_h),
-            cur,
-            ctrl,
-            &primary_osc,
-            now_ms,
-            &mut hit_map,
+            1 + left_w,
+            y,
+            1,
+            vec![T::span_fg("│", fc.sep_v)],
+            None,
+            None,
+        );
+        T::render_spans(
+            buf,
+            2 + left_w + panes_w,
+            y,
+            1,
+            vec![T::span_fg("│", fc.right)],
+            None,
+            None,
         );
     }
 
-    // Outer and vertical column dividers for body rows.
-    for row in 0..body_h {
-        let y = 1 + row;
-        draw_outer_borders(buf, y, cols, fc.outer_l, fc.outer_r);
-        if show_rail && right_w > 0 {
-            T::render_spans(
-                buf,
-                1 + rail_w,
-                y,
-                1,
-                vec![T::span_fg("│", fc.sep_r)],
-                None,
-                None,
-            );
-            T::render_spans(
-                buf,
-                2 + rail_w + left_w,
-                y,
-                1,
-                vec![T::span_fg("│", fc.sep_v)],
-                None,
-                None,
-            );
-        } else if right_w > 0 {
-            T::render_spans(
-                buf,
-                1 + left_w,
-                y,
-                1,
-                vec![T::span_fg("│", fc.sep_v)],
-                None,
-                None,
-            );
-        }
-    }
-
-    let sep_y = 1 + body_h;
+    let sep_y = body_y0 + body_h;
     let bar_y = sep_y + 1;
     let bot_y = bar_y + 1;
 
@@ -2418,13 +2355,12 @@ fn render_frame_at(
         buf,
         ctrl,
         cur,
-        machines,
         inner,
         sep_y,
         bar_y,
-        rail_w,
         left_w,
-        right_w,
+        panes_w,
+        peek_w,
         fc,
         &mut hit_map,
     );
@@ -2445,16 +2381,16 @@ fn render_frame_at(
         render_confirm_modal(buf, area, ctrl, cf, &mut hit_map);
         None
     } else {
-        render_toast(buf, cols, ctrl, now, &mut hit_map);
+        render_toast(buf, cols, body_y0, ctrl, now, &mut hit_map);
         None
     };
 
     FrameLayout {
         hit_map,
-        rail_scroll: r_scr,
         tree_scroll: t_scr,
         agent_scroll: a_scr,
         cursor_xy,
+        inspected_window_id,
     }
 }
 
@@ -2801,62 +2737,78 @@ mod tests {
         let mut ctrl = HubController::new(HUB_VIEW_TREE);
         ctrl.apply_snapshot(snap);
 
-        let area = Rect::new(0, 0, 104, 20);
+        let area = Rect::new(0, 0, 136, 24);
         let mut buf = Buffer::empty(area);
         let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(layout.inspected_window_id, Some(2));
+        ctrl.commit_render(
+            layout.hit_map.clone(),
+            layout.tree_scroll,
+            layout.agent_scroll,
+            layout.inspected_window_id,
+        );
+
+        // 3-column Sessions | Panes | Peek proportions (single-host hides top host bar -> body_y0 = 1).
+        assert_eq!(layout.hit_map.host_bar_y, None);
+        assert_eq!(layout.hit_map.body_y0, 1);
+        let left_w = layout.hit_map.left_x1 - layout.hit_map.left_x0;
+        let right_w = layout.hit_map.right_x1 - layout.hit_map.right_x0;
+        assert!(
+            (24..=34).contains(&left_w) && right_w >= 90,
+            "expected spacious 3-column Sessions | Panes | Peek at 136w, got left={left_w} right={right_w}"
+        );
+
+        // Feed live ANSI terminal preview for blocked pane `t2` (window_id = 2).
+        assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
+            window_id: 2,
+            lines: vec![
+                "\x1b[1;33mDo you want to proceed?\x1b[0m".into(),
+                "\x1b[38:2:148:226:213m❯ 1. Yes\x1b[0m".into(),
+            ],
+        }));
+        let mut buf_live = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf_live, area, &ctrl, now_ms, Instant::now());
         let right_area = Rect::new(
             layout.hit_map.right_x0,
-            1,
+            layout.hit_map.body_y0,
             layout.hit_map.right_x1 - layout.hit_map.right_x0,
-            area.height - 4,
+            layout.hit_map.body_y1 - layout.hit_map.body_y0,
         );
-        let right_text = buf_text(&buf, right_area);
+        let right_text = buf_text(&buf_live, right_area);
 
-        // Balanced 3-column proportions (~22% rail / ~33% middle / ~45% detail).
-        let rail_w = layout.hit_map.rail_x1 - layout.hit_map.rail_x0;
-        let left_w = layout.hit_map.left_x1 - layout.hit_map.left_x0;
-        assert!(
-            (20..=24).contains(&rail_w)
-                && (31..=36).contains(&left_w)
-                && (43..=48).contains(&right_area.width),
-            "expected ~22:33:45 3-column split at 104w, got rail={rail_w} left={left_w} right={}",
-            right_area.width
-        );
-
-        // Tree view auto-inspects the most urgent pane (`t2` blocked) with `● t2` + cwd on the divider.
-        let div_line = right_text
+        let header_line = right_text
             .lines()
             .find(|l| l.contains("t2") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            div_line.contains('●')
+            header_line.contains('●')
                 && right_text.contains("BLOCKED")
-                && right_text.contains("Allow cargo test?"),
-            "expected Tree-view inspector to show `● t2` + cwd on divider and urgent blocked pane:\n{right_text}"
+                && right_text.contains("Allow cargo test?")
+                && right_text.contains("Do you want to proceed?")
+                && right_text.contains("❯ 1. Yes"),
+            "expected OSC + live ANSI Peek in 3-col layout:\n{right_text}"
         );
-        // Inspector card renders with ▄ / ▀ rounded half-block caps matching session & pane cards.
         assert!(
             right_text.contains('▄') && right_text.contains('▀'),
-            "expected rounded half-block card caps in Inspector:\n{right_text}"
+            "expected rounded half-block card caps in Peek:\n{right_text}"
         );
 
-        // Button-like cwd chip uses peach tinted background on the Inspector divider.
         let mut found_cwd_chip_bg = false;
         for y in right_area.top()..right_area.bottom() {
             for x in right_area.left()..right_area.right() {
-                if buf[(x, y)].bg == T::blend(T::PEACH, 0.22) {
+                if buf_live[(x, y)].bg == T::blend(T::PEACH, 0.22) {
                     found_cwd_chip_bg = true;
                 }
             }
         }
         assert!(
             found_cwd_chip_bg,
-            "expected two-tone peach cwd button chip on Inspector divider:\n{right_text}"
+            "expected two-tone peach cwd chip on Peek header:\n{right_text}"
         );
 
-        // Selected session row with error+blocked syncs highlight background to highest_status (RED, not cyan).
-        let left_mid_y = 2u16;
-        let left_cell = &buf[(layout.hit_map.left_x0 + 2, left_mid_y)];
+        // Selected session row with error+blocked syncs highlight background to highest_status (RED).
+        let left_mid_y = layout.hit_map.body_y0 + 1;
+        let left_cell = &buf_live[(layout.hit_map.left_x0 + 2, left_mid_y)];
         assert_eq!(left_cell.bg, T::blend(T::RED, 0.25));
 
         // Blocked tile (`t2`) has a yellow-tinted glass background and yellow left accent bar.
@@ -2872,57 +2824,81 @@ mod tests {
             } else {
                 0
             };
-        let edge_cell = &buf[(t2_tile.rect.x, cy)];
+        let edge_cell = &buf_live[(t2_tile.rect.x, cy)];
         assert_eq!(edge_cell.symbol(), "▎");
         assert_eq!(edge_cell.fg, T::YELLOW);
         assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.15));
 
-        // Focusing tile 3 (`t3`, error) switches the Inspector live to cargo's error message + full command.
+        // Focusing tile 3 (`t3`, error) switches inspected_window_id to 3 and renders cargo error + preview.
         ctrl.focus_col = FocusCol::Right;
         ctrl.detail_sel_idx = 2;
         let mut buf2 = Buffer::empty(area);
-        let _ = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
-        let right_text2 = buf_text(&buf2, right_area);
+        let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(l2.inspected_window_id, Some(3));
+        ctrl.commit_render(l2.hit_map, l2.tree_scroll, l2.agent_scroll, l2.inspected_window_id);
+        assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
+            window_id: 3,
+            lines: vec!["\x1b[1;31merror[E0308]\x1b[0m: mismatched types".into()],
+        }));
+        let mut buf2b = Buffer::empty(area);
+        let _ = render_frame_at(&mut buf2b, area, &ctrl, now_ms, Instant::now());
+        let right_text2 = buf_text(&buf2b, right_area);
         assert!(
             right_text2.contains("t3")
                 && right_text2.contains("ERROR")
                 && right_text2.contains("build failed exit 101")
-                && right_text2.contains("oscrun cargo"),
-            "expected live Inspector to follow focused tile 3 with full cmd:\n{right_text2}"
+                && right_text2.contains("error[E0308]: mismatched types"),
+            "expected live Peek to follow focused tile 3:\n{right_text2}"
         );
 
-        // Focusing plain shell tile 1 (`t1`) shows `● t1` + cwd on divider and shell-icon command.
+        // Focusing plain shell tile 1 (`t1`) renders pure ANSI terminal output in Peek.
         ctrl.detail_sel_idx = 0;
         let mut buf3 = Buffer::empty(area);
-        let _ = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
-        let right_text3 = buf_text(&buf3, right_area);
-        let t1_div = right_text3
+        let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(l3.inspected_window_id, Some(1));
+        ctrl.commit_render(l3.hit_map, l3.tree_scroll, l3.agent_scroll, l3.inspected_window_id);
+        assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
+            window_id: 1,
+            lines: vec!["\x1b[32m~/app\x1b[0m ❯ git status".into()],
+        }));
+        let mut buf3b = Buffer::empty(area);
+        let _ = render_frame_at(&mut buf3b, area, &ctrl, now_ms, Instant::now());
+        let right_text3 = buf_text(&buf3b, right_area);
+        let t1_hdr = right_text3
             .lines()
             .find(|l| l.contains("t1") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            t1_div.contains('●')
-                && right_text3.contains(T::ICON_TERM.trim())
-                && right_text3.contains("nvim"),
-            "expected plain tile 1 to show `● t1` + cwd divider and shell-icon cmd:\n{right_text3}"
+            t1_hdr.contains('●') && right_text3.contains("git status"),
+            "expected plain tile 1 to show `● t1` header and live ANSI output:\n{right_text3}"
         );
 
-        // Detached pane (`window_id: None`) renders `○` on its divider chip.
+        // Narrower 3-column window (100 cols) still renders live Peek cleanly.
+        let narrow = Rect::new(0, 0, 100, 22);
+        let mut buf_n = Buffer::empty(narrow);
+        let _ = render_frame_at(&mut buf_n, narrow, &ctrl, now_ms, Instant::now());
+        let n_text = buf_text(&buf_n, narrow);
+        assert!(n_text.contains("git status"), "narrow 3-col layout missing preview:\n{n_text}");
+
+        // Detached pane (`window_id: None`) renders `○ t1` header and detached peek hint.
         ctrl.snapshot
             .session_panes
             .get_mut("dev")
             .unwrap()[0]
             .window_id = None;
         let mut buf4 = Buffer::empty(area);
-        let _ = render_frame_at(&mut buf4, area, &ctrl, now_ms, Instant::now());
+        let l4 = render_frame_at(&mut buf4, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(l4.inspected_window_id, None);
         let right_text4 = buf_text(&buf4, right_area);
-        let det_div = right_text4
+        let det_hdr = right_text4
             .lines()
             .find(|l| l.contains("t1") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            det_div.contains('○') && !det_div.contains('●'),
-            "expected detached tile 1 to show `○ t1` on divider:\n{right_text4}"
+            det_hdr.contains('○')
+                && !det_hdr.contains('●')
+                && right_text4.contains("detached · press p to peek"),
+            "expected detached tile 1 to show `○ t1` and detached peek hint:\n{right_text4}"
         );
     }
 }

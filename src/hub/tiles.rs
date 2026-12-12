@@ -444,7 +444,6 @@ pub struct TileDeleteHit {
 
 #[derive(Default)]
 pub struct TileRenderOutput {
-    pub rows_used: u16,
     pub tiles: Vec<Tile>,
     pub delete_hits: Vec<TileDeleteHit>,
 }
@@ -570,7 +569,6 @@ pub fn render_tabs_tiles(
     }
 
     TileRenderOutput {
-        rows_used: cur_y,
         tiles,
         delete_hits,
     }
