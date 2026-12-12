@@ -2108,15 +2108,25 @@ mod tests {
             .cloned()
             .expect("vps host pill hitbox");
         assert_eq!(py, 1);
+        assert!(px0 < hx0 && hx0 < rx0);
 
-        // Hovering `[` inverts its keycap to BASE on BLUE; clicking `vps` pill switches host.
+        // Idle `[` uses calm OV1 on TILE_BG; hovering highlights CYAN on blended CYAN.
+        let mut ibuf = Buffer::empty(Rect::new(0, 0, 120, 26));
+        let _ = render_frame(&mut ibuf, Rect::new(0, 0, 120, 26), &ctrl);
+        assert_eq!(ibuf[(hx0 + 1, hy)].symbol(), "[");
+        assert_eq!(ibuf[(hx0 + 1, hy)].fg, crate::theme::OV1);
+        assert_eq!(ibuf[(hx0 + 1, hy)].bg, crate::theme::TILE_BG);
+
         assert!(ctrl.handle_mouse_move(hx0, hy));
         assert_eq!(ctrl.hover_btn, "[");
         let mut hbuf = Buffer::empty(Rect::new(0, 0, 120, 26));
         let _ = render_frame(&mut hbuf, Rect::new(0, 0, 120, 26), &ctrl);
         assert_eq!(hbuf[(hx0 + 1, hy)].symbol(), "[");
-        assert_eq!(hbuf[(hx0 + 1, hy)].bg, crate::theme::BLUE);
-        assert_eq!(hbuf[(hx0 + 1, hy)].fg, crate::theme::BASE);
+        assert_eq!(hbuf[(hx0 + 1, hy)].fg, crate::theme::CYAN);
+        assert_eq!(
+            hbuf[(hx0 + 1, hy)].bg,
+            crate::theme::blend(crate::theme::CYAN, 0.22)
+        );
 
         assert!(ctrl.handle_click(px0 + 1, py, false));
         assert_eq!(ctrl.active_machine, "vps");

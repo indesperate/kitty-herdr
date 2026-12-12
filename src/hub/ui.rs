@@ -32,14 +32,6 @@ fn is_unseen_attention(entry: &StatusEntry) -> bool {
     entry.unseen && matches!(entry.state.as_str(), "done" | "blocked" | "error")
 }
 
-fn attention_color(state: &str, frame: usize) -> Color {
-    if state == "blocked" {
-        T::pulse_yellow(frame)
-    } else {
-        T::state_color(state)
-    }
-}
-
 /// Format elapsed time since `status_since_ms` as compact `"12s"`, `"3m"`, `"1h"`, `"2d"`.
 pub(crate) fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String> {
     if status_since_ms == 0 {
@@ -96,12 +88,14 @@ fn global_status_spans(
         ("done", done),
     ] {
         if count > 0 {
-            let (g, col) = T::state_glyph(st, frame);
-            let gap = T::icon_gap(&g);
-            items.push(vec![
-                T::span_fg(g, col),
-                T::span_fg(format!("{gap}{count}"), T::SUB1),
-            ]);
+            items.push(T::state_spans(
+                st,
+                frame,
+                &count.to_string(),
+                T::SUB1,
+                None,
+                false,
+            ));
         }
     }
     let mut out = Vec::new();
@@ -540,9 +534,9 @@ fn render_host_bar(
         .unwrap_or(0);
     let cap_span = |key: &str, hov: bool| {
         let (fg, bg) = if hov {
-            (T::BASE, T::BLUE)
+            (T::CYAN, T::blend(T::CYAN, 0.22))
         } else {
-            (T::BLUE, T::blend(T::BLUE, 0.25))
+            (T::OV1, T::TILE_BG)
         };
         T::span_styled(format!(" {key} "), Some(fg), Some(bg), true)
     };
@@ -558,8 +552,9 @@ fn render_host_bar(
         })
         .collect();
 
-    // Reserve `" "` + `" [ "` (3) + `" "` + pills + `" "` + `" ] "` (3) + `" "` = 10 cols chrome.
-    let pill_budget = iw.saturating_sub(10);
+    let show_nav = machines.len() > 1 && iw >= 14;
+    // Left `" "` (1) + pills + min gap `" "` (1) + `" [ "` (3) + `" "` (1) + `" ] "` (3) + `" "` (1) = 10 cols chrome.
+    let pill_budget = iw.saturating_sub(if show_nav { 10 } else { 2 });
     let mut start = sel_idx;
     let mut end = sel_idx + 1;
     let mut used = all_pills[sel_idx].2;
@@ -582,26 +577,39 @@ fn render_host_bar(
 
     let mut segs = vec![Span::raw(" ")];
     let mut x = 2u16;
-    segs.push(cap_span("[", ctrl.hover_btn == "["));
-    hit_map.buttons.push((y, x, x + 3, "["));
-    x += 3;
-
-    for (key, spans, w) in all_pills.into_iter().skip(start).take(end - start) {
-        segs.push(Span::raw(" "));
-        x += 1;
+    for (i, (key, spans, w)) in all_pills
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .enumerate()
+    {
+        if i > 0 {
+            segs.push(Span::raw(" "));
+            x += 1;
+        }
         hit_map.host_pills.push((y, x, x + w as u16, key));
         segs.extend(spans);
         x += w as u16;
     }
 
-    segs.push(Span::raw(" "));
-    x += 1;
-    segs.push(cap_span("]", ctrl.hover_btn == "]"));
-    hit_map.buttons.push((y, x, x + 3, "]"));
-
-    let tail = iw.saturating_sub(T::spans_width(&segs));
-    if tail > 0 {
-        segs.push(Span::raw(" ".repeat(tail)));
+    let right_x = (1 + iw).saturating_sub(8) as u16;
+    if show_nav && x < right_x {
+        let gap = (right_x - x) as usize;
+        segs.push(Span::raw(" ".repeat(gap)));
+        x = right_x;
+        segs.push(cap_span("[", ctrl.hover_btn == "["));
+        hit_map.buttons.push((y, x, x + 3, "["));
+        x += 3;
+        segs.push(Span::raw(" "));
+        x += 1;
+        segs.push(cap_span("]", ctrl.hover_btn == "]"));
+        hit_map.buttons.push((y, x, x + 3, "]"));
+        segs.push(Span::raw(" "));
+    } else {
+        let tail = iw.saturating_sub(T::spans_width(&segs));
+        if tail > 0 {
+            segs.push(Span::raw(" ".repeat(tail)));
+        }
     }
     T::render_spans(buf, 1, y, inner_w, segs, None, None);
 }
@@ -716,7 +724,7 @@ fn render_left_pane(
                     if has_unseen && (area.width as usize) >= 22 {
                         b.push(T::span_full(
                             " ●",
-                            Some(attention_color(sess_st, ctrl.anim_frame)),
+                            Some(T::pulse_color(sess_st, ctrl.anim_frame)),
                             Some(bg),
                             true,
                             seam,
@@ -813,7 +821,7 @@ fn render_left_pane(
             };
             let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1 + close_extra);
             let want_label = T::display_width(label).min(6);
-            let dot_col = attention_color(&e.state, ctrl.anim_frame);
+            let dot_col = T::pulse_color(&e.state, ctrl.anim_frame);
             let mut badge = match (unseen, elapsed.as_deref()) {
                 (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
                     T::span_full("● ", Some(dot_col), Some(bg), true, seam),
@@ -1271,7 +1279,7 @@ fn build_inspector(
 
     let scol = T::state_color(&e.state);
     let is_alert = matches!(e.state.as_str(), "blocked" | "error" | "working" | "done");
-    let card_bg = T::status_accent(&e.state).map_or(T::TILE_BG, |col| T::blend(col, 0.13));
+    let card_bg = T::status_card_bg(&e.state);
     let bar_col = if is_alert { scol } else { T::SURFACE2 };
     let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
 
@@ -1284,7 +1292,6 @@ fn build_inspector(
     };
 
     let mut out = Vec::new();
-    let (g, gcol) = T::state_glyph(&e.state, ctrl.anim_frame);
     let unseen = is_unseen_attention(e);
     let elapsed = is_elapsed_state(&e.state)
         .then(|| format_elapsed(e.status_since_ms, now_ms))
@@ -1304,16 +1311,11 @@ fn build_inspector(
     };
 
     let mut st_segs = card_prefix();
-    let gap = T::icon_gap(&g);
-    st_segs.push(T::span_styled(
-        g,
-        Some(gcol),
-        Some(card_bg),
-        e.state != "working",
-    ));
-    st_segs.push(T::span_styled(
-        format!("{gap}{state_label}"),
-        Some(scol),
+    st_segs.extend(T::state_spans(
+        &e.state,
+        ctrl.anim_frame,
+        &state_label,
+        scol,
         Some(card_bg),
         is_alert,
     ));
@@ -1321,20 +1323,14 @@ fn build_inspector(
         && !kind.is_empty()
     {
         st_segs.push(T::span_styled("  ", None, Some(card_bg), false));
-        st_segs.push(T::span_styled(T::ICON_CMD, Some(T::YELLOW), Some(card_bg), false));
-        st_segs.push(T::span_styled(
-            format!("{}{kind}", T::icon_gap(T::ICON_CMD)),
-            Some(T::SUB1),
-            Some(card_bg),
-            false,
-        ));
+        st_segs.extend(T::kind_spans(kind, Some(card_bg)));
     }
 
     let mut right_meta: Vec<Span<'static>> = Vec::new();
     if unseen {
         right_meta.push(T::span_styled(
             "●",
-            Some(attention_color(&e.state, ctrl.anim_frame)),
+            Some(T::pulse_color(&e.state, ctrl.anim_frame)),
             Some(card_bg),
             true,
         ));
@@ -1451,7 +1447,7 @@ fn build_inspector(
                 false,
             ));
             segs.push(T::span_styled(
-                format!("{sg}{}{}", T::icon_gap(&sg), T::truncate(raw_label, max_label)),
+                T::icon_text(&sg, &T::truncate(raw_label, max_label)),
                 Some(sgc),
                 Some(card_bg),
                 true,
@@ -1463,7 +1459,7 @@ fn build_inspector(
             if sub_unseen && T::spans_width(&segs) + 2 <= width.saturating_sub(1) {
                 segs.push(T::span_styled(
                     " ●",
-                    Some(attention_color(&sub.state, ctrl.anim_frame)),
+                    Some(T::pulse_color(&sub.state, ctrl.anim_frame)),
                     Some(card_bg),
                     true,
                 ));
@@ -2030,19 +2026,24 @@ fn render_toast(
     } else {
         "done"
     };
-    let (icon, accent) = T::state_glyph(st, ctrl.anim_frame);
-    let gap = T::icon_gap(&icon);
+    let accent = T::state_color(st);
     let bg = T::blend(accent, 0.22);
     let max_txt = ((cols as usize) / 2)
         .clamp(10, 46)
         .min((cols as usize).saturating_sub(9));
     let txt = T::truncate(&clean, max_txt);
-    let segs = vec![
+    let mut segs = vec![
         T::span_styled("▎", Some(accent), Some(bg), true),
         T::span_styled(" ", None, Some(bg), false),
-        T::span_styled(icon, Some(accent), Some(bg), true),
-        T::span_styled(format!("{gap}{txt} "), Some(T::TEXT), Some(bg), true),
     ];
+    segs.extend(T::state_spans(
+        st,
+        ctrl.anim_frame,
+        &format!("{txt} "),
+        T::TEXT,
+        Some(bg),
+        true,
+    ));
     let toast_w = T::spans_width(&segs) as u16;
     let right_limit = cols.saturating_sub(1);
     let settled_x = right_limit.saturating_sub(toast_w + 1).max(1);
@@ -2842,5 +2843,100 @@ mod tests {
                 && right_text4.contains("detached · press p to peek"),
             "expected detached tile 1 to show `○ t1` and detached peek hint:\n{right_text4}"
         );
+    }
+
+    #[test]
+    fn hub_animates_error_and_keeps_working_peek_neutral() {
+        use crate::hub::model::has_animated_entries;
+
+        for (st, want) in [
+            ("error", true),
+            ("blocked", true),
+            ("working", true),
+            ("done", false),
+            ("idle", false),
+        ] {
+            let mut snap = StatusSnapshot::default();
+            snap.entries.push(StatusEntry {
+                section: "osc".into(),
+                session: "dev".into(),
+                hc_id: "t1".into(),
+                state: st.into(),
+                ..Default::default()
+            });
+            assert_eq!(has_animated_entries(&snap), want, "animation gating for {st}");
+        }
+
+        // Focused working pane renders a single CYAN ▎ and neutral TILE_BG Peek card with no nested status box.
+        let mut ctrl = HubController::new("tree");
+        let now_ms = 5_000_000u64;
+        let mut snap = StatusSnapshot::default();
+        snap.entries.push(StatusEntry {
+            section: "session".into(),
+            session: "dev".into(),
+            state: "open".into(),
+            cwd: "/tmp/app".into(),
+            ..Default::default()
+        });
+        snap.entries.push(StatusEntry {
+            section: "osc".into(),
+            session: "dev".into(),
+            hc_id: "t1".into(),
+            app: "claude".into(),
+            title: "claude".into(),
+            state: "working".into(),
+            msg: "Compiling".into(),
+            kind: Some("bash".into()),
+            window_id: Some(1),
+            status_since_ms: now_ms - 10_000,
+            ..Default::default()
+        });
+        snap.session_panes.insert(
+            "dev".into(),
+            vec![StatusEntry {
+                section: "pane".into(),
+                session: "dev".into(),
+                hc_id: "t1".into(),
+                app: "claude".into(),
+                title: "claude".into(),
+                state: "working".into(),
+                window_id: Some(1),
+                ..Default::default()
+            }],
+        );
+        snap.session_tabs.insert(
+            "dev".into(),
+            vec![TabInfo {
+                active_hc_id: "t1".into(),
+                panes: vec!["t1".into()],
+                ..Default::default()
+            }],
+        );
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snap,
+            shown: true,
+            view: Some(HUB_VIEW_TREE.into()),
+        });
+        ctrl.focus_col = FocusCol::Right;
+
+        let area = Rect::new(0, 0, 120, 22);
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        let tile = &layout.hit_map.tiles[0];
+        let cy = tile.rect.y + if tile.rect.height >= 3 { (tile.rect.height - 1) / 2 } else { 0 };
+        assert_eq!(buf[(tile.rect.x, cy)].symbol(), " ");
+        assert_eq!(buf[(tile.rect.x + 2, cy)].symbol(), "▎");
+        assert_eq!(buf[(tile.rect.x + 2, cy)].fg, T::CYAN);
+
+        // Locate "WORKING" in Peek and verify both card bg and status label bg are neutral TILE_BG.
+        let working_pos = (0..area.height)
+            .find_map(|y| {
+                (layout.hit_map.right_x0..area.width.saturating_sub(6)).find_map(|x| {
+                    let word: String = (0..7).map(|i| buf[(x + i, y)].symbol()).collect();
+                    (word == "WORKING").then_some((x, y))
+                })
+            })
+            .expect("WORKING label in Peek");
+        assert_eq!(buf[working_pos].bg, T::TILE_BG);
     }
 }

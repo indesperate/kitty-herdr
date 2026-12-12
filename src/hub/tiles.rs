@@ -318,18 +318,18 @@ fn draw_tile(
             };
         let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
-            let gap = T::icon_gap(&glyph);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
             let unseen_dot = tile.entry.unseen
                 && matches!(tile.entry.state.as_str(), "blocked" | "error" | "done");
             let badge_txt = if show_word {
-                if unseen_dot {
-                    format!(" {glyph}{gap}{} ● ", tile.entry.state)
+                let word = if unseen_dot {
+                    format!("{} ● ", tile.entry.state)
                 } else {
-                    format!(" {glyph}{gap}{} ", tile.entry.state)
-                }
+                    format!("{} ", tile.entry.state)
+                };
+                format!(" {}", T::icon_text(&glyph, &word))
             } else if unseen_dot && tw >= 20 {
-                format!(" {glyph}{gap}● ")
+                format!(" {}", T::icon_text(&glyph, "● "))
             } else {
                 format!(" {glyph}")
             };

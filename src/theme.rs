@@ -448,9 +448,20 @@ pub fn spinner_glyph(frame: usize) -> String {
     format!("{} ", spinner_char(frame))
 }
 
-pub fn pulse_yellow(frame: usize) -> Color {
-    let w = pulse_wave(frame, 42);
-    mix_rgb(blend(YELLOW, 0.52), YELLOW, w)
+/// Whether a status state continuously animates (Bar 30 FPS / Hub 10 FPS).
+pub fn is_pulsing_state(state: &str) -> bool {
+    matches!(state, "working" | "blocked" | "error")
+}
+
+/// Smooth 0.0..=1.0 pulse phase for live states (`error` 1.0s, `working` 1.2s, `blocked` 1.4s at 30 FPS).
+/// LCM(30, 36, 42) = 1260 so Hub and Bar wrap cleanly without phase jumps.
+pub fn pulse_state(state: &str, frame: usize) -> Option<f64> {
+    match state {
+        "error" => Some(pulse_wave(frame, 30)),
+        "working" => Some(pulse_wave(frame, 36)),
+        "blocked" => Some(pulse_wave(frame, 42)),
+        _ => None,
+    }
 }
 
 pub fn state_color(state: &str) -> Color {
@@ -464,13 +475,23 @@ pub fn state_color(state: &str) -> Color {
     }
 }
 
+/// Breathing foreground color for live states (`working`, `blocked`, `error`); static otherwise.
+pub fn pulse_color(state: &str, frame: usize) -> Color {
+    let base = state_color(state);
+    match pulse_state(state, frame) {
+        Some(w) => mix_rgb(blend(base, 0.52), base, w),
+        None => base,
+    }
+}
+
 pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
+    let col = pulse_color(state, frame);
     match state {
-        "working" => (spinner_glyph(frame), BLUE),
-        "blocked" => (ICON_WARN.to_owned(), pulse_yellow(frame)),
-        "error" => (ICON_ERR.to_owned(), RED),
-        "done" => (ICON_CHECK.to_owned(), GREEN),
-        _ => ("· ".to_owned(), OV0),
+        "working" => (spinner_glyph(frame), col),
+        "blocked" => (ICON_WARN.to_owned(), col),
+        "error" => (ICON_ERR.to_owned(), col),
+        "done" => (ICON_CHECK.to_owned(), col),
+        _ => ("· ".to_owned(), col),
     }
 }
 
@@ -511,6 +532,11 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
 /// Return the alert tint color for states that warrant a tinted card background.
 pub fn status_accent(state: &str) -> Option<Color> {
     matches!(state, "blocked" | "error").then(|| state_color(state))
+}
+
+/// Card background for status-driven surfaces (`blocked`/`error` alert tint; others neutral `TILE_BG`).
+pub fn status_card_bg(state: &str) -> Color {
+    status_accent(state).map_or(TILE_BG, |col| blend(col, 0.13))
 }
 
 pub fn surface_bg(
@@ -589,6 +615,49 @@ pub fn icon_gap(icon: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Format an icon followed by `icon_gap(icon)` and optional `label` with consistent Kitty spacing.
+pub fn icon_text(icon: &str, label: &str) -> String {
+    if label.is_empty() {
+        icon.to_owned()
+    } else {
+        format!("{icon}{}{label}", icon_gap(icon))
+    }
+}
+
+/// Render a status glyph (+ optional label) directly on its parent background.
+pub fn state_spans(
+    state: &str,
+    frame: usize,
+    label: &str,
+    label_col: Color,
+    bg: Option<Color>,
+    label_bold: bool,
+) -> Vec<Span<'static>> {
+    let (glyph, gcol) = state_glyph(state, frame);
+    let icon_bold = state != "working";
+    if label.is_empty() {
+        return vec![span_styled(glyph, Some(gcol), bg, icon_bold)];
+    }
+    let gap = icon_gap(&glyph);
+    vec![
+        span_styled(glyph, Some(gcol), bg, icon_bold),
+        span_styled(format!("{gap}{label}"), Some(label_col), bg, label_bold),
+    ]
+}
+
+/// Render an inline `kind` tag (`ICON_CMD` + `kind`) directly on its parent background.
+pub fn kind_spans(kind: &str, bg: Option<Color>) -> Vec<Span<'static>> {
+    vec![
+        span_styled(ICON_CMD, Some(YELLOW), bg, false),
+        span_styled(
+            format!("{}{kind}", icon_gap(ICON_CMD)),
+            Some(SUB1),
+            bg,
+            false,
+        ),
+    ]
 }
 
 pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
@@ -830,5 +899,39 @@ mod tests {
         );
         assert_eq!(short_cwd("/home/alice/work/foo/bar", 10, true), "~/w/f/bar");
         assert_eq!(short_cwd("/", 10, false), "/");
+    }
+
+    #[test]
+    fn unified_pulse_and_atom_contracts() {
+        for (st, half_period) in [("error", 15usize), ("working", 18), ("blocked", 21)] {
+            assert!(is_pulsing_state(st));
+            assert!(pulse_state(st, 0).is_some());
+            assert_ne!(
+                pulse_color(st, 0),
+                pulse_color(st, half_period),
+                "{st} should pulse between trough and peak"
+            );
+            assert_eq!(pulse_color(st, half_period), state_color(st));
+        }
+        for st in ["done", "idle"] {
+            assert!(!is_pulsing_state(st));
+            assert_eq!(pulse_state(st, 0), None);
+            assert_eq!(pulse_color(st, 0), state_color(st));
+        }
+
+        // Only blocked/error tint status card surfaces; working/done stay neutral TILE_BG.
+        assert_eq!(status_card_bg("working"), TILE_BG);
+        assert_eq!(status_card_bg("done"), TILE_BG);
+        assert_eq!(status_card_bg("idle"), TILE_BG);
+        assert_eq!(status_card_bg("blocked"), blend(YELLOW, 0.13));
+        assert_eq!(status_card_bg("error"), blend(RED, 0.13));
+
+        // Shared status & kind atoms paint directly on their parent bg (never nested boxes).
+        for sp in state_spans("blocked", 21, "BLOCKED", YELLOW, Some(TILE_BG), true) {
+            assert_eq!(sp.style.bg, Some(TILE_BG));
+        }
+        for sp in kind_spans("permission", None) {
+            assert_eq!(sp.style.bg, None);
+        }
     }
 }

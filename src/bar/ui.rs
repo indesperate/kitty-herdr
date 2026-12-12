@@ -27,12 +27,10 @@ pub struct BarHover {
 }
 
 pub fn is_animated(state: &BarState) -> bool {
-    state.working > 0
+    state.errors > 0
+        || state.working > 0
         || state.blocked > 0
-        || state
-            .tabs
-            .iter()
-            .any(|t| matches!(t.status.as_str(), "working" | "blocked"))
+        || state.tabs.iter().any(|t| T::is_pulsing_state(&t.status))
 }
 
 fn tab_status_span(
@@ -42,76 +40,28 @@ fn tab_status_span(
     bold: bool,
     ul: Option<Color>,
 ) -> Option<Span<'static>> {
-    match tab.status.as_str() {
+    let st = tab.status.as_str();
+    let txt = match st {
         "working" => {
             let ch = T::spinner_char(frame);
-            let txt = if tab.status_text.is_empty() {
+            if tab.status_text.is_empty() {
                 ch.to_owned()
             } else {
                 format!("{ch} {}", tab.status_text)
-            };
-            Some(T::span_full(
-                txt,
-                Some(T::state_color("working")),
-                Some(bg),
-                bold,
-                ul,
-            ))
+            }
         }
-        "blocked" => {
-            let col = T::pulse_yellow(frame);
-            let txt = if tab.status_text.is_empty() {
-                T::ICON_WARN.to_owned()
-            } else {
-                format!(
-                    "{}{}{}",
-                    T::ICON_WARN,
-                    T::icon_gap(T::ICON_WARN),
-                    tab.status_text
-                )
-            };
-            Some(T::span_full(txt, Some(col), Some(bg), bold, ul))
-        }
-        "error" => {
-            let txt = if tab.status_text.is_empty() {
-                T::ICON_ERR.to_owned()
-            } else {
-                format!(
-                    "{}{}{}",
-                    T::ICON_ERR,
-                    T::icon_gap(T::ICON_ERR),
-                    tab.status_text
-                )
-            };
-            Some(T::span_full(
-                txt,
-                Some(T::state_color("error")),
-                Some(bg),
-                bold,
-                ul,
-            ))
-        }
-        "done" if !tab.active => {
-            let txt = if tab.status_text.is_empty() {
-                T::ICON_CHECK.to_owned()
-            } else {
-                format!(
-                    "{}{}{}",
-                    T::ICON_CHECK,
-                    T::icon_gap(T::ICON_CHECK),
-                    tab.status_text
-                )
-            };
-            Some(T::span_full(
-                txt,
-                Some(T::state_color("done")),
-                Some(bg),
-                bold,
-                ul,
-            ))
-        }
-        _ => None,
-    }
+        "blocked" => T::icon_text(T::ICON_WARN, &tab.status_text),
+        "error" => T::icon_text(T::ICON_ERR, &tab.status_text),
+        "done" if !tab.active => T::icon_text(T::ICON_CHECK, &tab.status_text),
+        _ => return None,
+    };
+    Some(T::span_full(
+        txt,
+        Some(T::pulse_color(st, frame)),
+        Some(bg),
+        bold,
+        ul,
+    ))
 }
 
 fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
@@ -249,22 +199,22 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         )];
     }
 
-    let accent = if state.errors > 0 {
-        T::state_color("error")
+    let top_state = if state.errors > 0 {
+        "error"
     } else if state.blocked > 0 {
-        T::state_color("blocked")
+        "blocked"
     } else if state.working > 0 {
-        T::state_color("working")
+        "working"
     } else {
-        T::state_color("done")
+        "done"
     };
+    let accent = T::state_color(top_state);
     let (cap_bg, body_bg) = if hovered {
         (T::blend(T::CYAN, 0.32), T::blend(T::CYAN, 0.16))
-    } else if state.errors == 0 && state.blocked > 0 {
-        let bw = T::pulse_wave(frame, 42);
+    } else if let Some(w) = T::pulse_state(top_state, frame) {
         (
-            T::blend(T::YELLOW, 0.24 + 0.14 * bw),
-            T::blend(T::YELLOW, 0.10 + 0.10 * bw),
+            T::blend(accent, 0.24 + 0.14 * w),
+            T::blend(accent, 0.10 + 0.10 * w),
         )
     } else {
         (T::blend(accent, 0.28), T::blend(accent, 0.14))
@@ -279,17 +229,14 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         ("done", state.done),
     ] {
         if count > 0 {
-            let (g, col) = T::state_glyph(st, frame);
-            let gap = T::icon_gap(&g);
-            items.push(vec![
-                T::span_styled(g, Some(col), Some(body_bg), st != "working"),
-                T::span_styled(
-                    format!("{gap}{count}"),
-                    Some(num_fg),
-                    Some(body_bg),
-                    hovered,
-                ),
-            ]);
+            items.push(T::state_spans(
+                st,
+                frame,
+                &count.to_string(),
+                num_fg,
+                Some(body_bg),
+                hovered,
+            ));
         }
     }
 
@@ -370,12 +317,12 @@ fn build_tab_pill(
     } else if tab.active {
         let (cap_a, body_a) = if tab_hovered {
             (0.44, 0.20)
-        } else if tab.status == "blocked" {
-            let bw = T::pulse_wave(frame, 42);
-            (0.28 + 0.14 * bw, 0.11 + 0.09 * bw)
-        } else if tab.status == "working" {
-            let cw = T::pulse_wave(frame, 36);
-            (0.28 + 0.10 * cw, 0.11 + 0.06 * cw)
+        } else if let Some(w) = T::pulse_state(&tab.status, frame) {
+            if tab.status == "working" {
+                (0.28 + 0.10 * w, 0.11 + 0.06 * w)
+            } else {
+                (0.28 + 0.14 * w, 0.11 + 0.09 * w)
+            }
         } else {
             (0.34, 0.14)
         };
@@ -389,27 +336,16 @@ fn build_tab_pill(
     } else if tab_hovered {
         (T::SURFACE1, T::TEXT, T::TILE_ACTIVE_BG, T::TEXT, false)
     } else {
-        let (inactive_cap_fg, inactive_body_bg) = match tab.status.as_str() {
-            "error" => (T::state_color("error"), T::TILE_BG),
-            "blocked" => {
-                let bw = T::pulse_wave(frame, 42);
-                (
-                    T::pulse_yellow(frame),
-                    T::mix_rgb(T::TILE_BG, T::blend(T::YELLOW, 0.18), bw * 0.55),
-                )
-            }
-            "working" => {
-                let cw = T::pulse_wave(frame, 36);
-                (
-                    T::OV1,
-                    T::mix_rgb(
-                        T::TILE_BG,
-                        T::blend(T::state_color("working"), 0.14),
-                        cw * 0.45,
-                    ),
-                )
-            }
-            _ => (T::OV1, T::TILE_BG),
+        let (inactive_cap_fg, inactive_body_bg) = match T::pulse_state(&tab.status, frame) {
+            Some(w) if tab.status == "working" => (
+                T::OV1,
+                T::mix_rgb(T::TILE_BG, T::blend(accent, 0.14), w * 0.45),
+            ),
+            Some(w) => (
+                T::pulse_color(&tab.status, frame),
+                T::mix_rgb(T::TILE_BG, T::blend(accent, 0.18), w * 0.55),
+            ),
+            None => (T::OV1, T::TILE_BG),
         };
         (T::SURFACE0, inactive_cap_fg, inactive_body_bg, T::SUB0, false)
     };
@@ -1072,5 +1008,75 @@ mod tests {
             .unwrap();
         assert_eq!(alerts_empty.x1 - alerts_empty.x0, 4);
         assert_eq!(buf_empty[(alerts_empty.x0, 0)].bg, T::TILE_BG);
+    }
+
+    #[test]
+    fn live_states_pulse_and_done_uses_static_check() {
+        let mk = |status: &str, errors: usize, blocked: usize, working: usize, done: usize| {
+            BarState {
+                session: "dev".into(),
+                tabs: vec![
+                    BarTab {
+                        tab_id: 1,
+                        title: "nvim".into(),
+                        active: true,
+                        status: String::new(),
+                        status_text: String::new(),
+                        zoomed: false,
+                        needs_attention: false,
+                    },
+                    BarTab {
+                        tab_id: 2,
+                        title: "claude".into(),
+                        active: false,
+                        status: status.into(),
+                        status_text: String::new(),
+                        zoomed: false,
+                        needs_attention: false,
+                    },
+                ],
+                errors,
+                blocked,
+                working,
+                done,
+                hub_open: false,
+                status_notice: String::new(),
+            }
+        };
+
+        // Done and idle stay calm (0 FPS); inactive done tab shows ICON_CHECK (not bullet).
+        let done_st = mk("done", 0, 0, 0, 1);
+        assert!(!is_animated(&done_st));
+        let area = Rect::new(0, 0, 100, 1);
+        let mut buf_done = Buffer::empty(area);
+        let hits_done = render_bar(&mut buf_done, area, &done_st, BarHover::default(), None, 0);
+        let tab2 = hits_done
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+            .unwrap();
+        let tab2_txt: String = (tab2.x0..tab2.x1).map(|x| buf_done[(x, 0)].symbol()).collect();
+        assert!(tab2_txt.contains('\u{f00c}'), "inactive done tab missing check: {tab2_txt:?}");
+        assert!(!tab2_txt.contains('•'));
+
+        // Error, blocked, and working all animate and pulse tab body + alerts pill across frames.
+        for (st, peak, e, b, w) in [
+            ("error", 15usize, 1, 0, 0),
+            ("working", 18, 0, 0, 1),
+            ("blocked", 21, 0, 1, 0),
+        ] {
+            let state = mk(st, e, b, w, 0);
+            assert!(is_animated(&state), "{st} must enable Bar animation");
+            let mut b0 = Buffer::empty(area);
+            let h0 = render_bar(&mut b0, area, &state, BarHover::default(), None, 0);
+            let mut b1 = Buffer::empty(area);
+            let _ = render_bar(&mut b1, area, &state, BarHover::default(), None, peak);
+            let t2 = h0
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+                .unwrap();
+            let al = h0.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+            assert_ne!(b0[(t2.x0 + 4, 0)].bg, b1[(t2.x0 + 4, 0)].bg, "{st} tab body should pulse");
+            assert_ne!(b0[(al.x0, 0)].bg, b1[(al.x0, 0)].bg, "{st} alerts pill should pulse");
+        }
     }
 }

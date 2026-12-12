@@ -222,15 +222,7 @@ fn build_body_spans(
         } else {
             ""
         };
-        let kind_spans = vec![
-            T::span_styled(T::ICON_CMD, Some(T::YELLOW), inner_bg, false),
-            T::span_styled(
-                format!("{}{kind}", T::icon_gap(T::ICON_CMD)),
-                Some(T::SUB1),
-                inner_bg,
-                false,
-            ),
-        ];
+        let kind_spans = T::kind_spans(&kind, inner_bg);
         let kind_w = T::spans_width(&kind_spans);
         let sep_w = T::display_width(sep);
         if used + kind_w + sep_w + usize::from(!sep.is_empty()) <= content_w {
@@ -398,16 +390,21 @@ mod tests {
 
         assert!(r2.starts_with("╰─") && r2.ends_with('╯'), "row2: {r2:?}");
 
-        // Translucent Kitty canvas (`Color::Reset`) when idle, matching Hub & Bar.
+        // Translucent Kitty canvas (`Color::Reset`) when idle, including inline `kind` (no nested box).
         assert_eq!(buf[(0, 0)].fg, T::YELLOW);
         assert_eq!(buf[(0, 0)].bg, Color::Reset);
         assert_eq!(buf[(1, 1)].bg, Color::Reset);
+        let kind_col = (0..area.width)
+            .find(|&x| buf[(x, 1)].symbol() == "p")
+            .expect("permission kind cell");
+        assert_eq!(buf[(kind_col, 1)].bg, Color::Reset);
 
         // Hover highlights border in Hub Cyan + soft blended interior tint.
         let mut hover_buf = Buffer::empty(area);
         render_toast(&mut hover_buf, area, &msg, true);
         assert_eq!(hover_buf[(0, 0)].fg, T::CYAN);
         assert_eq!(hover_buf[(1, 1)].bg, T::blend(T::YELLOW, 0.14));
+        assert_eq!(hover_buf[(kind_col, 1)].bg, T::blend(T::YELLOW, 0.14));
     }
 
     #[test]

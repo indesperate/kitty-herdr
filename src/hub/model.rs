@@ -570,14 +570,13 @@ pub fn actions_for(
 }
 
 pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
-    let is_anim = |s: &str| matches!(s, "working" | "blocked");
     snapshot.machines.iter().any(|(_, st)| st == "connecting")
         || snapshot
             .entries
             .iter()
-            .any(|e| e.section == "osc" && is_anim(&e.state))
+            .any(|e| e.section == "osc" && T::is_pulsing_state(&e.state))
         || snapshot
             .session_panes
             .values()
-            .any(|panes| panes.iter().any(|p| is_anim(&p.state)))
+            .any(|panes| panes.iter().any(|p| T::is_pulsing_state(&p.state)))
 }

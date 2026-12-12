@@ -1,0 +1,58 @@
+# Kitty Herdr — UI Design Spec
+
+Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`), **Top Bar** (`src/bar/`), and **Floating Toast** (`src/toast/`). Every shared token and atom lives in `src/theme.rs` (Catppuccin Mocha Glass Minimal).
+
+## 1. One Color = One Meaning
+
+| Token | Hex | Semantic Role |
+|---|---|---|
+| `CYAN` | `#94e2d5` | Focused selection (`▎` bar, focused card tint, hover borders & Host Bar `[` `]` hover) |
+| `SURFACE0` | `#313244` | Unfocused selection background & inactive Top Bar tab index cap |
+| `YELLOW` | `#f9e2af` | `blocked` status (pulsing glyph + alert surface tint) & `ICON_CMD` (`kind` icon) |
+| `RED` | `#f38ba8` | `error` status (pulsing glyph + alert surface tint), offline host tint & delete hover |
+| `BLUE` | `#89b4fa` | `working` status (pulsing spinner + rail; neutral `TILE_BG` on Hub cards/tiles) |
+| `GREEN` | `#a6e3a1` | `done` status (calm static check), open/attached `●` dot & local host icon |
+| `MAUVE` | `#cba6f7` | Active idle Top Bar tab, remote host pill & remote session cap |
+| `PEACH` | `#fab387` | Shortcut digits `1..9`, folder path chip & Claude program icon |
+| `TILE_BG` | `#181825` | Default card/tile surface over Kitty transparent outer glass (`Color::Reset`) |
+| `OV1` / `OV0` | `#7f849c` / `#6c7086` | Detached `○` dot, `idle` state, muted metadata, unfocused `▎` & Host Bar idle `[` `]` |
+
+## 2. State Parity Matrix
+
+| State | Glyph | Color | Pulse (30 FPS period) | Hub Card Tint (`status_accent`) | Top Bar Inactive Tab | Floating Toast |
+|---|---|---|---|---|---|---|
+| `idle` | `·` | `OV0` | None (static) | No (`TILE_BG`) | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
+| `working` | `⠋..⠏` | `BLUE` | Yes (`36` frames = 1.2s) | No (`TILE_BG`) | `OV1` cap, soft pulsing blue body | Bell (`BLUE`) fallback |
+| `done` | `ICON_CHECK` (`\u{f00c}`) | `GREEN` | None (static) | No (`TILE_BG`) | `OV1` cap, `TILE_BG` body, green `✓` | Green border + `✓` |
+| `blocked` | `ICON_WARN` (`\u{f071}`) | `YELLOW` | Yes (`42` frames = 1.4s) | Yes (`blend(YELLOW, …)`) | Pulsing yellow cap & body + `⚠` | Yellow border + `⚠` |
+| `error` | `ICON_ERR` (`\u{ea87}`) | `RED` | Yes (`30` frames = 1.0s) | Yes (`blend(RED, …)`) | Pulsing red cap & body + `⊗` | Red border + `⊗` |
+
+## 3. Animation Cadence & Zero-Idle-CPU
+
+- **Top Bar**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`).
+- **Hub**: 10 FPS (`100 ms` tick, `frame += 3` mod `1260`) — identical wall-clock pulse & spinner speed to Top Bar at 3× lower redraw cost.
+- **Floating Toast**: Event-driven, 0 FPS (transient notification).
+- **Phase alignment**: `LCM(30, 36, 42) = 1260`, so all three pulses wrap with zero visual jump.
+- **Idle sleep**: Both Hub (`has_animated_entries`) and Top Bar (`is_animated`) gate ticks on `T::is_pulsing_state` (`working` | `blocked` | `error`) + `connecting` machines, dropping to **0 FPS** when everything is `idle` or `done`.
+
+## 4. Layout & Surface Invariants
+
+1. **Glass layering**: Outer frames and canvas use `Color::Reset` (Kitty native transparency). Cards use `TILE_BG` (or `surface_bg` / `status_card_bg`) with half-block caps (`▄`/`▀`).
+2. **Transparent status backgrounds**: Status icons, labels, and `kind` tags always paint directly on their parent card's `bg` — never inside nested tinted boxes. Filled pills are reserved for interactive buttons, metadata chips (`● t1`, folder path), and Toast `+N` overflow count.
+3. **At most one `▎` per row or tile**: Selected items render a single `▎` via `T::box_gutter`. Unselected items display shortcut digit `1..9`; only unselected `blocked`/`error` Pane tiles add a subtle col-0 edge rail (`blend(col, 0.78)`).
+4. **Hub Host Bar**: Shown when `machines.len() > 1`. Host pills sit flush left; clickable `[` and `]` navigation buttons sit right-aligned in calm `OV1` on `TILE_BG` (`CYAN` on `blend(CYAN, 0.22)` hover).
+5. **Kitty PUA & live ANSI cell fidelity**:
+   - Every Nerd Font icon constant in `src/theme.rs` carries a trailing space (2 Kitty cells) and uses `T::icon_gap` / `T::icon_text` before text; 1-cell Braille spinners add no extra gap.
+   - `T::is_pua` covers true Unicode PUA ranges **excluding** 1-cell Powerline connectors (`0xE0B0..=0xE0D7`) and non-PUA blocks (emoji, fullwidth CJK).
+   - Live ANSI Peek (`src/hub/ansi.rs`) replays `win.as_text(as_ansi=True)` cell-for-cell without injecting synthetic spaces.
+
+## 5. Required Shared Primitives (`src/theme.rs`)
+
+Prefer reusing these helpers instead of hand-formatting spans:
+- `T::is_pulsing_state(state)` — single gate for animation loops (Hub + Bar).
+- `T::pulse_state(state, frame)` / `T::pulse_color(state, frame)` — unified breathing phase & fg color.
+- `T::state_color(state)` / `T::state_glyph(state, frame)` — canonical color + glyph per state.
+- `T::status_accent(state)` / `T::status_card_bg(state)` / `T::surface_bg(...)` — alert-only surface tinting.
+- `T::box_gutter(...)` — unified single-`▎` selection / `PEACH` shortcut-digit gutter.
+- `T::icon_gap(icon)` / `T::icon_text(icon, label)` — Kitty-safe PUA spacing.
+- `T::state_spans(...)` / `T::kind_spans(kind, bg)` — transparent inline status & `kind` atoms.
