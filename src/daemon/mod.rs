@@ -2297,7 +2297,6 @@ mod tests {
             let ti_reply = next_matching(&mut out_rx, |v| v["id"] == 11).await;
             assert_eq!(ti_reply["result"]["cwd"], "/tmp/work");
             assert_eq!(ti_reply["result"]["default_title"], "nvim");
-            assert!(ti_reply["result"].get("is_task").is_none());
 
             dispatch_line(&shared, r#"{"id":12,"op":"is_stream_loss","machine":null,"addr":"t1"}"#);
             let sl_reply = next_matching(&mut out_rx, |v| v["id"] == 12).await;

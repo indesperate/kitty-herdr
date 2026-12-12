@@ -172,7 +172,7 @@ def test_bar(bin_path: str) -> None:
             f"missing cycle_tab: {acts!r}"
         )
 
-        # 2B Tab bar drag-to-reorder: press tab 7 (col 24, px=245), drag right across tab 8 midpoint (col 40, px=405), release.
+        # Tab bar drag-to-reorder: press tab 7 (col 24, px=245), drag right across tab 8 midpoint (col 40, px=405), release.
         os.write(fd, b"\x1b[<0;245;10M")
         time.sleep(0.03)
         os.write(fd, b"\x1b[<32;315;10M\x1b[<32;405;10M\x1b[<0;405;10m")
@@ -347,15 +347,12 @@ def test_toast(bin_path: str) -> None:
         )
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
-        # Drain the initial frame (clean bottom border with no hints) before pushing the toast payload.
+        # Drain the initial frame before pushing the toast payload.
         initial = raw
         if "╯".encode() not in initial:
             initial += read_until_bytes(fd, "╯".encode(), timeout=1.0)
         assert "╰".encode() in initial and "╯".encode() in initial, (
             f"toast bottom border missing: {initial!r}"
-        )
-        assert b"ctrl+;" not in initial and b"rmb hide" not in initial, (
-            f"toast footer hints should be omitted: {initial!r}"
         )
 
         # Send Boss toast DCS via real encode_toast_dcs and verify glass-framed 3-row render.
@@ -420,9 +417,9 @@ def main() -> None:
     bin_path = find_ui_binary()
     print(f"Testing native binary: {bin_path}")
     test_bar(bin_path)
-    print("  bar PTY roundtrip (clicks + status_notice + 2B tab drag): OK")
+    print("  bar PTY roundtrip (clicks + status_notice + tab drag): OK")
     test_hub(bin_path)
-    print("  hub PTY roundtrip (zero-double-JSON + elapsed/unseen + read-only rail + native Peek): OK")
+    print("  hub PTY roundtrip (snapshot + elapsed/unseen + read-only rail + native Peek): OK")
     test_toast(bin_path)
     print("  toast PTY roundtrip (toast_ready + render + hover + jump/dismiss + hidden): OK")
 

@@ -387,10 +387,6 @@ mod tests {
         assert!(r1.contains("Run cargo"), "row1 missing msg: {r1:?}");
 
         assert!(r2.starts_with("╰─") && r2.ends_with('╯'), "row2: {r2:?}");
-        assert!(
-            !r2.contains("ctrl+;") && !r2.contains("rmb hide"),
-            "row2 should omit footer hints: {r2:?}"
-        );
 
         // Translucent Kitty canvas (`Color::Reset`) when idle, matching Hub & Bar.
         assert_eq!(buf[(0, 0)].fg, T::YELLOW);

@@ -1052,6 +1052,13 @@ impl HubController {
     }
 
     pub fn trigger_action(&mut self, key: &str) -> bool {
+        if key == "[" {
+            return self.move_machine(-1, self.focus_col == FocusCol::Rail, true);
+        }
+        if key == "]" {
+            return self.move_machine(1, self.focus_col == FocusCol::Rail, true);
+        }
+
         let row = self.current_row().cloned();
         if key != "↵"
             && !actions_for(row.as_ref(), self.focus_col, &self.snapshot)
@@ -1265,10 +1272,10 @@ impl HubController {
             return false;
         }
         if ch == '[' {
-            return self.move_machine(-1, self.focus_col == FocusCol::Rail, true);
+            return self.trigger_action("[");
         }
         if ch == ']' {
-            return self.move_machine(1, self.focus_col == FocusCol::Rail, true);
+            return self.trigger_action("]");
         }
 
         match self.focus_col {
@@ -2095,13 +2102,52 @@ mod tests {
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
         render_and_commit(&mut ctrl, 110, 24);
 
-        // 1. `[` and `]` wrap-around machine jump works from any column.
+        // 1. `[` and `]` wrap-around machine jump works via keyboard and action-bar clicks from any column.
         assert_eq!(ctrl.active_machine, "");
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert!(ctrl.handle_char('['));
         assert_eq!(ctrl.active_machine, "");
+
+        let &(hy, hx0, hx1, _) = ctrl
+            .hit_map
+            .buttons
+            .iter()
+            .find(|b| b.3 == "[")
+            .expect("host prev button hitbox");
+        let &(ry, rx0, rx1, _) = ctrl
+            .hit_map
+            .buttons
+            .iter()
+            .find(|b| b.3 == "]")
+            .expect("host next button hitbox");
+        assert_eq!(hy, ry);
+        assert_eq!(hx1, rx0);
+        assert!(rx1 == 108, "host pill should right-align inside frame: {rx1}");
+
+        // Hovering `[` inverts its keycap to BASE on BLUE; clicking switches machine from Rail & Right too.
+        assert!(ctrl.handle_mouse_move(hx0, hy));
+        assert_eq!(ctrl.hover_btn, "[");
+        let mut hbuf = Buffer::empty(Rect::new(0, 0, 110, 24));
+        let _ = render_frame(&mut hbuf, Rect::new(0, 0, 110, 24), &ctrl);
+        assert_eq!(hbuf[(hx0 + 1, hy)].symbol(), "[");
+        assert_eq!(hbuf[(hx0 + 1, hy)].bg, crate::theme::BLUE);
+        assert_eq!(hbuf[(hx0 + 1, hy)].fg, crate::theme::BASE);
+        let bar_line: String = (1..109).map(|x| hbuf[(x, hy)].symbol()).collect();
+        assert!(bar_line.contains("host"), "expected host label: {bar_line:?}");
+
+        ctrl.focus_col = FocusCol::Rail;
+        render_and_commit(&mut ctrl, 110, 24);
+        assert!(ctrl.handle_click(rx0, ry, false));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert_eq!(ctrl.focus_col, FocusCol::Rail);
+
+        ctrl.focus_col = FocusCol::Right;
+        render_and_commit(&mut ctrl, 110, 24);
+        assert!(ctrl.handle_click(hx0, hy, false));
+        assert_eq!(ctrl.active_machine, "");
+        assert_eq!(ctrl.focus_col, FocusCol::Middle);
 
         // 2. Prompt opens as a floating centered modal preserving Reset backdrop; outside click cancels.
         assert!(ctrl.handle_char('a'));

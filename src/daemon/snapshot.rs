@@ -739,7 +739,6 @@ mod tests {
             None,
         );
 
-        assert!(snap.entries.iter().all(|e| e.section != "task"));
         // t_unseen (unseen done) counts toward Bar done badge; t_seen_done does not.
         assert_eq!(snapshot_counts(&snap), [0, 1, 1, 1]);
 

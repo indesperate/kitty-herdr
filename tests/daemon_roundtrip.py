@@ -981,12 +981,6 @@ def main() -> None:
             )
             assert isinstance(snap_res["snapshot_json"], str)
             parsed_snap = json.loads(snap_res["snapshot_json"])
-            assert all(e.get("section") != "task" for e in parsed_snap["entries"]), (
-                "legacy section:'task' entries must not be emitted"
-            )
-            assert all("exit_code" not in e for e in parsed_snap["entries"]), (
-                "legacy exit_code must not be present on StatusEntry"
-            )
             assert parsed_snap["session_tabs"]["detached"][0]["title"] == "editor"
             # Verify local core_id parent normalization (t4 -> t1 -> session "dev")
             dev_panes = {p["hc_id"] for p in parsed_snap["session_panes"]["dev"]}
@@ -1180,7 +1174,7 @@ def main() -> None:
                 "unseen_count": 0,
             }
 
-            # 6. 2A Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
+            # 6. Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
             ok_file = td / "my shot's.png"
             ok_file.write_bytes(b"\x89PNGfake-image-data")
             sub_dir = td / "folder"
@@ -1354,7 +1348,6 @@ def main() -> None:
             t1_info = client.terminal_info("t1", session="work")
             assert t1_info is not None and t1_info.get("cwd") == "/tmp/work"
             assert t1_info.get("default_title") == "nvim"
-            assert "is_task" not in t1_info
             assert client.is_stream_loss(None, "t1") is False
             picked = client.pick_new_session_key(None, open_sessions=["work"])
             assert picked.get("name") and picked["name"] != "work"

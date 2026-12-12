@@ -638,6 +638,63 @@ pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'s
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn split_button_spans(
+    left_key: &str,
+    right_key: &str,
+    icon: &str,
+    label: &str,
+    color: Color,
+    hover_left: bool,
+    hover_right: bool,
+    compact: bool,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>, Vec<Span<'static>>) {
+    let hover_any = hover_left || hover_right;
+    let key_style = |hov: bool| {
+        if hov {
+            (BASE, color)
+        } else {
+            (color, blend(color, 0.25))
+        }
+    };
+    let (l_fg, l_bg) = key_style(hover_left);
+    let (r_fg, r_bg) = key_style(hover_right);
+    let b_bg = blend(color, if hover_any { 0.42 } else { 0.14 });
+    let ic_fg = if hover_any { TEXT } else { color };
+
+    let left = vec![span_styled(
+        format!(" {left_key} "),
+        Some(l_fg),
+        Some(l_bg),
+        true,
+    )];
+    let mid = if compact {
+        vec![span_styled(
+            format!(" {icon}{}", icon_gap(icon)),
+            Some(ic_fg),
+            Some(b_bg),
+            false,
+        )]
+    } else {
+        vec![
+            span_styled(format!(" {icon}"), Some(ic_fg), Some(b_bg), false),
+            span_styled(
+                format!("{}{label} ", icon_gap(icon)),
+                Some(TEXT),
+                Some(b_bg),
+                hover_any,
+            ),
+        ]
+    };
+    let right = vec![span_styled(
+        format!(" {right_key} "),
+        Some(r_fg),
+        Some(r_bg),
+        true,
+    )];
+    (left, mid, right)
+}
+
 fn fish_shorten_segment(seg: &str, length: usize) -> String {
     if seg.is_empty() || seg == "~" || length == 0 {
         return seg.to_owned();
@@ -659,7 +716,7 @@ fn truncate_segment(seg: &str, max_len: usize) -> String {
     format!("{prefix}…")
 }
 
-/// 5-tier Starship-style CWD shortening matching `herdr/common.py::short_cwd`.
+/// 5-tier Starship-style CWD shortening.
 pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
     if cwd.is_empty() {
         return String::new();
@@ -801,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn blend_matches_python() {
+    fn blend_rgb_against_base() {
         assert_eq!(blend(PEACH, 0.08), Color::Rgb(0x24, 0x1e, 0x24));
         assert_eq!(blend(CYAN, 0.22), Color::Rgb(0x2e, 0x3f, 0x44));
     }

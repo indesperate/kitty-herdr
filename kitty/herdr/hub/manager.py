@@ -30,6 +30,12 @@ _GLASS_FLOAT_CHROME = (
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
 _FLOAT_SPEC = f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
+_PEEK_FLOAT_SPEC = (
+    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center "
+    "opacity=0.95 border-style=solid border-width=1pt border-radius=8pt "
+    "border-color=#585b70 border-active-color=#94e2d5 "
+    "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
+)
 _BAR_DOCK_SPEC = "edge=top size=1 focusable=no"
 _TOAST_FLOAT_SPEC = (
     f"size=46x3 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
@@ -250,7 +256,7 @@ class HubWindowManager:
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=float-os-window",
-                f"--float-spec={_FLOAT_SPEC}",
+                f"--float-spec={_PEEK_FLOAT_SPEC}",
                 f"--var={USER_VAR_HC_PEEK}=1",
                 f"--cwd={HOME}",
             ]

@@ -1030,7 +1030,7 @@ mod tests {
         let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
         let line = row_text(&buf, area);
 
-        // Local session omits redundant `local` and static `●`; unseen done renders green check pill.
+        // Local session shows only session name; unseen done renders green check pill.
         assert!(!line.contains("local"), "bar line was: {line:?}");
         assert!(!line.contains('●'), "bar line was: {line:?}");
         assert!(line.contains("dev"), "session name missing: {line:?}");
