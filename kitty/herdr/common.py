@@ -327,9 +327,6 @@ def normalize_hub_view(raw: str | None) -> str:
 
 
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
-_TRAILING_CURRENT_SESSION_RE = re.compile(
-    r'(?:,)?"current_session":"(?:[^"\\]|\\.)*"$'
-)
 
 
 def _escape_non_ascii_match(match: re.Match[str]) -> str:
@@ -351,13 +348,6 @@ def encode_hub_snapshot_dcs(
     if not (raw.startswith("{") and raw.endswith("}")):
         raise ValueError("Hub snapshot JSON must be a JSON object string.")
     body = raw[:-1]
-    if current_session:
-        if body.endswith(',"current_session":""'):
-            body = body[: -len(',"current_session":""')]
-        elif body == '{"current_session":""':
-            body = "{"
-        else:
-            body = _TRAILING_CURRENT_SESSION_RE.sub("", body)
     if not body.isascii():
         body = _NON_ASCII_RE.sub(_escape_non_ascii_match, body)
 

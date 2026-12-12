@@ -264,6 +264,7 @@ pub struct StatusSnapshot {
     pub session_tabs: HashMap<String, Vec<TabInfo>>,
     pub machines: Vec<(String, String)>,
     pub error: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub current_session: String,
 }
 
@@ -562,5 +563,18 @@ mod tests {
             term_window_titles(Some(&login_shell), "dev"),
             ("zsh".into(), "cargo".into())
         );
+    }
+
+    #[test]
+    fn status_snapshot_omits_empty_current_session() {
+        let encoded = serde_json::to_value(StatusSnapshot::default()).unwrap();
+        assert!(encoded.get("current_session").is_none());
+
+        let with_session = serde_json::to_value(StatusSnapshot {
+            current_session: "vps:dev".into(),
+            ..StatusSnapshot::default()
+        })
+        .unwrap();
+        assert_eq!(with_session["current_session"], "vps:dev");
     }
 }

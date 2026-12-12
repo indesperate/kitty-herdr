@@ -262,7 +262,6 @@ def test_hub(bin_path: str) -> None:
                 },
                 "machines": [["vps", "connected"]],
                 "error": "",
-                "current_session": "",
             },
             separators=(",", ":"),
         )
