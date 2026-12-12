@@ -707,8 +707,8 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
     tr_a = DaemonTransport(boss=boss_a, socket_path=sock, daemon_bin=str(BIN))
     cl_a = HerdrClient(tr_a)
     try:
-        terms = cl_a.terminals_by_addr()
-        assert isinstance(terms, dict)
+        ev_a = cl_a.event_state("t1")
+        assert isinstance(ev_a, dict) and "seeded" in ev_a
         first_pid = tr_a._proc.pid if tr_a._proc is not None else None
         assert first_pid is not None
         assert tr_a._wake_peer_id is not None
@@ -723,16 +723,26 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
         # Same daemon reused (zero wasted respawn on cold launch).
         assert tr_a._proc is not None and tr_a._proc.pid == first_pid
 
-        snap_a: dict[str, Any] = {}
-        cl_a.build_hub_snapshot_async(
-            [], {}, {}, on_reply=lambda r: snap_a.update(r)
+        cl_a.sync_kitty_windows(
+            [], {}, {}, hub_visible=True, has_bars=True, force_push=True
         )
         deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and (not snap_a or not events_a):
+        while time.monotonic() < deadline and (
+            not any(
+                e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+                for e in events_a
+            )
+            or not any(e.get("event") != "hub_snapshot" for e in events_a)
+        ):
             boss_a.pump_main_loop(0.05)
             boss_a.pump_due_timers()
-        assert snap_a.get("snapshot_json"), "first-launch hub snapshot stalled (boss in __init__)"
-        assert events_a, "expected pre-subscribe daemon events to be preserved and delivered"
+        assert any(
+            e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+            for e in events_a
+        ), "first-launch hub snapshot stalled (boss in __init__)"
+        assert any(e.get("event") != "hub_snapshot" for e in events_a), (
+            "expected pre-subscribe daemon events to be preserved and delivered"
+        )
         assert boss_a.wake_frames >= 1
         assert not boss_a.timers, f"expected 0 idle timers, got {boss_a.timers}"
     finally:
@@ -745,12 +755,14 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
     tr_b = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
     cl_b = HerdrClient(tr_b)
     try:
-        terms = cl_b.terminals_by_addr()
-        assert isinstance(terms, dict)
+        ev_b = cl_b.event_state("t1")
+        assert isinstance(ev_b, dict) and "seeded" in ev_b
         pre_pid = tr_b._proc.pid if tr_b._proc is not None else None
         assert pre_pid is not None
         assert tr_b._wake_peer_id is None
 
+        events_b: list[dict[str, Any]] = []
+        tr_b.subscribe(events_b.append)
         tr_b.start(
             boss_b,
             add_timer=boss_b.add_timer,
@@ -759,15 +771,20 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
         assert tr_b._proc is not None and tr_b._proc.pid != pre_pid
         assert tr_b._wake_peer_id is not None
 
-        snap_b: dict[str, Any] = {}
-        cl_b.build_hub_snapshot_async(
-            [], {}, {}, on_reply=lambda r: snap_b.update(r)
+        cl_b.sync_kitty_windows(
+            [], {}, {}, hub_visible=True, has_bars=True, force_push=True
         )
         deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and not snap_b:
+        while time.monotonic() < deadline and not any(
+            e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+            for e in events_b
+        ):
             boss_b.pump_main_loop(0.05)
             boss_b.pump_due_timers()
-        assert snap_b.get("snapshot_json"), "upgraded daemon hub snapshot stalled"
+        assert any(
+            e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+            for e in events_b
+        ), "upgraded daemon hub snapshot stalled"
         assert boss_b.wake_frames >= 1
         assert not boss_b.timers, f"expected 0 idle timers, got {boss_b.timers}"
     finally:
@@ -784,6 +801,8 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
     tr_c = DaemonTransport(boss=boss_c, socket_path=sock, daemon_bin=str(BIN))
     cl_c = HerdrClient(tr_c)
     try:
+        events_c: list[dict[str, Any]] = []
+        tr_c.subscribe(events_c.append)
         tr_c.start(
             boss_c,
             add_timer=boss_c.add_timer,
@@ -791,15 +810,20 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
             fallback_poll_interval=0.02,
         )
         assert tr_c._wake_peer_id is None
-        snap_c: dict[str, Any] = {}
-        cl_c.build_hub_snapshot_async(
-            [], {}, {}, on_reply=lambda r: snap_c.update(r)
+        cl_c.sync_kitty_windows(
+            [], {}, {}, hub_visible=True, has_bars=True, force_push=True
         )
         deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and not snap_c:
+        while time.monotonic() < deadline and not any(
+            e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+            for e in events_c
+        ):
             boss_c.pump_due_timers()
             time.sleep(0.01)
-        assert snap_c.get("snapshot_json"), "fallback poll did not deliver hub snapshot"
+        assert any(
+            e.get("event") == "hub_snapshot" and e.get("snapshot_json")
+            for e in events_c
+        ), "fallback poll did not deliver hub snapshot"
     finally:
         tr_c.close()
         boss_c.close()
@@ -844,6 +868,26 @@ def main() -> None:
                     a == addr and "herdr.seen" in lbls for a, lbls in srv.labeled
                 ), f"expected herdr.seen label write for {addr}, got {srv.labeled!r}"
 
+            def _pull_hub_snapshot(
+                open_sessions: list[str],
+                win_by_hc_id: dict[str, dict[str, Any]],
+            ) -> dict[str, Any]:
+                pushed_snaps.clear()
+                client.sync_kitty_windows(
+                    open_sessions,
+                    win_by_hc_id,
+                    {},
+                    hub_visible=False,
+                    has_bars=False,
+                    force_push=True,
+                )
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and not pushed_snaps:
+                    fake_boss.pump_main_loop(0.05)
+                assert pushed_snaps, "timed out waiting for 1-hop hub_snapshot push"
+                sj, cnt, _sh, _vw, _tw = pushed_snaps[-1]
+                return {"snapshot_json": sj, "counts": list(cnt)}
+
             # 1. Zero-poll wakeup delivers attention event & ui_dirty automatically!
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not attentions:
@@ -872,7 +916,7 @@ def main() -> None:
             assert st_remote["cwd"] == "/srv/remote/app"
             assert srv.terminal_get_calls == 0, "expected 0 terminal.get RPCs"
 
-            # 3. MirrorSync CAS save with conflict retry + coalescing + get
+            # 3. MirrorSync CAS save with conflict retry + coalescing + doc verification
             snap = {
                 "active_tab_index": 0,
                 "tabs": [
@@ -888,13 +932,11 @@ def main() -> None:
             }
             assert store.save_snapshot(SessionKey(None, "dev"), snap, touch=True) is True
             assert store.save_snapshot(SessionKey(None, "dev"), snap, touch=False) is False
-            got = store.get_snapshot(SessionKey(None, "dev"))
-            assert got is not None and got["tabs"][0]["title"] == "main"
+            assert srv.doc_val["dev"]["tabs"][0]["title"] == "main"
+            assert client.plan_open_session(None, "dev")["tabs"][0]["title"] == "main"
 
-            # 4. Async Hub snapshot build -> 0 terminal.list RPCs + live_for parent fix + pre-encoded snapshot_json!
-            snap_res: dict[str, Any] = {}
-            snap_err: list[Exception] = []
-            client.build_hub_snapshot_async(
+            # 4. 1-hop Hub snapshot push -> 0 terminal.list RPCs + live_for parent fix + pre-encoded snapshot_json!
+            snap_res = _pull_hub_snapshot(
                 ["dev"],
                 {
                     "t1": {
@@ -904,14 +946,7 @@ def main() -> None:
                         "session": "dev",
                     }
                 },
-                {},
-                on_reply=lambda r: snap_res.update(r),
-                on_error=snap_err.append,
             )
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not snap_res and not snap_err:
-                fake_boss.pump_main_loop(0.05)
-            assert not snap_err, f"build_hub_snapshot failed: {snap_err}"
             assert srv.terminal_list_calls == 0, (
                 f"expected 0 terminal.list RPCs with EventLines, got {srv.terminal_list_calls}"
             )
@@ -1068,16 +1103,10 @@ def main() -> None:
                 "unseen_count": 3,
             }
 
-            snap_res2: dict[str, Any] = {}
-            client.build_hub_snapshot_async(
+            snap_res2 = _pull_hub_snapshot(
                 ["dev"],
                 {"t1": {"window_id": 5, "tab_title": "code", "window_title": "nvim", "session": "dev"}},
-                {},
-                on_reply=lambda r: snap_res2.update(r),
             )
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not snap_res2:
-                fake_boss.pump_main_loop(0.05)
             osc_t1_after = next(
                 e for e in json.loads(snap_res2["snapshot_json"])["entries"] if e["hc_id"] == "t1"
             )
@@ -1176,14 +1205,35 @@ def main() -> None:
             assert srv.runs[0]["keep"] is True
             assert srv.runs[0]["cwd"] == "/srv/remote/app"
 
-            # 8. Store rename + terminal_kill (finished -> rm) + store delete
-            renamed = store.rename(SessionKey(None, "dev"), "work")
-            assert renamed == SessionKey(None, "work")
+            # 8. Async store rename + terminal_kill (finished -> rm) + store delete
+            renamed_box: list[SessionKey] = []
+            store.rename_async(
+                SessionKey(None, "dev"), "work", on_reply=renamed_box.append
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not renamed_box:
+                fake_boss.pump_main_loop(0.05)
+            assert renamed_box == [SessionKey(None, "work")]
             assert ("t1", {"kitty_session": "work"}) in srv.labeled
-            client.terminal_kill("t_fin")
-            assert "t_fin" in srv.killed and "t_fin" in srv.removed
-            store.delete(SessionKey(None, "detached"))
-            assert "t2" in srv.killed and "t2" in srv.removed
+
+            killed_fin: list[bool] = []
+            client.terminal_kill_async(
+                "t_fin", on_reply=lambda _r: killed_fin.append(True)
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not killed_fin:
+                fake_boss.pump_main_loop(0.05)
+            assert killed_fin and "t_fin" in srv.killed and "t_fin" in srv.removed
+
+            deleted_detached: list[bool] = []
+            store.delete_async(
+                SessionKey(None, "detached"),
+                on_reply=lambda _r: deleted_detached.append(True),
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not deleted_detached:
+                fake_boss.pump_main_loop(0.05)
+            assert deleted_detached and "t2" in srv.killed and "t2" in srv.removed
             assert "detached" not in srv.doc_val
 
             # 8b. Fast async create_session + eager EventLines + parallel terminal_kill_many
@@ -1203,13 +1253,7 @@ def main() -> None:
             assert srv.terminal_list_calls == list_calls_before, (
                 "create_session_async should check EventLines in RAM with 0 terminal.list RPCs"
             )
-            snap_after_create: dict[str, Any] = {}
-            client.build_hub_snapshot_async(
-                [], {}, {}, on_reply=lambda r: snap_after_create.update(r)
-            )
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not snap_after_create:
-                fake_boss.pump_main_loop(0.05)
+            snap_after_create = _pull_hub_snapshot([], {})
             parsed_create = json.loads(snap_after_create["snapshot_json"])
             assert "alpha" in parsed_create["session_panes"], (
                 f"expected eager EventLines to include alpha immediately: {parsed_create['session_panes'].keys()}"
@@ -1223,13 +1267,7 @@ def main() -> None:
             while time.monotonic() < deadline and not kill_done:
                 fake_boss.pump_main_loop(0.05)
             assert kill_done and created_addr in srv.killed and "t4" in srv.killed
-            snap_after_kill: dict[str, Any] = {}
-            client.build_hub_snapshot_async(
-                [], {}, {}, on_reply=lambda r: snap_after_kill.update(r)
-            )
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not snap_after_kill:
-                fake_boss.pump_main_loop(0.05)
+            snap_after_kill = _pull_hub_snapshot([], {})
             parsed_kill = json.loads(snap_after_kill["snapshot_json"])
             assert "alpha" not in parsed_kill["session_panes"], (
                 "expected eager EventLines removal to prune alpha immediately"

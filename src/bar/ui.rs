@@ -91,7 +91,7 @@ fn tab_status_span(
 }
 
 fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
-    let cleaned: String = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::protocol::collapse_ws(notice);
     if cleaned.is_empty() || max_w < 4 {
         return Vec::new();
     }
@@ -440,7 +440,7 @@ fn build_tab_pill(
         );
     }
 
-    let cleaned: String = tab.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::protocol::collapse_ws(&tab.title);
     let title = if cleaned.is_empty() {
         format!("tab {index}")
     } else {

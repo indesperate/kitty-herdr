@@ -84,23 +84,14 @@ pub fn extract_initial_title(
     machine: &str,
     session: &str,
 ) -> String {
-    let fallback = argv_program_title(fallback_argv).unwrap_or_else(|| {
-        if machine.is_empty() {
-            session.to_owned()
-        } else {
-            format!("{machine}:{session}")
-        }
-    });
+    let fallback = argv_program_title(fallback_argv)
+        .unwrap_or_else(|| crate::protocol::format_session_display(Some(machine), session));
     term_window_titles(Some(term), &fallback).1
 }
 
 /// Format Kitty `OSC 1337 SetUserVar` (`hc_id`, `hc_session`) and `OSC 0` title sequences.
 pub fn format_pane_osc(address: &str, machine: &str, session: &str, title: &str) -> String {
-    let session_display = if machine.is_empty() {
-        session.to_owned()
-    } else {
-        format!("{machine}:{session}")
-    };
+    let session_display = crate::protocol::format_session_display(Some(machine), session);
     let id_b64 = B64.encode(address.as_bytes());
     let sess_b64 = B64.encode(session_display.as_bytes());
     let clean_title: String = title.chars().filter(|c| !c.is_control()).collect();

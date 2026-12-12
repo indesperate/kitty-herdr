@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from .common import RECOVERABLE_ERRORS, listing_terms_by_addr, log_kitty_error
+from .common import RECOVERABLE_ERRORS, log_kitty_error
 from .transport import DaemonTransport, HerdrRPCError, find_hc_binary
 
 if TYPE_CHECKING:
@@ -76,12 +76,6 @@ class HerdrClient:
         res = self.call(method, params, timeout=timeout)
         return res if isinstance(res, dict) else {}
 
-    def terminal_list(self) -> dict[str, Any]:
-        return self._call_dict("terminal.list", {"all": True})
-
-    def terminals_by_addr(self) -> dict[str, dict[str, Any]]:
-        return listing_terms_by_addr(self.terminal_list())
-
     def terminal_get(
         self, terminal: str, *, timeout: float | None = None
     ) -> dict[str, Any]:
@@ -104,6 +98,30 @@ class HerdrClient:
             timeout=timeout,
         )
 
+    @staticmethod
+    def _terminal_run_params(
+        *,
+        argv: list[str] | None = None,
+        cwd: str | None = None,
+        on: str | None = None,
+        labels: dict[str, str] | None = None,
+        size: tuple[int, int] | None = None,
+        keep: bool = True,
+        rm: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "no_parent": True,
+            "keep": keep,
+            "rm": rm,
+            "on": on,
+            "argv": argv or [],
+            "line": None,
+            "cwd": cwd,
+            "env": {},
+            "labels": labels or {},
+            "size": {"cols": size[0], "rows": size[1]} if size else None,
+        }
+
     def terminal_run(
         self,
         *,
@@ -117,18 +135,9 @@ class HerdrClient:
     ) -> dict[str, Any]:
         return self._call_dict(
             "terminal.run",
-            {
-                "no_parent": True,
-                "keep": keep,
-                "rm": rm,
-                "on": on,
-                "argv": argv or [],
-                "line": None,
-                "cwd": cwd,
-                "env": {},
-                "labels": labels or {},
-                "size": {"cols": size[0], "rows": size[1]} if size else None,
-            },
+            self._terminal_run_params(
+                argv=argv, cwd=cwd, on=on, labels=labels, size=size, keep=keep, rm=rm
+            ),
         )
 
     def terminal_run_async(
@@ -147,25 +156,13 @@ class HerdrClient:
     ) -> int:
         return self.call_async(
             "terminal.run",
-            {
-                "no_parent": True,
-                "keep": keep,
-                "rm": rm,
-                "on": on,
-                "argv": argv or [],
-                "line": None,
-                "cwd": cwd,
-                "env": {},
-                "labels": labels or {},
-                "size": {"cols": size[0], "rows": size[1]} if size else None,
-            },
+            self._terminal_run_params(
+                argv=argv, cwd=cwd, on=on, labels=labels, size=size, keep=keep, rm=rm
+            ),
             on_reply=on_reply,
             on_error=on_error,
             timeout=timeout,
         )
-
-    def terminal_kill(self, terminal: str) -> None:
-        self.transport.request_sync("terminal_kill", {"terminal": terminal})
 
     def terminal_kill_async(
         self,
@@ -230,26 +227,6 @@ class HerdrClient:
                 "machine": machine,
                 "name": name,
                 "cwd": cwd,
-            },
-            on_reply=on_reply,
-            on_error=on_error,
-        )
-
-    def build_hub_snapshot_async(
-        self,
-        open_sessions: list[str],
-        win_by_hc_id: dict[str, dict[str, Any]],
-        open_snaps: dict[str, Any],
-        *,
-        on_reply: Callable[[Any], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
-    ) -> int:
-        return self.transport.request_async(
-            "build_hub_snapshot",
-            {
-                "open_sessions": open_sessions,
-                "win_by_hc_id": win_by_hc_id,
-                "open_snaps": open_snaps,
             },
             on_reply=on_reply,
             on_error=on_error,
@@ -460,11 +437,6 @@ class HcEventSubscriber:
             raw = self._client.event_state(addr).get("session")
             return str(raw) if raw else None
         return None
-
-    def is_lost_or_restarted(self, addr: str) -> bool:
-        with suppress(*RECOVERABLE_ERRORS):
-            return bool(self._client.event_state(addr).get("lost_or_restarted"))
-        return False
 
     def handle_message(self, msg: dict[str, Any]) -> None:
         ev = msg.get("event")

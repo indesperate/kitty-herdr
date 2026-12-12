@@ -5,12 +5,16 @@ use crate::protocol::{
 };
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{layout::Rect, style::Color};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub const SPLIT_MIN_COLS: usize = 64;
 pub const RAIL_MIN_COLS: usize = 76;
 pub const HUB_MIN_ROWS: u16 = 4;
 pub const MACHINE_LOCAL: &str = "";
+pub const CLOSE_SLOT: &str = " \u{00d7} ";
+pub const CLOSE_SLOT_BLANK: &str = "   ";
+pub const DELETE_MIN_W: usize = 10;
+pub const DELETE_RESERVE_W: usize = 22;
 
 const ADJECTIVES: [&str; 16] = [
     "amber", "brisk", "calm", "cedar", "clear", "coral", "crisp", "dawn", "ember", "frost",
@@ -53,9 +57,14 @@ pub struct MachineItem {
 pub struct LeftRow {
     pub key: String,
     pub pane: &'static str, // HUB_VIEW_TREE | HUB_VIEW_INBOX
-    pub kind: String,       // "session" | "osc"
     pub entry: StatusEntry,
     pub digit: Option<usize>,
+}
+
+impl LeftRow {
+    pub fn is_session(&self) -> bool {
+        self.pane == HUB_VIEW_TREE
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,21 +204,6 @@ pub fn random_session_name() -> String {
     format!("{adj}-{noun}")
 }
 
-pub fn validate_session_name(raw: &str) -> Result<String, ()> {
-    let name = raw.trim();
-    if name.is_empty() || name.contains([':', '\n', '\r']) {
-        return Err(());
-    }
-    Ok(name.to_owned())
-}
-
-pub fn format_session_key(machine: Option<&str>, name: &str) -> String {
-    match machine {
-        Some(m) if !m.is_empty() => format!("{m}:{name}"),
-        _ => name.to_owned(),
-    }
-}
-
 fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     match state {
         "error" => Some((4, "error")),
@@ -220,27 +214,8 @@ fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     }
 }
 
-pub fn is_inbox_section(section: &str) -> bool {
-    section == "osc"
-}
-
 pub fn primary_inbox_entries(snapshot: &StatusSnapshot) -> Vec<&StatusEntry> {
-    let mut seen_hc: HashSet<&str> = HashSet::new();
-    let mut progs = Vec::new();
-    for e in &snapshot.entries {
-        if !is_inbox_section(&e.section) {
-            continue;
-        }
-        if !e.hc_id.is_empty() {
-            if !seen_hc.insert(e.hc_id.as_str()) {
-                continue;
-            }
-        } else if e.section == "osc" && !e.record_id.is_empty() {
-            continue;
-        }
-        progs.push(e);
-    }
-    progs
+    crate::protocol::primary_inbox_entries(&snapshot.entries)
 }
 
 pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
@@ -257,9 +232,9 @@ pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static
     best_state
 }
 
-pub fn snapshot_counts(snapshot: &StatusSnapshot) -> (usize, usize, usize, usize) {
+pub fn counts_from_primary(entries: &[&StatusEntry]) -> (usize, usize, usize, usize) {
     let (mut errors, mut blocked, mut working, mut done) = (0, 0, 0, 0);
-    for e in primary_inbox_entries(snapshot) {
+    for e in entries {
         let Some((_, st)) = summary_rank(&e.state) else {
             continue;
         };
@@ -356,7 +331,6 @@ pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow>
         rows.push(LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_TREE,
-            kind: "session".to_owned(),
             entry: e.clone(),
             digit: if i < 9 { Some(i + 1) } else { None },
         });
@@ -369,7 +343,6 @@ pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow>
         rows.push(LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_INBOX,
-            kind: e.section.clone(),
             entry: e.clone(),
             digit: if i < 9 { Some(i + 1) } else { None },
         });
@@ -381,7 +354,7 @@ pub fn find_session_entry<'a>(
     row: &'a LeftRow,
     snapshot: &'a StatusSnapshot,
 ) -> Option<&'a StatusEntry> {
-    if row.kind == "session" {
+    if row.is_session() {
         return Some(&row.entry);
     }
     snapshot
@@ -424,11 +397,11 @@ pub fn tabs_and_panes_for_row(
     let panes = snapshot
         .session_panes
         .get(sname)
-        .cloned()
-        .unwrap_or_default();
-    let mut panes_by_hc: HashMap<String, StatusEntry> = HashMap::new();
-    let mut pane_order: Vec<String> = Vec::new();
-    for p in &panes {
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut panes_by_hc: HashMap<String, StatusEntry> = HashMap::with_capacity(panes.len());
+    let mut pane_order: Vec<String> = Vec::with_capacity(panes.len());
+    for p in panes {
         if !p.hc_id.is_empty() {
             if !panes_by_hc.contains_key(&p.hc_id) {
                 pane_order.push(p.hc_id.clone());
@@ -442,7 +415,7 @@ pub fn tabs_and_panes_for_row(
         .cloned()
         .unwrap_or_default();
 
-    if row.kind == "session" {
+    if row.is_session() {
         if raw_tabs.is_empty() && !pane_order.is_empty() {
             let active = pane_order[0].clone();
             let title = panes
@@ -569,7 +542,7 @@ pub fn actions_for(
             color: T::CYAN,
             primary: true,
         };
-        if row.kind != "session" {
+        if !row.is_session() {
             let mut out = splits;
             out.push(del);
             out.push(peek);
@@ -588,7 +561,7 @@ pub fn actions_for(
         return out;
     }
 
-    if row.kind == "session" {
+    if row.is_session() {
         return vec![
             ActionBtn {
                 key: "a",
@@ -638,7 +611,7 @@ pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
         || snapshot
             .entries
             .iter()
-            .any(|e| is_inbox_section(&e.section) && is_anim(&e.state))
+            .any(|e| e.section == "osc" && is_anim(&e.state))
         || snapshot
             .session_panes
             .values()

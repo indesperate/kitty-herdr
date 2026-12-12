@@ -584,27 +584,24 @@ impl TuiHost {
         out.flush()
     }
 
-    pub fn draw_frame<F>(&mut self, cursor: Option<(u16, u16)>, f: F) -> io::Result<()>
+    pub fn draw_frame<F>(&mut self, f: F) -> io::Result<()>
     where
-        F: FnOnce(&mut ratatui::Frame),
+        F: FnOnce(&mut ratatui::Frame) -> Option<(u16, u16)>,
     {
-        {
-            let mut out = io::stdout().lock();
-            out.write_all(b"\x1b[?2026h")?;
-            if cursor.is_some() {
-                out.write_all(b"\x1b[5 q")?;
-            }
-            out.flush()?;
-        }
+        let mut has_cursor = false;
+        self.terminal.backend_mut().write_all(b"\x1b[?2026h")?;
         self.terminal.draw(|frame| {
-            f(frame);
-            if let Some((cx, cy)) = cursor {
+            if let Some((cx, cy)) = f(frame) {
+                has_cursor = true;
                 frame.set_cursor_position((cx, cy));
             }
         })?;
-        let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?2026l")?;
-        out.flush()
+        let backend = self.terminal.backend_mut();
+        if has_cursor {
+            backend.write_all(b"\x1b[5 q")?;
+        }
+        backend.write_all(b"\x1b[?2026l")?;
+        backend.flush()
     }
 
     /// Block until stdin data, signal, or timeout elapses, then return parsed events.

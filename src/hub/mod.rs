@@ -25,28 +25,20 @@ pub fn run(initial_view: &str) -> io::Result<()> {
 
     loop {
         if dirty && !ctrl.hiding {
-            let area = Rect::new(0, 0, host.geom.cols, host.geom.rows);
-            let mut scratch = Buffer::empty(area);
-            let mut layout = render_into(&mut scratch, area, &ctrl);
-            if ctrl.has_snapshot && ctrl.clamp_after_render(&layout.hit_map) {
-                scratch.reset();
-                layout = render_into(&mut scratch, area, &ctrl);
-            }
-            ctrl.commit_render(
-                layout.hit_map,
-                layout.rail_scroll,
-                layout.tree_scroll,
-                layout.agent_scroll,
-            );
-            let cursor_xy = layout.cursor_xy;
-            host.draw_frame(cursor_xy, |f| {
-                let dst = f.buffer_mut();
-                let copy_area = dst.area.intersection(scratch.area);
-                for y in copy_area.top()..copy_area.bottom() {
-                    for x in copy_area.left()..copy_area.right() {
-                        dst[(x, y)] = scratch[(x, y)].clone();
-                    }
+            host.draw_frame(|f| {
+                let area = f.area();
+                let mut layout = render_into(f.buffer_mut(), area, &ctrl);
+                if ctrl.has_snapshot && ctrl.clamp_after_render(&layout.hit_map) {
+                    f.buffer_mut().reset();
+                    layout = render_into(f.buffer_mut(), area, &ctrl);
                 }
+                ctrl.commit_render(
+                    layout.hit_map,
+                    layout.rail_scroll,
+                    layout.tree_scroll,
+                    layout.agent_scroll,
+                );
+                layout.cursor_xy
             })?;
             dirty = false;
         }

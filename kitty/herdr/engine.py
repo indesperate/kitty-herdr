@@ -81,9 +81,6 @@ class HerdrEngine:
             self.store,
             open_session=lambda key: self.sessions.open_session(key, hide_hub=False),
             session_for_addr=lambda addr: self.subscriber.session_for_addr(addr),
-            is_lost_or_restarted=lambda addr: self.subscriber.is_lost_or_restarted(
-                addr
-            ),
             is_shutting_down=lambda: self._shutting_down,
             on_pending_recovery_changed=self.client.set_pending_recovery,
         )
@@ -116,9 +113,7 @@ class HerdrEngine:
         self._hub_bridge = HubBridge(
             self.windows,
             self.hub,
-            self.transport,
             self.client,
-            self.store,
             self.sessions,
             on_bar_dirty=self._bar_bridge.schedule_push,
             on_snapshot_counts=self._bar_bridge.on_snapshot_counts,
@@ -306,9 +301,6 @@ class HerdrEngine:
         if tm is not None:
             self.hub.ensure_bar_in_tm(tm)
             self._bar_bridge.schedule_push(tm)
-
-    def on_resize(self, _window: Any, _data: dict[str, Any]) -> None:
-        return
 
     def on_tab_bar_dirty(self, window: Any, data: dict[str, Any]) -> None:
         tm = data.get("tab_manager") or self.windows.window_tm(window)

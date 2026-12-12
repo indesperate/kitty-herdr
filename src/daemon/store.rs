@@ -11,22 +11,7 @@ pub const LABEL_HERDR_SEEN: &str = "herdr.seen";
 pub const CAS_RETRIES: usize = 4;
 pub const DETACHED_SNAPS_TTL: Duration = Duration::from_secs(10);
 
-pub fn display_session(machine: Option<&str>, name: &str) -> String {
-    match machine {
-        Some(m) if !m.is_empty() => format!("{m}:{name}"),
-        _ => name.to_owned(),
-    }
-}
-
-pub fn validate_session_name(raw: &str) -> Result<String, String> {
-    let name = raw.trim();
-    if name.is_empty() || name.contains(':') || name.contains('\n') || name.contains('\r') {
-        return Err(format!(
-            "Invalid session name {raw:?}: cannot be empty or contain ':'."
-        ));
-    }
-    Ok(name.to_owned())
-}
+pub use crate::protocol::{format_session_display as display_session, validate_session_name};
 
 pub fn strip_machine_prefix(address: &str, machine: Option<&str>) -> String {
     if let Some(m) = machine

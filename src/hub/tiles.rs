@@ -1,3 +1,4 @@
+use crate::hub::model::{CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W};
 use crate::protocol::{SplitNode, StatusEntry, TabInfo};
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, text::Span};
@@ -229,11 +230,6 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
     }
 }
 
-const CLOSE_SLOT: &str = " \u{00d7} ";
-const CLOSE_SLOT_BLANK: &str = "   ";
-const TILE_DELETE_MIN_W: usize = 10;
-const TILE_DELETE_RESERVE_W: usize = 22;
-
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     buf: &mut Buffer,
@@ -258,8 +254,8 @@ fn draw_tile(
     let st_col = T::state_color(&tile.entry.state);
     let bg = T::surface_bg(is_focused, true, is_hovered, emph, false, accent);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
-    let can_delete = !tile.entry.hc_id.is_empty() && tw >= TILE_DELETE_MIN_W;
-    let reserve_close = can_delete && tw >= TILE_DELETE_RESERVE_W;
+    let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
+    let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
     let show_close = can_delete && (is_hovered || delete_hovered);
     let include_close_slot = reserve_close || show_close;
 
@@ -321,7 +317,7 @@ fn draw_tile(
         let (icon, icon_col) = T::program_icon(prog_src);
         let show_badge = is_alert
             && if include_close_slot {
-                tw >= TILE_DELETE_RESERVE_W
+                tw >= DELETE_RESERVE_W
             } else {
                 tw >= 16
             };

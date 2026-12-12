@@ -26,8 +26,15 @@ pub fn normalize_hub_view(raw: &str) -> &'static str {
 /// Encode an outgoing action payload as Kitty OSC 1337 `SetUserVar=hc_act=<b64>\x07`.
 pub fn encode_hub_osc<T: Serialize>(payload: &T) -> String {
     let raw = serde_json::to_vec(payload).unwrap_or_default();
-    let encoded = B64.encode(raw);
-    format!("\x1b]1337;SetUserVar={USER_VAR_HC_ACTION}={encoded}\x07")
+    let prefix = "\x1b]1337;SetUserVar=";
+    let b64_len = raw.len().div_ceil(3) * 4;
+    let mut out = String::with_capacity(prefix.len() + USER_VAR_HC_ACTION.len() + 1 + b64_len + 1);
+    out.push_str(prefix);
+    out.push_str(USER_VAR_HC_ACTION);
+    out.push('=');
+    B64.encode_string(raw, &mut out);
+    out.push('\x07');
+    out
 }
 
 /// Outgoing Dock Bar actions sent to Kitty Boss via OSC 1337.
@@ -278,6 +285,51 @@ impl From<SnapshotMessage> for StatusSnapshot {
     }
 }
 
+/// Format `(Some("machine"), "name")` as `"machine:name"` or `(None, "name")` as `"name"`.
+pub fn format_session_display(machine: Option<&str>, name: &str) -> String {
+    match machine {
+        Some(m) if !m.is_empty() => format!("{m}:{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+pub fn validate_session_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.contains([':', '\n', '\r']) {
+        return Err(format!(
+            "Invalid session name {raw:?}: cannot be empty or contain ':'."
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Filter `entries` down to the deduplicated primary OSC 7501 inbox entries.
+pub fn primary_inbox_entries(entries: &[StatusEntry]) -> Vec<&StatusEntry> {
+    let mut seen_hc: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut progs = Vec::new();
+    for e in entries {
+        if e.section != "osc" {
+            continue;
+        }
+        if !e.hc_id.is_empty() {
+            if !seen_hc.insert(e.hc_id.as_str()) {
+                continue;
+            }
+        } else if !e.record_id.is_empty() {
+            continue;
+        }
+        progs.push(e);
+    }
+    progs
+}
+
 /// Split `"machine:name"` into `(Some("machine"), "name")` or `(None, "name")`.
 pub fn split_session_display(session: &str) -> (Option<&str>, &str) {
     if let Some((machine, name)) = session.split_once(':') {
@@ -306,7 +358,14 @@ pub const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "as
 pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
 
 pub fn collapse_ws(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 pub fn argv_program_title<S: AsRef<str>>(argv: &[S]) -> Option<String> {

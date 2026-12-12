@@ -1,17 +1,19 @@
 use crate::hub::model::{
-    ConfirmState, DeleteHit, DeleteTarget, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow,
-    MACHINE_LOCAL, MachineItem, Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS,
-    actions_for, build_machine_items, find_session_entry, frame_colors, highest_status,
-    host_visual, primary_inbox_entries, snapshot_counts, sub_agents_for, tabs_and_panes_for_row,
+    CLOSE_SLOT, CLOSE_SLOT_BLANK, ConfirmState, DELETE_MIN_W, DELETE_RESERVE_W, DeleteHit,
+    DeleteTarget, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem,
+    Mode, PromptKind, PromptState, RAIL_MIN_COLS, SPLIT_MIN_COLS, actions_for, build_machine_items,
+    counts_from_primary, find_session_entry, frame_colors, highest_status, host_visual,
+    primary_inbox_entries, sub_agents_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, ordered_tile_hc_ids, render_tabs_tiles};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, StatusEntry, StatusSnapshot, split_session_display,
+    HUB_VIEW_INBOX, HUB_VIEW_TREE, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
+    split_session_display,
 };
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub struct FrameLayout {
     pub hit_map: HitMap,
@@ -19,12 +21,6 @@ pub struct FrameLayout {
     pub tree_scroll: usize,
     pub agent_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn is_elapsed_state(state: &str) -> bool {
@@ -77,10 +73,10 @@ pub(crate) fn elapsed_refresh_interval(snapshot: &StatusSnapshot) -> Option<Dura
     }
 }
 
-fn session_has_unseen(session: &str, snapshot: &StatusSnapshot) -> bool {
+fn session_has_unseen(session: &str, primary_osc: &[&StatusEntry]) -> bool {
     !session.is_empty()
-        && primary_inbox_entries(snapshot)
-            .into_iter()
+        && primary_osc
+            .iter()
             .any(|e| e.session == session && is_unseen_attention(e))
 }
 
@@ -467,11 +463,6 @@ fn draw_surface_card(
     drawn
 }
 
-const CLOSE_SLOT: &str = " \u{00d7} ";
-const CLOSE_SLOT_BLANK: &str = "   ";
-const CARD_DELETE_MIN_W: usize = 10;
-const CARD_DELETE_RESERVE_W: usize = 22;
-
 fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
     let Some(last) = spans.last_mut() else {
         return;
@@ -494,10 +485,10 @@ fn append_card_close_slot(
     bg: Color,
     seam: Option<Color>,
 ) -> bool {
-    if cw < CARD_DELETE_MIN_W {
+    if cw < DELETE_MIN_W {
         return false;
     }
-    let reserve = cw >= CARD_DELETE_RESERVE_W;
+    let reserve = cw >= DELETE_RESERVE_W;
     let show = row_hovered || delete_hovered;
     if !show && !reserve {
         return true;
@@ -614,6 +605,7 @@ fn render_left_pane(
     buf: &mut Buffer,
     area: Rect,
     ctrl: &HubController,
+    primary_osc: &[&StatusEntry],
     now_ms: u64,
     hit_map: &mut HitMap,
 ) -> (usize, usize) {
@@ -686,14 +678,14 @@ fn render_left_pane(
         let row_hovered = r.key == ctrl.hover_left;
         let is_hov = row_hovered && !is_sel;
         let seam = (card_h == 1).then_some(T::BLACK);
-        let can_delete = r.kind == "session" || !e.hc_id.is_empty();
+        let can_delete = r.is_session() || !e.hc_id.is_empty();
         let del_hovered = can_delete
             && matches!(
                 ctrl.hover_delete.as_ref(),
                 Some(DeleteTarget::LeftRow(k)) if k == &r.key
             );
         let card_y = area.y + *cur_y;
-        let (drawn, has_delete) = if r.kind == "session" {
+        let (drawn, has_delete) = if r.is_session() {
             let is_open = e.state == "open";
             let sess_st = highest_status(
                 e.status_counts
@@ -712,7 +704,7 @@ fn render_left_pane(
                 seam,
                 accent,
             );
-            let has_unseen = session_has_unseen(&e.session, &ctrl.snapshot);
+            let has_unseen = session_has_unseen(&e.session, primary_osc);
             let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
                 .map(|seg| {
                     let mut b = Vec::new();
@@ -809,7 +801,7 @@ fn render_left_pane(
             ));
 
             let inner_w = cw.max(4);
-            let close_extra = if can_delete && (cw >= CARD_DELETE_RESERVE_W || row_hovered) {
+            let close_extra = if can_delete && (cw >= DELETE_RESERVE_W || row_hovered) {
                 2
             } else {
                 0
@@ -965,7 +957,7 @@ fn render_left_pane(
 }
 
 fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = collapse_ws(text);
     let clean = T::ensure_pua_spacing(&joined);
     if clean.is_empty() || max_w == 0 {
         return Vec::new();
@@ -1002,12 +994,6 @@ fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
     }
 }
 
-struct StatusLine {
-    spans: Vec<Span<'static>>,
-    width_trim: u16,
-    fill_bg: Option<Color>,
-}
-
 struct InspectedPane<'a> {
     hc_id: String,
     digit: Option<usize>,
@@ -1018,16 +1004,17 @@ struct InspectedPane<'a> {
 struct InspectorView {
     divider_spans: Vec<Span<'static>>,
     card_bg: Color,
-    lines: Vec<StatusLine>,
+    lines: Vec<Vec<Span<'static>>>,
 }
 
-fn primary_osc_for_hc<'a>(hc_id: &str, snapshot: &'a StatusSnapshot) -> Option<&'a StatusEntry> {
+fn primary_osc_for_hc<'a>(
+    hc_id: &str,
+    primary_osc: &[&'a StatusEntry],
+) -> Option<&'a StatusEntry> {
     if hc_id.is_empty() {
         return None;
     }
-    primary_inbox_entries(snapshot)
-        .into_iter()
-        .find(|e| e.hc_id == hc_id)
+    primary_osc.iter().copied().find(|e| e.hc_id == hc_id)
 }
 
 fn inspector_pane_rank(osc: Option<&StatusEntry>, pane: Option<&StatusEntry>, is_active: bool) -> u8 {
@@ -1052,6 +1039,7 @@ fn inspector_pane_rank(osc: Option<&StatusEntry>, pane: Option<&StatusEntry>, is
 fn resolve_inspected_pane<'a>(
     row: &'a LeftRow,
     ctrl: &'a HubController,
+    primary_osc: &[&'a StatusEntry],
     tile_ids: &[String],
     active_hc_ids: &[&str],
     panes_by_hc: &'a std::collections::HashMap<String, StatusEntry>,
@@ -1074,7 +1062,7 @@ fn resolve_inspected_pane<'a>(
         return Some(InspectedPane {
             hc_id: hc.clone(),
             digit: (idx < 9).then_some(idx + 1),
-            osc: primary_osc_for_hc(hc, &ctrl.snapshot),
+            osc: primary_osc_for_hc(hc, primary_osc),
             pane: panes_by_hc.get(hc.as_str()),
         });
     }
@@ -1086,13 +1074,13 @@ fn resolve_inspected_pane<'a>(
         return Some(InspectedPane {
             hc_id: hc.clone(),
             digit: (idx < 9).then_some(idx + 1),
-            osc: primary_osc_for_hc(hc, &ctrl.snapshot),
+            osc: primary_osc_for_hc(hc, primary_osc),
             pane: panes_by_hc.get(hc.as_str()),
         });
     }
 
     // 3. In Inbox view, inspect the selected program row directly.
-    if row.kind != "session" {
+    if !row.is_session() {
         let hc = row.entry.hc_id.clone();
         return Some(InspectedPane {
             digit: digit_for(&hc),
@@ -1109,7 +1097,7 @@ fn resolve_inspected_pane<'a>(
     let mut best_idx = 0usize;
     let mut best_rank = 0u8;
     for (idx, hc) in tile_ids.iter().enumerate() {
-        let osc = primary_osc_for_hc(hc, &ctrl.snapshot);
+        let osc = primary_osc_for_hc(hc, primary_osc);
         let pane = panes_by_hc.get(hc.as_str());
         let is_active = active_hc_ids.contains(&hc.as_str());
         let rank = inspector_pane_rank(osc, pane, is_active);
@@ -1122,7 +1110,7 @@ fn resolve_inspected_pane<'a>(
     Some(InspectedPane {
         hc_id: hc.clone(),
         digit: (best_idx < 9).then_some(best_idx + 1),
-        osc: primary_osc_for_hc(hc, &ctrl.snapshot),
+        osc: primary_osc_for_hc(hc, primary_osc),
         pane: panes_by_hc.get(hc.as_str()),
     })
 }
@@ -1151,14 +1139,7 @@ fn build_inspector_divider(
         let short = T::short_cwd(cwd, cwd_max, is_remote);
         if !short.is_empty() {
             right.push(T::span_fg(" ", rule_col));
-            right.extend(T::chip_spans(
-                T::ICON_FOLDER,
-                &short,
-                T::PEACH,
-                "",
-                "",
-                None,
-            ));
+            right.extend(T::chip_spans(T::ICON_FOLDER, &short, T::PEACH));
             right.push(T::span_fg(" ─", rule_col));
         }
     }
@@ -1256,11 +1237,7 @@ fn build_inspector(
         return InspectorView {
             divider_spans,
             card_bg,
-            lines: vec![StatusLine {
-                spans,
-                width_trim: 1,
-                fill_bg: Some(card_bg),
-            }],
+            lines: vec![spans],
         };
     };
 
@@ -1308,12 +1285,12 @@ fn build_inspector(
     };
 
     let mut st_segs = card_prefix();
-    st_segs.extend(T::chip_spans(&g, &state_label, scol, "", "", None));
+    st_segs.extend(T::chip_spans(&g, &state_label, scol));
     if let Some(kind) = e.kind.as_deref()
         && !kind.is_empty()
     {
         st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
-        st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW, "", "", None));
+        st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW));
     }
     if unseen && T::spans_width(&st_segs) + 2 <= width.saturating_sub(1) {
         st_segs.push(T::span_styled(
@@ -1335,7 +1312,7 @@ fn build_inspector(
     }
 
     // In Tree view, surface compact summary badges for other active programs in this session.
-    if row.kind == "session" {
+    if row.is_session() {
         let mut other_counts: Vec<(&str, usize)> = Vec::new();
         for (st, c) in &row.entry.status_counts {
             if st == "idle" || *c == 0 {
@@ -1375,11 +1352,7 @@ fn build_inspector(
         }
     }
 
-    out.push(StatusLine {
-        spans: st_segs,
-        width_trim: 1,
-        fill_bg: Some(card_bg),
-    });
+    out.push(st_segs);
 
     let detail = if !e.msg.is_empty() {
         e.msg.as_str()
@@ -1397,11 +1370,7 @@ fn build_inspector(
                 Some(card_bg),
                 e.state == "blocked",
             ));
-            out.push(StatusLine {
-                spans: segs,
-                width_trim: 1,
-                fill_bg: Some(card_bg),
-            });
+            out.push(segs);
         }
     }
 
@@ -1423,11 +1392,7 @@ fn build_inspector(
             false,
         ));
         bar_segs.push(T::span_styled(pct_str, Some(scol), Some(card_bg), true));
-        out.push(StatusLine {
-            spans: bar_segs,
-            width_trim: 1,
-            fill_bg: Some(card_bg),
-        });
+        out.push(bar_segs);
     }
 
     let subs = sub_agents_for(e, &ctrl.snapshot);
@@ -1498,11 +1463,7 @@ fn build_inspector(
                     false,
                 ));
             }
-            out.push(StatusLine {
-                spans: segs,
-                width_trim: 1,
-                fill_bg: Some(card_bg),
-            });
+            out.push(segs);
         }
     }
 
@@ -1518,6 +1479,7 @@ fn render_right_details(
     area: Rect,
     row: Option<&LeftRow>,
     ctrl: &HubController,
+    primary_osc: &[&StatusEntry],
     now_ms: u64,
     hit_map: &mut HitMap,
 ) {
@@ -1556,7 +1518,14 @@ fn render_right_details(
     let (tabs, panes_by_hc) = tabs_and_panes_for_row(row, &ctrl.snapshot);
     let tile_ids = ordered_tile_hc_ids(&tabs, &panes_by_hc);
     let active_hc_ids: Vec<&str> = tabs.iter().map(|t| t.active_hc_id.as_str()).collect();
-    let inspected = resolve_inspected_pane(row, ctrl, &tile_ids, &active_hc_ids, &panes_by_hc);
+    let inspected = resolve_inspected_pane(
+        row,
+        ctrl,
+        primary_osc,
+        &tile_ids,
+        &active_hc_ids,
+        &panes_by_hc,
+    );
     let inspector = inspected.as_ref().map(|ins| {
         build_inspector(
             ins,
@@ -1669,8 +1638,15 @@ fn render_right_details(
             sy += 1;
         }
         for sl in iv.lines.into_iter().take(card_lines_to_draw) {
-            let draw_w = area.width.saturating_sub(sl.width_trim);
-            T::render_spans(buf, area.x, sy, draw_w, sl.spans, sl.fill_bg, None);
+            T::render_spans(
+                buf,
+                area.x,
+                sy,
+                area.width.saturating_sub(1),
+                sl,
+                Some(iv.card_bg),
+                None,
+            );
             sy += 1;
         }
         if use_caps && sy < area.bottom() {
@@ -1713,16 +1689,7 @@ fn draw_modal_frame(
     border_col: Color,
     header_spans: Vec<Span<'static>>,
 ) {
-    T::draw_glass_frame(
-        buf,
-        rect,
-        border_col,
-        header_spans,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-    );
+    T::draw_glass_frame(buf, rect, border_col, header_spans, Vec::new(), None);
 }
 
 fn render_prompt_modal(
@@ -2021,7 +1988,7 @@ fn render_toast(
     } else {
         return;
     };
-    let joined = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = collapse_ws(raw_text);
     let clean = T::ensure_pua_spacing(&joined);
     if clean.is_empty() || cols < 16 || buf.area.height < 3 {
         return;
@@ -2288,7 +2255,8 @@ fn render_frame_at(
         .iter()
         .find(|m| m.key == ctrl.active_machine)
         .unwrap_or(&machines[0]);
-    let counts = snapshot_counts(&ctrl.snapshot);
+    let primary_osc = primary_inbox_entries(&ctrl.snapshot);
+    let counts = counts_from_primary(&primary_osc);
 
     let (rail_w, left_w, right_w, right_x0) = if show_rail {
         let rw = (((inner as usize * 22) / 100).clamp(20, 30)) as u16;
@@ -2364,6 +2332,7 @@ fn render_frame_at(
         buf,
         Rect::new(hit_map.left_x0, 1, left_w, body_h),
         ctrl,
+        &primary_osc,
         now_ms,
         &mut hit_map,
     );
@@ -2374,6 +2343,7 @@ fn render_frame_at(
             Rect::new(right_x0, 1, right_w, body_h),
             cur,
             ctrl,
+            &primary_osc,
             now_ms,
             &mut hit_map,
         );

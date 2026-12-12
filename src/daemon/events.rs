@@ -4,11 +4,12 @@ use crate::daemon::store::{
     term_label_session,
 };
 use crate::protocol::{addr_machine, collapse_ws};
+pub use crate::protocol::now_epoch_ms;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const RECENT_RESTART_TTL: Duration = Duration::from_secs(5);
 
@@ -31,13 +32,6 @@ fn effective_status_sig(term: &Value) -> Option<StatusSig> {
         title: field("title"),
         msg: field("msg"),
     })
-}
-
-pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 pub fn is_attention_state(state: &str) -> bool {

@@ -1,12 +1,13 @@
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
-    PromptKind, PromptState, actions_for, build_left_rows, build_machine_items, format_session_key,
-    has_animated_entries, random_session_name, validate_session_name,
+    PromptKind, PromptState, actions_for, build_left_rows, build_machine_items,
+    has_animated_entries, random_session_name,
 };
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, ReplyMessage, SnapshotMessage,
-    StatusEntry, StatusSnapshot, normalize_hub_view, split_session_display,
+    StatusEntry, StatusSnapshot, format_session_display as format_session_key, normalize_hub_view,
+    split_session_display, validate_session_name,
 };
 use crate::terminal::{KeyCode, KeyEvent};
 use std::collections::{HashMap, HashSet};
@@ -69,7 +70,6 @@ pub struct HubController {
     pub prompt_input: Input,
     pub confirm: Option<ConfirmState>,
 
-    pub status_note: String,
     pub toast: Option<ToastState>,
     pub anim_frame: usize,
     pub has_snapshot: bool,
@@ -111,7 +111,6 @@ impl HubController {
             prompt: None,
             prompt_input: Input::default(),
             confirm: None,
-            status_note: String::new(),
             toast: None,
             anim_frame: 0,
             has_snapshot: false,
@@ -129,9 +128,13 @@ impl HubController {
         std::mem::take(&mut self.outgoing)
     }
 
+    #[cfg(test)]
+    fn toast_text(&self) -> &str {
+        self.toast.as_ref().map_or("", |t| t.text.as_str())
+    }
+
     pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
         let text = text.into();
-        self.status_note = text.clone();
         if text.is_empty() {
             self.toast = None;
             return;
@@ -152,7 +155,6 @@ impl HubController {
     }
 
     pub fn clear_toast(&mut self) {
-        self.status_note.clear();
         self.toast = None;
     }
 
@@ -674,7 +676,7 @@ impl HubController {
                 chosen = if self.focused_pane == HUB_VIEW_TREE {
                     self.rows
                         .iter()
-                        .find(|r| r.kind == "session" && &r.entry.session == cur_sess)
+                        .find(|r| r.is_session() && &r.entry.session == cur_sess)
                 } else {
                     self.rows
                         .iter()
@@ -967,7 +969,7 @@ impl HubController {
     }
 
     fn delete_row(&mut self, row: &LeftRow) -> bool {
-        if row.kind == "session" {
+        if row.is_session() {
             let s = row.entry.session.clone();
             return self.open_confirm(ConfirmState {
                 target_name: s.clone(),
@@ -1096,7 +1098,7 @@ impl HubController {
             "↵" => {
                 if let Some(t) = tile {
                     self.activate_pane(&t.entry, &t.session);
-                } else if row.kind == "session" {
+                } else if row.is_session() {
                     self.run_action(
                         HubAction::Open {
                             session: row.entry.session,
@@ -1138,7 +1140,7 @@ impl HubController {
                 true
             }
             "r" => {
-                if row.kind == "session" {
+                if row.is_session() {
                     let (sess_m, short) = split_session_display(&row.entry.session);
                     return self.open_prompt(
                         PromptState {
@@ -1874,7 +1876,7 @@ mod tests {
             id: Some(req_id),
             error: None,
         }));
-        assert_eq!(ctrl.status_note, "created feature-x");
+        assert_eq!(ctrl.toast_text(), "created feature-x");
 
         // Delete confirm flow (`x` -> `y`) targets the optimistically selected `feature-x`.
         assert_eq!(ctrl.selected_key, "session:feature-x");
@@ -2009,7 +2011,7 @@ mod tests {
         let req_id = acts.last().unwrap().id;
         assert!(ctrl.rows.iter().any(|r| r.key == "session:fresh"));
         assert_eq!(ctrl.selected_key, "session:fresh");
-        assert_eq!(ctrl.status_note, "creating fresh…");
+        assert_eq!(ctrl.toast_text(), "creating fresh…");
 
         // Error reply rolls back the optimistic session cleanly.
         assert!(ctrl.apply_reply(ReplyMessage {
@@ -2017,7 +2019,7 @@ mod tests {
             error: Some("backend error".to_owned()),
         }));
         assert!(!ctrl.rows.iter().any(|r| r.key == "session:fresh"));
-        assert_eq!(ctrl.status_note, "backend error");
+        assert_eq!(ctrl.toast_text(), "backend error");
 
         // 2. Optimistic delete removes session immediately AND survives a stale mid-flight snapshot.
         ctrl.run_action(
@@ -2029,7 +2031,7 @@ mod tests {
         let acts2 = ctrl.take_actions();
         let del_id = acts2.last().unwrap().id;
         assert!(!ctrl.rows.iter().any(|r| r.key == "session:dev"));
-        assert_eq!(ctrl.status_note, "deleting dev…");
+        assert_eq!(ctrl.toast_text(), "deleting dev…");
 
         let mut mid_flight = base_snap.clone();
         mid_flight.shown = false;
@@ -2044,7 +2046,7 @@ mod tests {
             id: del_id,
             error: None,
         }));
-        assert_eq!(ctrl.status_note, "deleted dev");
+        assert_eq!(ctrl.toast_text(), "deleted dev");
 
         // 3. Optimistic pane delete prunes pane from session_panes and session_tabs on frame 0.
         assert!(ctrl.apply_snapshot(base_snap));
@@ -2165,7 +2167,7 @@ mod tests {
         // Clicking toast dismisses it immediately.
         assert!(ctrl.handle_click(tr.x + 1, tr.y, false));
         assert!(ctrl.toast.is_none());
-        assert!(ctrl.status_note.is_empty());
+        assert!(ctrl.toast_text().is_empty());
 
         // Auto-dismiss after TTL expires.
         ctrl.set_toast("renamed to dev2", false);

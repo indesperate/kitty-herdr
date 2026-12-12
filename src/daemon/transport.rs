@@ -313,11 +313,15 @@ impl TransportHandle {
         params: Value,
         call_timeout: Duration,
     ) -> Result<Value, RpcError> {
-        match self.rpc_once(method, params.clone(), call_timeout).await {
-            Err(err) if err.class == "connection" && is_read_only_method(method) => {
-                self.rpc_once(method, params, call_timeout).await
+        if is_read_only_method(method) {
+            match self.rpc_once(method, params.clone(), call_timeout).await {
+                Err(err) if err.class == "connection" => {
+                    self.rpc_once(method, params, call_timeout).await
+                }
+                other => other,
             }
-            other => other,
+        } else {
+            self.rpc_once(method, params, call_timeout).await
         }
     }
 
@@ -901,13 +905,15 @@ async fn handle_event_frame(
         return Err(RpcError::runtime("event stream line exceeded max payload"));
     }
     st.event_buf.extend_from_slice(payload);
-    while let Some(nl) = st.event_buf.iter().position(|&b| b == b'\n') {
-        let line = st.event_buf[..nl].to_vec();
-        st.event_buf.drain(..=nl);
+    let mut start = 0usize;
+    while let Some(rel_nl) = st.event_buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel_nl;
+        let line = &st.event_buf[start..end];
+        start = end + 1;
         if line.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
         let Some(obj) = msg.as_object() else {
@@ -948,6 +954,9 @@ async fn handle_event_frame(
             }
             _ => {}
         }
+    }
+    if start > 0 {
+        st.event_buf.drain(..start);
     }
     // Flush accumulated credit so the server window stays topped up.
     if let Some(amt) = st.credit.get_mut(&ch)

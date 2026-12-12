@@ -45,16 +45,16 @@ class WindowRegistry:
         client: HerdrClient,
         *,
         on_window_bound: Callable[[Any, SessionKey], None] | None = None,
-        open_url_handler: Callable[..., bool] | None = None,
-        drop_handler: Callable[[Any, dict[str, bytes], Callable[[dict[str, bytes]], None]], None]
-        | None = None,
     ) -> None:
         self.boss = boss
         self.hub = hub
         self.client = client
         self._on_window_bound = on_window_bound
-        self._open_url_handler = open_url_handler
-        self._drop_handler = drop_handler
+        self._open_url_handler: Callable[..., bool] | None = None
+        self._drop_handler: (
+            Callable[[Any, dict[str, bytes], Callable[[dict[str, bytes]], None]], None]
+            | None
+        ) = None
         self._pending_tags: dict[int, tuple[SessionKey, str, bool, str, str]] = {}
         self._pending_flush_timer: int | None = None
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()

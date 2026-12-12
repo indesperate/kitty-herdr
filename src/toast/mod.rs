@@ -287,8 +287,6 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
         border_col,
         header_left,
         header_right,
-        Vec::new(),
-        Vec::new(),
         inner_bg,
     );
 
@@ -309,9 +307,10 @@ pub fn run() -> io::Result<()> {
 
     loop {
         if ctrl.dirty {
-            host.draw_frame(None, |f| {
+            host.draw_frame(|f| {
                 let area = f.area();
                 render_toast(f.buffer_mut(), area, &ctrl.state, ctrl.hovered);
+                None
             })?;
             ctrl.dirty = false;
         }

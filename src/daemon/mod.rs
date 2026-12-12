@@ -624,6 +624,21 @@ fn enqueue_background_save(shared: &Rc<Shared>, machine: Option<&str>, name: &st
     }
 }
 
+fn terminal_run_params(machine: Option<&str>, session_name: &str, cwd: Option<&str>) -> Value {
+    json!({
+        "no_parent": true,
+        "keep": true,
+        "rm": true,
+        "on": machine,
+        "argv": [],
+        "line": Value::Null,
+        "cwd": cwd,
+        "env": {},
+        "labels": { LABEL_KITTY_SESSION: session_name },
+        "size": Value::Null,
+    })
+}
+
 async fn op_create_session(
     shared: &Rc<Shared>,
     machine: Option<&str>,
@@ -647,21 +662,7 @@ async fn op_create_session(
     }
 
     let created = shared
-        .rpc(
-            "terminal.run",
-            json!({
-                "no_parent": true,
-                "keep": true,
-                "rm": true,
-                "on": machine,
-                "argv": [],
-                "line": Value::Null,
-                "cwd": Value::Null,
-                "env": {},
-                "labels": { LABEL_KITTY_SESSION: clean },
-                "size": Value::Null,
-            }),
-        )
+        .rpc("terminal.run", terminal_run_params(machine, &clean, None))
         .await?;
     shared.events.borrow_mut().apply_local_created(&created);
     let addr = created
@@ -685,21 +686,7 @@ async fn op_spawn_detached_tab(
     cwd: Option<&str>,
 ) -> Result<Value, RpcError> {
     let created = shared
-        .rpc(
-            "terminal.run",
-            json!({
-                "no_parent": true,
-                "keep": true,
-                "rm": true,
-                "on": machine,
-                "argv": [],
-                "line": Value::Null,
-                "cwd": cwd,
-                "env": {},
-                "labels": { LABEL_KITTY_SESSION: name },
-                "size": Value::Null,
-            }),
-        )
+        .rpc("terminal.run", terminal_run_params(machine, name, cwd))
         .await?;
     shared.events.borrow_mut().apply_local_created(&created);
     let addr = created
@@ -1163,18 +1150,7 @@ async fn op_plan_open_session(
     let created = shared
         .rpc(
             "terminal.run",
-            json!({
-                "no_parent": true,
-                "keep": true,
-                "rm": true,
-                "on": norm_m,
-                "argv": [],
-                "line": Value::Null,
-                "cwd": Value::Null,
-                "env": {},
-                "labels": { LABEL_KITTY_SESSION: name },
-                "size": Value::Null,
-            }),
+            terminal_run_params(norm_m.as_deref(), name, None),
         )
         .await?;
     shared.events.borrow_mut().apply_local_created(&created);
@@ -1435,7 +1411,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             op_plan_open_session(&shared, req.machine.as_deref(), &req.name).await
         }
         "claim_startup" => op_claim_startup(&shared).await,
-        "store_get_snapshot" => op_store_get(&shared, req.machine.as_deref(), &req.name).await,
         "store_rename" => {
             op_store_rename(
                 &shared,
@@ -1447,15 +1422,6 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             .await
         }
         "store_delete" => op_store_delete(&shared, req.machine.as_deref(), &req.name).await,
-        "build_hub_snapshot" => {
-            op_build_hub_snapshot(
-                &shared,
-                req.open_sessions.into_iter().collect(),
-                req.win_by_hc_id,
-                req.open_snaps,
-            )
-            .await
-        }
         "put_files" => put_files(&shared.transport, &req.addr, &req.paths, req.unlink_after).await,
         other => Err(RpcError::value(format!("Unknown daemon op {other:?}"))),
     }
@@ -2258,30 +2224,6 @@ mod tests {
             assert_eq!(ev_reply["result"]["lost_or_restarted"], false);
             assert_eq!(ev_reply["result"]["cwd"], "/tmp/work");
 
-            // Build Hub snapshot straight from RAM: 0 terminal.list RPCs, pre-serialized snapshot_json!
-            dispatch_line(
-                &shared,
-                r#"{"id":2,"op":"build_hub_snapshot","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{}}"#,
-            );
-            let snap_reply = next_matching(&mut out_rx, |v| v["id"] == 2).await;
-            assert_eq!(snap_reply["ok"], true);
-            assert_eq!(terminal_list_calls.get(), 0, "must perform 0 terminal.list RPCs");
-            assert!(snap_reply["result"].get("snapshot").is_none());
-            assert_eq!(snap_reply["result"]["counts"], json!([0, 1, 0, 0]));
-            let parsed_snap: Value =
-                serde_json::from_str(snap_reply["result"]["snapshot_json"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(parsed_snap["session_tabs"]["detached"][0]["title"], "editor");
-            assert_eq!(parsed_snap["machines"], json!([["vps", "connected"]]));
-            let t1_entry = parsed_snap["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["hc_id"] == "t1")
-                .unwrap();
-            assert_eq!(t1_entry["status_since_ms"], 5000);
-            assert_eq!(t1_entry["unseen"], true);
-
             // RAM lookups & planning ops perform 0 terminal.list RPCs!
             dispatch_line(&shared, r#"{"id":10,"op":"lookup_machine","name":"vps"}"#);
             let m_reply = next_matching(&mut out_rx, |v| v["id"] == 10).await;
@@ -2326,19 +2268,29 @@ mod tests {
             let na_after_excl = next_matching(&mut out_rx, |v| v["id"] == 103).await;
             assert_eq!(na_after_excl["result"], Value::Null);
 
-            // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes!
+            // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes with 0 terminal.list RPCs!
             dispatch_line(
                 &shared,
                 r#"{"op":"sync_kitty_windows","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{},"hub_visible":true,"has_bars":true,"force_push":true,"shown":true,"view":"tree","target_wid":99}"#,
             );
             let pushed = next_matching(&mut out_rx, |v| v["event"] == "hub_snapshot").await;
+            assert_eq!(terminal_list_calls.get(), 0, "must perform 0 terminal.list RPCs");
             assert_eq!(pushed["shown"], true);
             assert_eq!(pushed["view"], "tree");
             assert_eq!(pushed["target_wid"], 99);
             assert_eq!(pushed["counts"], json!([0, 1, 0, 0]));
             let pushed_snap: Value =
                 serde_json::from_str(pushed["snapshot_json"].as_str().unwrap()).unwrap();
+            assert_eq!(pushed_snap["session_tabs"]["detached"][0]["title"], "editor");
             assert_eq!(pushed_snap["machines"], json!([["vps", "connected"]]));
+            let t1_entry = pushed_snap["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["hc_id"] == "t1")
+                .unwrap();
+            assert_eq!(t1_entry["status_since_ms"], 5000);
+            assert_eq!(t1_entry["unseen"], false);
 
             // Rapid coalesced MirrorSync saves: fire-and-forget + sync coalesce into ONE CAS write (with 1 conflict retry -> 2 doc.set total).
             dispatch_line(

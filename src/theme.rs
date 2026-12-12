@@ -4,6 +4,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use std::borrow::Cow;
 use std::path::Path;
 use unicode_width::UnicodeWidthChar;
 
@@ -165,21 +166,35 @@ pub fn spans_width(spans: &[Span<'_>]) -> usize {
         .sum()
 }
 
-/// Ensure every PUA Nerd Font codepoint is followed by an ASCII space so Kitty
-/// allocates 2 cells and never clips the glyph.
-pub fn ensure_pua_spacing(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
+fn needs_pua_spacing(text: &str) -> bool {
+    let mut it = text.chars().peekable();
+    while let Some(ch) = it.next() {
+        if is_pua(ch) && it.peek() != Some(&' ') {
+            return true;
+        }
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, &ch) in chars.iter().enumerate() {
+    false
+}
+
+fn ensure_pua_cow(text: &str) -> Cow<'_, str> {
+    if !needs_pua_spacing(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut it = text.chars().peekable();
+    while let Some(ch) = it.next() {
         out.push(ch);
-        if is_pua(ch) && chars.get(i + 1) != Some(&' ') {
+        if is_pua(ch) && it.peek() != Some(&' ') {
             out.push(' ');
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Ensure every PUA Nerd Font codepoint is followed by an ASCII space so Kitty
+/// allocates 2 cells and never clips the glyph.
+pub fn ensure_pua_spacing(text: &str) -> String {
+    ensure_pua_cow(text).into_owned()
 }
 
 fn safe_rstrip(text: &str) -> &str {
@@ -198,9 +213,9 @@ pub fn truncate(text: &str, max_cols: usize) -> String {
     if max_cols == 0 || text.is_empty() {
         return String::new();
     }
-    let safe = ensure_pua_spacing(text);
+    let safe = ensure_pua_cow(text);
     if display_width(&safe) <= max_cols {
-        return safe;
+        return safe.into_owned();
     }
     if max_cols == 1 {
         return "…".to_owned();
@@ -345,17 +360,14 @@ fn build_frame_rule(
     rule
 }
 
-/// Draw the shared Catppuccin Glass Minimal rounded frame (`╭─ ... ─╮ / │ ... │ / ╰─ ... ─╯`)
+/// Draw the shared Catppuccin Glass Minimal rounded frame (`╭─ ... ─╮ / │ ... │ / ╰───╯`)
 /// on Kitty's native `Color::Reset` translucent canvas (shared by Hub modals and Toast).
-#[allow(clippy::too_many_arguments)]
 pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
     border_col: Color,
     header_left: Vec<Span<'static>>,
     header_right: Vec<Span<'static>>,
-    footer_left: Vec<Span<'static>>,
-    footer_right: Vec<Span<'static>>,
     inner_bg: Option<Color>,
 ) {
     if rect.width < 4 || rect.height < 3 {
@@ -400,7 +412,7 @@ pub fn draw_glass_frame(
     }
 
     let bot_y = rect.bottom() - 1;
-    let bot = build_frame_rule("╰", "╯", inner, border_col, footer_left, footer_right);
+    let bot = vec![span_fg(format!("╰{}╯", "─".repeat(inner)), border_col)];
     render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
 }
 
@@ -460,15 +472,19 @@ pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
 }
 
 pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
-    let mut prog = String::new();
+    let mut prog = Cow::Borrowed("");
     for tok in app_or_title.split_whitespace() {
-        let base = Path::new(tok)
+        let trimmed = Path::new(tok)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(tok)
-            .trim_start_matches('-')
-            .to_lowercase();
-        if !CMD_WRAPPERS.contains(&base.as_str()) && !base.contains('=') {
+            .trim_start_matches('-');
+        let base: Cow<'_, str> = if trimmed.chars().any(char::is_uppercase) {
+            Cow::Owned(trimmed.to_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        if !CMD_WRAPPERS.contains(&base.as_ref()) && !base.contains('=') {
             prog = base;
             break;
         }
@@ -477,7 +493,7 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
         return (ICON_TERM, OV1);
     }
     for (names, spec) in PROG_MATCHES {
-        if names.contains(&prog.as_str()) {
+        if names.contains(&prog.as_ref()) {
             return *spec;
         }
     }
@@ -574,50 +590,10 @@ pub fn icon_gap(icon: &str) -> &'static str {
     }
 }
 
-pub fn chip_spans(
-    icon: &str,
-    label: &str,
-    color: Color,
-    value: &str,
-    value_icon: &str,
-    value_icon_color: Option<Color>,
-) -> Vec<Span<'static>> {
+pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
     let cap_bg = blend(color, 0.22);
     let body_bg = blend(color, 0.12);
-    let safe_label = ensure_pua_spacing(label);
-    if !value.is_empty() || !value_icon.is_empty() {
-        let mut segs = vec![
-            span_styled(
-                format!(" {icon}{}{safe_label} ", icon_gap(icon)),
-                Some(color),
-                Some(cap_bg),
-                true,
-            ),
-            span_styled(" ", Some(TEXT), Some(body_bg), false),
-        ];
-        if !value_icon.is_empty() {
-            segs.push(span_styled(
-                value_icon,
-                Some(value_icon_color.unwrap_or(TEXT)),
-                Some(body_bg),
-                false,
-            ));
-        }
-        if !value.is_empty() {
-            let vgap = if value_icon.is_empty() {
-                ""
-            } else {
-                icon_gap(value_icon)
-            };
-            segs.push(span_styled(
-                format!("{vgap}{} ", ensure_pua_spacing(value)),
-                Some(TEXT),
-                Some(body_bg),
-                true,
-            ));
-        }
-        return segs;
-    }
+    let safe_label = ensure_pua_cow(label);
     vec![
         span_styled(format!(" {icon}"), Some(color), Some(cap_bg), false),
         span_styled(format!(" {safe_label} "), Some(TEXT), Some(body_bg), false),

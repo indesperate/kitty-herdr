@@ -328,7 +328,7 @@ pub fn run() -> io::Result<()> {
     loop {
         if ctrl.dirty {
             let dragging = ctrl.dragging_tab_id();
-            host.draw_frame(None, |f| {
+            host.draw_frame(|f| {
                 let area = f.area();
                 ctrl.hits = render_bar(
                     f.buffer_mut(),
@@ -338,6 +338,7 @@ pub fn run() -> io::Result<()> {
                     dragging,
                     frame,
                 );
+                None
             })?;
             if is_animated(&ctrl.state) {
                 if next_anim.is_none() {

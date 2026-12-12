@@ -655,23 +655,12 @@ pub fn build_status_snapshot(
 }
 
 pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
-    let mut seen_hc: HashSet<&str> = HashSet::new();
     let mut errors = 0usize;
     let mut blocked = 0usize;
     let mut working = 0usize;
     let mut done = 0usize;
 
-    for e in &snapshot.entries {
-        if e.section != "osc" {
-            continue;
-        }
-        if !e.hc_id.is_empty() {
-            if !seen_hc.insert(e.hc_id.as_str()) {
-                continue;
-            }
-        } else if !e.record_id.is_empty() {
-            continue;
-        }
+    for e in crate::protocol::primary_inbox_entries(&snapshot.entries) {
         match e.state.as_str() {
             "error" => errors += 1,
             "blocked" => blocked += 1,

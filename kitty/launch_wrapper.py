@@ -54,7 +54,6 @@ if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabl
         on_focus_change,
         on_load,
         on_quit,
-        on_resize,
         on_set_user_var,
         on_tab_bar_dirty,
     )
@@ -70,7 +69,6 @@ if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabl
         "on_focus_change",
         "on_load",
         "on_quit",
-        "on_resize",
         "on_set_user_var",
         "on_tab_bar_dirty",
         "prefix_for_launch",

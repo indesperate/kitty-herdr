@@ -44,11 +44,9 @@ class HubWindowManager:
         boss: Any,
         *,
         on_hidden: Callable[[Any], None] | None = None,
-        on_toast_hidden: Callable[[Any], None] | None = None,
     ) -> None:
         self.boss = boss
         self._on_hidden = on_hidden
-        self._on_toast_hidden = on_toast_hidden
         self._os_window_views: dict[int, str] = {}
         self._launching_bar_os_wids: set[int] = set()
         self._launching_toast_os_wids: set[int] = set()
@@ -97,12 +95,6 @@ class HubWindowManager:
             None,
         )
 
-    def find_peek_in_tm(self, tm: Any) -> Any:
-        return next(
-            (w for w in self._iter_tm_floats(tm) if self.is_peek_window(w)),
-            None,
-        )
-
     def find_toast_in_tm(self, tm: Any) -> Any:
         return next(
             (w for w in self._iter_tm_floats(tm) if self.is_toast_window(w)),
@@ -124,89 +116,79 @@ class HubWindowManager:
     def note_toast_closed(self, os_wid: int) -> None:
         self._launching_toast_os_wids.discard(os_wid)
 
-    def ensure_bar_in_tm(self, tm: Any) -> Any:
+    def _ensure_chrome_window(
+        self,
+        tm: Any,
+        *,
+        finder: Callable[[Any], Any],
+        launching_set: set[int],
+        launch_args: list[str],
+        subcmd: str,
+    ) -> Any:
         if tm is None:
             return None
-        if (existing := self.find_bar_in_tm(tm)) is not None:
+        if (existing := finder(tm)) is not None:
             return existing
         os_wid = int(tm.os_window_id)
-        if os_wid in self._launching_bar_os_wids:
+        if os_wid in launching_set:
             return None
         target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
         if target_tab is None:
             return None
-        self._launching_bar_os_wids.add(os_wid)
+        launching_set.add(os_wid)
         try:
             launch_mod = importlib.import_module("kitty.launch")
             ui_bin = find_ui_binary()
-            opts, _ = launch_mod.parse_launch_args(
-                [
-                    "--type=os-window-dock",
-                    f"--dock-spec={_BAR_DOCK_SPEC}",
-                    "--keep-focus",
-                    "--spacing=padding=0",
-                    "--spacing=margin=0",
-                    f"--var={USER_VAR_HC_BAR}=1",
-                    f"--cwd={HOME}",
-                ]
-            )
+            opts, _ = launch_mod.parse_launch_args(launch_args)
             win = launch_mod.launch(
                 self.boss,
                 opts,
-                [ui_bin, "bar"],
+                [ui_bin, subcmd],
                 target_tab=target_tab,
                 force_target_tab=True,
                 use_launch_wrapper=False,
             )
         except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
-            log_kitty_error(f"herdr bar launch failed: {exc}")
-            self._launching_bar_os_wids.discard(os_wid)
+            log_kitty_error(f"herdr {subcmd} launch failed: {exc}")
+            launching_set.discard(os_wid)
             return None
         if win is None:
-            self._launching_bar_os_wids.discard(os_wid)
+            launching_set.discard(os_wid)
         return win
 
+    def ensure_bar_in_tm(self, tm: Any) -> Any:
+        return self._ensure_chrome_window(
+            tm,
+            finder=self.find_bar_in_tm,
+            launching_set=self._launching_bar_os_wids,
+            launch_args=[
+                "--type=os-window-dock",
+                f"--dock-spec={_BAR_DOCK_SPEC}",
+                "--keep-focus",
+                "--spacing=padding=0",
+                "--spacing=margin=0",
+                f"--var={USER_VAR_HC_BAR}=1",
+                f"--cwd={HOME}",
+            ],
+            subcmd="bar",
+        )
+
     def ensure_toast_in_tm(self, tm: Any) -> Any:
-        if tm is None:
-            return None
-        if (existing := self.find_toast_in_tm(tm)) is not None:
-            return existing
-        os_wid = int(tm.os_window_id)
-        if os_wid in self._launching_toast_os_wids:
-            return None
-        target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
-        if target_tab is None:
-            return None
-        self._launching_toast_os_wids.add(os_wid)
-        try:
-            launch_mod = importlib.import_module("kitty.launch")
-            ui_bin = find_ui_binary()
-            opts, _ = launch_mod.parse_launch_args(
-                [
-                    "--type=float-os-window",
-                    f"--float-spec={_TOAST_FLOAT_SPEC}",
-                    "--keep-focus",
-                    "--spacing=padding=0",
-                    "--spacing=margin=0",
-                    f"--var={USER_VAR_HC_TOAST}=1",
-                    f"--cwd={HOME}",
-                ]
-            )
-            win = launch_mod.launch(
-                self.boss,
-                opts,
-                [ui_bin, "toast"],
-                target_tab=target_tab,
-                force_target_tab=True,
-                use_launch_wrapper=False,
-            )
-        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
-            log_kitty_error(f"herdr toast launch failed: {exc}")
-            self._launching_toast_os_wids.discard(os_wid)
-            return None
-        if win is None:
-            self._launching_toast_os_wids.discard(os_wid)
-        return win
+        return self._ensure_chrome_window(
+            tm,
+            finder=self.find_toast_in_tm,
+            launching_set=self._launching_toast_os_wids,
+            launch_args=[
+                "--type=float-os-window",
+                f"--float-spec={_TOAST_FLOAT_SPEC}",
+                "--keep-focus",
+                "--spacing=padding=0",
+                "--spacing=margin=0",
+                f"--var={USER_VAR_HC_TOAST}=1",
+                f"--cwd={HOME}",
+            ],
+            subcmd="toast",
+        )
 
     def show_toast_in_tm(self, tm: Any) -> Any:
         if tm is None:
@@ -243,10 +225,7 @@ class HubWindowManager:
         tab, grp = self._synced_float_tab(toast_win)
         if tab is None or not self._group_is_visible(grp):
             return False
-        hid = bool(tab.set_float_hidden(toast_win, True))
-        if hid and self._on_toast_hidden is not None:
-            self._on_toast_hidden(toast_win)
-        return hid
+        return bool(tab.set_float_hidden(toast_win, True))
 
     def hide_all_toasts(self, *, except_os_wid: int | None = None) -> bool:
         hid = False

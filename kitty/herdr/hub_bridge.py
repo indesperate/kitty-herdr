@@ -21,8 +21,6 @@ if TYPE_CHECKING:
     from .hub import HubWindowManager
     from .rpc import HerdrClient
     from .sessions import SessionManager
-    from .store import WorkspaceStore
-    from .transport import DaemonTransport
     from .windows import WindowRegistry
 
 
@@ -33,9 +31,7 @@ class HubBridge:
         self,
         windows: WindowRegistry,
         hub: HubWindowManager,
-        transport: DaemonTransport,
         client: HerdrClient,
-        store: WorkspaceStore,
         sessions: SessionManager,
         *,
         on_bar_dirty: Callable[[Any], None],
@@ -45,9 +41,7 @@ class HubBridge:
     ) -> None:
         self._windows = windows
         self._hub = hub
-        self._transport = transport
         self._client = client
-        self._store = store
         self._sessions = sessions
         self._on_bar_dirty = on_bar_dirty
         self._on_snapshot_counts = on_snapshot_counts

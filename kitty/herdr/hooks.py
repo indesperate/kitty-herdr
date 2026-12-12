@@ -207,10 +207,6 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_load(data)
 
 
-def on_resize(_boss: Any, _window: Any, _data: dict[str, Any]) -> None:
-    return
-
-
 def on_tab_bar_dirty(boss: Any, window: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_tab_bar_dirty(window, data)
 
