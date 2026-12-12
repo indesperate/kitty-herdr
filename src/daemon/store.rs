@@ -1,17 +1,15 @@
 use crate::daemon::transport::RpcError;
 use crate::protocol::addr_machine;
-use serde_json::{Map, Value, json};
+use crate::session::LABEL_KITTY_SESSION;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub const SESSIONS_DOC: &str = "kitty-sessions";
-pub const LABEL_KITTY_SESSION: &str = "kitty_session";
 pub const LABEL_HERDR_SEEN: &str = "herdr.seen";
 pub const CAS_RETRIES: usize = 4;
 pub const DETACHED_SNAPS_TTL: Duration = Duration::from_secs(10);
-
-pub use crate::protocol::{format_session_display as display_session, validate_session_name};
 
 pub fn strip_machine_prefix(address: &str, machine: Option<&str>) -> String {
     if let Some(m) = machine
@@ -268,11 +266,8 @@ pub fn rewrite_snapshot_addresses(snapshot: &Value, machine: Option<&str>, quali
     cloned
 }
 
-pub fn snapshot_layout_payload(snapshot: &Value) -> Value {
-    json!({
-        "active_tab_index": snapshot.get("active_tab_index").cloned().unwrap_or(Value::Null),
-        "tabs": snapshot.get("tabs").cloned().unwrap_or(Value::Null),
-    })
+fn same_layout(left: &Value, right: &Value) -> bool {
+    left["active_tab_index"] == right["active_tab_index"] && left["tabs"] == right["tabs"]
 }
 
 pub fn parse_sessions_doc(doc_reply: &Value) -> (Map<String, Value>, i64) {
@@ -428,12 +423,7 @@ pub fn apply_batch(
         let should_write = match next.get(name) {
             None => true,
             Some(existing) if existing == portable => false,
-            Some(existing)
-                if !touch
-                    && snapshot_layout_payload(existing) == snapshot_layout_payload(portable) =>
-            {
-                false
-            }
+            Some(existing) if !touch && same_layout(existing, portable) => false,
             Some(_) => true,
         };
         if should_write {
@@ -666,6 +656,7 @@ impl MirrorSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn sample_snap(title: &str, hc_id: &str, updated_ms: i64) -> Value {
         json!({

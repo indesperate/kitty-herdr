@@ -21,16 +21,15 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN = REPO_ROOT / "target" / "release" / "kitty-herdr"
 sys.path.insert(0, str(REPO_ROOT / "kitty"))
 
 from herdr.common import SessionKey, encode_hub_snapshot_dcs
-from herdr.drop import (
-    parse_uri_list_paths,
-    validate_and_quote_local_paths,
-)
+from herdr.drop import parse_uri_list_paths, quote_paste_paths
+from herdr.layout import materialize_session_plan
 from herdr.rpc import HcEventSubscriber, HerdrClient
 from herdr.store import WorkspaceStore
 from herdr.transport import DaemonTransport
@@ -298,6 +297,9 @@ class MockHerdrCore:
                             continue
                         req = json.loads(payload.decode("utf-8"))
                         self._handle_rpc(conn, req)
+        except (BrokenPipeError, ConnectionResetError):
+            # The boot tests intentionally recycle a daemon with requests in flight.
+            return
         finally:
             with self._ev_lock:
                 if self._ev_conn is conn:
@@ -655,6 +657,25 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
         os.close(master_fd)
 
 
+def _test_kitty_session_plan(plan: dict[str, Any]) -> None:
+    # Use real daemon output, without a running Kitty GUI.
+    fake_session = MagicMock()
+    with (
+        patch("herdr.layout.find_hc_binary", return_value="/bin/hc"),
+        patch("herdr.layout.kitty_fdt"),
+        patch("herdr.layout.importlib") as modules,
+    ):
+        modules.import_module.return_value.Session.return_value = fake_session
+        session, titles = materialize_session_plan(plan)
+    tab = plan["tabs"][0]
+    fake_session.set_layout.assert_called_with(tab["layout"])
+    fake_session.set_enabled_layouts.assert_called_with(",".join(tab["enabled_layouts"]))
+    assert session.num_of_windows_in_definition == session.add_window.call_count
+    assert session.num_of_windows_in_definition == plan["pane_count"]
+    session.focus_tab.assert_called_once_with(str(plan["active_tab_index"]))
+    assert titles["t1"] == ("nvim", "nvim")
+
+
 def _test_launch_pane(sock: Path, td: Path) -> None:
     fake_bin = td / "bin"
     fake_bin.mkdir()
@@ -935,6 +956,11 @@ def main() -> None:
             assert srv.doc_val["dev"]["tabs"][0]["title"] == "main"
             assert client.plan_open_session(None, "dev")["tabs"][0]["title"] == "main"
 
+            scratch = SessionKey(None, "scratch")
+            store.save_snapshot_notify(scratch, snap)
+            store.drop_snapshot(scratch)
+            assert "scratch" not in srv.doc_val and "dev" in srv.doc_val
+
             # 4. 1-hop Hub snapshot push -> 0 terminal.list RPCs + live_for parent fix + pre-encoded snapshot_json!
             snap_res = _pull_hub_snapshot(
                 ["dev"],
@@ -1173,7 +1199,7 @@ def main() -> None:
                 fake_boss.pump_main_loop(0.05)
             assert not put_err, f"put_files failed: {put_err}"
             assert put_res["paths"] == ["/tmp/hc-files/my shot's.png"]
-            assert put_res["quoted"] == "'/tmp/hc-files/my shot'\\''s.png' "
+            assert quote_paste_paths(put_res["paths"]) == "'/tmp/hc-files/my shot'\\''s.png' "
             assert len(put_res["refused"]) == 1 and put_res["refused"][0]["name"] == "folder"
             assert ok_file.exists()
             assert srv.puts == [("vps/t3", "my shot's.png", b"\x89PNGfake-image-data")]
@@ -1195,8 +1221,8 @@ def main() -> None:
 
             # Verify local URI parsing & control-char rejection helper
             assert parse_uri_list_paths(b"file:///tmp/a%20b.png\r\n") == ["/tmp/a b.png"]
-            assert validate_and_quote_local_paths(["/tmp/a b.png"]) == "'/tmp/a b.png' "
-            assert validate_and_quote_local_paths(["/tmp/bad\nname"]) is None
+            assert quote_paste_paths(["/tmp/a b.png"]) == "'/tmp/a b.png' "
+            assert quote_paste_paths(["/tmp/bad\nname"]) is None
 
             # 7. Non-blocking remote `kitty-herdr launch-pane`
             _test_launch_pane(sock, td)
@@ -1240,7 +1266,7 @@ def main() -> None:
             list_calls_before = srv.terminal_list_calls
             created_res: dict[str, Any] = {}
             client.create_session_async(
-                None,
+                "",
                 "alpha",
                 open_sessions=["work"],
                 on_reply=lambda r: created_res.update(r),
@@ -1250,6 +1276,22 @@ def main() -> None:
                 fake_boss.pump_main_loop(0.05)
             created_addr = created_res.get("address", "")
             assert created_addr, f"create_session_async returned no address: {created_res}"
+            assert srv.runs[-1]["on"] is None
+
+            # No open_sessions hint: the local terminal listing must catch the duplicate.
+            run_count = len(srv.runs)
+            try:
+                transport.request_sync("create_session", {"machine": "", "name": "alpha"})
+            except ValueError as exc:
+                assert "already exists" in str(exc)
+            else:
+                raise AssertionError("Empty machine bypassed the local session check")
+            assert len(srv.runs) == run_count
+
+            tab = transport.request_sync(
+                "spawn_detached_tab", {"machine": "", "name": "alpha"}
+            )
+            assert srv.runs[-1]["on"] is None
             assert srv.terminal_list_calls == list_calls_before, (
                 "create_session_async should check EventLines in RAM with 0 terminal.list RPCs"
             )
@@ -1259,9 +1301,13 @@ def main() -> None:
                 f"expected eager EventLines to include alpha immediately: {parsed_create['session_panes'].keys()}"
             )
 
+            assert [t["panes"] for t in parsed_create["session_tabs"]["alpha"]] == [
+                [created_addr], [tab["address"]]
+            ]
             kill_done: list[bool] = []
             client.terminal_kill_many_async(
-                [created_addr, "t4"], on_reply=lambda _r: kill_done.append(True)
+                [created_addr, tab["address"], "t4"],
+                on_reply=lambda _r: kill_done.append(True),
             )
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not kill_done:
@@ -1316,6 +1362,7 @@ def main() -> None:
             assert repl == "vps:api", f"expected 'vps:api', got {repl!r}"
             plan = client.plan_open_session(None, "work")
             assert plan.get("tabs") and plan["tabs"][0]["panes"][0]["hc_id"] == "t1"
+            _test_kitty_session_plan(plan)
             startup = client.claim_startup()
             assert startup is not None and startup.get("kind") in (
                 "single",
@@ -1342,6 +1389,49 @@ def main() -> None:
                 f"expected Rust argv title 'cargo check', got {spawned!r}"
             )
             assert spawned.get("initial_title") == "shell"
+            assert srv.runs[-1]["size"] == {"cols": 100, "rows": 30}
+            assert srv.runs[-1]["keep"] is False
+
+            shells: list[Any] = []
+            client.terminal_run_async(
+                machine="vps", name="api", argv=None,
+                on_reply=shells.append, on_error=shells.append,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not shells:
+                fake_boss.pump_main_loop(0.05)
+            assert len(shells) == 1 and isinstance(shells[0], dict), shells
+            assert srv.runs[-1]["keep"] is True and srv.runs[-1]["rm"] is True
+            assert srv.runs[-1]["argv"] == [] and srv.runs[-1]["size"] is None
+            assert srv.runs[-1]["labels"] == {"kitty_session": "api"}
+
+            # The mock does not emit a labels event. Acknowledged writes must still
+            # be visible in the daemon's event cache.
+            addr = shells[0]["address"]
+            labeled: list[Any] = []
+            client.set_terminal_session_async(
+                addr, "  other  ", on_reply=labeled.append, on_error=labeled.append
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not labeled:
+                fake_boss.pump_main_loop(0.05)
+            assert labeled == [{}], labeled
+            assert (addr, {"kitty_session": "other"}) in srv.labeled
+            assert client.event_state(addr)["session"] == "other"
+
+            for invalid in ("", "  ", "vps:other", "a\nb", "a\rb"):
+                try:
+                    transport.request_sync(
+                        "set_terminal_session", {"terminal": addr, "name": invalid}
+                    )
+                except ValueError as exc:
+                    assert "Invalid session name" in str(exc)
+                else:
+                    raise AssertionError(f"Accepted invalid session name: {invalid!r}")
+            assert [labels for target, labels in srv.labeled if target == addr] == [
+                {"kitty_session": "other"}
+            ]
+            assert client.event_state(addr)["session"] == "other"
 
             rec_box: list[Any] = []
             client.plan_recovery_async(

@@ -1,10 +1,10 @@
 use crate::daemon::store::{
-    LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, display_session, parse_seen_label, qualify_address,
-    term_cwd, term_effective_state, term_effective_status, term_is_live_with_pid, term_is_lost,
-    term_label_session,
+    LABEL_HERDR_SEEN, parse_seen_label, qualify_address, term_cwd, term_effective_state,
+    term_effective_status, term_is_live_with_pid, term_is_lost, term_label_session,
 };
-use crate::protocol::{addr_machine, collapse_ws};
 pub use crate::protocol::now_epoch_ms;
+use crate::protocol::{addr_machine, collapse_ws};
+use crate::session::{LABEL_KITTY_SESSION, display_session};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -91,7 +91,8 @@ fn is_bar_status_event(etype: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename = "attention")]
 pub struct AttentionEvent {
     pub addr: String,
     pub state: String,

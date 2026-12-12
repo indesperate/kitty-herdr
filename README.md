@@ -8,10 +8,17 @@ Kitty terminal integration and native Rust Hub / Dock Bar / Toast TUI for [`herd
   - `kitty-herdr bar` — 1-row `os-window-dock` session, tab, and status bar.
   - `kitty-herdr hub [--view inbox|tree]` — floating 3-column Hub overlay (read-only machine rail, sessions/OSC 7501 programs, split-pane tiles, prompt/confirm bars) with native Kitty float Peek (`p` launches a floating `hc attach` window directly).
   - `kitty-herdr toast` — bottom-right floating attention toast card (`blocked` / `error` / `done`) that never steals focus, auto-hides, and supports click-to-jump / right-click-to-dismiss at 0% idle CPU.
-  - `kitty-herdr daemon` — Boss sidecar owning the single framed `herdr-core` Unix socket (`poll()` event loop, credit flow control, reconnect/auto-start), event tracking, `kitty-sessions` CAS document store, detached snapshot cache, attention routing (`next_attention`), and `StatusSnapshot` builder (sharing wire types directly with `hub`, `bar`, and `toast`).
+  - `kitty-herdr launch-pane` — creates a remote terminal in the child PTY over a one-shot connection, then execs `hc attach` without blocking Kitty’s GUI thread.
+  - `kitty-herdr daemon` — Boss sidecar owning the long-lived framed `herdr-core` Unix socket (Tokio event loop, credit flow control, reconnect/auto-start), event tracking, `kitty-sessions` CAS document store, detached snapshot cache, attention routing (`next_attention`), and `StatusSnapshot` builder (sharing wire types directly with `hub`, `bar`, and `toast`).
   - `kitty-herdr install [--kitty-dir DIR] [--no-config] [--dry-run]` — installs the embedded `kitty.conf`, `conf.d/*.conf`, `launch_wrapper.py`, and `herdr/` package into `$XDG_CONFIG_HOME/kitty` (or `~/.config/kitty`), records the installed binary path in `herdr/_bin_path`, prunes stale `.py` files under `herdr/`, and leaves machine-local files such as `local.conf` untouched.
   - Hub, Bar, and Toast speak Kitty's in-band PTY protocol directly with Boss (`DCS @kitty-cmd{...}\x1b\\` in, `OSC 1337;SetUserVar=hc_act=<b64>\x07` out), sleeping at 0% CPU in `poll()` when idle.
 - **Kitty config & thin Boss adapter (`kitty/`)** — declarative Kitty config (`kitty.conf`, `conf.d/{herdr,keybindings,mocha}.conf`) plus Kitty's in-process watcher & `launch_wrapper.py` handling Kitty-only APIs (window/float/dock lifecycle, event-driven split-layout persistence & restore, native float Peek & Toast, `prefix_for_launch`, `remote_file`, and NDJSON pipe bridge to `kitty-herdr daemon`).
+
+### Rust / Python boundary
+
+Rust owns session naming, labels, terminal creation, and layout planning. The daemon and Hub share session rules in `src/session.rs`; the daemon and `launch-pane` build the same `terminal.run` request in `src/daemon/terminal.rs`. Python captures Kitty windows and applies the daemon's normalized plans in `kitty/herdr/layout.py`. File uploads return paths; `kitty/herdr/drop.py` quotes both local and remote paths at paste time.
+
+The daemon's NDJSON protocol is private to the embedded adapter. Rebuild and install both together after protocol changes. When using a symlinked adapter, set `KITTY_HERDR_BIN` to the matching checkout's binary.
 
 ## Keybindings (`conf.d/herdr.conf`)
 
@@ -67,6 +74,7 @@ ln -sfn "$PWD/kitty/launch_wrapper.py" ~/.config/kitty/launch_wrapper.py
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
-python3 tests/pty_roundtrip.py
+python3 -m unittest discover -s tests
+KITTY_HERDR_BIN="$PWD/target/release/kitty-herdr" python3 tests/pty_roundtrip.py
 python3 tests/daemon_roundtrip.py
 ```

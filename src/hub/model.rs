@@ -1,8 +1,9 @@
 use crate::hub::tiles::Tile;
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
-    addr_machine, split_session_display,
+    addr_machine,
 };
+use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{layout::Rect, style::Color};
 use std::collections::HashMap;
@@ -15,15 +16,6 @@ pub const CLOSE_SLOT: &str = " \u{00d7} ";
 pub const CLOSE_SLOT_BLANK: &str = "   ";
 pub const DELETE_MIN_W: usize = 10;
 pub const DELETE_RESERVE_W: usize = 22;
-
-const ADJECTIVES: [&str; 16] = [
-    "amber", "brisk", "calm", "cedar", "clear", "coral", "crisp", "dawn", "ember", "frost",
-    "ivory", "lunar", "misty", "olive", "quiet", "swift",
-];
-const NOUNS: [&str; 16] = [
-    "brook", "cliff", "cloud", "crane", "finch", "fjord", "fox", "grove", "hawk", "maple", "otter",
-    "peak", "pine", "reef", "river", "stone",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusCol {
@@ -196,12 +188,6 @@ pub fn host_visual(is_local: bool, offline: bool) -> (&'static str, Color) {
         T::MAUVE
     };
     (icon, color)
-}
-
-pub fn random_session_name() -> String {
-    let adj = ADJECTIVES[fastrand::usize(..ADJECTIVES.len())];
-    let noun = NOUNS[fastrand::usize(..NOUNS.len())];
-    format!("{adj}-{noun}")
 }
 
 fn summary_rank(state: &str) -> Option<(u8, &'static str)> {

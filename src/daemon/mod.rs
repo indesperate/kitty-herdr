@@ -3,30 +3,33 @@ pub mod plan;
 pub mod put;
 pub mod snapshot;
 pub mod store;
+pub mod terminal;
 pub mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker, now_epoch_ms};
 use crate::daemon::plan::{
-    build_session_plan, classify_startup_plan, collect_startup_candidates, pick_host_replacement,
-    pick_new_session_name, rank_best_startup_candidate, single_created_session_plan,
+    DEFAULT_ENABLED_LAYOUTS, DEFAULT_LAYOUT, build_session_plan, classify_startup_plan,
+    collect_startup_candidates, pick_host_replacement, pick_new_session_name,
+    rank_best_startup_candidate, single_created_session_plan,
 };
 use crate::daemon::put::{PUT_FILE_TIMEOUT, put_files};
 use crate::daemon::snapshot::{
     OpenWinInfo, build_status_snapshot, snapshot_counts, tab_info_from_snap,
 };
 use crate::daemon::store::{
-    CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, MirrorSync,
-    SESSIONS_DOC, apply_batch, display_session, listing_machine_states, listing_terms_by_addr,
-    parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses,
-    term_cwd, term_is_live_with_pid, term_is_lost, term_is_restorable, term_session_name,
-    validate_session_name,
+    CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
+    apply_batch, listing_machine_states, listing_terms_by_addr, parse_sessions_doc,
+    qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses, term_cwd,
+    term_is_live_with_pid, term_is_lost, term_is_restorable, term_session_name,
 };
+use crate::daemon::terminal::{TerminalRun, session_label_params};
 use crate::daemon::transport::{
     DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
 use crate::protocol::{
-    TabInfo, addr_machine, split_session_display, term_window_titles, term_window_titles_with_argv,
+    StatusSnapshot, TabInfo, addr_machine, term_window_titles, term_window_titles_with_argv,
 };
+use crate::session::{display_session, split_session_display, validate_session_name};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -46,22 +49,25 @@ const BOSS_WAKE_FRAME: &[u8] = b"\x1bP@kitty-cmd{\"w\":1}\x1b\\";
 const STARTUP_REMOTE_DOC_TIMEOUT: Duration = Duration::from_millis(250);
 const SNAPSHOT_PUSH_COOLDOWN: Duration = Duration::from_millis(40);
 
+/// Missing, null, and empty machine names all designate the local core.
+fn deserialize_machine<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|m| !m.is_empty()))
+}
+
 #[derive(Debug, Deserialize)]
 struct BossRequest {
     #[serde(default)]
     id: Option<u64>,
     op: String,
     #[serde(default)]
-    method: String,
-    #[serde(default)]
-    params: Value,
-    #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
     terminal: String,
     #[serde(default)]
     terminals: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_machine")]
     machine: Option<String>,
     #[serde(default)]
     name: String,
@@ -123,6 +129,20 @@ struct BossRequest {
     target_id: Option<u64>,
 }
 
+impl BossRequest {
+    fn timeout(&self) -> Duration {
+        self.timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| {
+                if self.op == "put_files" {
+                    PUT_FILE_TIMEOUT.saturating_mul(self.paths.len().max(1) as u32)
+                } else {
+                    DEFAULT_CALL_TIMEOUT
+                }
+            })
+    }
+}
+
 #[derive(Default, PartialEq)]
 struct KittyWindowState {
     initialized: bool,
@@ -177,6 +197,29 @@ impl Shared {
         self.transport
             .call(method, params, DEFAULT_CALL_TIMEOUT)
             .await
+    }
+
+    async fn run_terminal(
+        &self,
+        run: TerminalRun<'_>,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let created = self
+            .transport
+            .call("terminal.run", run.params(), timeout)
+            .await?;
+        self.events.borrow_mut().apply_local_created(&created);
+        Ok(created)
+    }
+
+    async fn set_terminal_session(&self, addr: &str, name: &str) -> Result<Value, RpcError> {
+        let result = self
+            .rpc("terminal.label", session_label_params(addr, name))
+            .await?;
+        self.events
+            .borrow_mut()
+            .apply_local_session_label(addr, name);
+        Ok(result)
     }
 
     async fn mutate_sessions_doc<F>(
@@ -270,10 +313,6 @@ impl Shared {
     }
 }
 
-fn norm_machine_key(machine: Option<&str>) -> Option<String> {
-    machine.filter(|m| !m.is_empty()).map(str::to_owned)
-}
-
 fn extract_machines(val: &Value) -> Vec<Value> {
     val.get("machines")
         .and_then(Value::as_array)
@@ -340,18 +379,17 @@ fn spawn_snapshot_push(shared: Rc<Shared>) {
     };
     let shared_clone = Rc::clone(&shared);
     let handle = tokio::task::spawn_local(async move {
-        let res =
-            op_build_hub_snapshot(&shared_clone, open_sessions, win_by_hc_id, open_snaps).await;
-        if let Ok(val) = res {
-            let _ = shared_clone.out_tx.send(json!({
-                "event": "hub_snapshot",
-                "snapshot_json": val["snapshot_json"],
-                "counts": val["counts"],
-                "shown": use_shown,
-                "view": use_view,
-                "target_wid": use_target_wid,
-            }));
-        }
+        let snapshot =
+            build_hub_snapshot(&shared_clone, open_sessions, win_by_hc_id, open_snaps).await;
+        let snapshot_json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned());
+        let _ = shared_clone.out_tx.send(json!({
+            "event": "hub_snapshot",
+            "snapshot_json": snapshot_json,
+            "counts": snapshot_counts(&snapshot),
+            "shown": use_shown,
+            "view": use_view,
+            "target_wid": use_target_wid,
+        }));
         let rerun = {
             let mut sp = shared_clone.snap_push.borrow_mut();
             sp.in_flight = false;
@@ -617,45 +655,56 @@ async fn op_terminal_kill_many(shared: &Shared, terminals: &[String]) -> Result<
     Ok(Value::Null)
 }
 
-fn make_single_tab_value(hc_id: &str, title: &str) -> Value {
+fn tab_snapshot(addresses: &[&str]) -> Value {
+    let windows: Vec<_> = addresses
+        .iter()
+        .map(|addr| json!({"hc_id": addr, "kitty_window_id": 0}))
+        .collect();
     json!({
-        "title": title,
-        "layout": "splits",
-        "enabled_layouts": ["splits", "stack"],
-        "layout_state": Value::Null,
-        "active_hc_id": hc_id,
-        "windows": [{"hc_id": hc_id, "kitty_window_id": 0}],
+        "title": "",
+        "layout": DEFAULT_LAYOUT,
+        "enabled_layouts": DEFAULT_ENABLED_LAYOUTS,
+        "layout_state": null,
+        "active_hc_id": addresses.first(),
+        "windows": windows,
     })
 }
 
-fn enqueue_background_save(shared: &Rc<Shared>, machine: Option<&str>, name: &str, snap: &Value) {
-    let key = norm_machine_key(machine);
-    shared
-        .detached_cache
-        .borrow_mut()
-        .upsert(key.as_deref(), name, snap.clone(), Instant::now());
-    let start = shared
-        .mirror
-        .borrow_mut()
-        .enqueue_save(key.as_deref(), name, snap, true, None);
+fn enqueue_snapshot_change(
+    shared: &Rc<Shared>,
+    machine: Option<&str>,
+    name: &str,
+    save: Option<(&Value, bool)>,
+    waiter: Option<oneshot::Sender<Result<Value, RpcError>>>,
+) {
+    let start = if let Some((snapshot, touch)) = save {
+        shared
+            .mirror
+            .borrow_mut()
+            .enqueue_save(machine, name, snapshot, touch, waiter)
+    } else {
+        shared.detached_cache.borrow_mut().remove(machine, name);
+        shared
+            .mirror
+            .borrow_mut()
+            .enqueue_drop(machine, name, waiter)
+    };
     if start {
-        spawn_mirror_flush(Rc::clone(shared), key);
+        spawn_mirror_flush(Rc::clone(shared), machine.map(str::to_owned));
     }
 }
 
-fn terminal_run_params(machine: Option<&str>, session_name: &str, cwd: Option<&str>) -> Value {
-    json!({
-        "no_parent": true,
-        "keep": true,
-        "rm": true,
-        "on": machine,
-        "argv": [],
-        "line": Value::Null,
-        "cwd": cwd,
-        "env": {},
-        "labels": { LABEL_KITTY_SESSION: session_name },
-        "size": Value::Null,
-    })
+fn save_detached_tabs(shared: &Rc<Shared>, machine: Option<&str>, name: &str, tabs: Vec<Value>) {
+    let snapshot = json!({
+        "active_tab_index": tabs.len().saturating_sub(1),
+        "tabs": tabs,
+        "updated_ms": now_epoch_ms(),
+    });
+    enqueue_snapshot_change(shared, machine, name, Some((&snapshot, true)), None);
+    shared
+        .detached_cache
+        .borrow_mut()
+        .upsert(machine, name, snapshot, Instant::now());
 }
 
 async fn op_create_session(
@@ -681,20 +730,13 @@ async fn op_create_session(
     }
 
     let created = shared
-        .rpc("terminal.run", terminal_run_params(machine, &clean, None))
+        .run_terminal(
+            TerminalRun::shell(machine, &clean, None),
+            DEFAULT_CALL_TIMEOUT,
+        )
         .await?;
-    shared.events.borrow_mut().apply_local_created(&created);
-    let addr = created
-        .get("address")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let snap = json!({
-        "active_tab_index": 0,
-        "tabs": [make_single_tab_value(&addr, "")],
-        "updated_ms": now_epoch_ms(),
-    });
-    enqueue_background_save(shared, machine, &clean, &snap);
+    let addr = created["address"].as_str().unwrap_or_default();
+    save_detached_tabs(shared, machine, &clean, vec![tab_snapshot(&[addr])]);
     Ok(json!({ "address": addr }))
 }
 
@@ -705,15 +747,9 @@ async fn op_spawn_detached_tab(
     cwd: Option<&str>,
 ) -> Result<Value, RpcError> {
     let created = shared
-        .rpc("terminal.run", terminal_run_params(machine, name, cwd))
+        .run_terminal(TerminalRun::shell(machine, name, cwd), DEFAULT_CALL_TIMEOUT)
         .await?;
-    shared.events.borrow_mut().apply_local_created(&created);
-    let addr = created
-        .get("address")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let new_tab = make_single_tab_value(&addr, "");
+    let addr = created["address"].as_str().unwrap_or_default();
 
     let cached_snap = shared
         .detached_cache
@@ -744,7 +780,7 @@ async fn op_spawn_detached_tab(
         && let Ok(listing) = current_listing(shared).await
     {
         let terms = listing_terms_by_addr(Some(&listing));
-        let mut prior: Vec<String> = terms
+        let mut prior: Vec<&str> = terms
             .iter()
             .filter(|(a, info)| {
                 a.as_str() != addr
@@ -752,31 +788,15 @@ async fn op_spawn_detached_tab(
                     && term_is_restorable(info)
                     && term_session_name(a, &terms).as_deref() == Some(name)
             })
-            .map(|(a, _)| a.clone())
+            .map(|(a, _)| a.as_str())
             .collect();
-        prior.sort();
+        prior.sort_unstable();
         if !prior.is_empty() {
-            let wins: Vec<Value> = prior
-                .iter()
-                .map(|a| json!({"hc_id": a, "kitty_window_id": 0}))
-                .collect();
-            tabs.push(json!({
-                "title": "",
-                "layout": "splits",
-                "enabled_layouts": ["splits", "stack"],
-                "layout_state": Value::Null,
-                "active_hc_id": prior[0],
-                "windows": wins,
-            }));
+            tabs.push(tab_snapshot(&prior));
         }
     }
-    tabs.push(new_tab);
-    let updated = json!({
-        "active_tab_index": tabs.len().saturating_sub(1),
-        "tabs": tabs,
-        "updated_ms": now_epoch_ms(),
-    });
-    enqueue_background_save(shared, machine, name, &updated);
+    tabs.push(tab_snapshot(&[addr]));
+    save_detached_tabs(shared, machine, name, tabs);
     Ok(json!({ "address": addr }))
 }
 
@@ -821,18 +841,7 @@ async fn op_store_drop_sync(
     name: &str,
 ) -> Result<Value, RpcError> {
     let (tx, rx) = oneshot::channel();
-    let key = norm_machine_key(machine);
-    shared
-        .detached_cache
-        .borrow_mut()
-        .remove(key.as_deref(), name);
-    let start = shared
-        .mirror
-        .borrow_mut()
-        .enqueue_drop(key.as_deref(), name, Some(tx));
-    if start {
-        spawn_mirror_flush(Rc::clone(shared), key);
-    }
+    enqueue_snapshot_change(shared, machine, name, None, Some(tx));
     rx.await
         .unwrap_or_else(|_| Err(RpcError::connection("mirror flush cancelled")))
 }
@@ -882,27 +891,11 @@ async fn op_store_rename(
             false
         }
     });
-    let label_futs = join_all(addrs.iter().map(|addr| {
-        let new_label = clean_new.clone();
-        async move {
-            let res = shared
-                .rpc(
-                    "terminal.label",
-                    json!({
-                        "terminal": addr,
-                        "labels": { LABEL_KITTY_SESSION: new_label },
-                    }),
-                )
-                .await;
-            if res.is_ok() {
-                shared
-                    .events
-                    .borrow_mut()
-                    .apply_local_session_label(addr, &new_label);
-            }
-            res
-        }
-    }));
+    let label_futs = join_all(
+        addrs
+            .iter()
+            .map(|addr| shared.set_terminal_session(addr, &clean_new)),
+    );
 
     let (doc_res, label_results) = tokio::join!(doc_fut, label_futs);
     doc_res?;
@@ -1077,15 +1070,14 @@ async fn op_is_stream_loss(
     machine: Option<&str>,
     addr: &str,
 ) -> Result<Value, RpcError> {
-    let norm_m = machine.filter(|s| !s.is_empty());
     if let Some(ans) = shared
         .events
         .borrow_mut()
-        .is_stream_loss(norm_m, addr, Instant::now())
+        .is_stream_loss(machine, addr, Instant::now())
     {
         return Ok(Value::Bool(ans));
     }
-    if let Some(m) = norm_m {
+    if let Some(m) = machine {
         return match shared.rpc("terminal.list", json!({"all": true})).await {
             Ok(listing) => {
                 let machines = listing_machine_states(Some(&listing));
@@ -1126,11 +1118,10 @@ async fn op_pick_new_session_key(
         shared.rpc("terminal.list", json!({"all": true})).await.ok()
     };
     let terms = listing_terms_by_addr(listing.as_ref());
-    let norm_m = norm_machine_key(machine);
-    let name = pick_new_session_name(norm_m.as_deref(), open_sessions, &terms);
-    let disp = display_session(norm_m.as_deref(), &name);
+    let name = pick_new_session_name(machine, open_sessions, &terms);
+    let disp = display_session(machine, &name);
     Ok(json!({
-        "machine": norm_m,
+        "machine": machine,
         "name": name,
         "session": disp,
     }))
@@ -1151,30 +1142,26 @@ async fn op_plan_open_session(
     machine: Option<&str>,
     name: &str,
 ) -> Result<Value, RpcError> {
-    let norm_m = norm_machine_key(machine);
-    let (listing_res, doc_res) = tokio::join!(
-        current_listing(shared),
-        fetch_sessions_doc(shared, norm_m.as_deref()),
-    );
+    let (listing_res, doc_res) =
+        tokio::join!(current_listing(shared), fetch_sessions_doc(shared, machine));
     let listing = listing_res?;
     let sessions_doc = doc_res.unwrap_or_default();
     let snapshot = sessions_doc
         .get(name)
-        .map(|s| rewrite_snapshot_addresses(s, norm_m.as_deref(), true));
+        .map(|s| rewrite_snapshot_addresses(s, machine, true));
     let terms = listing_terms_by_addr(Some(&listing));
-    let plan = build_session_plan(norm_m.as_deref(), name, snapshot.as_ref(), &terms);
+    let plan = build_session_plan(machine, name, snapshot.as_ref(), &terms);
     if plan.pane_count > 0 {
         return Ok(serde_json::to_value(plan).unwrap_or(Value::Null));
     }
     let created = shared
-        .rpc(
-            "terminal.run",
-            terminal_run_params(norm_m.as_deref(), name, None),
+        .run_terminal(
+            TerminalRun::shell(machine, name, None),
+            DEFAULT_CALL_TIMEOUT,
         )
         .await?;
-    shared.events.borrow_mut().apply_local_created(&created);
     notify_ui_dirty(shared, true);
-    let plan = single_created_session_plan(norm_m.as_deref(), name, &created);
+    let plan = single_created_session_plan(machine, name, &created);
     Ok(serde_json::to_value(plan).unwrap_or(Value::Null))
 }
 
@@ -1222,18 +1209,18 @@ async fn op_claim_startup(shared: &Rc<Shared>) -> Result<Value, RpcError> {
     }
 }
 
-async fn op_build_hub_snapshot(
+async fn build_hub_snapshot(
     shared: &Rc<Shared>,
     open_sessions: HashSet<String>,
     win_by_hc_id: HashMap<String, OpenWinInfo>,
     open_snaps: HashMap<String, Value>,
-) -> Result<Value, RpcError> {
+) -> StatusSnapshot {
     let listing = match current_listing(shared).await {
         Ok(l) => l,
         Err(err) => {
             let err_str = format!("hc: {}", err.display_message());
             let session_tabs = build_session_tabs(&open_snaps, None);
-            let snap = build_status_snapshot(
+            return build_status_snapshot(
                 &open_sessions,
                 &win_by_hc_id,
                 None,
@@ -1242,9 +1229,6 @@ async fn op_build_hub_snapshot(
                 None,
                 None,
             );
-            let counts = snapshot_counts(&snap);
-            let snapshot_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
-            return Ok(json!({"snapshot_json": snapshot_json, "counts": counts}));
         }
     };
 
@@ -1296,7 +1280,7 @@ async fn op_build_hub_snapshot(
         .collect();
     let session_tabs = build_session_tabs(&all_snaps, Some(&restorable));
     let ev = shared.events.borrow();
-    let snap = build_status_snapshot(
+    build_status_snapshot(
         &open_sessions,
         &win_by_hc_id,
         Some(&listing),
@@ -1304,11 +1288,7 @@ async fn op_build_hub_snapshot(
         String::new(),
         Some(ev.status_since_map()),
         Some(ev.seen_watermarks()),
-    );
-    drop(ev);
-    let counts = snapshot_counts(&snap);
-    let snapshot_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
-    Ok(json!({"snapshot_json": snapshot_json, "counts": counts}))
+    )
 }
 
 fn build_session_tabs(
@@ -1332,45 +1312,23 @@ fn build_session_tabs(
 }
 
 async fn op_terminal_run(shared: &Rc<Shared>, req: &BossRequest) -> Result<Value, RpcError> {
-    let machine = norm_machine_key(req.machine.as_deref());
-    let size = match (req.cols, req.rows) {
-        (Some(c), Some(r)) if c > 0 && r > 0 => json!({"cols": c, "rows": r}),
-        _ => Value::Null,
+    let machine = req.machine.as_deref();
+    let shell = TerminalRun::shell(machine, &req.name, req.cwd.as_deref());
+    let run = TerminalRun {
+        argv: &req.argv,
+        size: req.cols.zip(req.rows),
+        keep: req.keep.unwrap_or(shell.keep),
+        rm: req.rm.unwrap_or(shell.rm),
+        ..shell
     };
-    let labels = if req.name.is_empty() {
-        json!({})
-    } else {
-        json!({ LABEL_KITTY_SESSION: req.name })
-    };
-    let params = json!({
-        "no_parent": true,
-        "keep": req.keep.unwrap_or(true),
-        "rm": req.rm.unwrap_or(true),
-        "on": machine,
-        "argv": req.argv,
-        "line": Value::Null,
-        "cwd": req.cwd,
-        "env": {},
-        "labels": labels,
-        "size": size,
-    });
-    let dur = req
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_CALL_TIMEOUT);
-    let created = shared.transport.call("terminal.run", params, dur).await?;
-    shared.events.borrow_mut().apply_local_created(&created);
+    let created = shared.run_terminal(run, req.timeout()).await?;
     notify_ui_dirty(shared, true);
 
-    let address = created
-        .get("address")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let fallback = if !req.session.is_empty() {
-        req.session.clone()
+    let address = created["address"].as_str().unwrap_or_default();
+    let fallback = if req.session.is_empty() {
+        display_session(machine, &req.name)
     } else {
-        display_session(machine.as_deref(), &req.name)
+        req.session.clone()
     };
     let fb_argv = if req.fallback_argv.is_empty() {
         &req.argv
@@ -1428,10 +1386,7 @@ async fn op_plan_recovery(
                     .await
                 && term_is_live_with_pid(&fresh)
             {
-                shared
-                    .events
-                    .borrow_mut()
-                    .apply_local_created(&fresh);
+                shared.events.borrow_mut().apply_local_created(&fresh);
                 *term = fresh;
                 if let Some(obj) = term.as_object_mut()
                     && let Some(raw_parent) = obj
@@ -1500,31 +1455,11 @@ async fn op_plan_recovery(
 
 async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcError> {
     match req.op.as_str() {
-        "rpc" => {
-            let method = req.method;
-            let params = if req.params.is_null() {
-                json!({})
-            } else {
-                req.params
-            };
-            let dur = req
-                .timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(DEFAULT_CALL_TIMEOUT);
-            let res = shared.transport.call(&method, params, dur).await;
-            if let Ok(ref val) = res {
-                match method.as_str() {
-                    "terminal.run" => {
-                        shared.events.borrow_mut().apply_local_created(val);
-                        notify_ui_dirty(&shared, true);
-                    }
-                    "machine.list" => {
-                        apply_machines(&shared, extract_machines(val));
-                    }
-                    _ => {}
-                }
-            }
-            res
+        "set_terminal_session" => {
+            let name = validate_session_name(&req.name).map_err(RpcError::value)?;
+            let result = shared.set_terminal_session(&req.terminal, &name).await?;
+            notify_ui_dirty(&shared, true);
+            Ok(result)
         }
         "terminal_run" => op_terminal_run(&shared, &req).await,
         "terminal_kill" => {
@@ -1682,84 +1617,16 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
             }
             return;
         }
-        "store_save_snapshot" => {
-            let key = norm_machine_key(req.machine.as_deref());
-            let (tx, maybe_rx) = match req.id {
-                Some(_) => {
-                    let (tx, rx) = oneshot::channel();
-                    (Some(tx), Some(rx))
-                }
-                None => (None, None),
-            };
-            let start = shared.mirror.borrow_mut().enqueue_save(
-                key.as_deref(),
-                &req.name,
-                &req.snapshot,
-                req.touch,
-                tx,
-            );
-            if start {
-                spawn_mirror_flush(Rc::clone(shared), key);
-            }
-            if let (Some(boss_id), Some(rx)) = (req.id, maybe_rx) {
-                let op_timeout = req
-                    .timeout_ms
-                    .map(Duration::from_millis)
-                    .unwrap_or(DEFAULT_CALL_TIMEOUT);
-                let shared_clone = Rc::clone(shared);
-                let handle = tokio::task::spawn_local(async move {
-                    let res = match timeout(op_timeout, rx).await {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(_)) => Err(RpcError::connection("mirror flush cancelled")),
-                        Err(_) => Err(RpcError::timeout(
-                            "herdr daemon store_save_snapshot timed out",
-                        )),
-                    };
-                    shared_clone.in_flight.borrow_mut().remove(&boss_id);
-                    shared_clone.send_reply(boss_id, res);
+        "store_save_snapshot" | "store_drop_snapshot" => {
+            // Enqueue before spawning: a later write in the same read must win.
+            let (tx, rx) = req.id.map(|_| oneshot::channel()).unzip();
+            let save = (req.op == "store_save_snapshot").then_some((&req.snapshot, req.touch));
+            enqueue_snapshot_change(shared, req.machine.as_deref(), &req.name, save, tx);
+            if let (Some(id), Some(rx)) = (req.id, rx) {
+                spawn_reply(shared, id, req.timeout(), req.op, async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(RpcError::connection("mirror flush cancelled")))
                 });
-                shared.in_flight.borrow_mut().insert(boss_id, handle);
-            }
-            return;
-        }
-        "store_drop_snapshot" => {
-            let key = norm_machine_key(req.machine.as_deref());
-            shared
-                .detached_cache
-                .borrow_mut()
-                .remove(key.as_deref(), &req.name);
-            let (tx, maybe_rx) = match req.id {
-                Some(_) => {
-                    let (tx, rx) = oneshot::channel();
-                    (Some(tx), Some(rx))
-                }
-                None => (None, None),
-            };
-            let start = shared
-                .mirror
-                .borrow_mut()
-                .enqueue_drop(key.as_deref(), &req.name, tx);
-            if start {
-                spawn_mirror_flush(Rc::clone(shared), key);
-            }
-            if let (Some(boss_id), Some(rx)) = (req.id, maybe_rx) {
-                let op_timeout = req
-                    .timeout_ms
-                    .map(Duration::from_millis)
-                    .unwrap_or(DEFAULT_CALL_TIMEOUT);
-                let shared_clone = Rc::clone(shared);
-                let handle = tokio::task::spawn_local(async move {
-                    let res = match timeout(op_timeout, rx).await {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(_)) => Err(RpcError::connection("mirror flush cancelled")),
-                        Err(_) => Err(RpcError::timeout(
-                            "herdr daemon store_drop_snapshot timed out",
-                        )),
-                    };
-                    shared_clone.in_flight.borrow_mut().remove(&boss_id);
-                    shared_clone.send_reply(boss_id, res);
-                });
-                shared.in_flight.borrow_mut().insert(boss_id, handle);
             }
             return;
         }
@@ -1804,20 +1671,25 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
         return;
     }
 
-    let default_timeout = if req.op == "put_files" {
-        PUT_FILE_TIMEOUT.saturating_mul(req.paths.len().max(1) as u32)
-    } else {
-        DEFAULT_CALL_TIMEOUT
-    };
-    let op_timeout = req
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(default_timeout);
-    let op_name = req.op.clone();
-    let shared_clone = Rc::clone(shared);
+    spawn_reply(
+        shared,
+        boss_id,
+        req.timeout(),
+        req.op.clone(),
+        execute_op(Rc::clone(shared), req),
+    );
+}
 
+fn spawn_reply(
+    shared: &Rc<Shared>,
+    boss_id: u64,
+    op_timeout: Duration,
+    op_name: String,
+    operation: impl Future<Output = Result<Value, RpcError>> + 'static,
+) {
+    let shared_clone = Rc::clone(shared);
     let handle = tokio::task::spawn_local(async move {
-        let res = match timeout(op_timeout, execute_op(Rc::clone(&shared_clone), req)).await {
+        let res = match timeout(op_timeout, operation).await {
             Ok(r) => r,
             Err(_) => Err(RpcError::timeout(format!(
                 "herdr daemon {op_name} timed out"
@@ -1856,17 +1728,7 @@ async fn run_event_processor(
                 for action in actions {
                     match action {
                         EventAction::Attention(ev) => {
-                            let _ = shared.out_tx.send(json!({
-                                "event": "attention",
-                                "addr": ev.addr,
-                                "state": ev.state,
-                                "kind": ev.kind,
-                                "app": ev.app,
-                                "session": ev.session,
-                                "title": ev.title,
-                                "msg": ev.msg,
-                                "unseen_count": ev.unseen_count,
-                            }));
+                            let _ = shared.out_tx.send(json!(ev));
                         }
                         EventAction::Restarted(addr) => {
                             let _ = shared
@@ -1907,10 +1769,7 @@ async fn run_event_processor(
                         EventAction::AutoLabel { addr, session } => {
                             shared.transport.call_fire_and_forget(
                                 "terminal.label",
-                                json!({
-                                    "terminal": addr,
-                                    "labels": { LABEL_KITTY_SESSION: session },
-                                }),
+                                session_label_params(&addr, &session),
                             );
                         }
                     }
@@ -2047,6 +1906,21 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixListener;
     use tokio_util::codec::{Framed, FramedParts};
+
+    #[test]
+    fn boss_request_normalizes_local_machine_only() {
+        for raw in [
+            r#"{"op":"create_session"}"#,
+            r#"{"op":"create_session","machine":null}"#,
+            r#"{"op":"create_session","machine":""}"#,
+        ] {
+            let req: BossRequest = serde_json::from_str(raw).unwrap();
+            assert_eq!(req.machine, None);
+        }
+        let remote: BossRequest =
+            serde_json::from_str(r#"{"op":"create_session","machine":"vps"}"#).unwrap();
+        assert_eq!(remote.machine.as_deref(), Some("vps"));
+    }
 
     async fn next_matching(
         rx: &mut mpsc::UnboundedReceiver<Value>,
@@ -2519,10 +2393,6 @@ mod tests {
             assert_eq!(
                 put_reply["result"]["paths"],
                 json!(["/tmp/remote put/shot.png"])
-            );
-            assert_eq!(
-                put_reply["result"]["quoted"],
-                "'/tmp/remote put/shot.png' "
             );
             assert_eq!(put_reply["result"]["refused"].as_array().unwrap().len(), 1);
             assert!(!ok_file.exists(), "unlink_after must delete uploaded temp file");

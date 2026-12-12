@@ -1,9 +1,9 @@
 use crate::daemon::store::{
-    display_session, listing_machine_states, listing_terms_by_addr, term_cwd, term_is_restorable,
+    listing_machine_states, listing_terms_by_addr, term_cwd, term_is_restorable,
     term_label_session, term_session_name,
 };
-use crate::hub::model::random_session_name;
-use crate::protocol::{addr_machine, split_session_display, term_window_titles};
+use crate::protocol::{addr_machine, term_window_titles};
+use crate::session::{display_session, split_session_display, unused_session_name};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,22 @@ pub struct TabPlan {
     pub layout_state: Option<Value>,
     pub active_window_idx: usize,
     pub panes: Vec<PanePlan>,
+}
+
+pub const DEFAULT_LAYOUT: &str = "splits";
+pub const DEFAULT_ENABLED_LAYOUTS: [&str; 2] = [DEFAULT_LAYOUT, "stack"];
+
+impl TabPlan {
+    fn new(panes: Vec<PanePlan>) -> Self {
+        Self {
+            title: String::new(),
+            layout: DEFAULT_LAYOUT.to_owned(),
+            enabled_layouts: DEFAULT_ENABLED_LAYOUTS.map(str::to_owned).into(),
+            layout_state: None,
+            active_window_idx: 0,
+            panes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -130,7 +146,7 @@ pub fn build_session_plan(
                 .get("layout")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("splits")
+                .unwrap_or(DEFAULT_LAYOUT)
                 .to_owned();
             let mut enabled_layouts: Vec<String> = tab_spec
                 .get("enabled_layouts")
@@ -144,7 +160,7 @@ pub fn build_session_plan(
                 })
                 .unwrap_or_default();
             if enabled_layouts.is_empty() {
-                enabled_layouts = vec!["splits".to_owned(), "stack".to_owned()];
+                enabled_layouts = DEFAULT_ENABLED_LAYOUTS.map(str::to_owned).into();
             }
             if !enabled_layouts.iter().any(|l| l == &layout) {
                 enabled_layouts.push(layout.clone());
@@ -213,14 +229,7 @@ pub fn build_session_plan(
             .map(|(addr, info)| pane_plan_from_term(addr, info, 0, &disp))
             .collect();
         pane_count += panes.len();
-        tabs.push(TabPlan {
-            title: String::new(),
-            layout: "splits".to_owned(),
-            enabled_layouts: vec!["splits".to_owned(), "stack".to_owned()],
-            layout_state: None,
-            active_window_idx: 0,
-            panes,
-        });
+        tabs.push(TabPlan::new(panes));
     }
 
     SessionPlan {
@@ -248,14 +257,7 @@ pub fn single_created_session_plan(
         machine: norm_machine.map(str::to_owned),
         name: name.to_owned(),
         active_tab_index: 0,
-        tabs: vec![TabPlan {
-            title: String::new(),
-            layout: "splits".to_owned(),
-            enabled_layouts: vec!["splits".to_owned(), "stack".to_owned()],
-            layout_state: None,
-            active_window_idx: 0,
-            panes: vec![pane],
-        }],
+        tabs: vec![TabPlan::new(vec![pane])],
         pane_count: 1,
     }
 }
@@ -281,13 +283,7 @@ pub fn pick_new_session_name(
             used.insert(sname.to_owned());
         }
     }
-    for _ in 0..32 {
-        let cand = random_session_name();
-        if !used.contains(&cand) {
-            return cand;
-        }
-    }
-    format!("{}-{:04x}", random_session_name(), fastrand::u16(..))
+    unused_session_name(|candidate| used.contains(candidate))
 }
 
 /// Pick the best detached restorable session to host the floating Hub when the last open OS window closes.
@@ -436,7 +432,7 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
     if plan.tabs.len() > 1
         && plan.active_tab_index == 0
         && plan.tabs[0].panes.len() == 1
-        && plan.tabs[0].layout == "splits"
+        && plan.tabs[0].layout == DEFAULT_LAYOUT
         && plan.tabs[0].layout_state.is_none()
     {
         let mut iter = plan.tabs.into_iter();

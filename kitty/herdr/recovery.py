@@ -11,7 +11,6 @@ from .common import (
     addr_machine,
     log_kitty_error,
     parse_session_spec,
-    snapshot_layout_payload,
 )
 from .rpc import HerdrClient
 
@@ -46,7 +45,7 @@ class RecoveryManager:
         self._is_shutting_down = is_shutting_down
         self._on_pending_recovery_changed = on_pending_recovery_changed
         self._last_pending_recovery = False
-        self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
+        self._last_saved_layout: dict[SessionKey, SessionSnapshot] = {}
         self._dropped_panes: dict[SessionKey, set[str]] = {}
         self._recently_dropped_sessions: dict[SessionKey, float] = {}
         self._resync_req_id: int | None = None
@@ -62,22 +61,31 @@ class RecoveryManager:
     def invalidate_saved_layout(self, key: SessionKey) -> None:
         self._last_saved_layout.pop(key, None)
 
-    def _prepare_snapshot(
+    def _save_snapshot(
         self,
         tm: Any,
+        key: SessionKey,
         *,
+        touch: bool,
+        sync: bool,
         exclude_wids: set[int] | None = None,
         updated_ms: int | None = None,
-    ) -> tuple[SessionSnapshot, dict[str, Any]] | None:
-        snap = self._windows.snapshot_tab_manager(tm, exclude_wids=exclude_wids)
-        if not snap["tabs"]:
-            return None
-        layout_payload = snapshot_layout_payload(snap)
-        full_snap: SessionSnapshot = {
-            **snap,
+    ) -> None:
+        layout = self._windows.snapshot_tab_manager(tm, exclude_wids=exclude_wids)
+        if not layout["tabs"] or (
+            not touch and self._last_saved_layout.get(key) == layout
+        ):
+            return
+        # Cache only Kitty's layout. Timestamps must not turn every watcher event into a write.
+        snapshot: SessionSnapshot = {
+            **layout,
             "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
         }
-        return full_snap, layout_payload
+        if sync:
+            self._store.save_snapshot(key, snapshot, touch=touch)
+        else:
+            self._store.save_snapshot_notify(key, snapshot, touch=touch)
+        self._last_saved_layout[key] = layout
 
     def save_if_changed(
         self,
@@ -97,35 +105,23 @@ class RecoveryManager:
         key = key_hint or windows.tm_session_key(tm)
         if key is None or key in self._dropped_panes:
             return
-        if (prepared := self._prepare_snapshot(tm, exclude_wids=exclude_wids)) is None:
-            return
-        full_snap, layout_payload = prepared
-        if self._last_saved_layout.get(key) == layout_payload:
-            return
-        self._last_saved_layout[key] = layout_payload
         try:
-            self._store.save_snapshot_notify(key, full_snap)
+            self._save_snapshot(
+                tm, key, touch=False, sync=False, exclude_wids=exclude_wids
+            )
         except RECOVERABLE_ERRORS as exc:
-            self._last_saved_layout.pop(key, None)
+            self.invalidate_saved_layout(key)
             log_kitty_error(f"herdr layout save failed for {key.display}: {exc}")
 
     def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
     ) -> None:
-        if (prepared := self._prepare_snapshot(tm, updated_ms=updated_ms)) is None:
-            return
-        full_snap, layout_payload = prepared
-        self._store.save_snapshot(key, full_snap, touch=True)
-        self._last_saved_layout[key] = layout_payload
+        self._save_snapshot(tm, key, touch=True, sync=True, updated_ms=updated_ms)
 
     def save_snapshot_notify(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
     ) -> None:
-        if (prepared := self._prepare_snapshot(tm, updated_ms=updated_ms)) is None:
-            return
-        full_snap, layout_payload = prepared
-        self._store.save_snapshot_notify(key, full_snap, touch=True)
-        self._last_saved_layout[key] = layout_payload
+        self._save_snapshot(tm, key, touch=True, sync=False, updated_ms=updated_ms)
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)

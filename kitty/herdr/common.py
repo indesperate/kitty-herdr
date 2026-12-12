@@ -27,7 +27,6 @@ USER_VAR_HC_PEEK = "hc_peek"
 USER_VAR_HC_TOAST = "hc_toast"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
-LABEL_KITTY_SESSION = "kitty_session"
 
 RECOVERABLE_ERRORS = (
     OSError,
@@ -136,32 +135,17 @@ def find_ui_binary() -> str:
     )
 
 
-def validate_session_name(raw: str) -> str:
-    name = raw.strip()
+def parse_session_spec(raw: str) -> SessionKey:
+    """Parse Kitty user variables, including untrusted window tags."""
+    prefix, sep, name = raw.strip().partition(":")
+    if not sep:
+        name, prefix = prefix, ""
+    name = name.strip()
     if not name or ":" in name or "\n" in name or "\r" in name:
         raise ValueError(
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
         )
-    return name
-
-
-def split_session_display(session: str) -> tuple[str | None, str]:
-    if ":" in session:
-        machine, name = session.split(":", 1)
-        return machine or None, name
-    return None, session
-
-
-def parse_session_spec(raw: str) -> SessionKey:
-    machine, name_part = split_session_display(raw.strip())
-    machine = machine.strip() or None if machine else None
-    try:
-        name = validate_session_name(name_part)
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid session name {raw!r}: cannot be empty or contain ':'."
-        ) from exc
-    return SessionKey(machine, name)
+    return SessionKey(prefix.strip() or None, name)
 
 
 def log_kitty_error(msg: str) -> None:
@@ -212,13 +196,6 @@ def addr_machine(address: str) -> str | None:
     if "/" in address:
         return address.partition("/")[0] or None
     return None
-
-
-def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
-    return {
-        "active_tab_index": snapshot["active_tab_index"],
-        "tabs": snapshot["tabs"],
-    }
 
 
 def normalize_hub_view(raw: str | None) -> str:

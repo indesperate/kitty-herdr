@@ -160,14 +160,10 @@ pub struct BarState {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SnapshotMessage {
-    pub entries: Vec<StatusEntry>,
-    pub session_panes: HashMap<String, Vec<StatusEntry>>,
-    pub session_tabs: HashMap<String, Vec<TabInfo>>,
-    pub machines: Vec<(String, String)>,
-    pub error: String,
+    #[serde(flatten)]
+    pub snapshot: StatusSnapshot,
     pub shown: bool,
     pub view: Option<String>,
-    pub current_session: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -257,7 +253,8 @@ pub struct TabInfo {
     pub splits: Option<SplitNode>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct StatusSnapshot {
     pub entries: Vec<StatusEntry>,
     pub session_panes: HashMap<String, Vec<StatusEntry>>,
@@ -266,42 +263,6 @@ pub struct StatusSnapshot {
     pub error: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub current_session: String,
-}
-
-impl From<SnapshotMessage> for StatusSnapshot {
-    fn from(msg: SnapshotMessage) -> Self {
-        let machines = msg
-            .machines
-            .into_iter()
-            .filter(|(name, _)| !name.is_empty())
-            .collect();
-        Self {
-            entries: msg.entries,
-            session_panes: msg.session_panes,
-            session_tabs: msg.session_tabs,
-            machines,
-            error: msg.error,
-            current_session: msg.current_session,
-        }
-    }
-}
-
-/// Format `(Some("machine"), "name")` as `"machine:name"` or `(None, "name")` as `"name"`.
-pub fn format_session_display(machine: Option<&str>, name: &str) -> String {
-    match machine {
-        Some(m) if !m.is_empty() => format!("{m}:{name}"),
-        _ => name.to_owned(),
-    }
-}
-
-pub fn validate_session_name(raw: &str) -> Result<String, String> {
-    let name = raw.trim();
-    if name.is_empty() || name.contains([':', '\n', '\r']) {
-        return Err(format!(
-            "Invalid session name {raw:?}: cannot be empty or contain ':'."
-        ));
-    }
-    Ok(name.to_owned())
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -329,20 +290,6 @@ pub fn primary_inbox_entries(entries: &[StatusEntry]) -> Vec<&StatusEntry> {
         progs.push(e);
     }
     progs
-}
-
-/// Split `"machine:name"` into `(Some("machine"), "name")` or `(None, "name")`.
-pub fn split_session_display(session: &str) -> (Option<&str>, &str) {
-    if let Some((machine, name)) = session.split_once(':') {
-        let m = if machine.is_empty() {
-            None
-        } else {
-            Some(machine)
-        };
-        (m, name)
-    } else {
-        (None, session)
-    }
 }
 
 /// Extract machine prefix from `"machine/t1"`, or `None` for local addresses.
@@ -504,9 +451,10 @@ mod tests {
             BossMessage::Snapshot(s) => {
                 assert!(s.shown);
                 assert_eq!(s.view.as_deref(), Some("tree"));
-                assert_eq!(s.session_tabs["s"][0].panes, vec!["t1", "t2"]);
+                assert_eq!(s.snapshot.current_session, "s");
+                assert_eq!(s.snapshot.session_tabs["s"][0].panes, vec!["t1", "t2"]);
                 assert!(matches!(
-                    s.session_tabs["s"][0].splits,
+                    s.snapshot.session_tabs["s"][0].splits,
                     Some(SplitNode::Branch { h: true, .. })
                 ));
             }

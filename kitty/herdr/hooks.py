@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _F = TypeVar("_F", bound="Callable[..., Any]")
-_SKIP_LAUNCH_BINS = WRAPPER_BIN_NAMES | {"kitty", "kitten", "kitty-herdr"}
+_SKIP_LAUNCH_BINS = WRAPPER_BIN_NAMES | {"kitty", "kitten"}
 
 
 def _load_result_handler() -> Any:
@@ -146,15 +146,12 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     hc_bin = find_hc_binary()
     run_argv = None if ctx.is_default_shell else (list(ctx.argv) or None)
     created = engine.client.terminal_run(
-        machine=None,
         name=key.name,
-        session=key.display,
         argv=run_argv,
         fallback_argv=[str(x) for x in (ctx.argv or ())],
         cwd=real_cwd,
         size=size,
         keep=run_argv is None,
-        rm=True,
     )
     address = str(created["address"])
     default_title = str(created.get("default_title") or key.display)

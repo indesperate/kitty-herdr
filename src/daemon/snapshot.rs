@@ -1,12 +1,12 @@
 use crate::daemon::events::is_attention_state;
 use crate::daemon::store::{
-    display_session, listing_machine_states, listing_terms_by_addr, osc_state_urgency, term_cwd,
-    term_seen_ms, term_session_name,
+    listing_machine_states, listing_terms_by_addr, osc_state_urgency, term_cwd, term_seen_ms,
+    term_session_name,
 };
 use crate::protocol::{
     SHELL_BIN_NAMES, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
-    split_session_display,
 };
+use crate::session::{display_session, split_session_display};
 use crate::theme::short_cwd;
 use serde::Deserialize;
 use serde_json::Value;

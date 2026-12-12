@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from .common import RECOVERABLE_ERRORS, log_kitty_error
 from .transport import DaemonTransport, HerdrRPCError, find_hc_binary
@@ -19,8 +19,27 @@ __all__ = [
 _EVENT_STATE_TIMEOUT = 2.0
 
 
+class TerminalRunOptions(TypedDict, total=False):
+    machine: str | None
+    name: str
+    session: str
+    argv: list[str] | None
+    fallback_argv: list[str] | None
+    cwd: str | None
+    size: tuple[int, int] | None
+    keep: bool
+    rm: bool
+
+
+def _terminal_run_payload(options: TerminalRunOptions) -> dict[str, Any]:
+    # Omit unset options so both launch paths use the daemon's defaults.
+    payload = {k: v for k, v in options.items() if k != "size" and v is not None}
+    if (size := options.get("size")) is not None:
+        payload["cols"], payload["rows"] = size
+    return payload
+
+
 class HerdrClient:
-    DEFAULT_TIMEOUT = 8.0
     REMOTE_CWD_TIMEOUT = 2.0
 
     def __init__(
@@ -34,132 +53,41 @@ class HerdrClient:
     def close(self) -> None:
         self.transport.close()
 
-    def call_async(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        on_reply: Callable[[Any], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
-    ) -> int:
-        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
-        return self.transport.request_async(
-            "rpc",
-            {"method": method, "params": {} if params is None else params},
-            on_reply=on_reply,
-            on_error=on_error,
-            timeout=eff_timeout,
-        )
-
-    def terminal_label_async(
+    def set_terminal_session_async(
         self,
         terminal: str,
-        labels: dict[str, str],
+        name: str,
         *,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
     ) -> int:
-        return self.call_async(
-            "terminal.label",
-            {"terminal": terminal, "labels": labels},
+        return self.transport.request_async(
+            "set_terminal_session",
+            {"terminal": terminal, "name": name},
             on_reply=on_reply,
             on_error=on_error,
-            timeout=timeout,
         )
 
-    @staticmethod
-    def _terminal_run_payload(
-        *,
-        machine: str | None = None,
-        name: str = "",
-        session: str = "",
-        argv: list[str] | None = None,
-        fallback_argv: list[str] | None = None,
-        cwd: str | None = None,
-        size: tuple[int, int] | None = None,
-        keep: bool = True,
-        rm: bool = True,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "machine": machine,
-            "name": name,
-            "session": session,
-            "argv": argv or [],
-            "fallback_argv": fallback_argv or [],
-            "cwd": cwd,
-            "keep": keep,
-            "rm": rm,
-        }
-        if size is not None:
-            payload["cols"] = size[0]
-            payload["rows"] = size[1]
-        return payload
-
-    def terminal_run(
-        self,
-        *,
-        machine: str | None = None,
-        name: str = "",
-        session: str = "",
-        argv: list[str] | None = None,
-        fallback_argv: list[str] | None = None,
-        cwd: str | None = None,
-        size: tuple[int, int] | None = None,
-        keep: bool = True,
-        rm: bool = True,
-    ) -> dict[str, Any]:
+    def terminal_run(self, **options: Unpack[TerminalRunOptions]) -> dict[str, Any]:
         res = self.transport.request_sync(
-            "terminal_run",
-            self._terminal_run_payload(
-                machine=machine,
-                name=name,
-                session=session,
-                argv=argv,
-                fallback_argv=fallback_argv,
-                cwd=cwd,
-                size=size,
-                keep=keep,
-                rm=rm,
-            ),
-            timeout=self.DEFAULT_TIMEOUT,
+            "terminal_run", _terminal_run_payload(options)
         )
         return res if isinstance(res, dict) else {}
 
     def terminal_run_async(
         self,
         *,
-        machine: str | None = None,
-        name: str = "",
-        session: str = "",
-        argv: list[str] | None = None,
-        fallback_argv: list[str] | None = None,
-        cwd: str | None = None,
-        size: tuple[int, int] | None = None,
-        keep: bool = True,
-        rm: bool = True,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
+        **options: Unpack[TerminalRunOptions],
     ) -> int:
-        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
         return self.transport.request_async(
             "terminal_run",
-            self._terminal_run_payload(
-                machine=machine,
-                name=name,
-                session=session,
-                argv=argv,
-                fallback_argv=fallback_argv,
-                cwd=cwd,
-                size=size,
-                keep=keep,
-                rm=rm,
-            ),
+            _terminal_run_payload(options),
             on_reply=on_reply,
             on_error=on_error,
-            timeout=eff_timeout,
+            timeout=timeout,
         )
 
     def plan_recovery_async(
@@ -305,13 +233,12 @@ class HerdrClient:
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
         return self.transport.request_async(
             "terminal_info",
             {"addr": addr, "session": session},
             on_reply=on_reply,
             on_error=on_error,
-            timeout=eff_timeout,
+            timeout=timeout,
         )
 
     def is_stream_loss(

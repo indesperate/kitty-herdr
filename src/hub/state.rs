@@ -1,13 +1,15 @@
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
     PromptKind, PromptState, actions_for, build_left_rows, build_machine_items,
-    has_animated_entries, random_session_name,
+    has_animated_entries,
 };
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, ReplyMessage, SnapshotMessage,
-    StatusEntry, StatusSnapshot, format_session_display as format_session_key, normalize_hub_view,
-    split_session_display, validate_session_name,
+    StatusEntry, StatusSnapshot, normalize_hub_view,
+};
+use crate::session::{
+    display_session, split_session_display, unused_session_name, validate_session_name,
 };
 use crate::terminal::{KeyCode, KeyEvent};
 use std::collections::{HashMap, HashSet};
@@ -391,7 +393,7 @@ impl HubController {
             HubAction::Rename { session, new_name }
                 if !session.is_empty() && !new_name.is_empty() =>
             {
-                let new_sess = format_session_key(split_session_display(session).0, new_name);
+                let new_sess = display_session(split_session_display(session).0, new_name);
                 if new_sess == *session {
                     return false;
                 }
@@ -725,11 +727,15 @@ impl HubController {
         if self.closing {
             return false;
         }
-        let shown = msg.shown;
-        let view = msg.view.clone();
-        let prev_err = self.snapshot.error.clone();
+        let SnapshotMessage {
+            mut snapshot,
+            shown,
+            view,
+        } = msg;
+        snapshot.machines.retain(|(name, _)| !name.is_empty());
+        let prev_err = std::mem::take(&mut self.snapshot.error);
         self.has_snapshot = true;
-        self.snapshot = StatusSnapshot::from(msg);
+        self.snapshot = snapshot;
 
         let mut pane_changed = false;
         if let Some(raw_view) = view {
@@ -844,16 +850,6 @@ impl HubController {
             .any(|e| e.section == "session" && e.session == full)
     }
 
-    fn unique_random_name(&self, machine: Option<&str>) -> String {
-        for _ in 0..32 {
-            let cand = random_session_name();
-            if !self.session_exists(&format_session_key(machine, &cand)) {
-                return cand;
-            }
-        }
-        random_session_name()
-    }
-
     fn is_machine_offline(&self, machine: Option<&str>) -> bool {
         let Some(m) = machine else {
             return false;
@@ -884,14 +880,14 @@ impl HubController {
                     return set_err(self, format!("{} is offline", machine.unwrap_or("")));
                 }
                 let raw_name = if raw.is_empty() {
-                    self.unique_random_name(machine)
+                    unused_session_name(|name| self.session_exists(&display_session(machine, name)))
                 } else {
                     raw
                 };
                 let Ok(short) = validate_session_name(&raw_name) else {
                     return set_err(self, "Invalid session name".to_owned());
                 };
-                let full = format_session_key(machine, &short);
+                let full = display_session(machine, &short);
                 if self.session_exists(&full) {
                     return set_err(self, format!("{full} already exists"));
                 }
@@ -910,7 +906,7 @@ impl HubController {
                 let Ok(short) = validate_session_name(&raw) else {
                     return set_err(self, "Invalid session name".to_owned());
                 };
-                let full = format_session_key(pr.machine.as_deref(), &short);
+                let full = display_session(pr.machine.as_deref(), &short);
                 if full == pr.session_key {
                     return self.cancel_mode();
                 }
@@ -1692,7 +1688,7 @@ mod tests {
             }],
         );
 
-        SnapshotMessage {
+        let snapshot = StatusSnapshot {
             entries: vec![
                 StatusEntry {
                     key: "osc:10:".into(),
@@ -1732,9 +1728,12 @@ mod tests {
             session_tabs,
             machines: vec![("vps".into(), "connected".into())],
             error: String::new(),
+            current_session: "dev".into(),
+        };
+        SnapshotMessage {
+            snapshot,
             shown,
             view: view.map(str::to_owned),
-            current_session: "dev".into(),
         }
     }
 

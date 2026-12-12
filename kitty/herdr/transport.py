@@ -520,6 +520,24 @@ class DaemonTransport:
         self.notify("cancel", {"target_id": req_id})
         self._sync_deadline_timer()
 
+    def _send_request(
+        self, op: str, payload: dict[str, Any] | None, timeout: float
+    ) -> int:
+        self._check_thread()
+        if self._closed:
+            raise ConnectionError("kitty-herdr daemon transport is closed")
+        self._next_id += 1
+        req_id = self._next_id
+        self._send_raw(
+            {
+                "id": req_id,
+                "op": op,
+                "timeout_ms": max(1, int(timeout * 1000)),
+                **(payload or {}),
+            }
+        )
+        return req_id
+
     def request_async(
         self,
         op: str,
@@ -529,19 +547,8 @@ class DaemonTransport:
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        self._check_thread()
-        if self._closed:
-            raise ConnectionError("kitty-herdr daemon transport is closed")
         eff = DEFAULT_CALL_TIMEOUT if timeout is None else timeout
-        self._next_id += 1
-        req_id = self._next_id
-        msg: dict[str, Any] = {
-            "id": req_id,
-            "op": op,
-            "timeout_ms": max(1, int(eff * 1000)),
-            **(payload or {}),
-        }
-        self._send_raw(msg)
+        req_id = self._send_request(op, payload, eff)
         self._pending[req_id] = _PendingOp(
             req_id=req_id,
             deadline=time.monotonic() + eff,
@@ -558,24 +565,11 @@ class DaemonTransport:
         *,
         timeout: float | None = None,
     ) -> Any:
-        self._check_thread()
-        if self._closed:
-            raise ConnectionError("kitty-herdr daemon transport is closed")
         eff = DEFAULT_CALL_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + eff
         prev_sync, prev_res = self._sync_req_id, self._sync_result
-        req_id: int | None = None
+        req_id = self._send_request(op, payload, eff)
         try:
-            self._next_id += 1
-            req_id = self._next_id
-            self._send_raw(
-                {
-                    "id": req_id,
-                    "op": op,
-                    "timeout_ms": max(1, int(eff * 1000)),
-                    **(payload or {}),
-                }
-            )
             self._sync_req_id, self._sync_result = req_id, None
             self._pending[req_id] = _PendingOp(req_id=req_id, deadline=deadline)
             while self._sync_result is None:
@@ -598,8 +592,7 @@ class DaemonTransport:
             ok, value = self._sync_result
         finally:
             self._sync_req_id, self._sync_result = prev_sync, prev_res
-            if req_id is not None:
-                self._pending.pop(req_id, None)
+            self._pending.pop(req_id, None)
             self._sync_deadline_timer()
         if not ok:
             raise value

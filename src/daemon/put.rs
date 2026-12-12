@@ -23,44 +23,6 @@ pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_safe_unquoted(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            '/' | '.' | '_' | '-' | '+' | '=' | ':' | '@' | '%' | '~' | ','
-        )
-}
-
-pub fn quote_path(path: &str) -> String {
-    if !path.is_empty() && path.chars().all(is_safe_unquoted) {
-        return path.to_owned();
-    }
-    let mut out = String::with_capacity(path.len() + 2);
-    out.push('\'');
-    for ch in path.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-/// POSIX-quote file paths, space-joined with a trailing `' '` (never `'\n'`).
-pub fn quote_paths(paths: &[String]) -> String {
-    if paths.is_empty() {
-        return String::new();
-    }
-    let mut out = String::new();
-    for p in paths {
-        out.push_str(&quote_path(p));
-        out.push(' ');
-    }
-    out
-}
-
 /// Return `Some(reason)` if `path` cannot be uploaded via `terminal.put`.
 pub fn upload_refusal(path: &Path) -> Option<String> {
     let meta = match fs::metadata(path) {
@@ -194,10 +156,8 @@ pub async fn put_files(
         }
     }
 
-    let quoted = quote_paths(&uploaded);
     Ok(json!({
         "paths": uploaded,
-        "quoted": quoted,
         "refused": refused,
     }))
 }
@@ -218,26 +178,6 @@ mod tests {
         assert!(validate_paths(&["/tmp/a\tb".to_owned()]).is_err());
         assert!(validate_paths(&["/tmp/a\x7fb".to_owned()]).is_err());
         assert!(validate_paths(&["/tmp/ok file's.png".to_owned()]).is_ok());
-    }
-
-    #[test]
-    fn quote_paths_follows_posix_rules_with_trailing_space_no_newline() {
-        assert_eq!(quote_paths(&[]), "");
-        assert_eq!(
-            quote_paths(&["/tmp/a_b-1.2+3=4:5@6%7~8,9/file.png".to_owned()]),
-            "/tmp/a_b-1.2+3=4:5@6%7~8,9/file.png "
-        );
-        assert_eq!(
-            quote_paths(&[
-                "/tmp/simple.txt".to_owned(),
-                "/tmp/my file.png".to_owned(),
-                "/tmp/it's$here".to_owned(),
-            ]),
-            "/tmp/simple.txt '/tmp/my file.png' '/tmp/it'\\''s$here' "
-        );
-        let q = quote_paths(&["/tmp/a".to_owned()]);
-        assert!(q.ends_with(' '));
-        assert!(!q.contains('\n'));
     }
 
     #[test]

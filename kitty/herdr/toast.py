@@ -100,16 +100,7 @@ class ToastController:
             unseen_count = int(msg.get("unseen_count", 1) or 0)
         except (TypeError, ValueError):
             unseen_count = 1
-        payload: dict[str, Any] = {
-            "addr": addr,
-            "state": state,
-            "kind": str(msg.get("kind") or ""),
-            "app": str(msg.get("app") or ""),
-            "session": str(msg.get("session") or ""),
-            "title": str(msg.get("title") or ""),
-            "msg": str(msg.get("msg") or ""),
-            "extra_count": max(0, unseen_count - 1),
-        }
+        payload = {**msg, "extra_count": max(0, unseen_count - 1)}
 
         os_wid = int(tm.os_window_id)
         toast_win = self._hub.show_toast_in_tm(tm)
@@ -120,15 +111,11 @@ class ToastController:
         self._active_os_wid = os_wid
         self._pending_payload_by_os_wid.clear()
 
-        if toast_win is not None:
-            toast_wid = int(toast_win.id)
-            if toast_wid in self._ready_wids and self._write_to_toast(
-                toast_wid, encode_toast_dcs(payload)
-            ):
-                pass
-            else:
-                self._pending_payload_by_os_wid[os_wid] = payload
-        else:
+        if (
+            toast_win is None
+            or (toast_wid := int(toast_win.id)) not in self._ready_wids
+            or not self._write_to_toast(toast_wid, encode_toast_dcs(payload))
+        ):
             self._pending_payload_by_os_wid[os_wid] = payload
 
         self._arm_hide_timer(_duration_for_state(state))
@@ -144,7 +131,9 @@ class ToastController:
             pending = self._pending_payload_by_os_wid.pop(os_wid, None)
             if pending is not None and self._active_os_wid == os_wid:
                 if self._write_to_toast(toast_wid, encode_toast_dcs(pending)):
-                    self._arm_hide_timer(_duration_for_state(str(pending.get("state") or "")))
+                    self._arm_hide_timer(
+                        _duration_for_state(str(pending.get("state") or ""))
+                    )
             else:
                 self._write_to_toast(toast_wid, encode_hub_hidden_dcs())
                 self._hub.hide_toast_in_os_window(os_wid)

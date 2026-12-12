@@ -5,7 +5,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from .common import (
-    LABEL_KITTY_SESSION,
     RECOVERABLE_ERRORS,
     USER_VAR_HC_SESSION,
     SessionKey,
@@ -13,12 +12,8 @@ from .common import (
     iter_tm_windows,
     make_attach_exec_prefix,
     parse_session_spec,
-    validate_session_name,
 )
-from .layout import (
-    build_or_create_session,
-    materialize_session_plan,
-)
+from .layout import materialize_session_plan
 from .rpc import find_hc_binary
 
 if TYPE_CHECKING:
@@ -79,10 +74,21 @@ class SessionManager:
             str(raw_machine) if raw_machine else None, str(claim.get("name") or "")
         )
         kind = str(claim.get("kind") or "")
-        if kind == "single":
-            pane = claim.get("pane")
+        if kind in ("single", "multi_direct"):
+            pane = claim.get("pane" if kind == "single" else "first_pane")
             if not isinstance(pane, dict) or not pane.get("hc_id"):
                 return None
+            if kind == "multi_direct":
+                rest_plan = claim.get("rest_plan")
+                if not isinstance(rest_plan, dict):
+                    return None
+                self._pending_startup_restore = (
+                    "direct",
+                    window_id,
+                    key,
+                    str(claim.get("first_tab_title") or ""),
+                    rest_plan,
+                )
             addr = str(pane["hc_id"])
             self._windows.register_pending_tag(
                 window_id,
@@ -91,32 +97,6 @@ class SessionManager:
                 is_os_window=True,
                 default_title=str(pane.get("default_title") or key.display),
                 initial_title=str(pane.get("initial_title") or key.display),
-            )
-            return make_attach_exec_prefix(find_hc_binary(), addr)
-        if kind == "multi_direct":
-            pane = claim.get("first_pane")
-            rest_plan = claim.get("rest_plan")
-            if (
-                not isinstance(pane, dict)
-                or not pane.get("hc_id")
-                or not isinstance(rest_plan, dict)
-            ):
-                return None
-            addr = str(pane["hc_id"])
-            self._windows.register_pending_tag(
-                window_id,
-                key,
-                addr,
-                is_os_window=True,
-                default_title=str(pane.get("default_title") or key.display),
-                initial_title=str(pane.get("initial_title") or key.display),
-            )
-            self._pending_startup_restore = (
-                "direct",
-                window_id,
-                key,
-                str(claim.get("first_tab_title") or ""),
-                rest_plan,
             )
             return make_attach_exec_prefix(find_hc_binary(), addr)
         if kind == "multi":
@@ -153,43 +133,40 @@ class SessionManager:
         if first_win is None or tm is None:
             self.open_session(key, hide_hub=False)
             return
-        pane_titles: dict[str, tuple[str, str]] = {}
-        session = materialize_session_plan(plan, pane_titles=pane_titles)
-        if mode == "direct":
-            first_tab = first_win.tabref() if hasattr(first_win, "tabref") else None
-            if first_tab is not None and first_tab_title:
-                with suppress(AttributeError, RuntimeError):
-                    first_tab.set_title(first_tab_title)
-            tm.add_tabs_from_session(session)
-            self._windows.apply_session_titles(tm, key, pane_titles)
-            if first_tab is not None and first_tab in tm.tabs:
-                tm.set_active_tab(first_tab)
-            self._windows.note_last_session_os_window(int(tm.os_window_id))
-            self._notify_bar(tm)
-            return
+        session, pane_titles = materialize_session_plan(plan)
+        first_tab = (
+            first_win.tabref()
+            if mode == "direct" and hasattr(first_win, "tabref")
+            else None
+        )
+        if first_tab is not None and first_tab_title:
+            with suppress(AttributeError, RuntimeError):
+                first_tab.set_title(first_tab_title)
         tm.add_tabs_from_session(session)
         self._windows.apply_session_titles(tm, key, pane_titles)
+        if first_tab is not None and first_tab in tm.tabs:
+            tm.set_active_tab(first_tab)
         self._windows.note_last_session_os_window(int(tm.os_window_id))
-        boss.mark_window_for_close(first_win)
+        if mode == "direct":
+            self._notify_bar(tm)
+        else:
+            boss.mark_window_for_close(first_win)
 
     # --- Session & pane operations ---
 
     def pick_new_session_key(self, machine: str | None) -> SessionKey:
-        open_sessions = sorted(k.display for k in self._windows.open_session_keys())
+        open_keys = self._windows.open_session_keys()
         with suppress(*RECOVERABLE_ERRORS):
             res = self._client.pick_new_session_key(
-                machine, open_sessions=open_sessions
+                machine, open_sessions=sorted(k.display for k in open_keys)
             )
             if name := str(res.get("name") or "").strip():
                 return SessionKey(machine, name)
-        used = {
-            k.name for k in self._windows.open_session_keys() if k.machine == machine
-        }
-        for _ in range(32):
-            cand = f"session-{secrets.token_hex(2)}"
-            if cand not in used:
-                return SessionKey(machine, cand)
-        return SessionKey(machine, f"session-{secrets.token_hex(4)}")
+        # Keep Kitty usable while the daemon is unavailable.
+        while True:
+            key = SessionKey(machine, f"session-{secrets.token_hex(4)}")
+            if key not in open_keys:
+                return key
 
     def create_session_async(
         self,
@@ -199,8 +176,6 @@ class SessionManager:
         on_error: Callable[[Exception], None],
     ) -> None:
         open_keys = self._windows.open_session_keys()
-        if key in open_keys:
-            raise ValueError(f"Session {key.display!r} already exists.")
         self._client.create_session_async(
             key.machine,
             key.name,
@@ -209,55 +184,35 @@ class SessionManager:
             on_error=on_error,
         )
 
-    def _finish_open_session(
+    def _activate_session(self, os_wid: int, *, hide_hub: bool) -> int:
+        self._windows.note_last_session_os_window(os_wid)
+        if hide_hub:
+            self._hub.focus_session_and_hide_hub(os_wid)
+        return os_wid
+
+    def _activate_if_open(self, key: SessionKey, *, hide_hub: bool) -> int | None:
+        tm = self._windows.find_open_session_tm(key)
+        if tm is None:
+            return None
+        return self._activate_session(int(tm.os_window_id), hide_hub=hide_hub)
+
+    def _open_planned_session(
         self, key: SessionKey, plan: dict[str, Any], *, hide_hub: bool
     ) -> int:
-        existing_tm = self._windows.find_open_session_tm(key)
-        if existing_tm is not None:
-            os_wid = int(existing_tm.os_window_id)
-            self._windows.note_last_session_os_window(os_wid)
-            if hide_hub:
-                self._hub.focus_session_and_hide_hub(os_wid)
-            return os_wid
-
-        pane_titles: dict[str, tuple[str, str]] = {}
-        session = materialize_session_plan(plan, pane_titles=pane_titles)
+        session, pane_titles = materialize_session_plan(plan)
         boss = self._windows.boss
-        os_window_id = int(boss.add_os_window(session))
-        if (tm := boss.os_window_map.get(os_window_id)) is not None:
+        os_wid = int(boss.add_os_window(session))
+        if (tm := boss.os_window_map.get(os_wid)) is not None:
             self._windows.apply_session_titles(tm, key, pane_titles)
             self._hub.ensure_bar_in_tm(tm)
             self._notify_bar(tm)
-        self._windows.note_last_session_os_window(os_window_id)
-        if hide_hub:
-            self._hub.focus_session_and_hide_hub(os_window_id)
-        return os_window_id
+        return self._activate_session(os_wid, hide_hub=hide_hub)
 
     def open_session(self, key: SessionKey, *, hide_hub: bool = True) -> int:
-        existing_tm = self._windows.find_open_session_tm(key)
-        if existing_tm is not None:
-            os_wid = int(existing_tm.os_window_id)
-            self._windows.note_last_session_os_window(os_wid)
-            if hide_hub:
-                self._hub.focus_session_and_hide_hub(os_wid)
+        if (os_wid := self._activate_if_open(key, hide_hub=hide_hub)) is not None:
             return os_wid
-
-        pane_titles: dict[str, tuple[str, str]] = {}
-        session = build_or_create_session(
-            self._client,
-            key,
-            pane_titles=pane_titles,
-        )
-        boss = self._windows.boss
-        os_window_id = int(boss.add_os_window(session))
-        if (tm := boss.os_window_map.get(os_window_id)) is not None:
-            self._windows.apply_session_titles(tm, key, pane_titles)
-            self._hub.ensure_bar_in_tm(tm)
-            self._notify_bar(tm)
-        self._windows.note_last_session_os_window(os_window_id)
-        if hide_hub:
-            self._hub.focus_session_and_hide_hub(os_window_id)
-        return os_window_id
+        plan = self._client.plan_open_session(key.machine, key.name)
+        return self._open_planned_session(key, plan, hide_hub=hide_hub)
 
     def open_session_async(
         self,
@@ -267,19 +222,16 @@ class SessionManager:
         on_done: Callable[[int], None],
         on_error: Callable[[Exception], None],
     ) -> None:
-        existing_tm = self._windows.find_open_session_tm(key)
-        if existing_tm is not None:
-            os_wid = int(existing_tm.os_window_id)
-            self._windows.note_last_session_os_window(os_wid)
-            if hide_hub:
-                self._hub.focus_session_and_hide_hub(os_wid)
+        if (os_wid := self._activate_if_open(key, hide_hub=hide_hub)) is not None:
             on_done(os_wid)
             return
 
         def _on_plan(raw: Any) -> None:
-            plan = raw if isinstance(raw, dict) else {}
             try:
-                os_wid = self._finish_open_session(key, plan, hide_hub=hide_hub)
+                # Another request may have opened this session while the plan was in flight.
+                os_wid = self._activate_if_open(key, hide_hub=hide_hub)
+                if os_wid is None:
+                    os_wid = self._open_planned_session(key, raw, hide_hub=hide_hub)
             except Exception as exc:  # noqa: BLE001 — propagate to async caller
                 on_error(exc)
                 return
@@ -363,9 +315,9 @@ class SessionManager:
         else:
             key = self._pick_session_for_machine(addr_machine(hc_id))
             with suppress(*RECOVERABLE_ERRORS):
-                self._client.terminal_label_async(
+                self._client.set_terminal_session_async(
                     hc_id,
-                    {LABEL_KITTY_SESSION: key.name},
+                    key.name,
                     on_error=lambda _exc: None,
                 )
 
@@ -383,9 +335,7 @@ class SessionManager:
                     return
             if title:
                 try:
-                    self._finish_attach_in_tm(
-                        tm, key, hc_id, cwd=cwd, title=title
-                    )
+                    self._finish_attach_in_tm(tm, key, hc_id, cwd=cwd, title=title)
                 except Exception as exc:  # noqa: BLE001
                     on_error(exc)
                     return
@@ -549,11 +499,8 @@ class SessionManager:
         self._client.terminal_run_async(
             machine=key.machine,
             name=key.name,
-            session=key.display,
             cwd=eff_cwd,
             size=self._windows.screen_size(src_win),
-            keep=True,
-            rm=True,
             on_reply=_on_created,
             on_error=on_error,
         )
@@ -678,15 +625,14 @@ class SessionManager:
         on_done: Callable[[SessionKey], None],
         on_error: Callable[[Exception], None],
     ) -> None:
-        new_key = SessionKey(old_key.machine, validate_session_name(new_name))
-        if new_key == old_key:
-            on_done(old_key)
-            return
         open_tm = self._windows.find_open_session_tm(old_key)
         open_os_wid = int(open_tm.os_window_id) if open_tm is not None else None
         open_keys = self._windows.open_session_keys()
 
         def _on_renamed(actual_key: SessionKey) -> None:
+            if actual_key == old_key:
+                on_done(old_key)
+                return
             cur_tm = (
                 self._windows.boss.os_window_map.get(open_os_wid)
                 if open_os_wid is not None
@@ -697,7 +643,7 @@ class SessionManager:
 
         self._store.rename_async(
             old_key,
-            new_key.name,
+            new_name,
             open_sessions=open_keys,
             on_reply=_on_renamed,
             on_error=on_error,

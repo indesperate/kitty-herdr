@@ -1,4 +1,5 @@
-use crate::protocol::{BarState, BarTab, split_session_display};
+use crate::protocol::{BarState, BarTab};
+use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 

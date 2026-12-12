@@ -6,6 +6,7 @@ mod hub;
 mod install;
 mod launch_pane;
 mod protocol;
+mod session;
 mod terminal;
 mod theme;
 mod toast;

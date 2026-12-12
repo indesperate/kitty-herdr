@@ -9,8 +9,8 @@ use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, ordered_tile_hc_ids, render_tabs_tiles};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_TREE, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
-    split_session_display,
 };
+use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::time::{Duration, Instant};
@@ -2495,7 +2495,7 @@ mod tests {
             }],
         );
 
-        let snap = SnapshotMessage {
+        let snapshot = StatusSnapshot {
             entries: vec![
                 StatusEntry {
                     key: "session:dev".into(),
@@ -2552,9 +2552,12 @@ mod tests {
             session_tabs,
             machines: Vec::new(),
             error: String::new(),
+            current_session: "dev".into(),
+        };
+        let snap = SnapshotMessage {
+            snapshot,
             shown: true,
             view: Some(HUB_VIEW_INBOX.into()),
-            current_session: "dev".into(),
         };
 
         let mut ctrl = HubController::new(HUB_VIEW_INBOX);
@@ -2599,7 +2602,7 @@ mod tests {
     #[test]
     fn idle_entry_suppresses_elapsed_and_unseen_dot() {
         let now_ms = 1_700_000_000_000u64;
-        let snap = SnapshotMessage {
+        let snapshot = StatusSnapshot {
             entries: vec![StatusEntry {
                 key: "osc:t9:".into(),
                 section: "osc".into(),
@@ -2617,9 +2620,12 @@ mod tests {
             session_tabs: HashMap::new(),
             machines: Vec::new(),
             error: String::new(),
+            current_session: "dev".into(),
+        };
+        let snap = SnapshotMessage {
+            snapshot,
             shown: true,
             view: Some(HUB_VIEW_INBOX.into()),
-            current_session: "dev".into(),
         };
         let mut ctrl = HubController::new(HUB_VIEW_INBOX);
         ctrl.apply_snapshot(snap);
@@ -2712,7 +2718,7 @@ mod tests {
                 splits: None,
             }],
         );
-        let snap = SnapshotMessage {
+        let snapshot = StatusSnapshot {
             entries: vec![
                 StatusEntry {
                     key: "sess:dev".into(),
@@ -2760,9 +2766,12 @@ mod tests {
             session_tabs,
             machines: Vec::new(),
             error: String::new(),
+            current_session: "dev".into(),
+        };
+        let snap = SnapshotMessage {
+            snapshot,
             shown: true,
             view: Some(HUB_VIEW_TREE.into()),
-            current_session: "dev".into(),
         };
         let mut ctrl = HubController::new(HUB_VIEW_TREE);
         ctrl.apply_snapshot(snap);

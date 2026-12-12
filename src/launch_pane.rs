@@ -1,8 +1,9 @@
-use crate::daemon::store::LABEL_KITTY_SESSION;
+use crate::daemon::terminal::TerminalRun;
 use crate::daemon::transport::{
     PROTOCOL_GENERATION, find_hc_binary, parse_rpc_error, resolve_socket_path,
 };
-use crate::protocol::{format_session_display, term_window_titles_with_argv};
+use crate::protocol::term_window_titles_with_argv;
+use crate::session::display_session;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::Args;
 use serde_json::{Value, json};
@@ -51,46 +52,24 @@ pub struct LaunchPaneArgs {
     pub argv: Vec<String>,
 }
 
-pub fn build_terminal_run_params(
-    args: &LaunchPaneArgs,
-    fallback_size: Option<(u16, u16)>,
-) -> Value {
-    let effective_keep = args.keep || args.default_shell;
-    let effective_argv: &[String] = if args.default_shell { &[] } else { &args.argv };
-    let size = match (args.cols, args.rows) {
-        (Some(c), Some(r)) if c > 0 && r > 0 => json!({"cols": c, "rows": r}),
-        _ => match fallback_size {
-            Some((c, r)) if c > 0 && r > 0 => json!({"cols": c, "rows": r}),
-            _ => Value::Null,
-        },
-    };
-    json!({
-        "no_parent": true,
-        "keep": effective_keep,
-        "rm": true,
-        "on": args.machine,
-        "argv": effective_argv,
-        "line": Value::Null,
-        "cwd": args.cwd,
-        "env": {},
-        "labels": { LABEL_KITTY_SESSION: args.session },
-        "size": size,
-    })
-}
-
-pub fn extract_initial_title(
-    term: &Value,
-    fallback_argv: &[String],
-    machine: &str,
-    session: &str,
-) -> String {
-    let sess_disp = format_session_display(Some(machine), session);
-    term_window_titles_with_argv(Some(term), fallback_argv, &sess_disp).1
+impl LaunchPaneArgs {
+    fn terminal_run(&self, fallback_size: Option<(u16, u16)>) -> TerminalRun<'_> {
+        TerminalRun {
+            argv: if self.default_shell { &[] } else { &self.argv },
+            keep: self.keep || self.default_shell,
+            size: self
+                .cols
+                .zip(self.rows)
+                .filter(|&(cols, rows)| cols > 0 && rows > 0)
+                .or(fallback_size),
+            ..TerminalRun::shell(Some(&self.machine), &self.session, self.cwd.as_deref())
+        }
+    }
 }
 
 /// Format Kitty `OSC 1337 SetUserVar` (`hc_id`, `hc_session`) and `OSC 0` title sequences.
 pub fn format_pane_osc(address: &str, machine: &str, session: &str, title: &str) -> String {
-    let session_display = crate::protocol::format_session_display(Some(machine), session);
+    let session_display = display_session(Some(machine), session);
     let id_b64 = B64.encode(address.as_bytes());
     let sess_b64 = B64.encode(session_display.as_bytes());
     let clean_title: String = title.chars().filter(|c| !c.is_control()).collect();
@@ -170,8 +149,8 @@ pub fn create_remote_terminal(
         ));
     }
 
-    let params = build_terminal_run_params(args, fallback_size);
-    let created = send_line_rpc(&mut reader, 1, "terminal.run", params)?;
+    let run = args.terminal_run(fallback_size);
+    let created = send_line_rpc(&mut reader, 1, "terminal.run", run.params())?;
     let address = created
         .get("address")
         .and_then(Value::as_str)
@@ -179,8 +158,8 @@ pub fn create_remote_terminal(
         .ok_or_else(|| "herdr-core terminal.run returned no terminal address".to_owned())?
         .to_owned();
 
-    let fallback_argv: &[String] = if args.default_shell { &[] } else { &args.argv };
-    let title = extract_initial_title(&created, fallback_argv, &args.machine, &args.session);
+    let session = display_session(run.machine, run.session);
+    let (_, title) = term_window_titles_with_argv(Some(&created), run.argv, &session);
     Ok((address, title))
 }
 
@@ -191,9 +170,7 @@ fn try_launch(args: &LaunchPaneArgs) -> Result<(), String> {
         Some(p) => p.clone(),
         None => resolve_socket_path()?,
     };
-    let fallback_size = crossterm::terminal::size()
-        .ok()
-        .filter(|&(c, r)| c > 0 && r > 0);
+    let fallback_size = crossterm::terminal::size().ok();
     let (address, title) = create_remote_terminal(&sock_path, args, fallback_size)?;
 
     let osc = format_pane_osc(&address, &args.machine, &args.session, &title);
@@ -278,7 +255,7 @@ mod tests {
         assert_eq!(parsed.cols, Some(120));
         assert_eq!(parsed.rows, Some(40));
         assert!(parsed.default_shell);
-        let params = build_terminal_run_params(&parsed, None);
+        let params = parsed.terminal_run(None).params();
         assert_eq!(params["keep"], true);
         assert_eq!(params["argv"], json!([]));
         assert_eq!(params["size"], json!({"cols": 120, "rows": 40}));
@@ -303,7 +280,7 @@ mod tests {
         ])
         .unwrap()
         .args;
-        let cparams = build_terminal_run_params(&custom, Some((80, 24)));
+        let cparams = custom.terminal_run(Some((80, 24))).params();
         assert_eq!(cparams["keep"], true);
         assert_eq!(cparams["argv"], json!(["nvim", "-u", "NONE", "main.rs"]));
         assert_eq!(cparams["size"], json!({"cols": 80, "rows": 24}));

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from .common import RECOVERABLE_ERRORS, cancel_kitty_timer, schedule_kitty_timer
+from .common import cancel_kitty_timer, schedule_kitty_timer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,14 +83,19 @@ def _quote_posix_path(path: str) -> str:
     return "'" + path.replace("'", "'\\''") + "'"
 
 
-def validate_and_quote_local_paths(paths: list[str]) -> str | None:
-    """Validate paths (reject empty or control chars) and POSIX-quote with trailing space."""
-    if not paths:
+def quote_paste_paths(paths: list[str]) -> str | None:
+    """Quote paths for a local or remote shell, with a trailing space, never a newline."""
+    if not paths or any(
+        not isinstance(path, str) or not path or _has_control_char(path) for path in paths
+    ):
         return None
-    for path in paths:
-        if not path or _has_control_char(path):
-            return None
     return " ".join(_quote_posix_path(path) for path in paths) + " "
+
+
+def _unlink_paths(paths: list[str]) -> None:
+    for path in paths:
+        with suppress(OSError):
+            os.unlink(path)
 
 
 def _image_suffix_for_mime(mime: str) -> str:
@@ -295,39 +300,26 @@ class RemoteDropController:
         unlink_after: bool = False,
         label: str | None = None,
     ) -> None:
-        def _cleanup_temp() -> None:
-            if unlink_after:
-                for p in paths:
-                    with suppress(OSError):
-                        os.unlink(p)
-
-        quoted = validate_and_quote_local_paths(paths)
-        if quoted is None:
-            _cleanup_temp()
-            self._windows.boss.show_error(
-                "herdr-core (file drop)",
-                "Refused path containing control characters.",
-            )
-            return
-
         if key is None or key.machine is None:
-            _paste_quoted_text(window, quoted)
-            return
-
-        if not hc_id:
-            _cleanup_temp()
-            self._windows.boss.show_error(
-                "herdr-core (file drop)",
-                "Remote pane is still connecting; try dropping again in a moment.",
+            if quoted := quote_paste_paths(paths):
+                _paste_quoted_text(window, quoted)
+                return
+            error = "Refused path containing control characters."
+        elif not hc_id:
+            error = "Remote pane is still connecting; try dropping again in a moment."
+        else:
+            # The daemon validates upload sources; only the resulting paths are pasted.
+            upload_label = label or (
+                "↑ Sending file…" if len(paths) == 1 else "↑ Sending files…"
+            )
+            self._start_remote_upload(
+                window, hc_id, paths, unlink_after=unlink_after, label=upload_label
             )
             return
 
-        upload_label = label or (
-            "↑ Sending file…" if len(paths) == 1 else "↑ Sending files…"
-        )
-        self._start_remote_upload(
-            window, hc_id, paths, unlink_after=unlink_after, label=upload_label
-        )
+        if unlink_after:
+            _unlink_paths(paths)
+        self._windows.boss.show_error("herdr-core (file drop)", error)
 
     def _handle_image_bytes(
         self,
@@ -394,8 +386,8 @@ class RemoteDropController:
             _finish()
             if self._is_shutting_down() or not isinstance(res, dict):
                 return
-            quoted = str(res.get("quoted") or "")
-            if quoted:
+            uploaded = res.get("paths")
+            if isinstance(uploaded, list) and (quoted := quote_paste_paths(uploaded)):
                 target_win = self._windows.boss.window_id_map.get(target_wid)
                 if target_win is not None:
                     _paste_quoted_text(target_win, quoted)
@@ -426,11 +418,9 @@ class RemoteDropController:
                 on_reply=_on_reply,
                 on_error=_on_error,
             )
-        except (*RECOVERABLE_ERRORS, Exception) as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             if unlink_after:
-                for p in paths:
-                    with suppress(OSError):
-                        os.unlink(p)
+                _unlink_paths(paths)
             _on_error(exc)
             return
 

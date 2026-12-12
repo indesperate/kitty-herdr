@@ -15,6 +15,12 @@ class WorkspaceStore:
     def __init__(self, client: HerdrClient | None = None) -> None:
         self.client = client or HerdrClient()
 
+    @staticmethod
+    def _snapshot_payload(
+        key: SessionKey, snapshot: SessionSnapshot, touch: bool
+    ) -> dict[str, Any]:
+        return {**key._asdict(), "snapshot": snapshot, "touch": touch}
+
     def save_snapshot(
         self,
         key: SessionKey,
@@ -26,12 +32,7 @@ class WorkspaceStore:
         return bool(
             self.client.transport.request_sync(
                 "store_save_snapshot",
-                {
-                    "machine": key.machine,
-                    "name": key.name,
-                    "snapshot": snapshot,
-                    "touch": touch,
-                },
+                self._snapshot_payload(key, snapshot, touch),
                 timeout=timeout,
             )
         )
@@ -44,26 +45,14 @@ class WorkspaceStore:
         touch: bool = False,
     ) -> None:
         self.client.transport.notify(
-            "store_save_snapshot",
-            {
-                "machine": key.machine,
-                "name": key.name,
-                "snapshot": snapshot,
-                "touch": touch,
-            },
+            "store_save_snapshot", self._snapshot_payload(key, snapshot, touch)
         )
 
     def drop_snapshot(self, key: SessionKey) -> None:
-        self.client.transport.request_sync(
-            "store_drop_snapshot",
-            {"machine": key.machine, "name": key.name},
-        )
+        self.client.transport.request_sync("store_drop_snapshot", key._asdict())
 
     def drop_snapshot_notify(self, key: SessionKey) -> None:
-        self.client.transport.notify(
-            "store_drop_snapshot",
-            {"machine": key.machine, "name": key.name},
-        )
+        self.client.transport.notify("store_drop_snapshot", key._asdict())
 
     def rename_async(
         self,
@@ -101,7 +90,7 @@ class WorkspaceStore:
     ) -> int:
         return self.client.transport.request_async(
             "store_delete",
-            {"machine": key.machine, "name": key.name},
+            key._asdict(),
             on_reply=on_reply,
             on_error=on_error,
         )
