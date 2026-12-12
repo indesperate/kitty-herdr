@@ -2108,14 +2108,14 @@ mod tests {
             .cloned()
             .expect("vps host pill hitbox");
         assert_eq!(py, 1);
-        assert!(px0 < hx0 && hx0 < rx0);
+        assert!(hx0 < px0 && px0 < rx0);
 
-        // Idle `[` uses calm OV1 on TILE_BG; hovering highlights CYAN on blended CYAN.
+        // Idle `[` is transparent (`Color::Reset`) with muted OV1; hovering reveals soft CYAN glass.
         let mut ibuf = Buffer::empty(Rect::new(0, 0, 120, 26));
         let _ = render_frame(&mut ibuf, Rect::new(0, 0, 120, 26), &ctrl);
         assert_eq!(ibuf[(hx0 + 1, hy)].symbol(), "[");
         assert_eq!(ibuf[(hx0 + 1, hy)].fg, crate::theme::OV1);
-        assert_eq!(ibuf[(hx0 + 1, hy)].bg, crate::theme::TILE_BG);
+        assert_eq!(ibuf[(hx0 + 1, hy)].bg, Color::Reset);
 
         assert!(ctrl.handle_mouse_move(hx0, hy));
         assert_eq!(ctrl.hover_btn, "[");

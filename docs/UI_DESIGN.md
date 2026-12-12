@@ -19,13 +19,13 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 ## 2. State Parity Matrix
 
-| State | Glyph | Color | Pulse (30 FPS period) | Hub Card Tint (`status_accent`) | Top Bar Inactive Tab | Floating Toast |
+| State | Glyph | Color | Pulse (30 FPS period) | Hub Surface Pulse (`surface_bg` / `status_card_bg`) | Top Bar Inactive Tab | Floating Toast |
 |---|---|---|---|---|---|---|
-| `idle` | `·` | `OV0` | None (static) | No (`TILE_BG`) | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
-| `working` | `⠋..⠏` | `BLUE` | Yes (`36` frames = 1.2s) | No (`TILE_BG`) | `OV1` cap, soft pulsing blue body | Bell (`BLUE`) fallback |
-| `done` | `ICON_CHECK` (`\u{f00c}`) | `GREEN` | None (static) | No (`TILE_BG`) | `OV1` cap, `TILE_BG` body, green `✓` | Green border + `✓` |
-| `blocked` | `ICON_WARN` (`\u{f071}`) | `YELLOW` | Yes (`42` frames = 1.4s) | Yes (`blend(YELLOW, …)`) | Pulsing yellow cap & body + `⚠` | Yellow border + `⚠` |
-| `error` | `ICON_ERR` (`\u{ea87}`) | `RED` | Yes (`30` frames = 1.0s) | Yes (`blend(RED, …)`) | Pulsing red cap & body + `⊗` | Red border + `⊗` |
+| `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
+| `working` | `⠋..⠏` | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `▎` rail breathes on `TILE_BG` | `OV1` cap, soft pulsing blue body | Bell (`BLUE`) fallback |
+| `done` | `ICON_CHECK` (`\u{f00c}`) | `GREEN` | None (static) | Static `TILE_BG` | `OV1` cap, `TILE_BG` body, green `✓` | Green border + `✓` |
+| `blocked` | `ICON_WARN` (`\u{f071}`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `▎` rail | Pulsing yellow cap & body + `⚠` | Yellow border + `⚠` |
+| `error` | `ICON_ERR` (`\u{ea87}`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `▎` rail | Pulsing red cap & body + `⊗` | Red border + `⊗` |
 
 ## 3. Animation Cadence & Zero-Idle-CPU
 
@@ -39,8 +39,8 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 1. **Glass layering**: Outer frames and canvas use `Color::Reset` (Kitty native transparency). Cards use `TILE_BG` (or `surface_bg` / `status_card_bg`) with half-block caps (`▄`/`▀`).
 2. **Transparent status backgrounds**: Status icons, labels, and `kind` tags always paint directly on their parent card's `bg` — never inside nested tinted boxes. Filled pills are reserved for interactive buttons, metadata chips (`● t1`, folder path), and Toast `+N` overflow count.
-3. **At most one `▎` per row or tile**: Selected items render a single `▎` via `T::box_gutter`. Unselected items display shortcut digit `1..9`; only unselected `blocked`/`error` Pane tiles add a subtle col-0 edge rail (`blend(col, 0.78)`).
-4. **Hub Host Bar**: Shown when `machines.len() > 1`. Host pills sit flush left; clickable `[` and `]` navigation buttons sit right-aligned in calm `OV1` on `TILE_BG` (`CYAN` on `blend(CYAN, 0.22)` hover).
+3. **At most one `▎` per row or tile**: Selected items render a single `▎` via `T::box_gutter`. Unselected items display shortcut digit `1..9`; only unselected `blocked`/`error` Pane tiles add a subtle pulsing col-0 edge rail.
+4. **Hub Host Bar**: Shown when `machines.len() > 1`. Clickable `[` and `]` flank the host pills with transparent background (`Color::Reset`, `OV1` fg) at rest, revealing soft `CYAN` glass (`blend(CYAN, 0.22)`) only on hover.
 5. **Kitty PUA & live ANSI cell fidelity**:
    - Every Nerd Font icon constant in `src/theme.rs` carries a trailing space (2 Kitty cells) and uses `T::icon_gap` / `T::icon_text` before text; 1-cell Braille spinners add no extra gap.
    - `T::is_pua` covers true Unicode PUA ranges **excluding** 1-cell Powerline connectors (`0xE0B0..=0xE0D7`) and non-PUA blocks (emoji, fullwidth CJK).

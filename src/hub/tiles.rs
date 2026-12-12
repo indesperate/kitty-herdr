@@ -252,7 +252,7 @@ fn draw_tile(
     let is_sel = is_focused || is_current;
     let is_alert = is_active_state(&tile.entry.state);
     let accent = T::status_accent(&tile.entry.state);
-    let bg = T::surface_bg(is_sel, detail_focus, is_hovered, accent);
+    let bg = T::surface_bg(&tile.entry.state, frame, is_sel, detail_focus, is_hovered);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
     let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
@@ -291,7 +291,7 @@ fn draw_tile(
                 Some(if is_hovered {
                     col
                 } else {
-                    T::blend(col, 0.78)
+                    T::pulse_color(&tile.entry.state, frame)
                 }),
                 Some(bg),
                 is_hovered,

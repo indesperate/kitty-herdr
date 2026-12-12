@@ -533,12 +533,16 @@ fn render_host_bar(
         .position(|m| m.key == ctrl.active_machine)
         .unwrap_or(0);
     let cap_span = |key: &str, hov: bool| {
-        let (fg, bg) = if hov {
-            (T::CYAN, T::blend(T::CYAN, 0.22))
+        if hov {
+            T::span_styled(
+                format!(" {key} "),
+                Some(T::CYAN),
+                Some(T::blend(T::CYAN, 0.22)),
+                true,
+            )
         } else {
-            (T::OV1, T::TILE_BG)
-        };
-        T::span_styled(format!(" {key} "), Some(fg), Some(bg), true)
+            T::span_styled(format!(" {key} "), Some(T::OV1), None, false)
+        }
     };
 
     let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
@@ -552,9 +556,8 @@ fn render_host_bar(
         })
         .collect();
 
-    let show_nav = machines.len() > 1 && iw >= 14;
-    // Left `" "` (1) + pills + min gap `" "` (1) + `" [ "` (3) + `" "` (1) + `" ] "` (3) + `" "` (1) = 10 cols chrome.
-    let pill_budget = iw.saturating_sub(if show_nav { 10 } else { 2 });
+    // Reserve `" "` + `" [ "` (3) + `" "` + pills + `" "` + `" ] "` (3) + `" "` = 10 cols chrome.
+    let pill_budget = iw.saturating_sub(10);
     let mut start = sel_idx;
     let mut end = sel_idx + 1;
     let mut used = all_pills[sel_idx].2;
@@ -577,39 +580,26 @@ fn render_host_bar(
 
     let mut segs = vec![Span::raw(" ")];
     let mut x = 2u16;
-    for (i, (key, spans, w)) in all_pills
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .enumerate()
-    {
-        if i > 0 {
-            segs.push(Span::raw(" "));
-            x += 1;
-        }
+    segs.push(cap_span("[", ctrl.hover_btn == "["));
+    hit_map.buttons.push((y, x, x + 3, "["));
+    x += 3;
+
+    for (key, spans, w) in all_pills.into_iter().skip(start).take(end - start) {
+        segs.push(Span::raw(" "));
+        x += 1;
         hit_map.host_pills.push((y, x, x + w as u16, key));
         segs.extend(spans);
         x += w as u16;
     }
 
-    let right_x = (1 + iw).saturating_sub(8) as u16;
-    if show_nav && x < right_x {
-        let gap = (right_x - x) as usize;
-        segs.push(Span::raw(" ".repeat(gap)));
-        x = right_x;
-        segs.push(cap_span("[", ctrl.hover_btn == "["));
-        hit_map.buttons.push((y, x, x + 3, "["));
-        x += 3;
-        segs.push(Span::raw(" "));
-        x += 1;
-        segs.push(cap_span("]", ctrl.hover_btn == "]"));
-        hit_map.buttons.push((y, x, x + 3, "]"));
-        segs.push(Span::raw(" "));
-    } else {
-        let tail = iw.saturating_sub(T::spans_width(&segs));
-        if tail > 0 {
-            segs.push(Span::raw(" ".repeat(tail)));
-        }
+    segs.push(Span::raw(" "));
+    x += 1;
+    segs.push(cap_span("]", ctrl.hover_btn == "]"));
+    hit_map.buttons.push((y, x, x + 3, "]"));
+
+    let tail = iw.saturating_sub(T::spans_width(&segs));
+    if tail > 0 {
+        segs.push(Span::raw(" ".repeat(tail)));
     }
     T::render_spans(buf, 1, y, inner_w, segs, None, None);
 }
@@ -707,7 +697,7 @@ fn render_left_pane(
                     .map(|(st, _)| st.as_str()),
             );
             let accent = T::status_accent(sess_st);
-            let bg = T::surface_bg(is_sel, left_active, is_hov, accent);
+            let bg = T::surface_bg(sess_st, ctrl.anim_frame, is_sel, left_active, is_hov);
             let gutter = T::box_gutter(
                 r.digit,
                 is_sel,
@@ -767,7 +757,7 @@ fn render_left_pane(
             (drawn, has_delete)
         } else {
             let accent = T::status_accent(&e.state);
-            let bg = T::surface_bg(is_sel, left_active, is_hov, accent);
+            let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
             let gutter = T::box_gutter(
                 r.digit,
                 is_sel,
@@ -1279,8 +1269,12 @@ fn build_inspector(
 
     let scol = T::state_color(&e.state);
     let is_alert = matches!(e.state.as_str(), "blocked" | "error" | "working" | "done");
-    let card_bg = T::status_card_bg(&e.state);
-    let bar_col = if is_alert { scol } else { T::SURFACE2 };
+    let card_bg = T::status_card_bg(&e.state, ctrl.anim_frame);
+    let bar_col = if is_alert {
+        T::pulse_color(&e.state, ctrl.anim_frame)
+    } else {
+        T::SURFACE2
+    };
     let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
 
     let card_prefix = || -> Vec<Span<'static>> {
@@ -2748,12 +2742,12 @@ mod tests {
             "expected two-tone peach cwd chip on Peek header:\n{right_text}"
         );
 
-        // Selected session row with error+blocked syncs highlight background to highest_status (RED).
+        // Selected session row with error+blocked syncs highlight background to highest_status (RED) and pulses.
         let left_mid_y = layout.hit_map.body_y0 + 1;
         let left_cell = &buf_live[(layout.hit_map.left_x0 + 2, left_mid_y)];
-        assert_eq!(left_cell.bg, T::blend(T::RED, 0.25));
+        assert_eq!(left_cell.bg, T::surface_bg("error", 0, true, true, false));
 
-        // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar.
+        // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar that pulses.
         let t2_tile = layout
             .hit_map
             .tiles
@@ -2770,7 +2764,22 @@ mod tests {
         let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
         assert_eq!(bar_cell.symbol(), "▎");
         assert_eq!(bar_cell.fg, T::blend(T::YELLOW, 0.58));
-        assert_eq!(bar_cell.bg, T::blend(T::YELLOW, 0.16));
+        assert_eq!(bar_cell.bg, T::surface_bg("blocked", 0, true, false, false));
+
+        ctrl.anim_frame = 15;
+        let mut buf_pulse = Buffer::empty(area);
+        let _ = render_frame_at(&mut buf_pulse, area, &ctrl, now_ms, Instant::now());
+        assert_ne!(
+            buf_pulse[(layout.hit_map.left_x0 + 2, left_mid_y)].bg,
+            left_cell.bg,
+            "error session card bg should pulse"
+        );
+        assert_ne!(
+            buf_pulse[(t2_tile.rect.x + 2, cy)].bg,
+            bar_cell.bg,
+            "blocked pane tile bg should pulse"
+        );
+        ctrl.anim_frame = 0;
 
         // Focusing tile 3 (`t3`, error) switches inspected_window_id to 3 and renders cargo error + preview.
         ctrl.focus_col = FocusCol::Right;

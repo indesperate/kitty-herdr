@@ -534,25 +534,36 @@ pub fn status_accent(state: &str) -> Option<Color> {
     matches!(state, "blocked" | "error").then(|| state_color(state))
 }
 
-/// Card background for status-driven surfaces (`blocked`/`error` alert tint; others neutral `TILE_BG`).
-pub fn status_card_bg(state: &str) -> Color {
-    status_accent(state).map_or(TILE_BG, |col| blend(col, 0.13))
+/// Card background for status-driven surfaces (`blocked`/`error` pulsing tint; others neutral `TILE_BG`).
+pub fn status_card_bg(state: &str, frame: usize) -> Color {
+    status_accent(state).map_or(TILE_BG, |col| {
+        let w = pulse_state(state, frame).unwrap_or(0.0);
+        blend(col, 0.09 + 0.08 * w)
+    })
 }
 
+/// Card/row background for Hub Sessions, Programs, and Pane tiles.
 pub fn surface_bg(
+    state: &str,
+    frame: usize,
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
-    accent: Option<Color>,
 ) -> Color {
-    if let Some(col) = accent {
-        if is_sel {
-            return blend(col, if col_focused { 0.25 } else { 0.16 });
-        }
-        if is_hov {
-            return blend(col, 0.20);
-        }
-        return blend(col, 0.12);
+    if let Some(col) = status_accent(state) {
+        let w = pulse_state(state, frame).unwrap_or(0.0);
+        let alpha = if is_sel {
+            if col_focused {
+                0.20 + 0.10 * w
+            } else {
+                0.12 + 0.09 * w
+            }
+        } else if is_hov {
+            0.16 + 0.09 * w
+        } else {
+            0.08 + 0.09 * w
+        };
+        return blend(col, alpha);
     }
     if is_sel {
         return if col_focused {
@@ -563,6 +574,11 @@ pub fn surface_bg(
     }
     if is_hov {
         return blend(CYAN, 0.14);
+    }
+    if state == "working"
+        && let Some(w) = pulse_state("working", frame)
+    {
+        return mix_rgb(TILE_BG, blend(BLUE, 0.14), w * 0.45);
     }
     TILE_BG
 }
@@ -886,9 +902,9 @@ mod tests {
         assert_eq!(status_accent("done"), None);
         assert_eq!(status_accent("blocked"), Some(YELLOW));
         assert_eq!(status_accent("error"), Some(RED));
-        assert_eq!(surface_bg(false, false, false, None), TILE_BG);
-        assert_eq!(surface_bg(true, false, false, None), SURFACE0);
-        assert_eq!(surface_bg(true, true, false, None), blend(CYAN, 0.24));
+        assert_eq!(surface_bg("idle", 0, false, false, false), TILE_BG);
+        assert_eq!(surface_bg("idle", 0, true, false, false), SURFACE0);
+        assert_eq!(surface_bg("idle", 0, true, true, false), blend(CYAN, 0.24));
     }
 
     #[test]
@@ -912,19 +928,38 @@ mod tests {
                 "{st} should pulse between trough and peak"
             );
             assert_eq!(pulse_color(st, half_period), state_color(st));
+            assert_ne!(
+                surface_bg(st, 0, false, false, false),
+                surface_bg(st, half_period, false, false, false),
+                "unselected {st} surface_bg should pulse"
+            );
         }
         for st in ["done", "idle"] {
             assert!(!is_pulsing_state(st));
             assert_eq!(pulse_state(st, 0), None);
             assert_eq!(pulse_color(st, 0), state_color(st));
+            assert_eq!(surface_bg(st, 0, false, false, false), TILE_BG);
+            assert_eq!(surface_bg(st, 18, false, false, false), TILE_BG);
         }
 
-        // Only blocked/error tint status card surfaces; working/done stay neutral TILE_BG.
-        assert_eq!(status_card_bg("working"), TILE_BG);
-        assert_eq!(status_card_bg("done"), TILE_BG);
-        assert_eq!(status_card_bg("idle"), TILE_BG);
-        assert_eq!(status_card_bg("blocked"), blend(YELLOW, 0.13));
-        assert_eq!(status_card_bg("error"), blend(RED, 0.13));
+        // Selected working keeps selection CYAN/SURFACE0; blocked/error breathe on selected surfaces too.
+        assert_eq!(surface_bg("working", 18, true, true, false), blend(CYAN, 0.24));
+        assert_eq!(surface_bg("working", 18, true, false, false), SURFACE0);
+        assert_ne!(
+            surface_bg("blocked", 0, true, true, false),
+            surface_bg("blocked", 21, true, true, false)
+        );
+        assert_ne!(
+            surface_bg("error", 0, true, true, false),
+            surface_bg("error", 15, true, true, false)
+        );
+
+        // Peek status_card_bg: working/done stay neutral TILE_BG; blocked/error breathe.
+        assert_eq!(status_card_bg("working", 18), TILE_BG);
+        assert_eq!(status_card_bg("done", 18), TILE_BG);
+        assert_eq!(status_card_bg("idle", 18), TILE_BG);
+        assert_ne!(status_card_bg("blocked", 0), status_card_bg("blocked", 21));
+        assert_ne!(status_card_bg("error", 0), status_card_bg("error", 15));
 
         // Shared status & kind atoms paint directly on their parent bg (never nested boxes).
         for sp in state_spans("blocked", 21, "BLOCKED", YELLOW, Some(TILE_BG), true) {
