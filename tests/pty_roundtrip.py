@@ -323,13 +323,12 @@ def test_hub(bin_path: str) -> None:
         )
         wait_for_action(rendered, {"action": "inspect", "window_id": 10})
 
-        # Native float Peek: pressing 'p' on inbox row clears inspect and emits `peek` for `t1`.
+        # Overlay Peek: pressing 'p' on inbox row emits `peek` while keeping Hub open underneath.
         os.write(fd, b"p")
-        _, acts = read_osc_actions(fd, wait_count=2)
+        _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [
-            {"action": "inspect", "window_id": None},
             {"action": "peek", "hc_id": "t1"},
-        ], f"expected inspect clear + native peek action: {acts!r}"
+        ], f"expected native peek action: {acts!r}"
 
         # Re-show Hub via Hidden + shown=True snapshot, then Escape emits `back`.
         os.write(fd, encode_hub_hidden_dcs())

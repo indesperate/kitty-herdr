@@ -89,29 +89,20 @@ fn global_status_spans(
     frame: usize,
 ) -> Vec<Span<'static>> {
     let mut items: Vec<Vec<Span<'static>>> = Vec::new();
-    if errors > 0 {
-        items.push(vec![
-            T::span_fg(T::ICON_ERR, T::RED),
-            T::span_fg(format!(" {errors}"), T::SUB1),
-        ]);
-    }
-    if blocked > 0 {
-        items.push(vec![
-            T::span_fg(T::ICON_WARN, T::YELLOW),
-            T::span_fg(format!(" {blocked}"), T::SUB1),
-        ]);
-    }
-    if working > 0 {
-        items.push(vec![
-            T::span_fg(T::spinner_glyph(frame), T::BLUE),
-            T::span_fg(working.to_string(), T::SUB1),
-        ]);
-    }
-    if done > 0 {
-        items.push(vec![
-            T::span_fg(T::ICON_CHECK, T::GREEN),
-            T::span_fg(format!(" {done}"), T::SUB1),
-        ]);
+    for (st, count) in [
+        ("error", errors),
+        ("blocked", blocked),
+        ("working", working),
+        ("done", done),
+    ] {
+        if count > 0 {
+            let (g, col) = T::state_glyph(st, frame);
+            let gap = T::icon_gap(&g);
+            items.push(vec![
+                T::span_fg(g, col),
+                T::span_fg(format!("{gap}{count}"), T::SUB1),
+            ]);
+        }
     }
     let mut out = Vec::new();
     if items.is_empty() {
@@ -322,37 +313,11 @@ fn summary_icon_span(
     frame: usize,
     seam: Option<Color>,
 ) -> Option<Span<'static>> {
-    match status {
-        "error" => Some(T::span_full(
-            format!(" {}", T::ICON_BELL),
-            Some(T::RED),
-            Some(bg),
-            true,
-            seam,
-        )),
-        "blocked" => Some(T::span_full(
-            format!(" {}", T::ICON_BELL),
-            Some(T::pulse_yellow(frame)),
-            Some(bg),
-            true,
-            seam,
-        )),
-        "working" => Some(T::span_full(
-            format!(" {}", T::spinner_glyph(frame)),
-            Some(T::CYAN),
-            Some(bg),
-            false,
-            seam,
-        )),
-        "done" => Some(T::span_full(
-            format!(" {}", T::ICON_CHECK),
-            Some(T::GREEN),
-            Some(bg),
-            false,
-            seam,
-        )),
-        _ => None,
-    }
+    matches!(status, "error" | "blocked" | "working" | "done").then(|| {
+        let (g, col) = T::state_glyph(status, frame);
+        let bold = matches!(status, "error" | "blocked");
+        T::span_full(format!(" {g}"), Some(col), Some(bg), bold, seam)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2086,20 +2051,14 @@ fn render_toast(
     }
 
     let is_pending = !is_error && clean.ends_with('…');
-    let accent = if is_error {
-        T::RED
+    let st = if is_error {
+        "error"
     } else if is_pending {
-        T::CYAN
+        "working"
     } else {
-        T::GREEN
+        "done"
     };
-    let icon = if is_error {
-        T::ICON_ERR.to_owned()
-    } else if is_pending {
-        T::spinner_glyph(ctrl.anim_frame)
-    } else {
-        T::ICON_CHECK.to_owned()
-    };
+    let (icon, accent) = T::state_glyph(st, ctrl.anim_frame);
     let bg = T::blend(accent, 0.22);
     let max_txt = ((cols as usize) / 2)
         .clamp(10, 46)
@@ -2213,7 +2172,10 @@ pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> Frame
             1,
             1,
             cols.saturating_sub(2),
-            vec![Span::raw(" "), T::span_fg(T::spinner_glyph(frame), T::CYAN)],
+            vec![
+                Span::raw(" "),
+                T::span_fg(T::spinner_glyph(frame), T::state_color("working")),
+            ],
             None,
             None,
         );

@@ -50,7 +50,13 @@ fn tab_status_span(
             } else {
                 format!("{ch} {}", tab.status_text)
             };
-            Some(T::span_full(txt, Some(T::CYAN), Some(bg), bold, ul))
+            Some(T::span_full(
+                txt,
+                Some(T::state_color("working")),
+                Some(bg),
+                bold,
+                ul,
+            ))
         }
         "blocked" => {
             let col = T::pulse_yellow(frame);
@@ -77,7 +83,13 @@ fn tab_status_span(
                     tab.status_text
                 )
             };
-            Some(T::span_full(txt, Some(T::RED), Some(bg), bold, ul))
+            Some(T::span_full(
+                txt,
+                Some(T::state_color("error")),
+                Some(bg),
+                bold,
+                ul,
+            ))
         }
         "done" if !tab.active => {
             let txt = if tab.status_text.is_empty() {
@@ -85,7 +97,13 @@ fn tab_status_span(
             } else {
                 format!("• {}", tab.status_text)
             };
-            Some(T::span_full(txt, Some(T::GREEN), Some(bg), bold, ul))
+            Some(T::span_full(
+                txt,
+                Some(T::state_color("done")),
+                Some(bg),
+                bold,
+                ul,
+            ))
         }
         _ => None,
     }
@@ -227,13 +245,13 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     }
 
     let accent = if state.errors > 0 {
-        T::RED
+        T::state_color("error")
     } else if state.blocked > 0 {
-        T::YELLOW
+        T::state_color("blocked")
     } else if state.working > 0 {
-        T::CYAN
+        T::state_color("working")
     } else {
-        T::GREEN
+        T::state_color("done")
     };
     let (cap_bg, body_bg) = if hovered {
         (T::blend(T::CYAN, 0.32), T::blend(T::CYAN, 0.16))
@@ -249,54 +267,25 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     let num_fg = if hovered { T::TEXT } else { T::SUB1 };
 
     let mut items: Vec<Vec<Span<'static>>> = Vec::new();
-    if state.errors > 0 {
-        items.push(vec![
-            T::span_styled(T::ICON_ERR, Some(T::RED), Some(body_bg), true),
-            T::span_styled(
-                format!("{}{}", T::icon_gap(T::ICON_ERR), state.errors),
-                Some(num_fg),
-                Some(body_bg),
-                hovered,
-            ),
-        ]);
-    }
-    if state.blocked > 0 {
-        items.push(vec![
-            T::span_styled(
-                T::ICON_WARN,
-                Some(T::pulse_yellow(frame)),
-                Some(body_bg),
-                true,
-            ),
-            T::span_styled(
-                format!("{}{}", T::icon_gap(T::ICON_WARN), state.blocked),
-                Some(num_fg),
-                Some(body_bg),
-                hovered,
-            ),
-        ]);
-    }
-    if state.working > 0 {
-        items.push(vec![
-            T::span_styled(T::spinner_glyph(frame), Some(T::CYAN), Some(body_bg), false),
-            T::span_styled(
-                state.working.to_string(),
-                Some(num_fg),
-                Some(body_bg),
-                hovered,
-            ),
-        ]);
-    }
-    if state.done > 0 {
-        items.push(vec![
-            T::span_styled(T::ICON_CHECK, Some(T::GREEN), Some(body_bg), true),
-            T::span_styled(
-                format!("{}{}", T::icon_gap(T::ICON_CHECK), state.done),
-                Some(num_fg),
-                Some(body_bg),
-                hovered,
-            ),
-        ]);
+    for (st, count) in [
+        ("error", state.errors),
+        ("blocked", state.blocked),
+        ("working", state.working),
+        ("done", state.done),
+    ] {
+        if count > 0 {
+            let (g, col) = T::state_glyph(st, frame);
+            let gap = T::icon_gap(&g);
+            items.push(vec![
+                T::span_styled(g, Some(col), Some(body_bg), st != "working"),
+                T::span_styled(
+                    format!("{gap}{count}"),
+                    Some(num_fg),
+                    Some(body_bg),
+                    hovered,
+                ),
+            ]);
+        }
     }
 
     let mut segs = vec![
@@ -368,9 +357,7 @@ fn build_tab_pill(
 
     let ul = dragging.then_some(T::CYAN);
     let accent = match tab.status.as_str() {
-        "error" => T::RED,
-        "blocked" => T::YELLOW,
-        "working" => T::CYAN,
+        "error" | "blocked" | "working" => T::state_color(tab.status.as_str()),
         _ => T::MAUVE,
     };
     let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if dragging {
@@ -398,7 +385,7 @@ fn build_tab_pill(
         (T::SURFACE1, T::TEXT, T::TILE_ACTIVE_BG, T::TEXT, false)
     } else {
         let (inactive_cap_fg, inactive_body_bg) = match tab.status.as_str() {
-            "error" => (T::RED, T::TILE_BG),
+            "error" => (T::state_color("error"), T::TILE_BG),
             "blocked" => {
                 let bw = T::pulse_wave(frame, 42);
                 (
@@ -410,7 +397,11 @@ fn build_tab_pill(
                 let cw = T::pulse_wave(frame, 36);
                 (
                     T::OV1,
-                    T::mix_rgb(T::TILE_BG, T::blend(T::CYAN, 0.14), cw * 0.45),
+                    T::mix_rgb(
+                        T::TILE_BG,
+                        T::blend(T::state_color("working"), 0.14),
+                        cw * 0.45,
+                    ),
                 )
             }
             _ => (T::OV1, T::TILE_BG),

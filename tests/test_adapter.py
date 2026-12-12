@@ -197,53 +197,99 @@ class PreviewTests(unittest.TestCase):
             bridge.notify_hub_hidden(hub_win)
             cancel_timer.assert_called_once_with(777)
 
-    def test_peek_close_returns_to_hub_unless_dismissed(self) -> None:
-        from herdr.common import USER_VAR_HC_PEEK
+    def test_peek_overlays_visible_hub_and_restores_float_spec_on_close(self) -> None:
+        from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine
-        from herdr.hub.manager import HubWindowManager
+        from herdr.hub.manager import _FLOAT_SPEC, _PEEK_FLOAT_SPEC, HubWindowManager
 
-        peek_win = SimpleNamespace(
-            id=50, os_window_id=7, user_vars={USER_VAR_HC_PEEK: "1"}
+        class FakeSpec:
+            def __init__(self, raw: str, hidden: bool = False) -> None:
+                self.raw = raw
+                self.hidden = hidden
+
+            def _replace(self, **kwargs: Any) -> FakeSpec:
+                return FakeSpec(self.raw, hidden=kwargs.get("hidden", self.hidden))
+
+        class FakeGroup(list[Any]):
+            def __init__(self, windows: list[Any], floating: FakeSpec) -> None:
+                super().__init__(windows)
+                self.floating = floating
+
+        tab = SimpleNamespace(
+            windows=SimpleNamespace(float_for_window_id=lambda _wid: hub_grp),
+            set_float_spec=Mock(),
+            set_float_hidden=Mock(),
         )
-        hub_win = SimpleNamespace(id=51, os_window_id=7, user_vars={})
-        tm = SimpleNamespace(os_window_id=7, tabs=[Mock()], os_window_floats=[[peek_win]])
+        hub_win = SimpleNamespace(
+            id=51,
+            os_window_id=7,
+            user_vars={USER_VAR_HC_HUB: "1"},
+            tabref=lambda: tab,
+        )
+        hub_grp = FakeGroup([hub_win], FakeSpec(_FLOAT_SPEC, hidden=False))
+        peek_win = SimpleNamespace(
+            id=50,
+            os_window_id=7,
+            user_vars={USER_VAR_HC_PEEK: "1"},
+            tabref=lambda: tab,
+        )
+        tm = SimpleNamespace(
+            os_window_id=7,
+            tabs=[tab],
+            active_tab=tab,
+            os_window_floats=[hub_grp],
+            sync_os_window_docks=Mock(),
+        )
         boss = SimpleNamespace(
             os_window_map={7: tm},
             all_tab_managers=[tm],
+            focus_os_window=Mock(),
             mark_window_for_close=Mock(),
         )
         hub = HubWindowManager(boss)
-        hub.set_view_for_os_window(7, "tree")
-        hub.show_in_tm = Mock(return_value=(hub_win, True))  # type: ignore[method-assign]
 
-        engine = HerdrEngine.__new__(HerdrEngine)
-        engine.boss = boss
-        engine.hub = hub
-        engine.windows = Mock(is_detaching=Mock(return_value=False))
-        engine._hub_bridge = Mock()
-        engine._bar_bridge = Mock()
-        engine._shutting_down = False
+        fake_launch = SimpleNamespace(
+            parse_launch_args=Mock(return_value=("opts", [])),
+            launch=Mock(return_value=peek_win),
+        )
+        fake_types = SimpleNamespace(parse_float_spec=lambda s: FakeSpec(s))
 
-        scheduled: list[Any] = []
-        with patch(
-            "herdr.engine.schedule_kitty_timer",
-            side_effect=lambda _delay, cb: scheduled.append(cb),
+        import importlib
+
+        real_import = importlib.import_module
+
+        def fake_import(name: str, package: str | None = None) -> Any:
+            if name == "kitty.launch":
+                return fake_launch
+            if name == "kitty.types":
+                return fake_types
+            return real_import(name, package)
+
+        with (
+            patch("herdr.hub.manager.importlib.import_module", side_effect=fake_import),
+            patch("herdr.hub.manager.find_hc_binary", return_value="hc"),
         ):
-            # Programmatic dismissal (clicking behind Peek) must not reopen Hub.
-            self.assertTrue(hub.close_peek_in_os_window(7))
-            engine.on_close(peek_win, {})
-            self.assertEqual(scheduled, [])
+            win = hub.open_peek_in_tm(tm, "t1")
+            self.assertIs(win, peek_win)
+            tab.set_float_hidden.assert_not_called()
+            self.assertIn("--type=overlay", fake_launch.parse_launch_args.call_args.args[0])
+            self.assertIs(fake_launch.launch.call_args.kwargs["overlay_target"], hub_win)
+            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _PEEK_FLOAT_SPEC)
 
-            # Natural exit (Ctrl+\ detach) reopens Hub on the next tick once Peek is gone.
-            tm.os_window_floats = []
+            # Closing Peek overlay restores Hub's borderless spec while keeping hidden=False.
+            engine = HerdrEngine.__new__(HerdrEngine)
+            engine.hub = hub
             engine.on_close(peek_win, {})
-            self.assertEqual(len(scheduled), 1)
-            scheduled[0](1)
-            hub.show_in_tm.assert_called_once_with(tm, view="tree")
-            engine._hub_bridge.notify_hub_shown.assert_called_once_with(
-                hub_win, needs_shown=True, view="tree"
-            )
-            engine._bar_bridge.schedule_push.assert_called_once_with(tm)
+            restored = tab.set_float_spec.call_args.args[1]
+            self.assertEqual(restored.raw, _FLOAT_SPEC)
+            self.assertFalse(restored.hidden)
+
+            # If Hub was hidden before Peek finished closing, restore preserves hidden=True.
+            hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=True)
+            engine.on_close(peek_win, {})
+            restored_hidden = tab.set_float_spec.call_args.args[1]
+            self.assertEqual(restored_hidden.raw, _FLOAT_SPEC)
+            self.assertTrue(restored_hidden.hidden)
 
 
 if __name__ == "__main__":

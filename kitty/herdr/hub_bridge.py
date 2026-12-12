@@ -164,6 +164,11 @@ class HubBridge:
             if hub_win is None or not self._hub.is_float_visible(hub_win):
                 self._clear_hub_inspect_target(hub_wid)
                 continue
+            tm = self._windows.window_tm(hub_win)
+            if tm is not None and self._hub.is_peek_window(
+                getattr(tm, "active_window", None)
+            ):
+                continue
             self._push_preview(hub_wid, target_wid, force=False)
         if not self._inspect_targets:
             self._stop_preview_timer()

@@ -330,10 +330,14 @@ impl HubController {
     }
 
     pub fn run_action(&mut self, action: HubAction, ok_note: impl Into<String>) {
+        if matches!(action, HubAction::Peek { .. }) {
+            self.clear_hover();
+            self.emit_action(action);
+            return;
+        }
         if matches!(
             action,
             HubAction::Back
-                | HubAction::Peek { .. }
                 | HubAction::Focus { .. }
                 | HubAction::Open { .. }
                 | HubAction::Attach { .. }
@@ -2019,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn native_float_peek_hides_hub_and_emits_peek_action() {
+    fn peek_preserves_hub_state_and_emits_peek_action() {
         let mut ctrl = HubController::new("inbox");
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("inbox"))));
         render_and_commit(&mut ctrl, 100, 20);
@@ -2031,26 +2035,31 @@ mod tests {
                 }
         }));
 
-        // Press `p` on inbox entry `osc:10:` (hc_id = "t1") -> clears inspect, hides Hub, emits `peek`.
+        // Press `p` on inbox entry `osc:10:` (hc_id = "t1") -> emits `peek` while keeping Hub state.
+        let prev_sel = ctrl.selected_key.clone();
         assert!(!ctrl.handle_char('p'));
-        assert!(ctrl.hiding);
+        assert!(!ctrl.hiding);
+        assert_eq!(ctrl.selected_key, prev_sel);
         assert_eq!(ctrl.mode, Mode::Normal);
         let acts = ctrl.take_actions();
         assert_eq!(
             acts.iter().map(|a| &a.action).collect::<Vec<_>>(),
-            vec![
-                &HubAction::Inspect { window_id: None },
-                &HubAction::Peek { hc_id: "t1".into() },
-            ]
+            vec![&HubAction::Peek { hc_id: "t1".into() }]
         );
 
-        // Re-open in tree view, move to right tile (`t1`) and right-click -> emits `peek` + hides.
+        // In tree view, right-clicking a pane tile emits `peek` without hiding or moving selection.
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
         render_and_commit(&mut ctrl, 100, 20);
+        assert!(ctrl.handle_char('l'));
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert_eq!(ctrl.detail_sel_idx, 1);
         ctrl.take_actions();
-        let tile = ctrl.hit_map.tiles[0].clone();
+        let tile = ctrl.hit_map.tiles[1].clone();
         assert!(!ctrl.handle_click(tile.rect.x, tile.rect.y, true));
-        assert!(ctrl.hiding);
+        assert!(!ctrl.hiding);
+        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert_eq!(ctrl.detail_sel_idx, 1);
         let acts = ctrl.take_actions();
         assert_eq!(
             acts.last().unwrap().action,
