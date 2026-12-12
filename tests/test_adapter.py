@@ -197,6 +197,54 @@ class PreviewTests(unittest.TestCase):
             bridge.notify_hub_hidden(hub_win)
             cancel_timer.assert_called_once_with(777)
 
+    def test_peek_close_returns_to_hub_unless_dismissed(self) -> None:
+        from herdr.common import USER_VAR_HC_PEEK
+        from herdr.engine import HerdrEngine
+        from herdr.hub.manager import HubWindowManager
+
+        peek_win = SimpleNamespace(
+            id=50, os_window_id=7, user_vars={USER_VAR_HC_PEEK: "1"}
+        )
+        hub_win = SimpleNamespace(id=51, os_window_id=7, user_vars={})
+        tm = SimpleNamespace(os_window_id=7, tabs=[Mock()], os_window_floats=[[peek_win]])
+        boss = SimpleNamespace(
+            os_window_map={7: tm},
+            all_tab_managers=[tm],
+            mark_window_for_close=Mock(),
+        )
+        hub = HubWindowManager(boss)
+        hub.set_view_for_os_window(7, "tree")
+        hub.show_in_tm = Mock(return_value=(hub_win, True))  # type: ignore[method-assign]
+
+        engine = HerdrEngine.__new__(HerdrEngine)
+        engine.boss = boss
+        engine.hub = hub
+        engine.windows = Mock(is_detaching=Mock(return_value=False))
+        engine._hub_bridge = Mock()
+        engine._bar_bridge = Mock()
+        engine._shutting_down = False
+
+        scheduled: list[Any] = []
+        with patch(
+            "herdr.engine.schedule_kitty_timer",
+            side_effect=lambda _delay, cb: scheduled.append(cb),
+        ):
+            # Programmatic dismissal (clicking behind Peek) must not reopen Hub.
+            self.assertTrue(hub.close_peek_in_os_window(7))
+            engine.on_close(peek_win, {})
+            self.assertEqual(scheduled, [])
+
+            # Natural exit (Ctrl+\ detach) reopens Hub on the next tick once Peek is gone.
+            tm.os_window_floats = []
+            engine.on_close(peek_win, {})
+            self.assertEqual(len(scheduled), 1)
+            scheduled[0](1)
+            hub.show_in_tm.assert_called_once_with(tm, view="tree")
+            engine._hub_bridge.notify_hub_shown.assert_called_once_with(
+                hub_win, needs_shown=True, view="tree"
+            )
+            engine._bar_bridge.schedule_push.assert_called_once_with(tm)
+
 
 if __name__ == "__main__":
     unittest.main()

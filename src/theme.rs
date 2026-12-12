@@ -454,7 +454,7 @@ pub fn state_color(state: &str) -> Color {
     match state {
         "blocked" => YELLOW,
         "error" => RED,
-        "working" => CYAN,
+        "working" => BLUE,
         "done" => GREEN,
         "idle" => OV0,
         _ => OV1,
@@ -463,7 +463,7 @@ pub fn state_color(state: &str) -> Color {
 
 pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
     match state {
-        "working" => (spinner_glyph(frame), CYAN),
+        "working" => (spinner_glyph(frame), BLUE),
         "blocked" => (ICON_WARN.to_owned(), pulse_yellow(frame)),
         "error" => (ICON_ERR.to_owned(), RED),
         "done" => (ICON_CHECK.to_owned(), GREEN),
@@ -505,18 +505,15 @@ pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
     (ICON_TERM, OV1)
 }
 
-/// Return the status color for active OSC 7501 states so backgrounds, highlights,
-/// and selection bars stay color-synced across columns.
+/// Return the alert tint color for states that warrant a tinted card background.
 pub fn status_accent(state: &str) -> Option<Color> {
-    matches!(state, "blocked" | "error" | "working" | "done").then(|| state_color(state))
+    matches!(state, "blocked" | "error").then(|| state_color(state))
 }
 
 pub fn surface_bg(
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
-    is_active: bool,
-    is_offline: bool,
     accent: Option<Color>,
 ) -> Color {
     if let Some(col) = accent {
@@ -526,18 +523,19 @@ pub fn surface_bg(
         if is_hov {
             return blend(col, 0.20);
         }
-        return blend(col, if is_active { 0.15 } else { 0.10 });
+        return blend(col, 0.12);
     }
     if is_sel {
-        return blend(CYAN, if col_focused { 0.22 } else { 0.10 });
+        return if col_focused {
+            blend(CYAN, 0.24)
+        } else {
+            SURFACE0
+        };
     }
     if is_hov {
-        return blend(CYAN, 0.13);
+        return blend(CYAN, 0.14);
     }
-    if is_offline {
-        return blend(RED, 0.08);
-    }
-    if is_active { TILE_ACTIVE_BG } else { TILE_BG }
+    TILE_BG
 }
 
 pub fn box_gutter(
@@ -554,7 +552,7 @@ pub fn box_gutter(
             Some(col) if col_focused => col,
             Some(col) => blend(col, 0.58),
             None if col_focused => CYAN,
-            None => SURFACE2,
+            None => OV1,
         };
         return vec![span_full(" ▎ ", Some(bar), Some(bg), true, seam)];
     }
@@ -594,8 +592,9 @@ pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
     let cap_bg = blend(color, 0.22);
     let body_bg = blend(color, 0.12);
     let safe_label = ensure_pua_cow(label);
+    let pad = if icon.ends_with(' ') { "" } else { " " };
     vec![
-        span_styled(format!(" {icon}"), Some(color), Some(cap_bg), false),
+        span_styled(format!(" {icon}{pad}"), Some(color), Some(cap_bg), false),
         span_styled(format!(" {safe_label} "), Some(TEXT), Some(body_bg), false),
     ]
 }
@@ -798,12 +797,21 @@ mod tests {
         assert_eq!(truncate("\u{f0e8} hello", 2), "…");
         assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
         assert_eq!(truncate("\u{f0e8} hello", 5), "\u{f0e8} he…");
+        assert_eq!(chip_spans("●", "t6x", GREEN)[0].content.as_ref(), " ● ");
+        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[0].content.as_ref(), " \u{f0256} ");
     }
 
     #[test]
     fn blend_rgb_against_base() {
         assert_eq!(blend(PEACH, 0.08), Color::Rgb(0x24, 0x1e, 0x24));
         assert_eq!(blend(CYAN, 0.22), Color::Rgb(0x2e, 0x3f, 0x44));
+        assert_eq!(status_accent("working"), None);
+        assert_eq!(status_accent("done"), None);
+        assert_eq!(status_accent("blocked"), Some(YELLOW));
+        assert_eq!(status_accent("error"), Some(RED));
+        assert_eq!(surface_bg(false, false, false, None), TILE_BG);
+        assert_eq!(surface_bg(true, false, false, None), SURFACE0);
+        assert_eq!(surface_bg(true, true, false, None), blend(CYAN, 0.24));
     }
 
     #[test]

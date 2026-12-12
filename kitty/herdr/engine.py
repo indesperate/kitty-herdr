@@ -175,6 +175,28 @@ class HerdrEngine:
             toggle=toggle, view=view, source_window_id=source_window_id
         )
 
+    def _schedule_hub_return_after_peek(self, os_wid: int) -> None:
+        def _reopen(_timer_id: Any = None) -> None:
+            if self._shutting_down:
+                return
+            tm = self.boss.os_window_map.get(os_wid)
+            if (
+                tm is None
+                or self.windows.is_detaching(tm)
+                or not getattr(tm, "tabs", ())
+                or self.hub.has_peek_in_os_window(os_wid)
+            ):
+                return
+            target_view = self.hub.view_for_os_window(os_wid)
+            win, needs_shown = self.hub.show_in_tm(tm, view=target_view)
+            if win is not None:
+                self._hub_bridge.notify_hub_shown(
+                    win, needs_shown=needs_shown, view=target_view
+                )
+                self._bar_bridge.schedule_push(tm)
+
+        schedule_kitty_timer(0.0, _reopen)
+
     def jump_to_attention(
         self,
         source_window_id: int | None = None,
@@ -367,6 +389,10 @@ class HerdrEngine:
             self.hub.note_toast_closed(int(window.os_window_id))
             return
         if self.hub.is_peek_window(window):
+            wid = int(window.id)
+            os_wid = int(window.os_window_id)
+            if not self.hub.consume_dismissed_peek(wid) and not self._shutting_down:
+                self._schedule_hub_return_after_peek(os_wid)
             return
         wid = int(window.id)
         win_key, hc_id = self.windows.ensure_bound(window)

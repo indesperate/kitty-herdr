@@ -56,6 +56,7 @@ class HubWindowManager:
         self._os_window_views: dict[int, str] = {}
         self._launching_bar_os_wids: set[int] = set()
         self._launching_toast_os_wids: set[int] = set()
+        self._dismissed_peek_wids: set[int] = set()
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -273,11 +274,22 @@ class HubWindowManager:
             self.boss.focus_os_window(os_wid)
         return win
 
+    def has_peek_in_os_window(self, os_wid: int) -> bool:
+        tm = self.boss.os_window_map.get(os_wid)
+        return any(self.is_peek_window(w) for w in self._iter_tm_floats(tm))
+
+    def consume_dismissed_peek(self, wid: int) -> bool:
+        if wid in self._dismissed_peek_wids:
+            self._dismissed_peek_wids.discard(wid)
+            return True
+        return False
+
     def close_peek_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
         closed = False
         for win in list(self._iter_tm_floats(tm)):
             if self.is_peek_window(win):
+                self._dismissed_peek_wids.add(int(win.id))
                 self.boss.mark_window_for_close(win)
                 closed = True
         return closed

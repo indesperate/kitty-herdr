@@ -103,7 +103,7 @@ fn global_status_spans(
     }
     if working > 0 {
         items.push(vec![
-            T::span_fg(T::spinner_glyph(frame), T::CYAN),
+            T::span_fg(T::spinner_glyph(frame), T::BLUE),
             T::span_fg(working.to_string(), T::SUB1),
         ]);
     }
@@ -134,15 +134,18 @@ fn icon_rule_spans(
     icon_bold: bool,
     rule_col: Color,
 ) -> Vec<Span<'static>> {
+    let extra = usize::from(!icon.ends_with(' '));
     let iw = T::display_width(icon);
-    if width < 3 + iw {
+    if width < 2 + iw + extra {
         return vec![T::span_fg("─".repeat(width), rule_col)];
     }
     let mut segs = vec![
         T::span_fg("─ ", rule_col),
         T::span_styled(icon, Some(icon_col), None, icon_bold),
-        Span::raw(" "),
     ];
+    if extra > 0 {
+        segs.push(Span::raw(" "));
+    }
     let fill = width.saturating_sub(T::spans_width(&segs));
     segs.push(T::span_fg("─".repeat(fill), rule_col));
     segs
@@ -181,11 +184,14 @@ fn icon_status_rule_spans(
         return icon_rule_spans(width, icon, icon_col, icon_bold, rule_col);
     };
     let mut left = Vec::new();
+    let extra = usize::from(!icon.ends_with(' '));
     let iw = T::display_width(icon);
-    if width >= 3 + iw {
+    if width >= 2 + iw + extra {
         left.push(T::span_fg("─ ", rule_col));
         left.push(T::span_styled(icon, Some(icon_col), None, icon_bold));
-        left.push(Span::raw(" "));
+        if extra > 0 {
+            left.push(Span::raw(" "));
+        }
     }
     let mut right = vec![Span::raw(" ")];
     right.extend(st);
@@ -728,7 +734,7 @@ fn render_left_pane(
                     .map(|(st, _)| st.as_str()),
             );
             let accent = T::status_accent(sess_st);
-            let bg = T::surface_bg(is_sel, left_active, is_hov, is_open, false, accent);
+            let bg = T::surface_bg(is_sel, left_active, is_hov, accent);
             let gutter = T::box_gutter(
                 r.digit,
                 is_sel,
@@ -788,7 +794,7 @@ fn render_left_pane(
             (drawn, has_delete)
         } else {
             let accent = T::status_accent(&e.state);
-            let bg = T::surface_bg(is_sel, left_active, is_hov, e.is_open(), false, accent);
+            let bg = T::surface_bg(is_sel, left_active, is_hov, accent);
             let gutter = T::box_gutter(
                 r.digit,
                 is_sel,
@@ -939,13 +945,13 @@ fn render_left_pane(
         };
         let div_y = area.y + cur_y;
         hit_map.inbox_div_y = Some(div_y);
-        let mut div = vec![
-            T::span_fg("─ ", T::DIVIDER),
-            T::span_styled(T::ICON_PROGRAMS, Some(prog_col), None, !in_tree),
-            Span::raw(" "),
-        ];
-        let fill = (area.width as usize).saturating_sub(T::spans_width(&div));
-        div.push(T::span_fg("─".repeat(fill), T::DIVIDER));
+        let div = icon_rule_spans(
+            area.width as usize,
+            T::ICON_PROGRAMS,
+            prog_col,
+            !in_tree,
+            T::DIVIDER,
+        );
         T::render_spans(buf, area.x, div_y, area.width, div, None, None);
         cur_y += 1;
     }
@@ -1148,9 +1154,9 @@ fn build_inspector_header(
     let hc_max = (width / 2).saturating_sub(8).max(4);
     if !hc_id.is_empty() && width >= 14 {
         let (st_icon, st_col) = if is_open {
-            ("●", T::GREEN)
+            ("● ", T::GREEN)
         } else {
-            ("○", T::OV1)
+            ("○ ", T::OV1)
         };
         left.push(Span::raw(" "));
         left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
@@ -2827,7 +2833,7 @@ mod tests {
         let edge_cell = &buf_live[(t2_tile.rect.x, cy)];
         assert_eq!(edge_cell.symbol(), "▎");
         assert_eq!(edge_cell.fg, T::YELLOW);
-        assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.15));
+        assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.16));
 
         // Focusing tile 3 (`t3`, error) switches inspected_window_id to 3 and renders cargo error + preview.
         ctrl.focus_col = FocusCol::Right;
