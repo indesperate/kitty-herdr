@@ -94,7 +94,6 @@ struct AnsiLineBuilder {
     max_width: usize,
     col: usize,
     spans: Vec<Span<'static>>,
-    pending_pua_space: bool,
 }
 
 impl AnsiLineBuilder {
@@ -120,22 +119,14 @@ impl vte::Perform for AnsiLineBuilder {
         if self.col >= self.max_width {
             return;
         }
-        if std::mem::take(&mut self.pending_pua_space) && c != ' ' {
-            self.push_char(' ', 1);
-            if self.col >= self.max_width {
-                return;
-            }
-        }
         let w = T::char_width(c);
         if w > 0 {
             self.push_char(c, w);
-            self.pending_pua_space = T::is_pua(c);
         }
     }
 
     fn execute(&mut self, byte: u8) {
         if byte == b'\t' && self.col < self.max_width {
-            self.pending_pua_space = false;
             for _ in 0..(4 - (self.col % 4)).min(self.max_width - self.col) {
                 self.push_char(' ', 1);
             }
@@ -166,12 +157,8 @@ pub fn parse_ansi_line(raw: &str, max_width: usize, default_bg: Color) -> Vec<Sp
         max_width,
         col: 0,
         spans: Vec::new(),
-        pending_pua_space: false,
     };
     vte::Parser::new().advance(&mut builder, raw.as_bytes());
-    if builder.pending_pua_space && builder.col < max_width {
-        builder.push_char(' ', 1);
-    }
     builder.spans
 }
 
@@ -210,5 +197,21 @@ mod tests {
         assert_eq!(text, "hi  worl");
         assert_eq!(spans[0].style.fg, Some(T::TILE_BG));
         assert_eq!(spans[0].style.bg, Some(T::TEXT));
+    }
+
+    #[test]
+    fn preserves_adjacent_powerline_and_pua_cells_without_injecting_spaces() {
+        let line = "\x1b[38;2;250;179;135m\x1b[48;2;249;226;175m\u{e0b0}\x1b[38;2;249;226;175m\x1b[48;2;166;227;161m\u{e0b0}\x1b[0m\u{e0c6}\u{e0c7}";
+        let spans = parse_ansi_line(line, 40, T::TILE_BG);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].content, "\u{e0b0}");
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(250, 179, 135)));
+        assert_eq!(spans[0].style.bg, Some(Color::Rgb(249, 226, 175)));
+        assert_eq!(spans[1].content, "\u{e0b0}");
+        assert_eq!(spans[1].style.fg, Some(Color::Rgb(249, 226, 175)));
+        assert_eq!(spans[1].style.bg, Some(Color::Rgb(166, 227, 161)));
+        assert_eq!(spans[2].content, "\u{e0c6}\u{e0c7}");
     }
 }

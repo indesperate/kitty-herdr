@@ -148,7 +148,10 @@ pub fn span_full(
 }
 
 pub fn is_pua(c: char) -> bool {
-    (c as u32) >= 0xE000
+    matches!(
+        c as u32,
+        0xE000..=0xE0AF | 0xE0D8..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
 }
 
 pub fn char_width(c: char) -> usize {
@@ -793,6 +796,11 @@ mod tests {
         assert_eq!(display_width(ICON_SESSIONS), 2);
         assert_eq!(display_width(ICON_PROGRAMS), 2);
         assert_eq!(ensure_pua_spacing("\u{f0e8}abc"), "\u{f0e8} abc");
+        assert_eq!(ensure_pua_spacing("\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}"), "\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}");
+        assert_eq!(char_width('\u{e0b0}'), 1);
+        assert_eq!(char_width('🚀'), 2);
+        assert_eq!(char_width('？'), 2);
+        assert_eq!(ensure_pua_spacing("🚀？"), "🚀？");
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("\u{f0e8} hello", 2), "…");
         assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
