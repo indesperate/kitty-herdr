@@ -10,6 +10,7 @@ pub struct ToastController {
     pub hovered: bool,
     pub pointer_hand: bool,
     pub dirty: bool,
+    pressed: Option<MouseBtn>,
     outgoing: Vec<ToastAction>,
 }
 
@@ -41,6 +42,7 @@ impl ToastController {
                         self.dirty = true;
                     }
                     self.pointer_hand = false;
+                    self.pressed = None;
                 }
                 _ => {}
             },
@@ -57,24 +59,34 @@ impl ToastController {
                     self.dirty = true;
                 }
                 self.pointer_hand = false;
+                self.pressed = None;
             }
             TermEvent::MouseClick { btn, .. } => match btn {
-                MouseBtn::Left => {
-                    if !self.state.addr.is_empty() {
-                        self.outgoing.push(ToastAction::JumpAttention {
-                            addr: self.state.addr.clone(),
-                        });
-                    }
-                }
-                MouseBtn::Right => {
-                    self.outgoing.push(ToastAction::DismissToast);
+                MouseBtn::Left | MouseBtn::Right => {
+                    self.pressed = Some(btn);
                 }
                 MouseBtn::Middle => {}
             },
+            TermEvent::MouseUp { btn, .. } => {
+                if self.pressed.take() == Some(btn) {
+                    match btn {
+                        MouseBtn::Left => {
+                            if !self.state.addr.is_empty() {
+                                self.outgoing.push(ToastAction::JumpAttention {
+                                    addr: self.state.addr.clone(),
+                                });
+                            }
+                        }
+                        MouseBtn::Right => {
+                            self.outgoing.push(ToastAction::DismissToast);
+                        }
+                        MouseBtn::Middle => {}
+                    }
+                }
+            }
             TermEvent::Key(_)
             | TermEvent::Text { .. }
             | TermEvent::MouseDrag { .. }
-            | TermEvent::MouseUp { .. }
             | TermEvent::MouseWheel { .. } => {}
         }
         false
@@ -441,6 +453,15 @@ mod tests {
             y: 1,
             btn: MouseBtn::Left,
         }));
+        assert!(
+            ctrl.take_actions().is_empty(),
+            "press alone must not jump while X11 pointer grab is active"
+        );
+        assert!(!ctrl.handle_event(TermEvent::MouseUp {
+            x: 5,
+            y: 1,
+            btn: MouseBtn::Left,
+        }));
         assert_eq!(
             ctrl.take_actions(),
             vec![ToastAction::JumpAttention {
@@ -448,13 +469,34 @@ mod tests {
             }]
         );
 
+        // Press then leave cancels the click on subsequent release.
         assert!(!ctrl.handle_event(TermEvent::MouseClick {
+            x: 5,
+            y: 1,
+            btn: MouseBtn::Left,
+        }));
+        assert!(!ctrl.handle_event(TermEvent::MouseLeave));
+        assert!(!ctrl.handle_event(TermEvent::MouseUp {
+            x: 5,
+            y: 1,
+            btn: MouseBtn::Left,
+        }));
+        assert!(ctrl.take_actions().is_empty());
+
+        assert!(!ctrl.handle_event(TermEvent::MouseClick {
+            x: 5,
+            y: 1,
+            btn: MouseBtn::Right,
+        }));
+        assert!(ctrl.take_actions().is_empty());
+        assert!(!ctrl.handle_event(TermEvent::MouseUp {
             x: 5,
             y: 1,
             btn: MouseBtn::Right,
         }));
         assert_eq!(ctrl.take_actions(), vec![ToastAction::DismissToast]);
 
+        assert!(!ctrl.handle_event(TermEvent::MouseMove { x: 5, y: 1 }));
         assert!(!ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Hidden))));
         assert!(!ctrl.hovered);
         assert!(!ctrl.pointer_hand);

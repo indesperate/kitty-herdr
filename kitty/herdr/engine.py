@@ -190,9 +190,13 @@ class HerdrEngine:
         addr = str(target_addr or "").strip()
         session = ""
         if not addr:
-            src_win, _ = self.windows.resolve_source(source_window_id)
+            src_win, src_tm = self.windows.resolve_source(source_window_id)
             if src_win is not None and self.hub.is_float_window(src_win):
-                active = self.boss.active_window
+                active = (
+                    getattr(src_tm, "active_window", None)
+                    if src_tm is not None
+                    else None
+                ) or self.boss.active_window
                 src_win = (
                     active
                     if active is not None and not self.hub.is_float_window(active)

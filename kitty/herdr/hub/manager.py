@@ -419,4 +419,4 @@ class HubWindowManager:
     def focus_session_and_hide_hub(self, target_os_wid: int) -> None:
         self.close_all_peeks()
         self.hide_all_floats()
-        self.boss.focus_os_window(target_os_wid)
+        self.boss.focus_os_window(target_os_wid, False)

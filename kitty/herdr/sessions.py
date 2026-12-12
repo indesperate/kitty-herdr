@@ -300,7 +300,7 @@ class SessionManager:
         if os_wid is not None:
             os_wid_int = int(os_wid)
             self._windows.note_last_session_os_window(os_wid_int)
-            boss.focus_os_window(os_wid_int)
+            boss.focus_os_window(os_wid_int, False)
             if (tm := boss.os_window_map.get(os_wid_int)) is not None:
                 self._notify_bar(tm)
 
