@@ -4,14 +4,13 @@ import importlib
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator
 
 HOME = os.path.expanduser("~")
 HUB_WIDTH_PCT = 80
@@ -47,44 +46,6 @@ WRAPPER_BIN_NAMES = frozenset(
     }
 )
 WRAPPER_TITLES = WRAPPER_BIN_NAMES | {"sh"}
-SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
-
-_ADJECTIVES = (
-    "amber",
-    "brisk",
-    "calm",
-    "cedar",
-    "clear",
-    "coral",
-    "crisp",
-    "dawn",
-    "ember",
-    "frost",
-    "ivory",
-    "lunar",
-    "misty",
-    "olive",
-    "quiet",
-    "swift",
-)
-_NOUNS = (
-    "brook",
-    "cliff",
-    "cloud",
-    "crane",
-    "finch",
-    "fjord",
-    "fox",
-    "grove",
-    "hawk",
-    "maple",
-    "otter",
-    "peak",
-    "pine",
-    "reef",
-    "river",
-    "stone",
-)
 
 
 class SessionKey(NamedTuple):
@@ -175,10 +136,6 @@ def find_ui_binary() -> str:
     )
 
 
-def random_session_name() -> str:
-    return f"{secrets.choice(_ADJECTIVES)}-{secrets.choice(_NOUNS)}"
-
-
 def validate_session_name(raw: str) -> str:
     name = raw.strip()
     if not name or ":" in name or "\n" in name or "\r" in name:
@@ -254,64 +211,6 @@ def decode_hub_osc_value(raw: str) -> dict[str, Any]:
 def addr_machine(address: str) -> str | None:
     if "/" in address:
         return address.partition("/")[0] or None
-    return None
-
-
-def qualify_address(address: str, machine: str | None) -> str:
-    if address and machine and "/" not in address:
-        return f"{machine}/{address}"
-    return address
-
-
-def term_cwd(term: dict[str, Any]) -> str:
-    fg = term.get("foreground")
-    fg_cwd = fg.get("cwd") if isinstance(fg, dict) else None
-    return str(fg_cwd or term.get("cwd") or "")
-
-
-def term_label_session(term: dict[str, Any]) -> str:
-    labels = term.get("labels")
-    if isinstance(labels, dict):
-        return str(labels.get(LABEL_KITTY_SESSION) or "")
-    return ""
-
-
-def term_is_live_with_pid(term: dict[str, Any]) -> bool:
-    return term.get("state") == "live" and term.get("pid") is not None
-
-
-def listing_terms_by_addr(listing: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    return {
-        str(t["address"]): t
-        for t in ((listing or {}).get("terminals") or ())
-        if isinstance(t, dict) and t.get("address")
-    }
-
-
-def listing_machine_states(listing: dict[str, Any] | None) -> dict[str, str]:
-    return {
-        str(m["name"]): str(m.get("state") or "")
-        for m in ((listing or {}).get("machines") or ())
-        if isinstance(m, dict) and m.get("name")
-    }
-
-
-def term_session_name(
-    addr: str, terms_by_addr: dict[str, dict[str, Any]]
-) -> str | None:
-    cur = addr
-    visited: set[str] = set()
-    while cur and cur not in visited:
-        visited.add(cur)
-        info = terms_by_addr.get(cur)
-        if info is None:
-            break
-        if name := term_label_session(info):
-            return name
-        raw_parent = info.get("parent")
-        if not raw_parent:
-            break
-        cur = qualify_address(str(raw_parent), addr_machine(cur))
     return None
 
 
@@ -422,41 +321,3 @@ def pane_launch_args(key: SessionKey, hc_id: str, cwd: str | None) -> list[str]:
     if not key.machine and cwd and os.path.isdir(cwd):
         args.append(f"--cwd={cwd}")
     return args
-
-
-def _argv_program_title(argv: Sequence[Any] | None) -> str:
-    if not argv:
-        return ""
-    parts = [str(x).strip() for x in argv if str(x).strip()]
-    if not parts:
-        return ""
-    prog = os.path.basename(parts[0]).lstrip("-")
-    if prog in SHELL_BIN_NAMES and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
-        cmd_line = " ".join(parts[2].split())
-        if cmd_line:
-            return cmd_line[:40]
-    if prog in WRAPPER_BIN_NAMES:
-        return ""
-    return prog
-
-
-def term_window_titles(
-    term: dict[str, Any] | None,
-    *,
-    fallback_argv: Sequence[Any] = (),
-    fallback: str = "",
-) -> tuple[str, str]:
-    info = term if isinstance(term, dict) else {}
-    live_title = " ".join(str(info.get("title") or "").split())
-    fg = info.get("foreground")
-    fg_argv = fg.get("argv") if isinstance(fg, dict) else None
-    root_argv = info.get("argv")
-
-    fg_prog = _argv_program_title(fg_argv if isinstance(fg_argv, list) else None)
-    root_prog = _argv_program_title(root_argv if isinstance(root_argv, list) else None)
-    fb_prog = _argv_program_title(fallback_argv)
-    fb_clean = " ".join(fallback.split())
-
-    default_title = root_prog or fb_prog or fg_prog or fb_clean
-    initial_title = live_title or fg_prog or default_title
-    return default_title, initial_title

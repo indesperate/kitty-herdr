@@ -9,12 +9,9 @@ from .common import (
     SessionKey,
     SessionSnapshot,
     addr_machine,
-    listing_machine_states,
-    listing_terms_by_addr,
     log_kitty_error,
+    parse_session_spec,
     snapshot_layout_payload,
-    term_is_live_with_pid,
-    term_session_name,
 )
 from .rpc import HerdrClient
 
@@ -199,13 +196,15 @@ class RecoveryManager:
         *,
         cwd: str | None = None,
         title: str | None = None,
-        term: dict[str, Any] | None = None,
+        default_title: str | None = None,
+        initial_title: str | None = None,
     ) -> Any:
-        if term is None and not title:
+        if not default_title and not title:
             with suppress(*RECOVERABLE_ERRORS):
                 info = self._client.terminal_info(hc_id, session=key.display)
-                if info is not None and isinstance(info.get("terminal"), dict):
-                    term = info["terminal"]
+                if info is not None:
+                    default_title = str(info.get("default_title") or "") or None
+                    initial_title = str(info.get("initial_title") or "") or None
         return self._windows.launch_hc_window(
             key,
             hc_id,
@@ -213,7 +212,8 @@ class RecoveryManager:
             location="tab",
             src_win=self._windows.anchor_window_in_tm(tm),
             title=title,
-            term=term,
+            default_title=default_title,
+            initial_title=initial_title,
         )
 
     def on_terminal_restarted(self, addr: str) -> None:
@@ -243,17 +243,24 @@ class RecoveryManager:
             self._resync_pending = True
             return
 
+        dropped_panes = {
+            k.display: sorted(addrs)
+            for k, addrs in self._dropped_panes.items()
+            if addrs
+        }
+        dropped_sessions = [k.display for k in self._recently_dropped_sessions]
+
         def _finish() -> None:
             self._resync_req_id = None
             if self._resync_pending and not self._is_shutting_down():
                 self._resync_pending = False
                 self.on_missed_resync()
 
-        def _on_reply(listing: Any) -> None:
+        def _on_reply(plan: Any) -> None:
             try:
-                if self._is_shutting_down() or not isinstance(listing, dict):
+                if self._is_shutting_down() or not isinstance(plan, dict):
                     return
-                self._apply_resync_listing(listing)
+                self._apply_recovery_plan(plan)
             finally:
                 _finish()
 
@@ -263,50 +270,53 @@ class RecoveryManager:
             _finish()
 
         try:
-            self._resync_req_id = self._client.call_async(
-                "terminal.list",
-                {"all": True},
+            self._resync_req_id = self._client.plan_recovery_async(
+                dropped_panes,
+                dropped_sessions,
                 on_reply=_on_reply,
                 on_error=_on_error,
             )
         except Exception as exc:  # noqa: BLE001
             _on_error(exc)
 
-    def _apply_resync_listing(self, listing: dict[str, Any]) -> None:
+    def _apply_recovery_plan(self, plan: dict[str, Any]) -> None:
         self._windows.flush_pending_tags()
         self._prune_dropped_sessions()
-        all_terms = listing_terms_by_addr(listing)
-        machines = listing_machine_states(listing)
-        for key, dropped_addrs in list(self._dropped_panes.items()):
-            if key.machine is not None and machines.get(key.machine) != "connected":
+        for item in plan.get("reattach") or ():
+            if not isinstance(item, dict):
+                continue
+            raw_sess = str(item.get("session") or "")
+            addr = str(item.get("addr") or "")
+            if not raw_sess or not addr:
+                continue
+            try:
+                key = parse_session_spec(raw_sess)
+            except ValueError:
+                continue
+            dropped_addrs = self._dropped_panes.get(key)
+            if not dropped_addrs or addr not in dropped_addrs:
                 continue
             tm = self._windows.find_open_session_tm(key)
             if tm is None:
                 continue
-            for addr in list(dropped_addrs):
-                info = all_terms.get(addr)
-                if info is not None and term_is_live_with_pid(info):
-                    dropped_addrs.discard(addr)
-                    if self._windows.find_window_by_hc_id(addr) is None:
-                        self.reattach_pane_in_tm(
-                            tm,
-                            key,
-                            addr,
-                            term=info,
-                        )
+            dropped_addrs.discard(addr)
             if not dropped_addrs:
                 self._dropped_panes.pop(key, None)
+            if self._windows.find_window_by_hc_id(addr) is None:
+                self.reattach_pane_in_tm(
+                    tm,
+                    key,
+                    addr,
+                    default_title=str(item.get("default_title") or "") or None,
+                    initial_title=str(item.get("initial_title") or "") or None,
+                )
 
-        for key in list(self._recently_dropped_sessions):
-            if key.machine is not None and machines.get(key.machine) != "connected":
+        for raw_sess in plan.get("reopen_sessions") or ():
+            try:
+                key = parse_session_spec(str(raw_sess or ""))
+            except ValueError:
                 continue
-            has_live = any(
-                addr_machine(addr) == key.machine
-                and term_session_name(addr, all_terms) == key.name
-                and term_is_live_with_pid(info)
-                for addr, info in all_terms.items()
-            )
-            if has_live:
+            if key in self._recently_dropped_sessions:
                 self.clear_session_recovery(key)
                 self._open_session(key)
         self._sync_pending_recovery()

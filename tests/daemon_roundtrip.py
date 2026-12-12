@@ -1325,6 +1325,52 @@ def main() -> None:
             assert srv.terminal_list_calls == list_before_plan, (
                 "planning ops should run from EventLines RAM with 0 terminal.list RPCs"
             )
+
+            # Daemon-owned terminal_run title resolution & plan_recovery resync planning
+            spawned = client.terminal_run(
+                machine=None,
+                name="work",
+                session="work",
+                argv=["/bin/sh", "-c", "cargo   check"],
+                cwd="/tmp/work",
+                size=(100, 30),
+                keep=False,
+                rm=True,
+            )
+            assert spawned.get("address"), f"missing spawned address: {spawned!r}"
+            assert spawned.get("default_title") == "cargo check", (
+                f"expected Rust argv title 'cargo check', got {spawned!r}"
+            )
+            assert spawned.get("initial_title") == "shell"
+
+            rec_box: list[Any] = []
+            client.plan_recovery_async(
+                {"work": ["t1"], "offline:dead": ["offline/t9"]},
+                ["vps:api", "offline:dead"],
+                on_reply=rec_box.append,
+                on_error=rec_box.append,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not rec_box:
+                fake_boss.pump_main_loop(0.05)
+            assert len(rec_box) == 1 and isinstance(rec_box[0], dict), (
+                f"plan_recovery_async failed: {rec_box!r}"
+            )
+            assert rec_box[0]["reattach"] == [
+                {
+                    "session": "work",
+                    "addr": "t1",
+                    "default_title": "nvim",
+                    "initial_title": "nvim",
+                }
+            ], f"unexpected reattach plan: {rec_box[0]!r}"
+            assert rec_box[0]["reopen_sessions"] == ["vps:api"], (
+                f"unexpected reopen_sessions: {rec_box[0]!r}"
+            )
+            assert srv.terminal_list_calls == list_before_plan, (
+                "plan_recovery_async should run from EventTracker RAM with 0 terminal.list RPCs"
+            )
+
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
 
             # 9. First-launch sync-before-start & inject_peer fallback regressions

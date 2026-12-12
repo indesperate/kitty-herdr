@@ -34,20 +34,6 @@ class HerdrClient:
     def close(self) -> None:
         self.transport.close()
 
-    def call(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        timeout: float | None = None,
-    ) -> Any:
-        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
-        return self.transport.request_sync(
-            "rpc",
-            {"method": method, "params": {} if params is None else params},
-            timeout=eff_timeout,
-        )
-
     def call_async(
         self,
         method: str,
@@ -65,21 +51,6 @@ class HerdrClient:
             on_error=on_error,
             timeout=eff_timeout,
         )
-
-    def _call_dict(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        res = self.call(method, params, timeout=timeout)
-        return res if isinstance(res, dict) else {}
-
-    def terminal_get(
-        self, terminal: str, *, timeout: float | None = None
-    ) -> dict[str, Any]:
-        return self._call_dict("terminal.get", {"terminal": terminal}, timeout=timeout)
 
     def terminal_label_async(
         self,
@@ -99,54 +70,72 @@ class HerdrClient:
         )
 
     @staticmethod
-    def _terminal_run_params(
+    def _terminal_run_payload(
         *,
+        machine: str | None = None,
+        name: str = "",
+        session: str = "",
         argv: list[str] | None = None,
+        fallback_argv: list[str] | None = None,
         cwd: str | None = None,
-        on: str | None = None,
-        labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
         keep: bool = True,
         rm: bool = True,
     ) -> dict[str, Any]:
-        return {
-            "no_parent": True,
+        payload: dict[str, Any] = {
+            "machine": machine,
+            "name": name,
+            "session": session,
+            "argv": argv or [],
+            "fallback_argv": fallback_argv or [],
+            "cwd": cwd,
             "keep": keep,
             "rm": rm,
-            "on": on,
-            "argv": argv or [],
-            "line": None,
-            "cwd": cwd,
-            "env": {},
-            "labels": labels or {},
-            "size": {"cols": size[0], "rows": size[1]} if size else None,
         }
+        if size is not None:
+            payload["cols"] = size[0]
+            payload["rows"] = size[1]
+        return payload
 
     def terminal_run(
         self,
         *,
+        machine: str | None = None,
+        name: str = "",
+        session: str = "",
         argv: list[str] | None = None,
+        fallback_argv: list[str] | None = None,
         cwd: str | None = None,
-        on: str | None = None,
-        labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
         keep: bool = True,
         rm: bool = True,
     ) -> dict[str, Any]:
-        return self._call_dict(
-            "terminal.run",
-            self._terminal_run_params(
-                argv=argv, cwd=cwd, on=on, labels=labels, size=size, keep=keep, rm=rm
+        res = self.transport.request_sync(
+            "terminal_run",
+            self._terminal_run_payload(
+                machine=machine,
+                name=name,
+                session=session,
+                argv=argv,
+                fallback_argv=fallback_argv,
+                cwd=cwd,
+                size=size,
+                keep=keep,
+                rm=rm,
             ),
+            timeout=self.DEFAULT_TIMEOUT,
         )
+        return res if isinstance(res, dict) else {}
 
     def terminal_run_async(
         self,
         *,
+        machine: str | None = None,
+        name: str = "",
+        session: str = "",
         argv: list[str] | None = None,
+        fallback_argv: list[str] | None = None,
         cwd: str | None = None,
-        on: str | None = None,
-        labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
         keep: bool = True,
         rm: bool = True,
@@ -154,14 +143,41 @@ class HerdrClient:
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        return self.call_async(
-            "terminal.run",
-            self._terminal_run_params(
-                argv=argv, cwd=cwd, on=on, labels=labels, size=size, keep=keep, rm=rm
+        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
+        return self.transport.request_async(
+            "terminal_run",
+            self._terminal_run_payload(
+                machine=machine,
+                name=name,
+                session=session,
+                argv=argv,
+                fallback_argv=fallback_argv,
+                cwd=cwd,
+                size=size,
+                keep=keep,
+                rm=rm,
             ),
             on_reply=on_reply,
             on_error=on_error,
-            timeout=timeout,
+            timeout=eff_timeout,
+        )
+
+    def plan_recovery_async(
+        self,
+        dropped_panes: dict[str, list[str]],
+        dropped_sessions: list[str],
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "plan_recovery",
+            {
+                "dropped_panes": dropped_panes,
+                "dropped_sessions": dropped_sessions,
+            },
+            on_reply=on_reply,
+            on_error=on_error,
         )
 
     def terminal_kill_async(

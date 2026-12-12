@@ -2,7 +2,7 @@ use crate::daemon::store::LABEL_KITTY_SESSION;
 use crate::daemon::transport::{
     PROTOCOL_GENERATION, find_hc_binary, parse_rpc_error, resolve_socket_path,
 };
-use crate::protocol::{argv_program_title, term_window_titles};
+use crate::protocol::{format_session_display, term_window_titles_with_argv};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::Args;
 use serde_json::{Value, json};
@@ -84,9 +84,8 @@ pub fn extract_initial_title(
     machine: &str,
     session: &str,
 ) -> String {
-    let fallback = argv_program_title(fallback_argv)
-        .unwrap_or_else(|| crate::protocol::format_session_display(Some(machine), session));
-    term_window_titles(Some(term), &fallback).1
+    let sess_disp = format_session_display(Some(machine), session);
+    term_window_titles_with_argv(Some(term), fallback_argv, &sess_disp).1
 }
 
 /// Format Kitty `OSC 1337 SetUserVar` (`hc_id`, `hc_session`) and `OSC 0` title sequences.

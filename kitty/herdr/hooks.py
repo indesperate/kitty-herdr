@@ -5,7 +5,6 @@ import os
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
-    LABEL_KITTY_SESSION,
     RECOVERABLE_ERRORS,
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
@@ -19,7 +18,6 @@ from .common import (
     kitty_fdt,
     make_attach_exec_prefix,
     parse_session_spec,
-    term_window_titles,
 )
 from .engine import get_engine
 from .rpc import find_hc_binary
@@ -111,16 +109,20 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         # Remote panes run `terminal.run` inside the child PTY via `launch-pane`
         # so SSH latency never blocks Kitty's GUI thread.
         ui_bin = find_ui_binary()
-        default_title, initial_title = term_window_titles(
-            None, fallback_argv=ctx.argv or (), fallback=key.display
+        placeholder = (
+            os.path.basename(str(ctx.argv[0])).lstrip("-")
+            if (not ctx.is_default_shell and ctx.argv)
+            else ""
         )
+        if not placeholder or placeholder in WRAPPER_BIN_NAMES:
+            placeholder = key.display
         engine.windows.register_pending_tag(
             int(ctx.window_id or 0),
             key,
             "",
             is_os_window=is_os_window,
-            default_title=default_title,
-            initial_title=initial_title,
+            default_title=placeholder,
+            initial_title=placeholder,
         )
         cmd = [
             ui_bin,
@@ -144,18 +146,19 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     hc_bin = find_hc_binary()
     run_argv = None if ctx.is_default_shell else (list(ctx.argv) or None)
     created = engine.client.terminal_run(
-        on=None,
+        machine=None,
+        name=key.name,
+        session=key.display,
         argv=run_argv,
+        fallback_argv=[str(x) for x in (ctx.argv or ())],
         cwd=real_cwd,
-        labels={LABEL_KITTY_SESSION: key.name},
         size=size,
         keep=run_argv is None,
         rm=True,
     )
     address = str(created["address"])
-    default_title, initial_title = term_window_titles(
-        created, fallback_argv=ctx.argv or (), fallback=key.display
-    )
+    default_title = str(created.get("default_title") or key.display)
+    initial_title = str(created.get("initial_title") or default_title)
     engine.windows.register_pending_tag(
         int(ctx.window_id or 0),
         key,

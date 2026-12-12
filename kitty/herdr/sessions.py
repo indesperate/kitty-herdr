@@ -13,7 +13,6 @@ from .common import (
     iter_tm_windows,
     make_attach_exec_prefix,
     parse_session_spec,
-    random_session_name,
     validate_session_name,
 )
 from .layout import (
@@ -187,10 +186,10 @@ class SessionManager:
             k.name for k in self._windows.open_session_keys() if k.machine == machine
         }
         for _ in range(32):
-            cand = random_session_name()
+            cand = f"session-{secrets.token_hex(2)}"
             if cand not in used:
                 return SessionKey(machine, cand)
-        return SessionKey(machine, f"{random_session_name()}-{secrets.token_hex(2)}")
+        return SessionKey(machine, f"session-{secrets.token_hex(4)}")
 
     def create_session_async(
         self,
@@ -326,14 +325,21 @@ class SessionManager:
         *,
         cwd: str | None,
         title: str | None,
-        term: dict[str, Any] | None = None,
+        default_title: str | None = None,
+        initial_title: str | None = None,
     ) -> None:
         for w in iter_tm_windows(tm):
             if self._windows.hc_id(w) == hc_id:
                 self.focus_window(int(w.id))
                 return
         new_win = self._recovery.reattach_pane_in_tm(
-            tm, key, hc_id, cwd=cwd, title=title, term=term
+            tm,
+            key,
+            hc_id,
+            cwd=cwd,
+            title=title,
+            default_title=default_title,
+            initial_title=initial_title,
         )
         if new_win is not None:
             self.focus_window(int(new_win.id))
@@ -393,11 +399,9 @@ class SessionManager:
                 if cur_tm is None or self._windows.is_detaching(cur_tm):
                     on_done()
                     return
-                term = (
-                    raw["terminal"]
-                    if isinstance(raw, dict) and isinstance(raw.get("terminal"), dict)
-                    else None
-                )
+                info = raw if isinstance(raw, dict) else {}
+                default_t = str(info.get("default_title") or "") or None
+                initial_t = str(info.get("initial_title") or "") or None
                 try:
                     self._finish_attach_in_tm(
                         cur_tm,
@@ -405,7 +409,8 @@ class SessionManager:
                         hc_id,
                         cwd=cwd,
                         title=title,
-                        term=term,
+                        default_title=default_t,
+                        initial_title=initial_t,
                     )
                 except Exception as exc:  # noqa: BLE001
                     on_error(exc)
@@ -435,6 +440,8 @@ class SessionManager:
         hub_window_id: int | None,
     ) -> Any:
         created_addr = str(created["address"])
+        default_t = str(created.get("default_title") or "") or None
+        initial_t = str(created.get("initial_title") or "") or None
         hub_win, hub_tm = self._hub_host.resolve_visible_hub(hub_window_id)
         prev_tab = hub_tm.active_tab if (hub_tm is not None and hub_tm is tm) else None
         boss = self._windows.boss
@@ -446,7 +453,8 @@ class SessionManager:
                     cwd=eff_cwd,
                     location=location,
                     src_win=src_win,
-                    term=created,
+                    default_title=default_t,
+                    initial_title=initial_t,
                     keep_focus=True,
                 )
             except Exception:
@@ -539,9 +547,10 @@ class SessionManager:
             on_done(new_win)
 
         self._client.terminal_run_async(
-            on=key.machine,
+            machine=key.machine,
+            name=key.name,
+            session=key.display,
             cwd=eff_cwd,
-            labels={LABEL_KITTY_SESSION: key.name},
             size=self._windows.screen_size(src_win),
             keep=True,
             rm=True,

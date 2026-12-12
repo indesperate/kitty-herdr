@@ -410,8 +410,12 @@ fn json_argv_strings(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Resolve `(default_title, initial_title)` from a herdr-core terminal record.
-pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, String) {
+/// Resolve `(default_title, initial_title)` from a herdr-core terminal record and optional fallback argv.
+pub fn term_window_titles_with_argv<S: AsRef<str>>(
+    term: Option<&Value>,
+    fallback_argv: &[S],
+    fallback: &str,
+) -> (String, String) {
     let live_title = term
         .and_then(|t| t.get("title"))
         .and_then(Value::as_str)
@@ -425,10 +429,13 @@ pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, Stri
 
     let fg_prog = argv_program_title(&fg_argv).unwrap_or_default();
     let root_prog = argv_program_title(&root_argv).unwrap_or_default();
+    let fb_prog = argv_program_title(fallback_argv).unwrap_or_default();
     let fb_clean = collapse_ws(fallback);
 
     let default_title = if !root_prog.is_empty() {
         root_prog
+    } else if !fb_prog.is_empty() {
+        fb_prog
     } else if !fg_prog.is_empty() {
         fg_prog.clone()
     } else {
@@ -442,6 +449,11 @@ pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, Stri
         default_title.clone()
     };
     (default_title, initial_title)
+}
+
+/// Resolve `(default_title, initial_title)` from a herdr-core terminal record.
+pub fn term_window_titles(term: Option<&Value>, fallback: &str) -> (String, String) {
+    term_window_titles_with_argv::<&str>(term, &[], fallback)
 }
 
 #[cfg(test)]

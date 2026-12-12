@@ -24,8 +24,6 @@ from .common import (
     pane_launch_args,
     parse_session_spec,
     schedule_kitty_timer,
-    term_cwd,
-    term_window_titles,
 )
 from .rpc import HerdrClient, find_hc_binary
 
@@ -504,10 +502,11 @@ class WindowRegistry:
 
     def _hc_terminal_cwd(self, hc_id: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
-            info = self.client.terminal_get(
+            info = self.client.terminal_info(
                 hc_id, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
             )
-            return term_cwd(info) or None
+            if info is not None and (cwd := str(info.get("cwd") or "")):
+                return cwd
         return None
 
     def _resolve_hc_cwd(self, hc_id: str) -> str | None:
@@ -557,7 +556,8 @@ class WindowRegistry:
         location: str = "tab",
         src_win: Any = None,
         title: str | None = None,
-        term: dict[str, Any] | None = None,
+        default_title: str | None = None,
+        initial_title: str | None = None,
         keep_focus: bool = False,
     ) -> Any:
         launch_mod = importlib.import_module("kitty.launch")
@@ -589,8 +589,8 @@ class WindowRegistry:
         )
         if win is not None:
             self.bind(win, key, hc_id)
-            default_title, initial_title = term_window_titles(
-                term, fallback=title or key.display
-            )
-            self.apply_default_title(win, default_title, initial_title=initial_title)
+            fb = " ".join((title or key.display).split())
+            eff_default = default_title or fb
+            eff_initial = initial_title or eff_default
+            self.apply_default_title(win, eff_default, initial_title=eff_initial)
         return win

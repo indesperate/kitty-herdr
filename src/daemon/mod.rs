@@ -18,12 +18,15 @@ use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, LABEL_KITTY_SESSION, MirrorSync,
     SESSIONS_DOC, apply_batch, display_session, listing_machine_states, listing_terms_by_addr,
     parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses,
-    term_cwd, term_is_lost, term_is_restorable, term_session_name, validate_session_name,
+    term_cwd, term_is_live_with_pid, term_is_lost, term_is_restorable, term_session_name,
+    validate_session_name,
 };
 use crate::daemon::transport::{
     DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
-use crate::protocol::{TabInfo, addr_machine, term_window_titles};
+use crate::protocol::{
+    TabInfo, addr_machine, split_session_display, term_window_titles, term_window_titles_with_argv,
+};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -70,6 +73,22 @@ struct BossRequest {
     new_name: String,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    fallback_argv: Vec<String>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    keep: Option<bool>,
+    #[serde(default)]
+    rm: Option<bool>,
+    #[serde(default)]
+    dropped_panes: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    dropped_sessions: Vec<String>,
     #[serde(default)]
     snapshot: Value,
     #[serde(default)]
@@ -1312,6 +1331,173 @@ fn build_session_tabs(
     out
 }
 
+async fn op_terminal_run(shared: &Rc<Shared>, req: &BossRequest) -> Result<Value, RpcError> {
+    let machine = norm_machine_key(req.machine.as_deref());
+    let size = match (req.cols, req.rows) {
+        (Some(c), Some(r)) if c > 0 && r > 0 => json!({"cols": c, "rows": r}),
+        _ => Value::Null,
+    };
+    let labels = if req.name.is_empty() {
+        json!({})
+    } else {
+        json!({ LABEL_KITTY_SESSION: req.name })
+    };
+    let params = json!({
+        "no_parent": true,
+        "keep": req.keep.unwrap_or(true),
+        "rm": req.rm.unwrap_or(true),
+        "on": machine,
+        "argv": req.argv,
+        "line": Value::Null,
+        "cwd": req.cwd,
+        "env": {},
+        "labels": labels,
+        "size": size,
+    });
+    let dur = req
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_CALL_TIMEOUT);
+    let created = shared.transport.call("terminal.run", params, dur).await?;
+    shared.events.borrow_mut().apply_local_created(&created);
+    notify_ui_dirty(shared, true);
+
+    let address = created
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let fallback = if !req.session.is_empty() {
+        req.session.clone()
+    } else {
+        display_session(machine.as_deref(), &req.name)
+    };
+    let fb_argv = if req.fallback_argv.is_empty() {
+        &req.argv
+    } else {
+        &req.fallback_argv
+    };
+    let (default_title, initial_title) =
+        term_window_titles_with_argv(Some(&created), fb_argv, &fallback);
+    Ok(json!({
+        "address": address,
+        "terminal": created,
+        "default_title": default_title,
+        "initial_title": initial_title,
+    }))
+}
+
+async fn op_plan_recovery(
+    shared: &Rc<Shared>,
+    dropped_panes: &HashMap<String, Vec<String>>,
+    dropped_sessions: &[String],
+) -> Result<Value, RpcError> {
+    let has_remote = dropped_panes
+        .keys()
+        .chain(dropped_sessions.iter())
+        .any(|s| split_session_display(s).0.is_some());
+    if has_remote {
+        refresh_machines_now(shared).await;
+    }
+
+    let mut listing = current_listing(shared).await?;
+    let machines = listing_machine_states(Some(&listing));
+    if shared.events.borrow().is_seeded()
+        && let Some(terms) = listing.get_mut("terminals").and_then(Value::as_array_mut)
+    {
+        for term in terms.iter_mut() {
+            let needs_probe = term
+                .get("address")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty())
+                .and_then(|addr| {
+                    let is_live = term.get("state").and_then(Value::as_str) == Some("live");
+                    let missing_pid = term.get("pid").is_none_or(Value::is_null);
+                    let m_ok = addr_machine(addr)
+                        .is_none_or(|m| machines.get(m).map(String::as_str) == Some("connected"));
+                    (is_live && missing_pid && m_ok).then(|| addr.to_owned())
+                });
+            if let Some(addr) = needs_probe
+                && let Ok(fresh) = shared
+                    .transport
+                    .call(
+                        "terminal.get",
+                        json!({"terminal": addr}),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                && term_is_live_with_pid(&fresh)
+            {
+                shared
+                    .events
+                    .borrow_mut()
+                    .apply_local_created(&fresh);
+                *term = fresh;
+                if let Some(obj) = term.as_object_mut()
+                    && let Some(raw_parent) = obj
+                        .get("parent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                {
+                    let norm = shared.events.borrow().normalize_parent(&raw_parent);
+                    if norm != raw_parent {
+                        obj.insert("parent".to_owned(), Value::String(norm));
+                    }
+                }
+            }
+        }
+    }
+
+    let all_terms = listing_terms_by_addr(Some(&listing));
+
+    let mut reattach = Vec::new();
+    let mut pane_keys: Vec<&String> = dropped_panes.keys().collect();
+    pane_keys.sort();
+    for sess_disp in pane_keys {
+        let (machine, _) = split_session_display(sess_disp);
+        if machine.is_some_and(|m| machines.get(m).map(String::as_str) != Some("connected")) {
+            continue;
+        }
+        if let Some(addrs) = dropped_panes.get(sess_disp) {
+            for addr in addrs {
+                if let Some(&info) = all_terms.get(addr.as_str())
+                    && term_is_live_with_pid(info)
+                {
+                    let (default_title, initial_title) = term_window_titles(Some(info), sess_disp);
+                    reattach.push(json!({
+                        "session": sess_disp,
+                        "addr": addr,
+                        "default_title": default_title,
+                        "initial_title": initial_title,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut reopen_sessions = Vec::new();
+    for sess_disp in dropped_sessions {
+        let (machine, name) = split_session_display(sess_disp);
+        if machine.is_some_and(|m| machines.get(m).map(String::as_str) != Some("connected")) {
+            continue;
+        }
+        let has_live = all_terms.iter().any(|(addr, info)| {
+            addr_machine(addr) == machine
+                && term_is_live_with_pid(info)
+                && term_session_name(addr, &all_terms).as_deref() == Some(name)
+        });
+        if has_live {
+            reopen_sessions.push(sess_disp.clone());
+        }
+    }
+
+    Ok(json!({
+        "reattach": reattach,
+        "reopen_sessions": reopen_sessions,
+    }))
+}
+
 async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcError> {
     match req.op.as_str() {
         "rpc" => {
@@ -1340,6 +1526,7 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             }
             res
         }
+        "terminal_run" => op_terminal_run(&shared, &req).await,
         "terminal_kill" => {
             let r = op_terminal_kill(&shared, &req.terminal).await?;
             notify_ui_dirty(&shared, true);
@@ -1409,6 +1596,9 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
         }
         "plan_open_session" => {
             op_plan_open_session(&shared, req.machine.as_deref(), &req.name).await
+        }
+        "plan_recovery" => {
+            op_plan_recovery(&shared, &req.dropped_panes, &req.dropped_sessions).await
         }
         "claim_startup" => op_claim_startup(&shared).await,
         "store_rename" => {
