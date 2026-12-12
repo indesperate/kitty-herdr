@@ -93,9 +93,14 @@ fn tab_status_span(
         }
         "done" if !tab.active => {
             let txt = if tab.status_text.is_empty() {
-                "•".to_owned()
+                T::ICON_CHECK.to_owned()
             } else {
-                format!("• {}", tab.status_text)
+                format!(
+                    "{}{}{}",
+                    T::ICON_CHECK,
+                    T::icon_gap(T::ICON_CHECK),
+                    tab.status_text
+                )
             };
             Some(T::span_full(
                 txt,

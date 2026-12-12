@@ -791,7 +791,7 @@ fn render_left_pane(
             prefix.extend(gutter);
             prefix.push(T::span_full(" ", None, Some(bg), false, seam));
             prefix.push(T::span_full(
-                format!("{g} "),
+                format!("{g}{}", T::icon_gap(&g)),
                 Some(gc),
                 Some(bg),
                 unseen,
@@ -1222,7 +1222,6 @@ fn push_peek_tail(
 fn build_inspector(
     inspected: &InspectedPane<'_>,
     inspected_wid: Option<i64>,
-    row: &LeftRow,
     ctrl: &HubController,
     width: usize,
     max_lines: usize,
@@ -1272,11 +1271,7 @@ fn build_inspector(
 
     let scol = T::state_color(&e.state);
     let is_alert = matches!(e.state.as_str(), "blocked" | "error" | "working" | "done");
-    let card_bg = if is_alert {
-        T::blend(scol, 0.13)
-    } else {
-        T::TILE_BG
-    };
+    let card_bg = T::status_accent(&e.state).map_or(T::TILE_BG, |col| T::blend(col, 0.13));
     let bar_col = if is_alert { scol } else { T::SURFACE2 };
     let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
 
@@ -1289,7 +1284,7 @@ fn build_inspector(
     };
 
     let mut out = Vec::new();
-    let (g, _) = T::state_glyph(&e.state, ctrl.anim_frame);
+    let (g, gcol) = T::state_glyph(&e.state, ctrl.anim_frame);
     let unseen = is_unseen_attention(e);
     let elapsed = is_elapsed_state(&e.state)
         .then(|| format_elapsed(e.status_since_ms, now_ms))
@@ -1309,12 +1304,30 @@ fn build_inspector(
     };
 
     let mut st_segs = card_prefix();
-    st_segs.extend(T::chip_spans(&g, &state_label, scol));
+    let gap = T::icon_gap(&g);
+    st_segs.push(T::span_styled(
+        g,
+        Some(gcol),
+        Some(card_bg),
+        e.state != "working",
+    ));
+    st_segs.push(T::span_styled(
+        format!("{gap}{state_label}"),
+        Some(scol),
+        Some(card_bg),
+        is_alert,
+    ));
     if let Some(kind) = e.kind.as_deref()
         && !kind.is_empty()
     {
-        st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
-        st_segs.extend(T::chip_spans(T::ICON_CMD, kind, T::YELLOW));
+        st_segs.push(T::span_styled("  ", None, Some(card_bg), false));
+        st_segs.push(T::span_styled(T::ICON_CMD, Some(T::YELLOW), Some(card_bg), false));
+        st_segs.push(T::span_styled(
+            format!("{}{kind}", T::icon_gap(T::ICON_CMD)),
+            Some(T::SUB1),
+            Some(card_bg),
+            false,
+        ));
     }
 
     let mut right_meta: Vec<Span<'static>> = Vec::new();
@@ -1365,46 +1378,6 @@ fn build_inspector(
             };
             st_segs.push(T::span_styled(" ".repeat(gap), None, Some(card_bg), false));
             st_segs.extend(right_meta);
-        }
-    }
-
-    if !inline_detail_used && row.is_session() {
-        let mut other_counts: Vec<(&str, usize)> = Vec::new();
-        for (st, c) in &row.entry.status_counts {
-            if st == "idle" || *c == 0 {
-                continue;
-            }
-            let adj = if st == &e.state {
-                c.saturating_sub(1)
-            } else {
-                *c
-            };
-            if adj > 0 {
-                other_counts.push((st.as_str(), adj));
-            }
-        }
-        if !other_counts.is_empty() {
-            let mut extra: Vec<Span<'static>> = Vec::new();
-            for (i, (st, c)) in other_counts.into_iter().enumerate() {
-                if i > 0 {
-                    extra.push(T::span_styled(" ", None, Some(card_bg), false));
-                }
-                let (og, ogc) = T::state_glyph(st, ctrl.anim_frame);
-                extra.push(T::span_styled(
-                    format!("+{c} {og}"),
-                    Some(ogc),
-                    Some(card_bg),
-                    false,
-                ));
-            }
-            let ew = T::spans_width(&extra);
-            let cur_w = T::spans_width(&st_segs);
-            if cur_w + 2 + ew < width.saturating_sub(1) {
-                let gap = width.saturating_sub(1 + cur_w + ew + 1);
-                st_segs.push(T::span_styled(" ".repeat(gap), None, Some(card_bg), false));
-                st_segs.extend(extra);
-                st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
-            }
         }
     }
 
@@ -1478,7 +1451,7 @@ fn build_inspector(
                 false,
             ));
             segs.push(T::span_styled(
-                format!("{sg}{}", T::truncate(raw_label, max_label)),
+                format!("{sg}{}{}", T::icon_gap(&sg), T::truncate(raw_label, max_label)),
                 Some(sgc),
                 Some(card_bg),
                 true,
@@ -1708,7 +1681,6 @@ fn render_right_details(
         build_inspector(
             ins,
             inspected_wid,
-            row,
             ctrl,
             peek_area.width as usize,
             max_lines,
@@ -2059,6 +2031,7 @@ fn render_toast(
         "done"
     };
     let (icon, accent) = T::state_glyph(st, ctrl.anim_frame);
+    let gap = T::icon_gap(&icon);
     let bg = T::blend(accent, 0.22);
     let max_txt = ((cols as usize) / 2)
         .clamp(10, 46)
@@ -2068,7 +2041,7 @@ fn render_toast(
         T::span_styled("▎", Some(accent), Some(bg), true),
         T::span_styled(" ", None, Some(bg), false),
         T::span_styled(icon, Some(accent), Some(bg), true),
-        T::span_styled(format!("{txt} "), Some(T::TEXT), Some(bg), true),
+        T::span_styled(format!("{gap}{txt} "), Some(T::TEXT), Some(bg), true),
     ];
     let toast_w = T::spans_width(&segs) as u16;
     let right_limit = cols.saturating_sub(1);
@@ -2779,7 +2752,7 @@ mod tests {
         let left_cell = &buf_live[(layout.hit_map.left_x0 + 2, left_mid_y)];
         assert_eq!(left_cell.bg, T::blend(T::RED, 0.25));
 
-        // Blocked tile (`t2`) has a yellow-tinted glass background and yellow left accent bar.
+        // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar.
         let t2_tile = layout
             .hit_map
             .tiles
@@ -2792,10 +2765,11 @@ mod tests {
             } else {
                 0
             };
-        let edge_cell = &buf_live[(t2_tile.rect.x, cy)];
-        assert_eq!(edge_cell.symbol(), "▎");
-        assert_eq!(edge_cell.fg, T::YELLOW);
-        assert_eq!(edge_cell.bg, T::blend(T::YELLOW, 0.16));
+        assert_eq!(buf_live[(t2_tile.rect.x, cy)].symbol(), " ");
+        let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
+        assert_eq!(bar_cell.symbol(), "▎");
+        assert_eq!(bar_cell.fg, T::blend(T::YELLOW, 0.58));
+        assert_eq!(bar_cell.bg, T::blend(T::YELLOW, 0.16));
 
         // Focusing tile 3 (`t3`, error) switches inspected_window_id to 3 and renders cargo error + preview.
         ctrl.focus_col = FocusCol::Right;

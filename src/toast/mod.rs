@@ -191,7 +191,6 @@ fn build_header_spans(
 fn build_body_spans(
     state: &ToastMessage,
     content_w: usize,
-    accent: Color,
     inner_bg: Option<Color>,
 ) -> Vec<Span<'static>> {
     if content_w == 0 {
@@ -218,17 +217,28 @@ fn build_body_spans(
     }
 
     if !kind.is_empty() {
-        let chip = vec![T::span_styled(
-            format!(" {kind} "),
-            Some(accent),
-            Some(T::blend(accent, 0.22)),
-            true,
-        )];
-        let chip_w = T::spans_width(&chip);
-        if used + chip_w + 2 <= content_w {
-            spans.extend(chip);
-            spans.push(T::span_styled(" ", None, inner_bg, false));
-            used += chip_w + 1;
+        let sep = if !msg.is_empty() || !title.is_empty() {
+            " · "
+        } else {
+            ""
+        };
+        let kind_spans = vec![
+            T::span_styled(T::ICON_CMD, Some(T::YELLOW), inner_bg, false),
+            T::span_styled(
+                format!("{}{kind}", T::icon_gap(T::ICON_CMD)),
+                Some(T::SUB1),
+                inner_bg,
+                false,
+            ),
+        ];
+        let kind_w = T::spans_width(&kind_spans);
+        let sep_w = T::display_width(sep);
+        if used + kind_w + sep_w + usize::from(!sep.is_empty()) <= content_w {
+            spans.extend(kind_spans);
+            if !sep.is_empty() {
+                spans.push(T::span_styled(sep, Some(T::OV1), inner_bg, false));
+            }
+            used += kind_w + sep_w;
         }
     }
 
@@ -305,7 +315,7 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
     let content_x = area.x + 2;
     let content_w = area.width.saturating_sub(4);
     let body_y = area.y + 1;
-    let body_spans = build_body_spans(state, content_w as usize, accent, inner_bg);
+    let body_spans = build_body_spans(state, content_w as usize, inner_bg);
     T::render_spans(
         buf, content_x, body_y, content_w, body_spans, inner_bg, None,
     );

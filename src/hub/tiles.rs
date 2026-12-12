@@ -249,10 +249,10 @@ fn draw_tile(
     let th = r.height;
     let emph = is_current || tile.is_active;
     let hi = is_focused || is_hovered;
+    let is_sel = is_focused || is_current;
     let is_alert = is_active_state(&tile.entry.state);
     let accent = T::status_accent(&tile.entry.state);
-    let st_col = T::state_color(&tile.entry.state);
-    let bg = T::surface_bg(is_focused || is_current, detail_focus, is_hovered, accent);
+    let bg = T::surface_bg(is_sel, detail_focus, is_hovered, accent);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
     let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
@@ -285,30 +285,25 @@ fn draw_tile(
             );
             continue;
         }
-        let edge = if is_alert {
-            T::span_styled(
+        let edge = match accent {
+            Some(col) if !is_sel => T::span_styled(
                 "▎",
-                Some(if hi || emph {
-                    st_col
+                Some(if is_hovered {
+                    col
                 } else {
-                    T::blend(st_col, 0.78)
+                    T::blend(col, 0.78)
                 }),
                 Some(bg),
-                hi,
-            )
-        } else if is_focused {
-            T::span_styled("▎", Some(T::CYAN), Some(bg), true)
-        } else if is_current {
-            T::span_styled("▎", Some(T::OV1), Some(bg), false)
-        } else {
-            T::span_styled(" ", None, Some(bg), false)
+                is_hovered,
+            ),
+            _ => T::span_styled(" ", None, Some(bg), false),
         };
         if local_y != content_y {
             T::render_spans(buf, r.x, sy, r.width, vec![edge], Some(bg), None);
             continue;
         }
 
-        let num = T::box_gutter(tile.digit, is_focused, is_hovered, detail_focus, bg, None, accent);
+        let num = T::box_gutter(tile.digit, is_sel, is_hovered, detail_focus, bg, None, accent);
         let prog_src = if !tile.entry.app.is_empty() {
             tile.entry.app.as_str()
         } else {
@@ -323,22 +318,27 @@ fn draw_tile(
             };
         let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
-            let pill_bg = T::blend(st_col, 0.24);
+            let gap = T::icon_gap(&glyph);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
             let unseen_dot = tile.entry.unseen
                 && matches!(tile.entry.state.as_str(), "blocked" | "error" | "done");
             let badge_txt = if show_word {
                 if unseen_dot {
-                    format!(" {glyph}{} ● ", tile.entry.state)
+                    format!(" {glyph}{gap}{} ● ", tile.entry.state)
                 } else {
-                    format!(" {glyph}{} ", tile.entry.state)
+                    format!(" {glyph}{gap}{} ", tile.entry.state)
                 }
             } else if unseen_dot && tw >= 20 {
-                format!(" {glyph}● ")
+                format!(" {glyph}{gap}● ")
             } else {
                 format!(" {glyph}")
             };
-            let mut v = vec![T::span_styled(badge_txt, Some(gcol), Some(pill_bg), true)];
+            let mut v = vec![T::span_styled(
+                badge_txt,
+                Some(gcol),
+                Some(bg),
+                tile.entry.state != "working",
+            )];
             if !include_close_slot {
                 v.push(T::span_styled(" ", None, Some(bg), false));
             }
