@@ -87,7 +87,8 @@ impl ToastController {
             TermEvent::Key(_)
             | TermEvent::Text { .. }
             | TermEvent::MouseDrag { .. }
-            | TermEvent::MouseWheel { .. } => {}
+            | TermEvent::MouseWheel { .. }
+            | TermEvent::GlyphProtocolVg => {}
         }
         false
     }

@@ -6,6 +6,7 @@ use ratatui::{
 };
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 // Catppuccin Mocha Glass Minimal palette.
@@ -56,6 +57,67 @@ pub const ICON_SPLIT_D: &str = "\u{eb57} ";
 pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
+
+// Kitty Glyph Protocol (25a1, fmt=vg) rounded half-block card caps in reserved PUA-B.
+// ViewBox 0,0,100,400 with fit=stretch guarantees 1-cell width at every font aspect ratio
+// and aligns corners/bars to exact half-cell (y = 200..400 / 0..200) coordinates.
+pub const VG_CAP_TL: char = '\u{100000}';
+pub const VG_CAP_TR: char = '\u{100001}';
+pub const VG_CAP_BL: char = '\u{100002}';
+pub const VG_CAP_BR: char = '\u{100003}';
+pub const VG_CAP_TOP: char = '\u{100004}';
+pub const VG_CAP_BOT: char = '\u{100005}';
+
+pub const QUAD_CAP_TL: char = '▗';
+pub const QUAD_CAP_TR: char = '▖';
+pub const QUAD_CAP_BL: char = '▝';
+pub const QUAD_CAP_BR: char = '▘';
+
+pub const GLYPH_PROTOCOL_PROBE: &str = "\x1b_25a1;s\x1b\\";
+pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
+
+static VG_ROUNDED_CARDS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_vg_rounded_cards(enabled: bool) {
+    VG_ROUNDED_CARDS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn vg_rounded_cards_enabled() -> bool {
+    VG_ROUNDED_CARDS.load(Ordering::Relaxed)
+}
+
+/// Build APC registration sequences for the 6 smooth SVG card cap glyphs (`U+100000..=U+100005`).
+pub fn vg_card_cap_registrations() -> String {
+    const DEFS: [(u32, &str); 6] = [
+        (
+            VG_CAP_TL as u32,
+            "M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z",
+        ),
+        (
+            VG_CAP_TR as u32,
+            "M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z",
+        ),
+        (
+            VG_CAP_BL as u32,
+            "M0 0 L100 0 L100 200 L82 200 C36.7 200 0 128.4 0 40 Z",
+        ),
+        (
+            VG_CAP_BR as u32,
+            "M0 0 L100 0 L100 40 C100 128.4 63.3 200 18 200 L0 200 Z",
+        ),
+        (VG_CAP_TOP as u32, "M0 200 H100 V400 H0 Z"),
+        (VG_CAP_BOT as u32, "M0 0 H100 V200 H0 Z"),
+    ];
+    let mut out = String::with_capacity(6 * 128);
+    for (cp, path) in DEFS {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,100,400;fit=stretch;fill=nonzero,fg:{path}\x1b\\"
+        );
+    }
+    out
+}
 
 const CMD_WRAPPERS: &[&str] = &[
     "env", "sudo", "doas", "time", "nice", "nohup", "exec", "command",
@@ -147,15 +209,23 @@ pub fn span_full(
     Span::styled(text.into(), mk_style(fg, bg, bold, ul_color))
 }
 
+pub fn is_glyph_protocol_cp(c: char) -> bool {
+    matches!(c as u32, 0x100000..=0x1003FF)
+}
+
 pub fn is_pua(c: char) -> bool {
     matches!(
         c as u32,
-        0xE000..=0xE0AF | 0xE0D8..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        0xE000..=0xE0AF | 0xE0D8..=0xF8FF | 0xF0000..=0xFFFFD | 0x100400..=0x10FFFD
     )
 }
 
 pub fn char_width(c: char) -> usize {
-    if is_pua(c) { 1 } else { c.width().unwrap_or(0) }
+    if is_pua(c) || is_glyph_protocol_cp(c) {
+        1
+    } else {
+        c.width().unwrap_or(0)
+    }
 }
 
 pub fn display_width(text: &str) -> usize {
@@ -364,7 +434,7 @@ fn build_frame_rule(
 }
 
 /// Draw the shared Catppuccin Glass Minimal rounded frame (`╭─ ... ─╮ / │ ... │ / ╰───╯`)
-/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub modals and Toast).
+/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, modals, and Toast).
 pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
@@ -373,7 +443,7 @@ pub fn draw_glass_frame(
     header_right: Vec<Span<'static>>,
     inner_bg: Option<Color>,
 ) {
-    if rect.width < 4 || rect.height < 3 {
+    if rect.width < 3 || rect.height < 3 {
         return;
     }
     clear_rect(buf, rect);
@@ -417,6 +487,40 @@ pub fn draw_glass_frame(
     let bot_y = rect.bottom() - 1;
     let bot = vec![span_fg(format!("╰{}╯", "─".repeat(inner)), border_col)];
     render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
+}
+
+fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Span<'static> {
+    let mut s = String::with_capacity(width * 4);
+    if width >= 2 {
+        s.push(tl);
+        for _ in 0..(width - 2) {
+            s.push(mid);
+        }
+        s.push(tr);
+    } else if width == 1 {
+        s.push(mid);
+    }
+    span_fg(s, bg)
+}
+
+/// Top rounded half-block cap for filled cards: smooth Kitty Glyph Protocol SVG when active,
+/// falling back to universal Unicode quadrant corners (`▗▄▖`) otherwise.
+pub fn card_cap_top(width: usize, bg: Color) -> Span<'static> {
+    if vg_rounded_cards_enabled() {
+        build_cap_span(width, bg, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR)
+    } else {
+        build_cap_span(width, bg, QUAD_CAP_TL, '▄', QUAD_CAP_TR)
+    }
+}
+
+/// Bottom rounded half-block cap for filled cards: smooth Kitty Glyph Protocol SVG when active,
+/// falling back to universal Unicode quadrant corners (`▝▀▘`) otherwise.
+pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
+    if vg_rounded_cards_enabled() {
+        build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
+    } else {
+        build_cap_span(width, bg, QUAD_CAP_BL, '▀', QUAD_CAP_BR)
+    }
 }
 
 pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
@@ -967,6 +1071,55 @@ mod tests {
         }
         for sp in kind_spans("permission", None) {
             assert_eq!(sp.style.bg, None);
+        }
+    }
+
+    #[test]
+    fn glyph_protocol_vg_caps_and_quad_fallback() {
+        for ch in [
+            VG_CAP_TL, VG_CAP_TR, VG_CAP_BL, VG_CAP_BR, VG_CAP_TOP, VG_CAP_BOT,
+        ] {
+            assert!(is_glyph_protocol_cp(ch));
+            assert!(!is_pua(ch));
+            assert_eq!(char_width(ch), 1);
+            let s = ch.to_string();
+            assert_eq!(ensure_pua_spacing(&s), s);
+        }
+
+        // Default fallback caps emit universal Unicode quadrant corners (▗▄▖ / ▝▀▘).
+        assert_eq!(build_cap_span(5, TILE_BG, QUAD_CAP_TL, '▄', QUAD_CAP_TR).content.as_ref(), "▗▄▄▄▖");
+        assert_eq!(build_cap_span(5, TILE_BG, QUAD_CAP_BL, '▀', QUAD_CAP_BR).content.as_ref(), "▝▀▀▀▘");
+        let vg_span = build_cap_span(4, TILE_BG, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR);
+        assert_eq!(
+            vg_span.content.as_ref(),
+            format!("{VG_CAP_TL}{VG_CAP_TOP}{VG_CAP_TOP}{VG_CAP_TR}")
+        );
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
+        render_spans(
+            &mut buf,
+            0,
+            0,
+            6,
+            vec![Span::raw(" "), vg_span, Span::raw(" ")],
+            None,
+            None,
+        );
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].symbol(), VG_CAP_TL.to_string());
+        assert_eq!(buf[(2, 0)].symbol(), VG_CAP_TOP.to_string());
+        assert_eq!(buf[(3, 0)].symbol(), VG_CAP_TOP.to_string());
+        assert_eq!(buf[(4, 0)].symbol(), VG_CAP_TR.to_string());
+        assert_eq!(buf[(5, 0)].symbol(), " ");
+        for x in 1..=4 {
+            assert_eq!(buf[(x, 0)].fg, TILE_BG);
+            assert_eq!(buf[(x, 0)].bg, Color::Reset);
+        }
+
+        let regs = vg_card_cap_registrations();
+        for cp in 0x100000u32..=0x100005u32 {
+            let needle = format!("\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,100,400;fit=stretch;fill=nonzero,fg:");
+            assert!(regs.contains(&needle), "missing registration for U+{cp:X}");
         }
     }
 }

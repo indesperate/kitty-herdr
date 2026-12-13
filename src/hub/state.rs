@@ -1737,7 +1737,7 @@ mod tests {
         }
         render_and_commit(&mut ctrl, 136, 28);
         assert_eq!(ctrl.hit_map.tiles.len(), 2);
-        assert_eq!(ctrl.hit_map.host_bar_y, Some(1));
+        assert_eq!(ctrl.hit_map.host_bar_y, Some(0));
         assert_eq!(ctrl.hit_map.host_pills.len(), 2);
 
         // Move right into pane tiles, move to second tile, split right -> emits new_pane vsplit.
@@ -2077,8 +2077,9 @@ mod tests {
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
         render_and_commit(&mut ctrl, 120, 26);
 
-        // 1. Top host bar renders clickable `[` / host pills / `]` on row 1; works from any column.
-        assert_eq!(ctrl.hit_map.host_bar_y, Some(1));
+        // 1. Floating top host bar renders host pills on row 0 without `[` / `]` buttons;
+        //    `[` / `]` keys still cycle machines from any column and host pills are clickable.
+        assert_eq!(ctrl.hit_map.host_bar_y, Some(0));
         assert_eq!(ctrl.active_machine, "");
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
@@ -2086,20 +2087,10 @@ mod tests {
         assert!(ctrl.handle_char('['));
         assert_eq!(ctrl.active_machine, "");
 
-        let &(hy, hx0, _hx1, _) = ctrl
-            .hit_map
-            .buttons
-            .iter()
-            .find(|b| b.3 == "[")
-            .expect("host prev button hitbox");
-        let &(ry, rx0, _rx1, _) = ctrl
-            .hit_map
-            .buttons
-            .iter()
-            .find(|b| b.3 == "]")
-            .expect("host next button hitbox");
-        assert_eq!(hy, 1);
-        assert_eq!(ry, 1);
+        assert!(
+            !ctrl.hit_map.buttons.iter().any(|b| b.3 == "[" || b.3 == "]"),
+            "Host Bar must not render clickable `[` or `]` buttons"
+        );
         let (py, px0, _px1, _) = ctrl
             .hit_map
             .host_pills
@@ -2107,35 +2098,36 @@ mod tests {
             .find(|p| p.3 == "vps")
             .cloned()
             .expect("vps host pill hitbox");
-        assert_eq!(py, 1);
-        assert!(hx0 < px0 && px0 < rx0);
+        assert_eq!(py, 0);
 
-        // Idle `[` is transparent (`Color::Reset`) with muted OV1; hovering reveals soft CYAN glass.
         let mut ibuf = Buffer::empty(Rect::new(0, 0, 120, 26));
         let _ = render_frame(&mut ibuf, Rect::new(0, 0, 120, 26), &ctrl);
-        assert_eq!(ibuf[(hx0 + 1, hy)].symbol(), "[");
-        assert_eq!(ibuf[(hx0 + 1, hy)].fg, crate::theme::OV1);
-        assert_eq!(ibuf[(hx0 + 1, hy)].bg, Color::Reset);
-
-        assert!(ctrl.handle_mouse_move(hx0, hy));
-        assert_eq!(ctrl.hover_btn, "[");
-        let mut hbuf = Buffer::empty(Rect::new(0, 0, 120, 26));
-        let _ = render_frame(&mut hbuf, Rect::new(0, 0, 120, 26), &ctrl);
-        assert_eq!(hbuf[(hx0 + 1, hy)].symbol(), "[");
-        assert_eq!(hbuf[(hx0 + 1, hy)].fg, crate::theme::CYAN);
-        assert_eq!(
-            hbuf[(hx0 + 1, hy)].bg,
-            crate::theme::blend(crate::theme::CYAN, 0.22)
+        let host_row: String = (0..120).map(|x| ibuf[(x, 0)].symbol()).collect();
+        assert!(
+            !host_row.contains('[') && !host_row.contains(']'),
+            "Host Bar row must not contain `[` or `]` chrome:\n{host_row}"
         );
+        // Three independent rounded glass boxes sit below row 0.
+        let top_boxes: String = (0..120).map(|x| ibuf[(x, 1)].symbol()).collect();
+        assert_eq!(top_boxes.matches('╭').count(), 3);
+        assert_eq!(top_boxes.matches('╮').count(), 3);
+        assert_eq!(ibuf[(0, 1)].fg, crate::theme::CYAN);
 
         assert!(ctrl.handle_click(px0 + 1, py, false));
         assert_eq!(ctrl.active_machine, "vps");
-        assert!(ctrl.handle_click(hx0, hy, false));
+        let (ly, lx0, _, _) = ctrl
+            .hit_map
+            .host_pills
+            .iter()
+            .find(|p| p.3.is_empty())
+            .cloned()
+            .expect("local host pill hitbox");
+        assert!(ctrl.handle_click(lx0 + 1, ly, false));
         assert_eq!(ctrl.active_machine, "");
 
         ctrl.focus_col = FocusCol::Right;
         render_and_commit(&mut ctrl, 120, 26);
-        assert!(ctrl.handle_click(rx0, ry, false));
+        assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
         assert_eq!(ctrl.focus_col, FocusCol::Middle);
         assert!(ctrl.handle_char('['));

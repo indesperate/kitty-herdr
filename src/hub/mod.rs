@@ -17,6 +17,7 @@ const ANIM_INTERVAL: Duration = Duration::from_millis(100);
 pub fn run(initial_view: &str) -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
     host.set_pointer_hand(true)?;
+    host.probe_glyph_protocol()?;
 
     let mut ctrl = HubController::new(initial_view);
     let mut next_anim: Option<Instant> = None;
@@ -106,6 +107,15 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 TermEvent::Resize => {
                     if !ctrl.hiding {
                         dirty = true;
+                    }
+                }
+                TermEvent::GlyphProtocolVg => {
+                    if !crate::theme::vg_rounded_cards_enabled() {
+                        host.register_rounded_card_glyphs()?;
+                        crate::theme::set_vg_rounded_cards(true);
+                        if !ctrl.hiding {
+                            dirty = true;
+                        }
                     }
                 }
                 TermEvent::Interrupt => {

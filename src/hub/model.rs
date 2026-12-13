@@ -135,7 +135,6 @@ impl HitMap {
 #[derive(Debug, Clone, Copy)]
 pub struct FrameColors {
     pub mid: Color,
-    pub sep_v: Color,
     pub right: Color,
     pub f_mid: bool,
     pub f_right: bool,
@@ -147,7 +146,6 @@ pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
         mid: if f_mid { fc } else { bc },
-        sep_v: if f_mid || f_right { fc } else { bc },
         right: if f_right { fc } else { bc },
         f_mid,
         f_right,

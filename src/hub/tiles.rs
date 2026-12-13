@@ -267,7 +267,7 @@ fn draw_tile(
                 r.x,
                 sy,
                 r.width,
-                vec![T::span_fg("▄".repeat(tw), bg)],
+                vec![T::card_cap_top(tw, bg)],
                 None,
                 None,
             );
@@ -279,7 +279,7 @@ fn draw_tile(
                 r.x,
                 sy,
                 r.width,
-                vec![T::span_fg("▀".repeat(tw), bg)],
+                vec![T::card_cap_bot(tw, bg)],
                 None,
                 None,
             );

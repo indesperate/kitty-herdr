@@ -1,8 +1,7 @@
 use crate::hub::ansi::parse_ansi_line;
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, ConfirmState, DELETE_MIN_W, DELETE_RESERVE_W, DeleteHit,
-    DeleteTarget, FocusCol, FrameColors, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem,
-    Mode, PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
+    DeleteTarget, FocusCol, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode, PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
     find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
     sub_agents_for, tabs_and_panes_for_row,
 };
@@ -136,147 +135,6 @@ fn icon_rule_spans(
     segs
 }
 
-fn status_rule_spans(
-    width: usize,
-    status: Vec<Span<'static>>,
-    rule_col: Color,
-) -> Vec<Span<'static>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let mut tail = vec![Span::raw(" ")];
-    tail.extend(status);
-    tail.push(T::span_fg(" ─", rule_col));
-    let tw = T::spans_width(&tail);
-    if tw <= width {
-        let mut out = vec![T::span_fg("─".repeat(width - tw), rule_col)];
-        out.extend(tail);
-        out
-    } else {
-        tail
-    }
-}
-
-fn icon_status_rule_spans(
-    width: usize,
-    icon: &'static str,
-    icon_col: Color,
-    icon_bold: bool,
-    status: Option<Vec<Span<'static>>>,
-    rule_col: Color,
-) -> Vec<Span<'static>> {
-    let Some(st) = status else {
-        return icon_rule_spans(width, icon, icon_col, icon_bold, rule_col);
-    };
-    let mut left = Vec::new();
-    let extra = usize::from(!icon.ends_with(' '));
-    let iw = T::display_width(icon);
-    if width >= 2 + iw + extra {
-        left.push(T::span_fg("─ ", rule_col));
-        left.push(T::span_styled(icon, Some(icon_col), None, icon_bold));
-        if extra > 0 {
-            left.push(Span::raw(" "));
-        }
-    }
-    let mut right = vec![Span::raw(" ")];
-    right.extend(st);
-    right.push(T::span_fg(" ─", rule_col));
-    let lw = T::spans_width(&left);
-    let rw = T::spans_width(&right);
-    if lw + rw <= width {
-        let fill = width - lw - rw;
-        left.push(T::span_fg("─".repeat(fill), rule_col));
-        left.extend(right);
-        left
-    } else if rw <= width {
-        let mut out = vec![T::span_fg("─".repeat(width - rw), rule_col)];
-        out.extend(right);
-        out
-    } else {
-        right
-    }
-}
-
-fn render_top_outer_border(
-    buf: &mut Buffer,
-    cols: u16,
-    counts: (usize, usize, usize, usize),
-    frame: usize,
-) {
-    let inner = cols.saturating_sub(2) as usize;
-    let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, frame);
-    let mut line = vec![T::span_fg("╭", T::BORDER)];
-    line.extend(status_rule_spans(inner, status, T::BORDER));
-    line.push(T::span_fg("╮", T::BORDER));
-    T::render_spans(buf, 0, 0, cols, line, None, None);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_column_header_border(
-    buf: &mut Buffer,
-    y: u16,
-    cols: u16,
-    focused_pane: &str,
-    left_w: u16,
-    panes_w: u16,
-    peek_w: u16,
-    fc: FrameColors,
-    is_top: bool,
-    status: Option<Vec<Span<'static>>>,
-) {
-    let in_tree = focused_pane == HUB_VIEW_TREE;
-    let sess_col = if fc.f_mid && in_tree {
-        T::CYAN
-    } else if in_tree {
-        T::TEXT
-    } else {
-        T::SURFACE2
-    };
-    let panes_col = if fc.f_right { T::CYAN } else { T::SUB1 };
-    let (l_corner, r_corner) = if is_top { ("╭", "╮") } else { ("├", "┤") };
-
-    let mut line = vec![T::span_fg(l_corner, fc.mid)];
-    line.extend(icon_rule_spans(
-        left_w as usize,
-        T::ICON_SESSIONS,
-        sess_col,
-        in_tree,
-        fc.mid,
-    ));
-    line.push(T::span_fg("┬", fc.sep_v));
-    line.extend(icon_rule_spans(
-        panes_w as usize,
-        T::ICON_TAB,
-        panes_col,
-        fc.f_right,
-        fc.right,
-    ));
-    line.push(T::span_fg("┬", fc.right));
-    line.extend(icon_status_rule_spans(
-        peek_w as usize,
-        T::ICON_TERM,
-        T::SUB1,
-        false,
-        status,
-        T::BORDER,
-    ));
-    line.push(T::span_fg(r_corner, T::BORDER));
-    T::render_spans(buf, 0, y, cols, line, None, None);
-}
-
-fn render_bottom_border(buf: &mut Buffer, y: u16, cols: u16) {
-    let inner = cols.saturating_sub(2) as usize;
-    T::render_spans(
-        buf,
-        0,
-        y,
-        cols,
-        vec![T::span_fg(format!("╰{}╯", "─".repeat(inner)), T::BORDER)],
-        None,
-        None,
-    );
-}
-
 fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
     if total <= cap || cap == 0 {
         return 0;
@@ -376,7 +234,7 @@ fn draw_surface_card(
                 width,
                 vec![
                     Span::raw(" "),
-                    T::span_fg("▄".repeat(cw as usize), bg),
+                    T::card_cap_top(cw as usize, bg),
                     Span::raw(" "),
                 ],
                 None,
@@ -398,7 +256,7 @@ fn draw_surface_card(
                 width,
                 vec![
                     Span::raw(" "),
-                    T::span_fg("▀".repeat(cw as usize), bg),
+                    T::card_cap_bot(cw as usize, bg),
                     Span::raw(" "),
                 ],
                 None,
@@ -514,17 +372,19 @@ fn build_host_pill(
     segs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_host_bar(
     buf: &mut Buffer,
     y: u16,
-    inner_w: u16,
+    cols: u16,
     machines: &[MachineItem],
+    counts: (usize, usize, usize, usize),
     ctrl: &HubController,
     hit_map: &mut HitMap,
 ) {
     hit_map.host_bar_y = Some(y);
-    let iw = inner_w as usize;
-    if iw < 10 || machines.is_empty() {
+    let total_w = cols as usize;
+    if total_w < 8 || machines.is_empty() {
         return;
     }
 
@@ -532,17 +392,13 @@ fn render_host_bar(
         .iter()
         .position(|m| m.key == ctrl.active_machine)
         .unwrap_or(0);
-    let cap_span = |key: &str, hov: bool| {
-        if hov {
-            T::span_styled(
-                format!(" {key} "),
-                Some(T::CYAN),
-                Some(T::blend(T::CYAN, 0.22)),
-                true,
-            )
-        } else {
-            T::span_styled(format!(" {key} "), Some(T::OV1), None, false)
-        }
+
+    let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame);
+    let status_w = T::spans_width(&status);
+    let right_reserve = if status_w > 0 && status_w + 4 < total_w {
+        status_w + 3
+    } else {
+        0
     };
 
     let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
@@ -556,8 +412,7 @@ fn render_host_bar(
         })
         .collect();
 
-    // Reserve `" "` + `" [ "` (3) + `" "` + pills + `" "` + `" ] "` (3) + `" "` = 10 cols chrome.
-    let pill_budget = iw.saturating_sub(10);
+    let pill_budget = total_w.saturating_sub(2 + right_reserve);
     let mut start = sel_idx;
     let mut end = sel_idx + 1;
     let mut used = all_pills[sel_idx].2;
@@ -579,29 +434,37 @@ fn render_host_bar(
     }
 
     let mut segs = vec![Span::raw(" ")];
-    let mut x = 2u16;
-    segs.push(cap_span("[", ctrl.hover_btn == "["));
-    hit_map.buttons.push((y, x, x + 3, "["));
-    x += 3;
-
-    for (key, spans, w) in all_pills.into_iter().skip(start).take(end - start) {
-        segs.push(Span::raw(" "));
-        x += 1;
+    let mut x = 1u16;
+    for (idx, (key, spans, w)) in all_pills
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .enumerate()
+    {
+        if idx > 0 {
+            segs.push(Span::raw(" "));
+            x += 1;
+        }
         hit_map.host_pills.push((y, x, x + w as u16, key));
         segs.extend(spans);
         x += w as u16;
     }
 
-    segs.push(Span::raw(" "));
-    x += 1;
-    segs.push(cap_span("]", ctrl.hover_btn == "]"));
-    hit_map.buttons.push((y, x, x + 3, "]"));
-
-    let tail = iw.saturating_sub(T::spans_width(&segs));
-    if tail > 0 {
-        segs.push(Span::raw(" ".repeat(tail)));
+    let left_used = T::spans_width(&segs);
+    if right_reserve > 0 && left_used + status_w + 2 <= total_w {
+        let gap = total_w.saturating_sub(left_used + status_w + 1);
+        if gap > 0 {
+            segs.push(Span::raw(" ".repeat(gap)));
+        }
+        segs.extend(status);
+        segs.push(Span::raw(" "));
+    } else {
+        let tail = total_w.saturating_sub(left_used);
+        if tail > 0 {
+            segs.push(Span::raw(" ".repeat(tail)));
+        }
     }
-    T::render_spans(buf, 1, y, inner_w, segs, None, None);
+    T::render_spans(buf, 0, y, cols, segs, None, None);
 }
 
 fn render_left_pane(
@@ -1529,7 +1392,7 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
             area.width,
             vec![
                 Span::raw(" "),
-                T::span_fg("▄".repeat(card_w), iv.card_bg),
+                T::card_cap_top(card_w, iv.card_bg),
                 Span::raw(" "),
             ],
             None,
@@ -1557,7 +1420,7 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
             area.width,
             vec![
                 Span::raw(" "),
-                T::span_fg("▀".repeat(card_w), iv.card_bg),
+                T::card_cap_bot(card_w, iv.card_bg),
                 Span::raw(" "),
             ],
             None,
@@ -2052,43 +1915,26 @@ fn render_toast(
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_action_bar(
     buf: &mut Buffer,
     ctrl: &HubController,
     cur: Option<&LeftRow>,
-    inner_w: u16,
-    sep_y: u16,
+    cols: u16,
     bar_y: u16,
-    left_w: u16,
-    panes_w: u16,
-    peek_w: u16,
-    fc: FrameColors,
     hit_map: &mut HitMap,
 ) {
-    let sep = vec![
-        T::span_fg("├", fc.mid),
-        T::span_fg("─".repeat(left_w as usize), fc.mid),
-        T::span_fg("┴", fc.sep_v),
-        T::span_fg("─".repeat(panes_w as usize), fc.right),
-        T::span_fg("┴", fc.right),
-        T::span_fg("─".repeat(peek_w as usize), T::BORDER),
-        T::span_fg("┤", T::BORDER),
-    ];
-    T::render_spans(buf, 0, sep_y, inner_w + 2, sep, None, None);
-
     let actions = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
-    let iw = inner_w as usize;
+    let total_w = cols as usize;
     let full_need: usize = actions
         .iter()
         .map(|&b| T::spans_width(&T::button_spans(b, false, false)))
         .sum::<usize>()
         + actions.len().saturating_sub(1);
-    let compact = 1 + full_need + 1 > iw;
-    let left_limit = iw.saturating_sub(1);
+    let compact = 1 + full_need + 1 > total_w;
+    let left_limit = total_w.saturating_sub(1);
 
     let mut segs = vec![Span::raw(" ")];
-    let mut x = 2u16;
+    let mut x = 1u16;
     for (i, btn) in actions.into_iter().enumerate() {
         let bs = T::button_spans(btn, ctrl.hover_btn == btn.key, compact);
         let bw = T::spans_width(&bs);
@@ -2104,37 +1950,25 @@ fn render_action_bar(
         x += bw as u16;
     }
 
-    let gap = iw.saturating_sub(T::spans_width(&segs));
+    let gap = total_w.saturating_sub(T::spans_width(&segs));
     if gap > 0 {
         segs.push(Span::raw(" ".repeat(gap)));
     }
-    T::render_spans(buf, 1, bar_y, inner_w, segs, None, None);
-}
-
-fn draw_outer_borders(buf: &mut Buffer, y: u16, cols: u16, left_col: Color, right_col: Color) {
-    if cols == 0 || y >= buf.area.bottom() {
-        return;
-    }
-    T::render_spans(buf, 0, y, 1, vec![T::span_fg("│", left_col)], None, None);
-    if cols >= 2 {
-        T::render_spans(
-            buf,
-            cols - 1,
-            y,
-            1,
-            vec![T::span_fg("│", right_col)],
-            None,
-            None,
-        );
-    }
+    T::render_spans(buf, 0, bar_y, cols, segs, None, None);
 }
 
 pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> FrameLayout {
     let cols = area.width.max(7);
     let rows = area.height.max(HUB_MIN_ROWS);
-    render_top_outer_border(buf, cols, (0, 0, 0, 0), frame);
-    if rows >= 2 {
-        draw_outer_borders(buf, 1, cols, T::BORDER, T::BORDER);
+    T::draw_glass_frame(
+        buf,
+        Rect::new(0, 0, cols, rows),
+        T::BORDER,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    if rows >= 3 {
         T::render_spans(
             buf,
             1,
@@ -2147,12 +1981,6 @@ pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> Frame
             None,
             None,
         );
-    }
-    for y in 2..rows.saturating_sub(1) {
-        draw_outer_borders(buf, y, cols, T::BORDER, T::BORDER);
-    }
-    if rows >= 2 {
-        render_bottom_border(buf, rows - 1, cols);
     }
     FrameLayout {
         hit_map: HitMap::default(),
@@ -2176,7 +2004,6 @@ fn render_frame_at(
 ) -> FrameLayout {
     let cols = area.width.max(7);
     let term_rows = area.height.max(HUB_MIN_ROWS);
-    let inner = cols - 2;
     let mut hit_map = HitMap::default();
 
     let owned_machines;
@@ -2187,62 +2014,85 @@ fn render_frame_at(
         &ctrl.machines
     };
     let has_host_bar = machines.len() > 1 && term_rows >= 7;
-    let body_y0: u16 = if has_host_bar { 3 } else { 1 };
-    let body_h = term_rows.saturating_sub(body_y0 + 3).max(1);
+    let box_y0: u16 = u16::from(has_host_bar);
+    let bar_y = term_rows.saturating_sub(1);
+    let box_h = bar_y.saturating_sub(box_y0).max(3);
+    let body_y0 = box_y0 + 1;
+    let body_h = box_h.saturating_sub(2).max(1);
     let primary_osc = primary_inbox_entries(&ctrl.snapshot);
     let counts = counts_from_primary(&primary_osc);
 
-    let avail = (inner - 2) as usize;
+    // Three independent rounded glass boxes with a 1-col breathing gap at normal widths.
+    let gap: u16 = if cols >= 64 { 1 } else { 0 };
+    let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
     let left_w = ((avail * 24) / 100).clamp(1, 34) as u16;
     let panes_w = ((avail * 28) / 100).clamp(1, 42) as u16;
     let peek_w = (avail as u16).saturating_sub(left_w + panes_w).max(1);
-    let panes_x0 = 2 + left_w;
-    let peek_x0 = 3 + left_w + panes_w;
 
-    hit_map.left_x0 = 1;
-    hit_map.left_x1 = 1 + left_w;
+    let left_box = Rect::new(0, box_y0, left_w + 2, box_h);
+    let panes_box = Rect::new(left_box.right() + gap, box_y0, panes_w + 2, box_h);
+    let peek_box = Rect::new(panes_box.right() + gap, box_y0, peek_w + 2, box_h);
+
+    let left_x0 = left_box.x + 1;
+    let panes_x0 = panes_box.x + 1;
+    let peek_x0 = peek_box.x + 1;
+
+    hit_map.left_x0 = left_x0;
+    hit_map.left_x1 = left_x0 + left_w;
     hit_map.right_x0 = panes_x0;
     hit_map.right_x1 = peek_x0 + peek_w;
     hit_map.body_y0 = body_y0;
     hit_map.body_y1 = body_y0 + body_h;
 
     let fc = frame_colors(ctrl.focus_col, ctrl.mode == Mode::Normal);
+    let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
+    let sess_col = if fc.f_mid && in_tree {
+        T::CYAN
+    } else if in_tree {
+        T::TEXT
+    } else {
+        T::SURFACE2
+    };
+    let panes_col = if fc.f_right { T::CYAN } else { T::SUB1 };
 
     if has_host_bar {
-        render_top_outer_border(buf, cols, counts, ctrl.anim_frame);
-        draw_outer_borders(buf, 1, cols, T::BORDER, T::BORDER);
-        render_host_bar(buf, 1, inner, machines, ctrl, &mut hit_map);
-        render_column_header_border(
-            buf,
-            2,
-            cols,
-            ctrl.focused_pane,
-            left_w,
-            panes_w,
-            peek_w,
-            fc,
-            false,
-            None,
-        );
-    } else {
-        let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame);
-        render_column_header_border(
-            buf,
-            0,
-            cols,
-            ctrl.focused_pane,
-            left_w,
-            panes_w,
-            peek_w,
-            fc,
-            true,
-            Some(status),
-        );
+        render_host_bar(buf, 0, cols, machines, counts, ctrl, &mut hit_map);
     }
+
+    let peek_status = if has_host_bar {
+        Vec::new()
+    } else {
+        global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame)
+    };
+
+    T::draw_glass_frame(
+        buf,
+        left_box,
+        fc.mid,
+        vec![T::span_styled(T::ICON_SESSIONS, Some(sess_col), None, in_tree)],
+        Vec::new(),
+        None,
+    );
+    T::draw_glass_frame(
+        buf,
+        panes_box,
+        fc.right,
+        vec![T::span_styled(T::ICON_TAB, Some(panes_col), None, fc.f_right)],
+        Vec::new(),
+        None,
+    );
+    T::draw_glass_frame(
+        buf,
+        peek_box,
+        T::BORDER,
+        vec![T::span_styled(T::ICON_TERM, Some(T::SUB1), None, false)],
+        peek_status,
+        None,
+    );
 
     let (t_scr, a_scr) = render_left_pane(
         buf,
-        Rect::new(hit_map.left_x0, body_y0, left_w, body_h),
+        Rect::new(left_x0, body_y0, left_w, body_h),
         ctrl,
         &primary_osc,
         now_ms,
@@ -2260,52 +2110,7 @@ fn render_frame_at(
         &mut hit_map,
     );
 
-    for row in 0..body_h {
-        let y = body_y0 + row;
-        draw_outer_borders(buf, y, cols, fc.mid, T::BORDER);
-        T::render_spans(
-            buf,
-            1 + left_w,
-            y,
-            1,
-            vec![T::span_fg("│", fc.sep_v)],
-            None,
-            None,
-        );
-        T::render_spans(
-            buf,
-            2 + left_w + panes_w,
-            y,
-            1,
-            vec![T::span_fg("│", fc.right)],
-            None,
-            None,
-        );
-    }
-
-    let sep_y = body_y0 + body_h;
-    let bar_y = sep_y + 1;
-    let bot_y = bar_y + 1;
-
-    render_action_bar(
-        buf,
-        ctrl,
-        cur,
-        inner,
-        sep_y,
-        bar_y,
-        left_w,
-        panes_w,
-        peek_w,
-        fc,
-        &mut hit_map,
-    );
-    if bar_y < term_rows {
-        draw_outer_borders(buf, bar_y, cols, T::BORDER, T::BORDER);
-    }
-    if bot_y < term_rows {
-        render_bottom_border(buf, bot_y, cols);
-    }
+    render_action_bar(buf, ctrl, cur, cols, bar_y, &mut hit_map);
 
     let cursor_xy = if ctrl.mode == Mode::Prompt
         && let Some(pr) = ctrl.prompt.as_ref()
@@ -2742,10 +2547,23 @@ mod tests {
             "expected two-tone peach cwd chip on Peek header:\n{right_text}"
         );
 
+        // 3 independent rounded glass boxes with Left active in CYAN and Panes/Peek in BORDER.
+        let top_row: String = (0..area.width).map(|x| buf_live[(x, 0)].symbol()).collect();
+        let bot_box_row: String = (0..area.width)
+            .map(|x| buf_live[(x, layout.hit_map.body_y1)].symbol())
+            .collect();
+        assert_eq!(top_row.matches('╭').count(), 3, "expected 3 rounded boxes:\n{top_row}");
+        assert_eq!(top_row.matches('╮').count(), 3, "expected 3 rounded boxes:\n{top_row}");
+        assert_eq!(bot_box_row.matches('╰').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
+        assert_eq!(bot_box_row.matches('╯').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
+        assert_eq!(buf_live[(0, 0)].fg, T::CYAN);
+        assert_eq!(buf_live[(layout.hit_map.right_x0 - 1, 0)].fg, T::BORDER);
+
         // Selected session row with error+blocked syncs highlight background to highest_status (RED) and pulses.
         let left_mid_y = layout.hit_map.body_y0 + 1;
         let left_cell = &buf_live[(layout.hit_map.left_x0 + 2, left_mid_y)];
         assert_eq!(left_cell.bg, T::surface_bg("error", 0, true, true, false));
+        assert_eq!(buf_live[(layout.hit_map.left_x0 + 1, layout.hit_map.body_y0)].symbol(), "▗");
 
         // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar that pulses.
         let t2_tile = layout
@@ -2760,6 +2578,7 @@ mod tests {
             } else {
                 0
             };
+        assert_eq!(buf_live[(t2_tile.rect.x, t2_tile.rect.y)].symbol(), "▗");
         assert_eq!(buf_live[(t2_tile.rect.x, cy)].symbol(), " ");
         let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
         assert_eq!(bar_cell.symbol(), "▎");

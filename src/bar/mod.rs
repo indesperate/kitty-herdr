@@ -73,7 +73,7 @@ impl BarController {
                 });
             }
             TermEvent::MouseClick { x, y, btn } => self.handle_mouse_click(x, y, btn, now),
-            TermEvent::Key(_) | TermEvent::Text { .. } => {}
+            TermEvent::Key(_) | TermEvent::Text { .. } | TermEvent::GlyphProtocolVg => {}
         }
         false
     }

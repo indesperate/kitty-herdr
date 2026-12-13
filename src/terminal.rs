@@ -122,6 +122,7 @@ pub enum TermEvent {
         up: bool,
     },
     Resize,
+    GlyphProtocolVg,
     Quit,
 }
 
@@ -175,10 +176,39 @@ impl ScreenGeom {
     }
 }
 
+const MAX_APC_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApcState {
+    Normal,
+    Esc,
+    InApc,
+    ApcEsc,
+}
+
+fn parse_glyph_protocol_reply(buf: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    let Some(rest) = s.strip_prefix("25a1;") else {
+        return false;
+    };
+    let mut fields = rest.split(';');
+    if fields.next() != Some("s") {
+        return false;
+    }
+    fields.any(|f| {
+        f.strip_prefix("fmt=")
+            .is_some_and(|fmts| fmts.split(',').any(|name| name == "vg"))
+    })
+}
+
 pub struct VtInput {
     parser: Parser,
     performer: InputPerformer,
     pending_esc_since: Option<Instant>,
+    apc_state: ApcState,
+    apc_buf: Vec<u8>,
 }
 
 impl VtInput {
@@ -187,6 +217,8 @@ impl VtInput {
             parser: Parser::new(),
             performer: InputPerformer::new(geom),
             pending_esc_since: None,
+            apc_state: ApcState::Normal,
+            apc_buf: Vec::new(),
         }
     }
 
@@ -196,11 +228,82 @@ impl VtInput {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.pending_esc_since = None;
-        self.parser.advance(&mut self.performer, bytes);
+        let mut passthrough = Vec::with_capacity(bytes.len());
+        let flush_vte =
+            |parser: &mut Parser, perf: &mut InputPerformer, chunk: &mut Vec<u8>| {
+                if !chunk.is_empty() {
+                    parser.advance(perf, chunk);
+                    chunk.clear();
+                }
+            };
+
+        for &b in bytes {
+            match self.apc_state {
+                ApcState::Normal => {
+                    if b == 0x1b {
+                        flush_vte(&mut self.parser, &mut self.performer, &mut passthrough);
+                        if self.performer.in_dcs {
+                            self.parser.advance(&mut self.performer, &[0x1b]);
+                        } else {
+                            self.apc_state = ApcState::Esc;
+                        }
+                    } else {
+                        passthrough.push(b);
+                    }
+                }
+                ApcState::Esc => {
+                    if b == b'_' {
+                        self.apc_state = ApcState::InApc;
+                        self.apc_buf.clear();
+                    } else if b == 0x1b {
+                        passthrough.push(0x1b);
+                        flush_vte(&mut self.parser, &mut self.performer, &mut passthrough);
+                        if self.performer.in_dcs {
+                            self.parser.advance(&mut self.performer, &[0x1b]);
+                            self.apc_state = ApcState::Normal;
+                        }
+                    } else {
+                        self.apc_state = ApcState::Normal;
+                        passthrough.push(0x1b);
+                        passthrough.push(b);
+                    }
+                }
+                ApcState::InApc => {
+                    if b == 0x1b {
+                        self.apc_state = ApcState::ApcEsc;
+                    } else if b == 0x07 {
+                        if parse_glyph_protocol_reply(&self.apc_buf) {
+                            self.performer.push_event(TermEvent::GlyphProtocolVg);
+                        }
+                        self.apc_buf.clear();
+                        self.apc_state = ApcState::Normal;
+                    } else if self.apc_buf.len() < MAX_APC_BYTES {
+                        self.apc_buf.push(b);
+                    }
+                }
+                ApcState::ApcEsc => {
+                    if b == b'\\' {
+                        if parse_glyph_protocol_reply(&self.apc_buf) {
+                            self.performer.push_event(TermEvent::GlyphProtocolVg);
+                        }
+                        self.apc_buf.clear();
+                        self.apc_state = ApcState::Normal;
+                    } else if b == 0x1b {
+                        // Stay in ApcEsc until terminator or non-ESC byte.
+                    } else {
+                        self.apc_buf.clear();
+                        self.apc_state = ApcState::Normal;
+                        passthrough.push(0x1b);
+                        passthrough.push(b);
+                    }
+                }
+            }
+        }
+        flush_vte(&mut self.parser, &mut self.performer, &mut passthrough);
         self.performer.flush_text();
         // If input ended with a standalone ESC byte (legacy terminals without CSI u),
         // arm a short timeout so Escape still fires if no sequence byte follows.
-        if bytes.last() == Some(&0x1b) && !self.performer.in_dcs {
+        if self.apc_state == ApcState::Esc && !self.performer.in_dcs {
             self.pending_esc_since = Some(Instant::now());
         }
     }
@@ -210,6 +313,7 @@ impl VtInput {
         let elapsed = since.elapsed();
         if elapsed >= ESC_FLUSH_TIMEOUT {
             self.pending_esc_since = None;
+            self.apc_state = ApcState::Normal;
             self.parser = Parser::new();
             self.performer.events.push_back(TermEvent::Key(KeyEvent {
                 code: KeyCode::Escape,
@@ -532,6 +636,7 @@ pub struct TuiHost {
     int_rx: UnixStream,
     kitty_keyboard: bool,
     pointer_pushed: bool,
+    glyphs_registered: bool,
 }
 
 impl TuiHost {
@@ -572,7 +677,23 @@ impl TuiHost {
             int_rx,
             kitty_keyboard,
             pointer_pushed: false,
+            glyphs_registered: false,
         })
+    }
+
+    pub fn probe_glyph_protocol(&mut self) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(crate::theme::GLYPH_PROTOCOL_PROBE.as_bytes())?;
+        out.flush()
+    }
+
+    pub fn register_rounded_card_glyphs(&mut self) -> io::Result<()> {
+        let seqs = crate::theme::vg_card_cap_registrations();
+        let mut out = io::stdout().lock();
+        out.write_all(seqs.as_bytes())?;
+        out.flush()?;
+        self.glyphs_registered = true;
+        Ok(())
     }
 
     pub fn emit_action<T: Serialize>(&mut self, payload: &T) -> io::Result<()> {
@@ -693,6 +814,9 @@ impl TuiHost {
 impl Drop for TuiHost {
     fn drop(&mut self) {
         let mut w = io::stdout().lock();
+        if self.glyphs_registered {
+            let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
+        }
         if self.pointer_pushed {
             let _ = w.write_all(POINTER_POP.as_bytes());
         }
@@ -938,6 +1062,32 @@ mod tests {
         assert!(matches!(
             &events[4],
             TermEvent::Text { text, bracketed_paste: true } if text == "xy"
+        ));
+    }
+
+    #[test]
+    fn parses_glyph_protocol_apc_streamed_in_chunks_and_preserves_esc() {
+        let mut vt = VtInput::new(test_geom());
+        // Stream a Kitty Glyph Protocol support reply split across arbitrary chunks.
+        vt.feed(b"\x1b");
+        vt.feed(b"_25a1;s;fmt=");
+        vt.feed(b"glyf,vg\x1b");
+        vt.feed(b"\\");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], TermEvent::GlyphProtocolVg));
+
+        // Replies without `vg` (or unrelated APCs) must be ignored cleanly, while DCS + keys work.
+        vt.feed(b"\x1b_25a1;s;fmt=glyf\x1b\\\x1b_Gi=1;OK\x1b\\\x1b[A\x1bP@kitty-cmd{\"herdr\":\"hidden\"}\x1b\\");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            TermEvent::Key(KeyEvent { code: KeyCode::Up, .. })
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::Boss(ref b) if matches!(**b, BossMessage::Hidden)
         ));
     }
 }
