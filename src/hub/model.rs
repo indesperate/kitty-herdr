@@ -134,20 +134,26 @@ impl HitMap {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameColors {
-    pub left: Color,
+    pub sessions: Color,
+    pub inbox: Color,
     pub panes: Color,
-    pub f_left: bool,
+    pub f_sessions: bool,
+    pub f_inbox: bool,
     pub f_panes: bool,
 }
 
-pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
+pub fn frame_colors(active_col: FocusCol, focused_pane: &str, in_normal: bool) -> FrameColors {
     let f_left = in_normal && active_col == FocusCol::Left;
+    let f_sessions = f_left && focused_pane == HUB_VIEW_TREE;
+    let f_inbox = f_left && focused_pane == HUB_VIEW_INBOX;
     let f_panes = in_normal && active_col == FocusCol::Panes;
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
-        left: if f_left { fc } else { bc },
+        sessions: if f_sessions { fc } else { bc },
+        inbox: if f_inbox { fc } else { bc },
         panes: if f_panes { fc } else { bc },
-        f_left,
+        f_sessions,
+        f_inbox,
         f_panes,
     }
 }

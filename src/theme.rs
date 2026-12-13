@@ -20,6 +20,7 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
+pub const INBOX_BG: Color = Color::Rgb(0x14, 0x14, 0x20);
 pub const TILE_ACTIVE_BG: Color = Color::Rgb(0x22, 0x22, 0x34);
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
@@ -1178,13 +1179,15 @@ pub fn status_card_bg(state: &str, frame: usize) -> Color {
     })
 }
 
-/// Card/row background for Hub Sessions, Programs, and Pane tiles.
-pub fn surface_bg(
+/// Card/row background over a given resting neutral surface (`TILE_BG` for Sessions/Panes,
+/// `INBOX_BG` for recessed Inbox feed cards).
+pub fn surface_bg_with_base(
     state: &str,
     frame: usize,
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
+    calm_bg: Color,
 ) -> Color {
     if let Some(col) = status_accent(state) {
         let w = pulse_state(state, frame).unwrap_or(0.0);
@@ -1214,9 +1217,20 @@ pub fn surface_bg(
     if state == "working"
         && let Some(w) = pulse_state("working", frame)
     {
-        return mix_rgb(TILE_BG, blend(BLUE, 0.14), w * 0.45);
+        return mix_rgb(calm_bg, blend(BLUE, 0.14), w * 0.45);
     }
-    TILE_BG
+    calm_bg
+}
+
+/// Card/row background for Hub Sessions and Pane tiles (`TILE_BG` resting surface).
+pub fn surface_bg(
+    state: &str,
+    frame: usize,
+    is_sel: bool,
+    col_focused: bool,
+    is_hov: bool,
+) -> Color {
+    surface_bg_with_base(state, frame, is_sel, col_focused, is_hov, TILE_BG)
 }
 
 pub fn box_gutter(
@@ -1264,6 +1278,68 @@ pub fn box_gutter(
         true,
         seam,
     )]
+}
+
+/// Compact 3-cell feed gutter for Hub Inbox cards:
+/// - Selected: single glowing col-0 `VG_GUTTER_BAR` + 2 spaces (never a double bar).
+/// - Unselected active (`blocked` / `error` / `working`): pulsing col-0 `VG_GUTTER_BAR` rail + unboxed `MAUVE` digit + space.
+/// - Unselected calm (`done` / `idle`): space + unboxed `MAUVE` digit + space.
+#[allow(clippy::too_many_arguments)]
+pub fn inbox_gutter(
+    digit: Option<usize>,
+    state: &str,
+    frame: usize,
+    is_sel: bool,
+    is_hov: bool,
+    section_focused: bool,
+    bg: Color,
+    seam: Option<Color>,
+) -> Vec<Span<'static>> {
+    let accent = status_accent(state);
+    if is_sel {
+        let bar = match accent {
+            Some(col) if section_focused => col,
+            Some(col) => blend(col, 0.58),
+            None if section_focused => CYAN,
+            None => OV1,
+        };
+        return vec![
+            span_full(VG_GUTTER_BAR.to_string(), Some(bar), Some(bg), true, seam),
+            span_full("  ", None, Some(bg), false, seam),
+        ];
+    }
+
+    let mut out = Vec::with_capacity(2);
+    if is_pulsing_state(state) {
+        let rc = if is_hov {
+            state_color(state)
+        } else {
+            pulse_color(state, frame)
+        };
+        out.push(span_full(
+            VG_GUTTER_BAR.to_string(),
+            Some(rc),
+            Some(bg),
+            is_hov,
+            seam,
+        ));
+    } else {
+        out.push(span_full(" ", None, Some(bg), false, seam));
+    }
+    match digit {
+        Some(d) => {
+            let fg = if is_hov {
+                MAUVE
+            } else {
+                blend(MAUVE, if section_focused { 0.72 } else { 0.44 })
+            };
+            out.push(span_full(format!("{d} "), Some(fg), Some(bg), true, seam));
+        }
+        None => {
+            out.push(span_full("  ", None, Some(bg), false, seam));
+        }
+    }
+    out
 }
 
 /// Extra separating space after a 2-cell Nerd Font PUA or wide `fmt=vg` icon.
@@ -1845,5 +1921,29 @@ mod tests {
         // Selected box_gutter uses VG_GUTTER_BAR.
         let gut = box_gutter(Some(1), true, false, true, TILE_BG, None, None);
         assert_eq!(gut[0].content.as_ref(), format!(" {VG_GUTTER_BAR} "));
+
+        // Recessed INBOX_BG and 3-cell inbox_gutter invariants (at most one VG_GUTTER_BAR, unboxed digit).
+        assert_eq!(
+            surface_bg_with_base("done", 0, false, false, false, INBOX_BG),
+            INBOX_BG
+        );
+        let in_sel = inbox_gutter(Some(1), "blocked", 0, true, false, true, INBOX_BG, None);
+        assert_eq!(spans_width(&in_sel), 3);
+        assert_eq!(in_sel[0].content.as_ref(), VG_GUTTER_BAR.to_string());
+        assert_eq!(in_sel[0].style.fg, Some(YELLOW));
+        assert_eq!(in_sel[1].content.as_ref(), "  ");
+
+        let in_alert = inbox_gutter(Some(1), "blocked", 21, false, false, false, INBOX_BG, None);
+        assert_eq!(spans_width(&in_alert), 3);
+        assert_eq!(in_alert[0].content.as_ref(), VG_GUTTER_BAR.to_string());
+        assert_eq!(in_alert[1].content.as_ref(), "1 ");
+        assert_eq!(in_alert[1].style.bg, Some(INBOX_BG));
+
+        let in_calm = inbox_gutter(Some(2), "done", 0, false, false, true, INBOX_BG, None);
+        assert_eq!(spans_width(&in_calm), 3);
+        assert_eq!(in_calm[0].content.as_ref(), " ");
+        assert_eq!(in_calm[1].content.as_ref(), "2 ");
+        assert_eq!(in_calm[1].style.bg, Some(INBOX_BG));
+        assert_eq!(in_calm[1].style.fg, Some(blend(MAUVE, 0.72)));
     }
 }

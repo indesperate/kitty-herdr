@@ -12,18 +12,18 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 | `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete hover |
 | `BLUE` | `#89b4fa` | `working` status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
 | `GREEN` | `#a6e3a1` | `done` status (calm static check), open/attached `●` dot & local host icon |
-| `MAUVE` | `#cba6f7` | Active idle Top Bar tab, remote host pill & remote session cap |
-| `PEACH` | `#fab387` | Shortcut digits `1..9`, folder path chip & Claude program icon |
-| `TILE_BG` | `#181825` | Default card/tile surface over Kitty transparent outer glass (`Color::Reset`) |
+| `MAUVE` | `#cba6f7` | Active idle Top Bar tab, remote host pill, remote session cap & unboxed Inbox shortcut digits `1..9` |
+| `PEACH` | `#fab387` | Boxed Session/Pane shortcut digits `1..9`, folder path chip & Claude program icon |
+| `TILE_BG` / `INBOX_BG` | `#181825` / `#141420` | Default elevated Session/Pane card surface (`TILE_BG`) & recessed 3-row Inbox feed card surface (`INBOX_BG`) over Kitty transparent outer glass (`Color::Reset`) |
 | `OV1` / `OV0` | `#7f849c` / `#6c7086` | Detached `○` dot, `idle` state, muted metadata, split-layout map on idle tabs & unfocused `VG_GUTTER_BAR` |
 
 ## 2. State Parity Matrix
 
 | State | Glyph | Color | Pulse (30 FPS period) | Hub Surface Pulse (`surface_bg` / `status_card_bg`) | Top Bar Inactive Tab | Floating Toast |
 |---|---|---|---|---|---|---|
-| `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
+| `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` (`INBOX_BG` in Inbox) | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
 | `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | `OV1` cap, soft pulsing blue body, orbital spinner + 1-cell donut | Bell (`BLUE`) fallback |
-| `done` | `ICON_CHECK` (`\u{f00c}`) | `GREEN` | None (static) | Static `TILE_BG` | `OV1` cap, `TILE_BG` body, green `✓` | Green glass border + `✓` + hairline countdown bar |
+| `done` | `ICON_CHECK` (`\u{f00c}`) | `GREEN` | None (static) | Static `TILE_BG` (`INBOX_BG` in Inbox) | `OV1` cap, `TILE_BG` body, green `✓` | Green glass border + `✓` + hairline countdown bar |
 | `blocked` | Sonar radar beacon (`U+100020..=U+100027`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Pulsing yellow cap & body + sonar beacon | Yellow glass border + sonar beacon + hairline countdown bar |
 | `error` | Sonar radar beacon (`U+100020..=U+100027`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Pulsing red cap & body + sonar beacon | Red glass border + sonar beacon + hairline countdown bar |
 
@@ -37,7 +37,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 ## 4. Layout & Surface Invariants
 
-1. **Glass layering & 3 independent Hub boxes**: Sessions/Programs (`20%`, max `28`), Panes (`36%`, max `54`), and Peek (`44%`) each live inside their own precision SVG rounded glass box (`T::draw_glass_frame`, `U+100008..=U+10000D`, `Color::Reset` canvas, 1-col gap at `cols >= 64`) with the active column highlighted in `CYAN`. The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
+1. **Glass layering & independent Hub boxes**: Left column (`20%`, max `28`) stacks two independent rounded glass boxes — **Sessions** (`ICON_SESSIONS`) on top and **Inbox** (`ICON_PROGRAMS`) below — alongside **Panes** (`36%`, max `54`) and **Peek** (`44%`), each drawn with `T::draw_glass_frame` (`U+100008..=U+10000D`, `Color::Reset` canvas, 1-col gap at `cols >= 64`). Only the actively focused box's border glows `CYAN`. Sessions use elevated 3-row `TILE_BG` cards with boxed `PEACH` digits; Inbox uses 3-row recessed `INBOX_BG` cards with unboxed `MAUVE` digits and a pulsing col-0 status rail (`T::inbox_gutter`). The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
 2. **92-slot Kitty Glyph Protocol (`25a1`, `fmt=vg`) Atlas (`U+100000..=U+10005B`)**:
    - Registered once per session in `TuiHost::enter` (`reply=0`) and cleared on exit (`GLYPH_PROTOCOL_CLEAR`); animations only swap codepoints and SGR `fg` with zero runtime re-registration.
    - `U+100000..=U+100005`: Multi-row rounded card caps with top glass rim highlight and soft bottom drop shadow (`T::card_cap_top` / `T::card_cap_bot`).
@@ -53,7 +53,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
    - `U+100050..=U+100058`: Hairline Floating Toast bottom-border countdown segments (`0/8..=8/8` via `T::draw_glass_frame_with_countdown`).
    - `U+10005C..=U+1003FF` (932 slots): Reserved for future custom vector icon sets; existing Nerd Font program/UI icons remain intact.
 3. **Transparent status backgrounds**: Status icons, labels, and `kind` tags always paint directly on their parent card's `bg` — never inside nested tinted boxes. Filled pills are reserved for interactive buttons, metadata chips (`● t1`, folder path), and Toast `+N` overflow count.
-4. **At most one `VG_GUTTER_BAR` per row or tile**: Selected items render a single `VG_GUTTER_BAR` via `T::box_gutter`. Unselected items display shortcut digit `1..9`; only unselected `blocked`/`error` Pane tiles add a subtle pulsing col-0 edge rail (`T::rail_char`).
+4. **At most one `VG_GUTTER_BAR` per row or tile**: Selected items render a single `VG_GUTTER_BAR` via `T::box_gutter` (Sessions/Panes) or `T::inbox_gutter` (Inbox). Unselected Sessions/Panes display boxed `PEACH` shortcut digits `1..9` (with unselected `blocked`/`error` Pane tiles adding a pulsing col-0 rail via `T::rail_char`); unselected Inbox cards display unboxed `MAUVE` digits with a pulsing col-0 `VG_GUTTER_BAR` rail on active (`blocked`/`error`/`working`) states.
 5. **Hub Host Bar**: Shown floating on row 0 when `machines.len() > 1` with invariant-width two-tone rounded host pills on the left and right-aligned global status counts. `[` and `]` keys cycle machines without visual bracket chrome.
 6. **Kitty PUA & live ANSI cell fidelity**:
    - Every Nerd Font icon constant and wide `fmt=vg` icon helper (`spinner_glyph`, `sonar_glyph`, `donut_glyph`, `split_map_glyph`) carries a trailing space (2 Kitty cells) and uses `T::icon_gap` / `T::icon_text` before text.
@@ -70,10 +70,10 @@ Prefer reusing these helpers instead of hand-formatting spans:
 - `T::spinner_glyph(frame)` / `T::sonar_glyph(state, frame)` / `T::donut_glyph(progress)` / `T::split_map_glyph(kind)` — 2-cell `fmt=vg` status & layout indicators.
 - `T::rail_char(idx, total)` — seamless 1-row (`VG_GUTTER_BAR`) or multi-row (`VG_RAIL_TOP/MID/BOT`) glowing vertical rail.
 - `T::progress_bar_spans(progress, width, color, bg, frame, shimmer)` — sub-cell capsule progress bar with specular shimmer.
-- `T::status_accent(state)` / `T::status_card_bg(state, frame)` / `T::surface_bg(...)` — alert-only surface tinting.
+- `T::status_accent(state)` / `T::status_card_bg(state, frame)` / `T::surface_bg(...)` / `T::surface_bg_with_base(...)` — alert-only surface tinting over `TILE_BG` or `INBOX_BG`.
 - `T::draw_glass_frame(...)` / `T::draw_glass_frame_with_countdown(...)` — shared precision SVG rounded glass box (with optional hairline Toast countdown bottom border).
 - `T::card_cap_top(width, bg)` / `T::card_cap_bot(width, bg)` — glass-rim + drop-shadow rounded card caps.
 - `T::pill_left(bg)` / `T::pill_right(bg)` — curved-sheen rounded-rect pill endcaps.
-- `T::box_gutter(...)` — unified single-`VG_GUTTER_BAR` selection / `PEACH` shortcut-digit gutter.
+- `T::box_gutter(...)` / `T::inbox_gutter(...)` — unified single-`VG_GUTTER_BAR` selection gutter with boxed `PEACH` (Sessions/Panes) or unboxed `MAUVE` + col-0 rail (Inbox) digits.
 - `T::icon_gap(icon)` / `T::icon_text(icon, label)` — Kitty-safe 2-cell PUA & wide-`vg` spacing.
 - `T::state_spans(...)` / `T::kind_spans(kind, bg)` — transparent inline status & `kind` atoms.

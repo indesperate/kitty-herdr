@@ -473,7 +473,8 @@ fn render_host_bar(
 
 fn render_left_pane(
     buf: &mut Buffer,
-    area: Rect,
+    left_box: Rect,
+    fc: crate::hub::model::FrameColors,
     ctrl: &HubController,
     primary_osc: &[&StatusEntry],
     now_ms: u64,
@@ -491,31 +492,155 @@ fn render_left_pane(
         .enumerate()
         .filter(|(_, r)| r.pane == HUB_VIEW_INBOX)
         .collect();
-    let height = area.height as usize;
-    let avail = height.saturating_sub(1).max(2);
-    let use_caps = avail >= 6;
-    let (s_want, p_want) = if use_caps {
-        (
-            if sess_pairs.is_empty() {
-                3
-            } else {
-                sess_pairs.len() * 3
-            },
-            if prog_pairs.is_empty() {
-                2
-            } else {
-                prog_pairs.len() * 3
-            },
-        )
+
+    let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
+    let left_active = ctrl.focus_col == FocusCol::Left;
+    let sess_icon_col = if fc.f_sessions {
+        T::CYAN
+    } else if in_tree {
+        T::TEXT
     } else {
-        (sess_pairs.len().max(1), prog_pairs.len().max(1))
+        T::SURFACE2
+    };
+    let inbox_icon_col = if fc.f_inbox {
+        T::CYAN
+    } else if !in_tree {
+        T::TEXT
+    } else {
+        T::SURFACE2
     };
 
-    let (s_cap, p_cap) = if s_want + p_want <= avail {
-        (s_want, avail - s_want)
+    let inner_x = left_box.x + 1;
+    let inner_w = left_box.width.saturating_sub(2);
+    let stacked = left_box.height >= 6;
+
+    let (use_caps, s_cap, p_cap, sess_area, inbox_area) = if stacked {
+        let avail = (left_box.height as usize) - 4;
+        let use_caps = avail >= 6;
+        let (s_want, p_want) = if use_caps {
+            (
+                if sess_pairs.is_empty() {
+                    3
+                } else {
+                    sess_pairs.len() * 3
+                },
+                if prog_pairs.is_empty() {
+                    2
+                } else {
+                    prog_pairs.len() * 3
+                },
+            )
+        } else {
+            (sess_pairs.len().max(1), prog_pairs.len().max(1))
+        };
+        let (s_cap, p_cap) = if s_want + p_want <= avail {
+            (s_want, avail - s_want)
+        } else {
+            let mut sc = s_want
+                .min(s_want.min(avail / 2).max(avail.saturating_sub(p_want)))
+                .clamp(1, avail - 1);
+            if use_caps && sc >= 3 {
+                let snapped = (sc / 3) * 3;
+                if snapped >= 3 && avail - snapped >= 1 {
+                    sc = snapped;
+                }
+            }
+            (sc, avail - sc)
+        };
+        let sess_box = Rect::new(left_box.x, left_box.y, left_box.width, s_cap as u16 + 2);
+        let inbox_box = Rect::new(
+            left_box.x,
+            sess_box.bottom(),
+            left_box.width,
+            left_box.height - sess_box.height,
+        );
+        T::draw_glass_frame(
+            buf,
+            sess_box,
+            fc.sessions,
+            vec![T::span_styled(
+                T::ICON_SESSIONS,
+                Some(sess_icon_col),
+                None,
+                in_tree,
+            )],
+            Vec::new(),
+            None,
+        );
+        T::draw_glass_frame(
+            buf,
+            inbox_box,
+            fc.inbox,
+            vec![T::span_styled(
+                T::ICON_PROGRAMS,
+                Some(inbox_icon_col),
+                None,
+                !in_tree,
+            )],
+            Vec::new(),
+            None,
+        );
+        hit_map.inbox_div_y = Some(inbox_box.y);
+        (
+            use_caps,
+            s_cap,
+            p_cap,
+            Rect::new(inner_x, sess_box.y + 1, inner_w, s_cap as u16),
+            Rect::new(inner_x, inbox_box.y + 1, inner_w, p_cap as u16),
+        )
     } else {
-        let sc = s_want.min(s_want.min(avail / 2).max(avail.saturating_sub(p_want)));
-        (sc, avail.saturating_sub(sc).max(1))
+        let single_border = if fc.f_sessions || fc.f_inbox {
+            T::CYAN
+        } else {
+            T::BORDER
+        };
+        T::draw_glass_frame(
+            buf,
+            left_box,
+            single_border,
+            vec![T::span_styled(
+                T::ICON_SESSIONS,
+                Some(sess_icon_col),
+                None,
+                in_tree,
+            )],
+            Vec::new(),
+            None,
+        );
+        let body_h = left_box.height.saturating_sub(2) as usize;
+        let avail = body_h.saturating_sub(1).max(1);
+        let s_want = sess_pairs.len().max(1);
+        let p_want = prog_pairs.len().max(1);
+        let (s_cap, p_cap) = if s_want + p_want <= avail {
+            (s_want, avail - s_want)
+        } else {
+            let sc = s_want.min(s_want.min(avail / 2).max(avail.saturating_sub(p_want)));
+            (sc, avail.saturating_sub(sc).max(1))
+        };
+        let s_h = (s_cap as u16).min(body_h as u16);
+        let div_y = left_box.y + 1 + s_h;
+        let inbox_y = if div_y < left_box.bottom().saturating_sub(1) {
+            hit_map.inbox_div_y = Some(div_y);
+            let div = icon_rule_spans(
+                inner_w as usize,
+                T::ICON_PROGRAMS,
+                inbox_icon_col,
+                !in_tree,
+                T::DIVIDER,
+            );
+            T::render_spans(buf, inner_x, div_y, inner_w, div, None, None);
+            div_y + 1
+        } else {
+            div_y
+        };
+        let p_h = left_box.bottom().saturating_sub(1).saturating_sub(inbox_y);
+        (
+            false,
+            s_cap,
+            p_cap,
+            Rect::new(inner_x, left_box.y + 1, inner_w, s_h),
+            Rect::new(inner_x, inbox_y, inner_w, p_h),
+        )
     };
 
     let (s_card_h, s_vis) = card_layout(s_cap, use_caps);
@@ -530,18 +655,14 @@ fn render_left_pane(
     let t_scr = clamp_scroll(sel_s, ctrl.tree_scroll, sess_pairs.len(), s_vis);
     let a_scr = clamp_scroll(sel_p, ctrl.agent_scroll, prog_pairs.len(), p_vis);
 
-    let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
-    let left_active = ctrl.focus_col == FocusCol::Left;
-    let mut cur_y = 0u16;
-    let s_limit_y = area.y + (s_cap as u16).min(area.height);
-    let cw = area.width.saturating_sub(2) as usize;
+    let cw = inner_w.saturating_sub(2) as usize;
 
     let draw_row_card = |buf: &mut Buffer,
+                         section_area: Rect,
                          cur_y: &mut u16,
                          row_idx: usize,
                          r: &LeftRow,
                          card_h: usize,
-                         limit_y: u16,
                          hit_map: &mut HitMap| {
         let e = &r.entry;
         let is_sel = r.key == ctrl.selected_key;
@@ -554,7 +675,8 @@ fn render_left_pane(
                 ctrl.hover_delete.as_ref(),
                 Some(DeleteTarget::LeftRow(k)) if k == &r.key
             );
-        let card_y = area.y + *cur_y;
+        let card_y = section_area.y + *cur_y;
+        let limit_y = section_area.bottom();
         let (drawn, has_delete) = if r.is_session() {
             let is_open = e.state == "open";
             let sess_st = highest_status(
@@ -578,7 +700,7 @@ fn render_left_pane(
             let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
                 .map(|seg| {
                     let mut b = Vec::new();
-                    if has_unseen && (area.width as usize) >= 22 {
+                    if has_unseen && (section_area.width as usize) >= 22 {
                         b.push(T::span_full(
                             " ●",
                             Some(T::pulse_color(sess_st, ctrl.anim_frame)),
@@ -607,9 +729,9 @@ fn render_left_pane(
             ));
             let drawn = draw_surface_card(
                 buf,
-                area.x,
+                section_area.x,
                 card_y,
-                area.width,
+                section_area.width,
                 card_h,
                 prefix,
                 short,
@@ -623,16 +745,23 @@ fn render_left_pane(
             );
             (drawn, has_delete)
         } else {
-            let accent = T::status_accent(&e.state);
-            let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
-            let gutter = T::box_gutter(
+            let bg = T::surface_bg_with_base(
+                &e.state,
+                ctrl.anim_frame,
+                is_sel,
+                left_active,
+                is_hov,
+                T::INBOX_BG,
+            );
+            let gutter = T::inbox_gutter(
                 r.digit,
+                &e.state,
+                ctrl.anim_frame,
                 is_sel,
                 is_hov,
                 left_active && !in_tree,
                 bg,
                 seam,
-                accent,
             );
             let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
             let unseen = is_unseen_attention(e);
@@ -652,9 +781,7 @@ fn render_left_pane(
             } else {
                 e.hc_id.as_str()
             };
-            let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
-            prefix.extend(gutter);
-            prefix.push(T::span_full(" ", None, Some(bg), false, seam));
+            let mut prefix = gutter;
             prefix.push(T::span_full(
                 format!("{g}{}", T::icon_gap(&g)),
                 Some(gc),
@@ -716,16 +843,23 @@ fn render_left_pane(
             let has_delete = can_delete
                 && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
 
-            let emph = e.is_open() || is_sel || unseen;
+            let emph = is_sel || unseen || T::is_pulsing_state(&e.state);
+            let label_fg = if emph {
+                T::TEXT
+            } else if e.is_open() {
+                T::SUB1
+            } else {
+                T::OV1
+            };
             let drawn = draw_surface_card(
                 buf,
-                area.x,
+                section_area.x,
                 card_y,
-                area.width,
+                section_area.width,
                 card_h,
                 prefix,
                 label,
-                if emph { T::TEXT } else { T::OV1 },
+                label_fg,
                 emph,
                 badge,
                 bg,
@@ -742,8 +876,8 @@ fn render_left_pane(
         if has_delete && drawn > content_off {
             hit_map.delete_hits.push(DeleteHit {
                 y: card_y + content_off as u16,
-                x0: area.x + area.width - 4,
-                x1: area.x + area.width - 1,
+                x0: section_area.x + section_area.width - 4,
+                x1: section_area.x + section_area.width - 1,
                 target: DeleteTarget::LeftRow(r.key.clone()),
             });
         }
@@ -751,15 +885,13 @@ fn render_left_pane(
     };
 
     if sess_pairs.is_empty() {
-        if use_caps && s_cap >= 2 {
-            cur_y += 1;
-        }
-        if (cur_y as usize) < s_cap && area.y + cur_y < area.bottom() {
+        let y = sess_area.y + u16::from(use_caps && sess_area.height >= 2);
+        if y < sess_area.bottom() {
             T::render_spans(
                 buf,
-                area.x,
-                area.y + cur_y,
-                area.width,
+                sess_area.x,
+                y,
+                sess_area.width,
                 vec![
                     T::span_styled("  a", Some(T::PEACH), None, true),
                     T::span_fg("  new session", T::OV1),
@@ -769,48 +901,24 @@ fn render_left_pane(
             );
         }
     } else {
+        let mut cur_y = 0u16;
         let end = (t_scr + s_vis).min(sess_pairs.len());
         for &(row_idx, r) in &sess_pairs[t_scr..end] {
-            if area.y + cur_y >= s_limit_y {
+            if sess_area.y + cur_y >= sess_area.bottom() {
                 break;
             }
-            draw_row_card(buf, &mut cur_y, row_idx, r, s_card_h, s_limit_y, hit_map);
+            draw_row_card(buf, sess_area, &mut cur_y, row_idx, r, s_card_h, hit_map);
         }
-    }
-    cur_y = (s_cap as u16).min(area.height);
-
-    // Programs divider.
-    if cur_y < area.height {
-        let prog_col = if left_active && !in_tree {
-            T::CYAN
-        } else if !in_tree {
-            T::TEXT
-        } else {
-            T::SURFACE2
-        };
-        let div_y = area.y + cur_y;
-        hit_map.inbox_div_y = Some(div_y);
-        let div = icon_rule_spans(
-            area.width as usize,
-            T::ICON_PROGRAMS,
-            prog_col,
-            !in_tree,
-            T::DIVIDER,
-        );
-        T::render_spans(buf, area.x, div_y, area.width, div, None, None);
-        cur_y += 1;
     }
 
     if prog_pairs.is_empty() {
-        if use_caps && (cur_y as usize) + 2 <= height {
-            cur_y += 1;
-        }
-        if cur_y < area.height {
+        let y = inbox_area.y + u16::from(use_caps && inbox_area.height >= 3);
+        if y < inbox_area.bottom() {
             T::render_spans(
                 buf,
-                area.x,
-                area.y + cur_y,
-                area.width,
+                inbox_area.x,
+                y,
+                inbox_area.width,
                 vec![
                     Span::raw("  "),
                     T::span_fg(T::ICON_CHECK, T::GREEN),
@@ -821,20 +929,13 @@ fn render_left_pane(
             );
         }
     } else {
+        let mut cur_y = 0u16;
         let end = (a_scr + p_vis).min(prog_pairs.len());
         for &(row_idx, r) in &prog_pairs[a_scr..end] {
-            if cur_y >= area.height {
+            if inbox_area.y + cur_y >= inbox_area.bottom() {
                 break;
             }
-            draw_row_card(
-                buf,
-                &mut cur_y,
-                row_idx,
-                r,
-                p_card_h,
-                area.bottom(),
-                hit_map,
-            );
+            draw_row_card(buf, inbox_area, &mut cur_y, row_idx, r, p_card_h, hit_map);
         }
     }
 
@@ -2040,7 +2141,7 @@ fn render_frame_at(
     let primary_osc = primary_inbox_entries(&ctrl.snapshot);
     let counts = counts_from_primary(&primary_osc);
 
-    // Three independent rounded glass boxes with a 1-col breathing gap at normal widths.
+    // Independent rounded glass boxes (stacked Sessions/Inbox on left + Panes + Peek) with a 1-col gap.
     let gap: u16 = if cols >= 64 { 1 } else { 0 };
     let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
     let left_w = ((avail * 20) / 100).clamp(1, 28) as u16;
@@ -2062,15 +2163,7 @@ fn render_frame_at(
     hit_map.body_y0 = body_y0;
     hit_map.body_y1 = body_y0 + body_h;
 
-    let fc = frame_colors(ctrl.focus_col, ctrl.mode == Mode::Normal);
-    let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
-    let sess_col = if fc.f_left && in_tree {
-        T::CYAN
-    } else if in_tree {
-        T::TEXT
-    } else {
-        T::SURFACE2
-    };
+    let fc = frame_colors(ctrl.focus_col, ctrl.focused_pane, ctrl.mode == Mode::Normal);
     let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
 
     if has_host_bar {
@@ -2083,14 +2176,6 @@ fn render_frame_at(
         global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame)
     };
 
-    T::draw_glass_frame(
-        buf,
-        left_box,
-        fc.left,
-        vec![T::span_styled(T::ICON_SESSIONS, Some(sess_col), None, in_tree)],
-        Vec::new(),
-        None,
-    );
     T::draw_glass_frame(
         buf,
         panes_box,
@@ -2110,7 +2195,8 @@ fn render_frame_at(
 
     let (t_scr, a_scr) = render_left_pane(
         buf,
-        Rect::new(left_x0, body_y0, left_w, body_h),
+        left_box,
+        fc,
         ctrl,
         &primary_osc,
         now_ms,
@@ -2883,5 +2969,139 @@ mod tests {
             })
             .expect("WORKING label in Peek");
         assert_eq!(buf[working_pos].bg, T::TILE_BG);
+    }
+
+    #[test]
+    fn stacked_left_boxes_and_distinct_3row_inbox_cards() {
+        let now_ms = 2_000_000_000u64;
+        let snapshot = StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "sess:alpha".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    title: "alpha".into(),
+                    session: "alpha".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "sess:beta".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    title: "beta".into(),
+                    session: "beta".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:p1:".into(),
+                    section: "osc".into(),
+                    state: "blocked".into(),
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    session: "alpha".into(),
+                    window_id: Some(11),
+                    hc_id: "p1".into(),
+                    status_since_ms: now_ms - 60_000,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:p2:".into(),
+                    section: "osc".into(),
+                    state: "done".into(),
+                    app: "pi".into(),
+                    title: "pi".into(),
+                    session: "alpha".into(),
+                    window_id: Some(12),
+                    hc_id: "p2".into(),
+                    status_since_ms: now_ms - 120_000,
+                    ..Default::default()
+                },
+            ],
+            session_panes: HashMap::new(),
+            session_tabs: HashMap::new(),
+            machines: Vec::new(),
+            error: String::new(),
+            current_session: "alpha".into(),
+        };
+
+        let mut ctrl = HubController::new(HUB_VIEW_TREE);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot,
+            shown: true,
+            view: Some(HUB_VIEW_TREE.into()),
+        });
+
+        let area = Rect::new(0, 0, 120, 24);
+        let mut buf_sess = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf_sess, area, &ctrl, now_ms, Instant::now());
+        let left_right_x = layout.hit_map.left_x1;
+        let inbox_top_y = layout
+            .hit_map
+            .inbox_div_y
+            .expect("expected stacked inbox box");
+
+        // Two stacked rounded glass boxes on Left: sessions bottom at inbox_top_y - 1, inbox top at inbox_top_y.
+        assert_eq!(buf_sess[(0, inbox_top_y - 1)].symbol(), T::VG_FRAME_BL.to_string());
+        assert_eq!(
+            buf_sess[(left_right_x, inbox_top_y - 1)].symbol(),
+            T::VG_FRAME_BR.to_string()
+        );
+        assert_eq!(buf_sess[(0, inbox_top_y)].symbol(), T::VG_FRAME_TL.to_string());
+        assert_eq!(
+            buf_sess[(left_right_x, inbox_top_y)].symbol(),
+            T::VG_FRAME_TR.to_string()
+        );
+
+        // Focus in Sessions -> sessions_box CYAN, inbox_box BORDER.
+        assert_eq!(buf_sess[(0, 0)].fg, T::CYAN);
+        assert_eq!(buf_sess[(0, inbox_top_y)].fg, T::BORDER);
+
+        // Unselected session card uses TILE_BG; calm unselected Inbox card uses recessed INBOX_BG and 3-row caps.
+        let sess2_mid_y = layout.hit_map.body_y0 + 4;
+        assert_eq!(buf_sess[(layout.hit_map.left_x0 + 6, sess2_mid_y)].bg, T::TILE_BG);
+
+        let card_x0 = layout.hit_map.left_x0 + 1;
+        let inbox1_top = inbox_top_y + 1;
+        let inbox1_mid = inbox1_top + 1;
+        let inbox1_bot = inbox1_top + 2;
+        assert_eq!(buf_sess[(card_x0, inbox1_top)].symbol(), T::VG_CAP_TL.to_string());
+        assert_eq!(buf_sess[(card_x0, inbox1_bot)].symbol(), T::VG_CAP_BL.to_string());
+        // Unselected blocked Inbox card has a single col-0 VG_GUTTER_BAR + unboxed digit '1'.
+        assert_eq!(buf_sess[(card_x0, inbox1_mid)].symbol(), T::VG_GUTTER_BAR.to_string());
+        assert_eq!(buf_sess[(card_x0 + 1, inbox1_mid)].symbol(), "1");
+        let row1_bars = (card_x0..left_right_x)
+            .filter(|&x| buf_sess[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
+            .count();
+        assert_eq!(row1_bars, 1);
+
+        let inbox2_top = inbox1_top + 3;
+        let inbox2_mid = inbox2_top + 1;
+        let inbox2_bot = inbox2_top + 2;
+        assert_eq!(buf_sess[(card_x0, inbox2_top)].symbol(), T::VG_CAP_TL.to_string());
+        assert_eq!(buf_sess[(card_x0, inbox2_bot)].symbol(), T::VG_CAP_BL.to_string());
+        // Calm unselected done Inbox card sits on recessed INBOX_BG with unboxed MAUVE digit '2' and no rail.
+        assert_eq!(buf_sess[(card_x0, inbox2_mid)].symbol(), " ");
+        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].symbol(), "2");
+        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].bg, T::INBOX_BG);
+        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].fg, T::blend(T::MAUVE, 0.44));
+
+        // Switch focus to Inbox -> sessions_box dims to BORDER, inbox_box glows CYAN, selected card keeps 1 rail.
+        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
+        let mut buf_inbox = Buffer::empty(area);
+        let _ = render_frame_at(&mut buf_inbox, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(buf_inbox[(0, 0)].fg, T::BORDER);
+        assert_eq!(buf_inbox[(0, inbox_top_y)].fg, T::CYAN);
+        assert_eq!(buf_inbox[(card_x0, inbox1_mid)].symbol(), T::VG_GUTTER_BAR.to_string());
+        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].symbol(), " ");
+        let sel_row_bars = (card_x0..left_right_x)
+            .filter(|&x| buf_inbox[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
+            .count();
+        assert_eq!(sel_row_bars, 1);
+        assert_eq!(buf_inbox[(card_x0 + 1, inbox2_mid)].fg, T::blend(T::MAUVE, 0.72));
+
+        // Ultra-cramped fallback (height = 5) degrades cleanly without panicking.
+        let tiny = Rect::new(0, 0, 80, 5);
+        let mut tiny_buf = Buffer::empty(tiny);
+        let _ = render_frame_at(&mut tiny_buf, tiny, &ctrl, now_ms, Instant::now());
     }
 }
