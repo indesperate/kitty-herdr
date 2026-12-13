@@ -19,7 +19,6 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
-pub const TILE_ACTIVE_BG: Color = Color::Rgb(0x22, 0x22, 0x34);
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
@@ -120,14 +119,17 @@ pub const VG_DETACHED: char = '\u{10005D}';
 pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
-// 13. Seamless 2-row Top Bar rounded glass pill endcaps (U+10009C..=U+10009F, 1-cell stretch).
+// 13. Seamless 2-row Top Bar rounded glass pill endcaps & focused CYAN left rail (U+10009C..=U+1000A2, 1-cell stretch).
 pub const VG_PILL2_TL: char = '\u{10009C}';
 pub const VG_PILL2_BL: char = '\u{10009D}';
 pub const VG_PILL2_TR: char = '\u{10009E}';
 pub const VG_PILL2_BR: char = '\u{10009F}';
+pub const VG_PILL2_TL_RAIL: char = '\u{1000A0}';
+pub const VG_PILL2_BL_RAIL: char = '\u{1000A1}';
+pub const VG_BTN_L_RAIL: char = '\u{1000A2}';
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_PILL2_BR as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_BTN_L_RAIL as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -187,9 +189,10 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 156-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+10009B`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
-/// program brand icons), registered once per terminal session with `reply=0`.
+/// Build APC registration sequences for the full 163-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000A2`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// program brand icons + 7 Top Bar 2-row pill & focused CYAN-rail endcaps), registered once per
+/// terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
 
@@ -541,6 +544,27 @@ pub fn vg_ui_glyph_registrations() -> String {
         STRETCH_VB,
         "stretch",
         "fill=nonzero,fg:M0 0 L86 0 L86 228 C86 323 58.2 400 24 400 L0 400 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PILL2_TL_RAIL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V24 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 216 H100 V400 H48 Z|fill=nonzero,#94e2d5:M28 232 C28 214 38 200 50 200 C62 200 72 214 72 232 L72 400 L28 400 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PILL2_BL_RAIL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L14 0 L14 228 C14 323 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 0 H100 V184 H48 Z|fill=nonzero,#94e2d5:M28 0 L72 0 L72 168 C72 186 62 200 50 200 C38 200 28 186 28 168 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_BTN_L_RAIL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 80 H100 V320 H48 Z|fill=nonzero,#94e2d5:M28 96 C28 78 38 64 50 64 C62 64 72 78 72 96 L72 304 C72 322 62 336 50 336 C38 336 28 322 28 304 Z",
     );
 
     out
@@ -999,6 +1023,12 @@ pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
 /// Left outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
 pub fn pill_left(bg: Color) -> Span<'static> {
     span_fg(VG_BTN_L.to_string(), bg)
+}
+
+/// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail (matches Hub's `VG_GUTTER_BAR`).
+/// In 2-row `OSC 66` mode, `encode_bar_spans_osc66` expands this to `VG_PILL2_TL_RAIL` + `VG_PILL2_BL_RAIL`.
+pub fn pill_left_rail(bg: Color) -> Span<'static> {
+    span_fg(VG_BTN_L_RAIL.to_string(), bg)
 }
 
 /// Right outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
@@ -1731,7 +1761,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 156 registrations (U+100000..=U+10009B) conform to fmt=vg framing.
+        // Verify all 163 registrations (U+100000..=U+1000A2) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs
             .split("\x1b\\")

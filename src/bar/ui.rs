@@ -439,67 +439,59 @@ fn build_tab_pill(
     frame: usize,
 ) -> (Vec<Span<'static>>, usize, usize) {
     let idx_str = index.to_string();
-    let cap_w = idx_str.len() + 2;
+    // Col 0: rounded left endcap (with flush glowing CYAN rail on focused/dragged tab),
+    // Col 1..=idx_str.len(): unboxed shortcut digit + 1 separating space (matching Hub `card_gutter`).
+    let prefix_w = idx_str.len() + 2;
 
     let ul = dragging.then_some(T::CYAN);
     let accent = match tab.status.as_str() {
         "error" | "blocked" | "working" => T::state_color(tab.status.as_str()),
-        _ => T::MAUVE,
+        _ => T::CYAN,
     };
-    let (cap_bg, cap_fg, body_bg, title_fg, title_bold) = if dragging {
-        (T::CYAN, T::BASE, T::blend(T::CYAN, 0.30), T::TEXT, true)
-    } else if tab.active {
-        let (cap_a, body_a) = if tab_hovered {
-            (0.44, 0.20)
-        } else if let Some(w) = T::pulse_state(&tab.status, frame) {
-            if tab.status == "working" {
-                (0.28 + 0.10 * w, 0.11 + 0.06 * w)
-            } else {
-                (0.28 + 0.14 * w, 0.11 + 0.09 * w)
-            }
-        } else {
-            (0.34, 0.14)
-        };
-        (
-            T::blend(accent, cap_a),
-            accent,
-            T::blend(accent, body_a),
-            T::TEXT,
-            true,
-        )
-    } else if tab_hovered {
-        (T::SURFACE1, T::TEXT, T::TILE_ACTIVE_BG, T::TEXT, false)
+    let focused_rail = tab.active || dragging;
+    let body_bg = if dragging
+        || (tab.active && tab_hovered && T::status_accent(&tab.status).is_none())
+    {
+        T::blend(T::CYAN, 0.30)
     } else {
-        let (inactive_cap_fg, inactive_body_bg) = match T::pulse_state(&tab.status, frame) {
-            Some(w) if tab.status == "working" => (
-                T::OV1,
-                T::mix_rgb(T::TILE_BG, T::blend(accent, 0.14), w * 0.45),
-            ),
-            Some(w) => (
-                T::pulse_color(&tab.status, frame),
-                T::mix_rgb(T::TILE_BG, T::blend(accent, 0.18), w * 0.55),
-            ),
-            None => (T::OV1, T::TILE_BG),
-        };
-        (T::SURFACE0, inactive_cap_fg, inactive_body_bg, T::SUB0, false)
+        T::surface_bg(&tab.status, frame, tab.active, true, tab_hovered)
+    };
+    let digit_fg = if focused_rail {
+        T::CYAN
+    } else if tab_hovered {
+        T::MAUVE
+    } else {
+        T::blend(T::MAUVE, 0.72)
+    };
+    let (title_fg, title_bold) = if focused_rail {
+        (T::TEXT, true)
+    } else if tab_hovered {
+        (T::TEXT, false)
+    } else {
+        (T::SUB0, false)
+    };
+    let left_cap = if focused_rail {
+        T::pill_left_rail(body_bg)
+    } else {
+        T::pill_left(body_bg)
     };
 
-    if budget < cap_w + 3 {
-        if budget >= cap_w {
+    if budget < prefix_w + 2 {
+        if budget >= prefix_w {
             return (
                 vec![
-                    T::pill_left(cap_bg),
-                    T::span_full(idx_str, Some(cap_fg), Some(cap_bg), true, ul),
-                    T::pill_right(cap_bg),
+                    left_cap,
+                    T::span_full(idx_str, Some(digit_fg), Some(body_bg), true, ul),
+                    T::pill_right(body_bg),
                 ],
-                cap_w,
+                prefix_w,
                 0,
             );
         }
         let txt = T::truncate(&idx_str, budget.max(1));
         let w = T::display_width(&txt);
         return (
-            vec![T::span_full(txt, Some(cap_fg), Some(cap_bg), true, ul)],
+            vec![T::span_full(txt, Some(digit_fg), Some(body_bg), true, ul)],
             w,
             0,
         );
@@ -518,7 +510,7 @@ fn build_tab_pill(
     if tab.is_zoomed() {
         suffixes.push((
             std::borrow::Cow::Borrowed(T::ICON_ZOOM),
-            if tab.active { T::MAUVE } else { T::OV1 },
+            if tab.active { T::CYAN } else { T::OV1 },
         ));
     } else if let Some(split_g) = T::split_map_glyph(tab.split_kind()) {
         let split_col = if tab.active {
@@ -534,9 +526,9 @@ fn build_tab_pill(
         suffixes.push((std::borrow::Cow::Borrowed("•"), T::YELLOW));
     }
 
-    let has_close_slot = closable && budget >= cap_w + 6;
+    let has_close_slot = closable && budget >= prefix_w + 5;
     let tail_w = if has_close_slot { 3 } else { 1 };
-    let body_budget = budget.saturating_sub(cap_w + 1 + tail_w);
+    let body_budget = budget.saturating_sub(prefix_w + tail_w);
     let FittedTabBody {
         prog: kept_prog,
         status: kept_st,
@@ -545,9 +537,8 @@ fn build_tab_pill(
     } = fit_tab_body(&title, prog_icon, status_span, &suffixes, body_budget);
 
     let mut segs = vec![
-        T::pill_left(cap_bg),
-        T::span_full(format!("{idx_str} "), Some(cap_fg), Some(cap_bg), true, ul),
-        T::span_full(" ", Some(title_fg), Some(body_bg), false, ul),
+        left_cap,
+        T::span_full(format!("{idx_str} "), Some(digit_fg), Some(body_bg), true, ul),
     ];
     let mut need_sep = false;
     if let Some((pi, pc)) = kept_prog {
@@ -603,7 +594,7 @@ fn build_tab_pill(
             ));
         } else {
             let idle_x = if tab.active {
-                T::blend(accent, 0.42)
+                T::blend(accent, 0.48)
             } else {
                 T::SURFACE1
             };
@@ -1058,15 +1049,15 @@ pub fn encode_bar_spans_osc66(out: &mut String, spans: &[Span<'_>], cols: usize)
             if col + ascii_buf.len() >= cols {
                 break;
             }
-            if ch == T::VG_BTN_L || ch == T::VG_BTN_R {
+            if ch == T::VG_BTN_L || ch == T::VG_BTN_L_RAIL || ch == T::VG_BTN_R {
                 flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
                 if col >= cols {
                     break;
                 }
-                let (top_ch, bot_ch) = if ch == T::VG_BTN_L {
-                    (T::VG_PILL2_TL, T::VG_PILL2_BL)
-                } else {
-                    (T::VG_PILL2_TR, T::VG_PILL2_BR)
+                let (top_ch, bot_ch) = match ch {
+                    T::VG_BTN_L_RAIL => (T::VG_PILL2_TL_RAIL, T::VG_PILL2_BL_RAIL),
+                    T::VG_BTN_L => (T::VG_PILL2_TL, T::VG_PILL2_BL),
+                    _ => (T::VG_PILL2_TR, T::VG_PILL2_BR),
                 };
                 ensure_style(out, &mut cur_style, style);
                 out.push(top_ch);
@@ -1285,16 +1276,17 @@ mod tests {
             .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
             .unwrap();
 
-        // Cap uses rounded VG_BTN_L endcap + inverted cyan accent + underline; body uses elevated cyan blend + underline.
-        assert_eq!(drag_buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L.to_string());
-        assert_eq!(drag_buf[(tab1.x0, 0)].fg, T::CYAN);
+        // Unified Hub-card drag style: flush CYAN rail endcap + elevated cyan surface + CYAN digit & underline.
+        let drag_bg = T::blend(T::CYAN, 0.30);
+        assert_eq!(drag_buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
+        assert_eq!(drag_buf[(tab1.x0, 0)].fg, drag_bg);
         let cap_cell = &drag_buf[(tab1.x0 + 1, 0)];
-        assert_eq!(cap_cell.bg, T::CYAN);
-        assert_eq!(cap_cell.fg, T::BASE);
+        assert_eq!(cap_cell.bg, drag_bg);
+        assert_eq!(cap_cell.fg, T::CYAN);
         assert!(cap_cell.modifier.contains(Modifier::UNDERLINED));
 
-        let body_cell = &drag_buf[(tab1.x0 + 4, 0)];
-        assert_eq!(body_cell.bg, T::blend(T::CYAN, 0.30));
+        let body_cell = &drag_buf[(tab1.x0 + 3, 0)];
+        assert_eq!(body_cell.bg, drag_bg);
         assert!(body_cell.modifier.contains(Modifier::UNDERLINED));
 
         // Close glyph is hidden while dragging even if hover still points at Close.
@@ -1380,12 +1372,19 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
-        // Active idle tab uses Mauve cap; inactive tab uses calm neutral SURFACE0 cap + TILE_BG body.
-        assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::MAUVE);
+        // Active tab matches Hub selected card: flush CYAN rail endcap + blend(CYAN, 0.24) surface + CYAN digit.
+        let active_bg = T::blend(T::CYAN, 0.24);
+        assert_eq!(buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
+        assert_eq!(buf[(tab1.x0, 0)].fg, active_bg);
+        assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::CYAN);
+        assert_eq!(buf[(tab1.x0 + 1, 0)].bg, active_bg);
+        assert_eq!(buf[(tab1.x0 + 2, 0)].bg, active_bg);
+        // Inactive tab matches Hub unselected card: clean endcap + unified TILE_BG + unboxed MAUVE digit.
         assert_eq!(buf[(tab2.x0, 0)].symbol(), T::VG_BTN_L.to_string());
-        assert_eq!(buf[(tab2.x0 + 1, 0)].bg, T::SURFACE0);
-        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::OV1);
-        assert_eq!(buf[(tab2.x0 + 2, 0)].bg, T::SURFACE0);
+        assert_eq!(buf[(tab2.x0, 0)].fg, T::TILE_BG);
+        assert_eq!(buf[(tab2.x0 + 1, 0)].bg, T::TILE_BG);
+        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::blend(T::MAUVE, 0.72));
+        assert_eq!(buf[(tab2.x0 + 2, 0)].bg, T::TILE_BG);
         assert_eq!(buf[(tab2.x0 + 3, 0)].bg, T::TILE_BG);
 
         // Subtle close glyph is visible at idle with SURFACE1 on inactive tab.
@@ -1813,11 +1812,17 @@ mod tests {
             }
             let ch = raw[i..].chars().next().unwrap();
             if in_row1 {
-                assert!(ch == T::VG_PILL2_BL || ch == T::VG_PILL2_BR, "unexpected row-1 char: {ch:?}");
+                assert!(
+                    ch == T::VG_PILL2_BL || ch == T::VG_PILL2_BL_RAIL || ch == T::VG_PILL2_BR,
+                    "unexpected row-1 char: {ch:?}"
+                );
                 row1_caps.push((cur_row1_col, ch));
                 cur_row1_col += 1;
             } else {
-                assert!(ch == T::VG_PILL2_TL || ch == T::VG_PILL2_TR, "unexpected raw row-0 char: {ch:?}");
+                assert!(
+                    ch == T::VG_PILL2_TL || ch == T::VG_PILL2_TL_RAIL || ch == T::VG_PILL2_TR,
+                    "unexpected raw row-0 char: {ch:?}"
+                );
                 row0_caps.push((row0_col, ch));
                 row0_col += 1;
             }
@@ -1828,12 +1833,20 @@ mod tests {
         assert!(row0_col <= cols as usize, "row0_col {row0_col} exceeded {cols}");
         assert!(!row0_caps.is_empty());
         assert_eq!(row0_caps.len(), row1_caps.len());
+        assert!(
+            row0_caps.iter().any(|&(_, c)| c == T::VG_PILL2_TL_RAIL),
+            "expected focused tab to emit VG_PILL2_TL_RAIL"
+        );
+        assert!(
+            row0_caps.iter().any(|&(_, c)| c == T::VG_PILL2_TL),
+            "expected non-focused pills to emit VG_PILL2_TL"
+        );
         for (&(c0, top), &(c1, bot)) in row0_caps.iter().zip(&row1_caps) {
             assert_eq!(c0, c1, "endcap column mismatch");
-            let want_bot = if top == T::VG_PILL2_TL {
-                T::VG_PILL2_BL
-            } else {
-                T::VG_PILL2_BR
+            let want_bot = match top {
+                T::VG_PILL2_TL_RAIL => T::VG_PILL2_BL_RAIL,
+                T::VG_PILL2_TL => T::VG_PILL2_BL,
+                _ => T::VG_PILL2_BR,
             };
             assert_eq!(bot, want_bot);
         }

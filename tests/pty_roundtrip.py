@@ -180,6 +180,12 @@ def test_bar(bin_path: str) -> None:
         assert "\U0010009d".encode("utf-8") in rendered, (
             f"expected 2-row bottom pill endcap VG_PILL2_BL: {rendered!r}"
         )
+        assert "\U001000a0".encode("utf-8") in rendered, (
+            f"expected 2-row focused rail top endcap VG_PILL2_TL_RAIL: {rendered!r}"
+        )
+        assert "\U001000a1".encode("utf-8") in rendered, (
+            f"expected 2-row focused rail bottom endcap VG_PILL2_BL_RAIL: {rendered!r}"
+        )
 
         # Left-click on bottom half (row 1, py = 30) of session pill at col 3 (px = 35) -> toggle_hub tree.
         os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")

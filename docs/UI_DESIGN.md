@@ -6,26 +6,26 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 | Token | Hex | Semantic Role |
 |---|---|---|
-| `CYAN` | `#94e2d5` | Focused selection (`VG_GUTTER_BAR`, focused card tint & active Hub pane glass box border) |
-| `SURFACE0` | `#313244` | Unfocused selection background & inactive Top Bar tab index cap |
+| `CYAN` | `#94e2d5` | Focused selection (`VG_GUTTER_BAR`, focused Hub card & Top Bar tab tint, Top Bar focused left rail `VG_PILL2_TL_RAIL`/`BL_RAIL`, & active Hub pane glass box border) |
+| `SURFACE0` | `#313244` | Unfocused selection background & local session pill cap |
 | `YELLOW` | `#f9e2af` | `blocked` status (sonar beacon + alert surface tint) & `ICON_CMD` (`kind` icon) |
 | `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete hover |
 | `BLUE` | `#89b4fa` | `working` status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
 | `GREEN` | `#a6e3a1` | `done` status (calm static check), attached chain-link (`VG_ATTACHED`) & local host icon |
-| `MAUVE` | `#cba6f7` | Active idle Top Bar tab, remote host pill, remote session cap & unboxed Hub shortcut digits `1..9` |
+| `MAUVE` | `#cba6f7` | Remote host pill, remote session cap & unboxed shortcut digits `1..9` on unselected Hub cards and inactive Top Bar tabs |
 | `PEACH` | `#fab387` | Folder path chip, empty-session `a` hint & Claude accent fallback |
-| `TILE_BG` | `#181825` | Unified default card/tile surface across Sessions, Inbox, Panes, and Peek over Kitty transparent outer glass (`Color::Reset`) |
+| `TILE_BG` | `#181825` | Unified default card/tile surface across Sessions, Inbox, Panes, Peek, and inactive Top Bar tabs over Kitty transparent outer glass (`Color::Reset`) |
 | `OV1` / `OV0` | `#7f849c` / `#6c7086` | Detached split-link (`VG_DETACHED`), `idle` state, muted metadata, split-layout map on idle tabs & unfocused `VG_GUTTER_BAR` |
 
 ## 2. State Parity Matrix
 
 | State | Glyph | Color | Pulse (30 FPS period) | Hub Surface Pulse (`surface_bg` / `status_card_bg`) | Top Bar Inactive Tab | Floating Toast |
 |---|---|---|---|---|---|---|
-| `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | `SURFACE0` cap, `TILE_BG` body | Bell (`BLUE`) fallback |
-| `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | `OV1` cap, soft pulsing blue body, orbital spinner + 1-cell donut | Bell (`BLUE`) fallback |
-| `done` | `ICON_CHECK` (`U+100068`, Lucide `fmt=vg`) | `GREEN` | None (static) | Static `TILE_BG` | `OV1` cap, `TILE_BG` body, green `✓` | Green glass border + `✓` + hairline countdown bar |
-| `blocked` | Sonar radar beacon (`U+100020..=U+100027`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Pulsing yellow cap & body + sonar beacon | Yellow glass border + sonar beacon + hairline countdown bar |
-| `error` | Sonar radar beacon (`U+100020..=U+100027`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Pulsing red cap & body + sonar beacon | Red glass border + sonar beacon + hairline countdown bar |
+| `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | Unified `TILE_BG` + unboxed `MAUVE` digit | Bell (`BLUE`) fallback |
+| `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | Soft pulsing blue surface + orbital spinner + 1-cell donut | Bell (`BLUE`) fallback |
+| `done` | `ICON_CHECK` (`U+100068`, Lucide `fmt=vg`) | `GREEN` | None (static) | Static `TILE_BG` | Unified `TILE_BG` + green `✓` | Green glass border + `✓` + hairline countdown bar |
+| `blocked` | Sonar radar beacon (`U+100020..=U+100027`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `YELLOW` surface + sonar beacon | Yellow glass border + sonar beacon + hairline countdown bar |
+| `error` | Sonar radar beacon (`U+100020..=U+100027`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `RED` surface + sonar beacon | Red glass border + sonar beacon + hairline countdown bar |
 
 ## 3. Animation Cadence & Zero-Idle-CPU
 
@@ -38,7 +38,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 ## 4. Layout & Surface Invariants
 
 1. **Glass layering & independent Hub boxes**: Left column (`20%`, max `28`) stacks two independent rounded glass boxes — **Sessions** (`ICON_SESSIONS`) on top and **Inbox** (`ICON_PROGRAMS`) below — alongside **Panes** (`36%`, max `54`) and **Peek** (`44%`), each drawn with `T::draw_glass_frame` (`U+100008..=U+10000D`, `Color::Reset` canvas, 1-col gap at `cols >= 64`). Only the actively focused box's border glows `CYAN`. All Hub cards (Sessions, Inbox, and Panes) share one consistent surface (`TILE_BG`) and 3-cell col-0 rail + unboxed `MAUVE` shortcut-digit grammar (`T::card_gutter`). The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
-2. **160-slot Kitty Glyph Protocol (`25a1`, `fmt=vg`) Atlas (`U+100000..=U+10009F`)**:
+2. **163-slot Kitty Glyph Protocol (`25a1`, `fmt=vg`) Atlas (`U+100000..=U+1000A2`)**:
    - Registered once per session in `TuiHost::enter` (`reply=0`) and cleared on exit (`GLYPH_PROTOCOL_CLEAR`); animations only swap codepoints and SGR `fg` with zero runtime re-registration.
    - `U+100000..=U+100005`: Multi-row rounded card caps with top glass rim highlight and soft bottom drop shadow (`T::card_cap_top` / `T::card_cap_bot`).
    - `U+100006..=U+100007`: 1-row rounded-rect pill/button/tab endcaps with curved top sheen and flat internal seam (`T::pill_left` / `T::pill_right`).
@@ -54,15 +54,15 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
    - `U+10005C..=U+10005D`: 2-cell cap-height Attached (chain-link `VG_ATTACHED`) and Detached (split-link `VG_DETACHED`) icons (`T::attach_icon`) used on Hub Session rows and the Peek `t1` header chip (leaving `●` exclusively for unseen attention dots).
    - `U+10005E..=U+100072` (21 slots, `src/icons.rs`): Embedded Lucide UI chrome icons (`ICON_SESSIONS`..`ICON_ZOOM`) using `fg` stroke/fill (`colored=false`, dynamically tinted by SGR `fg`).
    - `U+100073..=U+10009B` (41 slots covering 43 programs, `src/icons.rs`): Embedded full-color official brand program icons (`ICON_PROG_*`) using fixed `#RRGGBB`/`#RRGGBBAA` layers (`colored=true`, `fg_mix=false`), displayed in Hub rows/tiles, Hub Inspector, Floating Toast, and Top Bar tabs for all foreground programs (resolved from OSC 7501, `herdr-core` daemon `pane_meta`, or path-safe tab title fallback).
-   - `U+10009C..=U+10009F` (4 slots, `src/theme.rs`): Seamless 2-row Top Bar rounded glass pill endcaps (`VG_PILL2_TL`, `VG_PILL2_BL`, `VG_PILL2_TR`, `VG_PILL2_BR`) matching Hub's 2-row card proportions when the dock runs at `size=2` (`padding-v=5`, `padding-h=0`) with Kitty Text Sizing Protocol (`OSC 66` `s=2:n=1:d=2:v=2`, vertically centered `1.0×` text and `2×1` icons).
-   - `U+1000A0..=U+1003FF` (864 slots): Reserved for future custom vector glyphs.
+   - `U+10009C..=U+1000A2` (7 slots, `src/theme.rs`): Seamless 2-row Top Bar rounded glass pill endcaps (`VG_PILL2_TL`, `VG_PILL2_BL`, `VG_PILL2_TR`, `VG_PILL2_BR`) plus flush glowing `CYAN` left-rail focused tab endcaps (`VG_PILL2_TL_RAIL`, `VG_PILL2_BL_RAIL`, and 1-row fallback `VG_BTN_L_RAIL` via `T::pill_left_rail`) matching Hub's 2-row card proportions and selection rail when the dock runs at `size=2` (`padding-v=5`, `padding-h=0`) with Kitty Text Sizing Protocol (`OSC 66` `s=2:n=1:d=2:v=2`, vertically centered `1.0×` text and `2×1` icons).
+   - `U+1000A3..=U+1003FF` (861 slots): Reserved for future custom vector glyphs.
 3. **Unified Program Icon & Text Contract (`1A · 2A · 3A · 4A`)**:
    - **Top Bar Text (`1A`)**: Manual tab rename (`pinned_title`) → live OSC 7501 `osc_title` → 0 ms shell-to-program fast-path command token from live title → non-shell `app`/foreground command (`btop`, `gitui`, `nvim src/main.rs`, `claude`) → idle shell short `cwd` (local `on_cwd_change` cache for 0 ms `cd`, remote `herdr-core` `pane_meta`) → fallback Kitty title → `app` → `"tab N"`.
    - **Top Bar Icons (`2A`)**: Always shown on every tab — matched full-color brand icon (`U+100073..=U+10009B`) or monochrome `ICON_TERM` fallback. Directory-like titles (`~/go`, `/home/u/git`, `./node`) never false-match program icons.
    - **Hub Panes Tiles (`3A`)**: OSC 7501 panes show `app · title` (deduplicating repeated prefixes and wrapper commands like `oscrun cargo` or `node .../claude`); running non-shell foreground commands show live argv (`btop`, `gitui`, `nvim src/icons.rs`); idle shells show `shell · short_cwd` (falling back to `short_cwd` when tight).
    - **Hub Inspector Header (`4A`)**: Displays `[attach hc_id]`, `[program_icon app_or_cmd]` tinted glass chip (for both OSC 7501 and non-OSC panes, suppressing directory-path titles), and right-aligned `[folder short_cwd]` with narrow-width graceful degradation.
 4. **Transparent status backgrounds**: Status icons, labels, and `kind` tags always paint directly on their parent card's `bg` — never inside nested tinted boxes. Filled pills are reserved for interactive buttons, metadata chips (`t1`, program chip, folder path), and Toast `+N` overflow count.
-5. **Exclusive col-0 selection rail**: Every Hub card (Sessions, Inbox, Panes) uses `T::card_gutter` / `T::card_rail_color` so **only** the selected card renders a flush col-0 rail (`CYAN` when focused, `OV1` when unfocused; seamless `T::rail_char` on tall tiles) paired with a bold `CYAN`/`TEXT` shortcut digit — keeping cursor selection unambiguous next to pulsing `blocked`/`error` alerts (which signal via surface tint + sonar beacon + badge with no rail). Unselected cards show permanently visible unboxed `MAUVE` digits `1..9`.
+5. **Exclusive col-0 selection rail**: Every Hub card (Sessions, Inbox, Panes) and Top Bar tab uses the same exclusive selection grammar — **only** the selected card / focused Top Bar tab renders a flush col-0 glowing `CYAN` rail (`T::card_gutter` / `T::pill_left_rail`, `OV1` on unfocused Hub sections; seamless `T::rail_char` on tall tiles) paired with a bold `CYAN` shortcut digit on unified `T::surface_bg` — keeping cursor/tab focus unambiguous next to pulsing `blocked`/`error` alerts (which signal via surface tint + sonar beacon + badge with no rail). Unselected cards & inactive tabs show permanently visible unboxed `MAUVE` digits `1..9`.
 6. **Hub Host Bar**: Shown floating on row 0 when `machines.len() > 1` with invariant-width two-tone rounded host pills on the left and right-aligned global status counts. `[` and `]` keys cycle machines without visual bracket chrome.
 7. **Kitty PUA & live ANSI cell fidelity**:
    - Every embedded `fmt=vg` UI/program icon (`src/icons.rs`) and wide `fmt=vg` status/attachment helper (`spinner_glyph`, `sonar_glyph`, `donut_glyph`, `split_map_glyph`, `attach_icon`) carries a trailing ASCII space (2 Kitty cells) and uses `T::icon_gap` / `T::icon_text` before text; `T::safe_rstrip` and `T::truncate` preserve that trailing space so 2-cell icons never collide with adjacent text.
@@ -82,7 +82,7 @@ Prefer reusing these helpers instead of hand-formatting spans:
 - `T::status_accent(state)` / `T::status_card_bg(state, frame)` / `T::surface_bg(...)` — alert-only surface tinting over `TILE_BG`.
 - `T::draw_glass_frame(...)` / `T::draw_glass_frame_with_countdown(...)` — shared precision SVG rounded glass box (with optional hairline Toast countdown bottom border).
 - `T::card_cap_top(width, bg)` / `T::card_cap_bot(width, bg)` — glass-rim + drop-shadow rounded card caps.
-- `T::pill_left(bg)` / `T::pill_right(bg)` — curved-sheen rounded-rect pill endcaps.
+- `T::pill_left(bg)` / `T::pill_left_rail(bg)` / `T::pill_right(bg)` — curved-sheen rounded-rect pill endcaps (with flush glowing `CYAN` selection rail for focused Top Bar tabs).
 - `T::card_rail_color(...)` / `T::card_gutter(...)` — exclusive flush col-0 `CYAN`/`OV1` selection rail + unboxed shortcut-digit gutter across Sessions, Inbox, and Panes.
 - `T::icon_gap(icon)` / `T::icon_text(icon, label)` — Kitty-safe 2-cell PUA & wide-`vg` spacing.
 - `T::state_spans(...)` / `T::kind_spans(kind, bg)` — transparent inline status & `kind` atoms.
