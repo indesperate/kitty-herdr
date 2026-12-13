@@ -6,7 +6,6 @@ use ratatui::{
 };
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 // Catppuccin Mocha Glass Minimal palette.
@@ -58,37 +57,24 @@ pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
 
-// Kitty Glyph Protocol (25a1, fmt=vg) rounded half-block card caps in reserved PUA-B.
+// Kitty Glyph Protocol (25a1, fmt=vg) rounded card caps & pill endcaps in reserved PUA-B.
 // ViewBox 0,0,100,400 with fit=stretch guarantees 1-cell width at every font aspect ratio
-// and aligns corners/bars to exact half-cell (y = 200..400 / 0..200) coordinates.
+// and aligns card corners/bars to exact half-cell (y = 200..400 / 0..200) coordinates.
 pub const VG_CAP_TL: char = '\u{100000}';
 pub const VG_CAP_TR: char = '\u{100001}';
 pub const VG_CAP_BL: char = '\u{100002}';
 pub const VG_CAP_BR: char = '\u{100003}';
 pub const VG_CAP_TOP: char = '\u{100004}';
 pub const VG_CAP_BOT: char = '\u{100005}';
+pub const VG_BTN_L: char = '\u{100006}';
+pub const VG_BTN_R: char = '\u{100007}';
 
-pub const QUAD_CAP_TL: char = '▗';
-pub const QUAD_CAP_TR: char = '▖';
-pub const QUAD_CAP_BL: char = '▝';
-pub const QUAD_CAP_BR: char = '▘';
-
-pub const GLYPH_PROTOCOL_PROBE: &str = "\x1b_25a1;s\x1b\\";
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
-static VG_ROUNDED_CARDS: AtomicBool = AtomicBool::new(false);
-
-pub fn set_vg_rounded_cards(enabled: bool) {
-    VG_ROUNDED_CARDS.store(enabled, Ordering::Relaxed);
-}
-
-pub fn vg_rounded_cards_enabled() -> bool {
-    VG_ROUNDED_CARDS.load(Ordering::Relaxed)
-}
-
-/// Build APC registration sequences for the 6 smooth SVG card cap glyphs (`U+100000..=U+100005`).
-pub fn vg_card_cap_registrations() -> String {
-    const DEFS: [(u32, &str); 6] = [
+/// Build APC registration sequences for the 8 smooth SVG UI glyphs (`U+100000..=U+100007`):
+/// 6 half-block card caps + 2 rounded-rect 1-row button/pill endcaps.
+pub fn vg_ui_glyph_registrations() -> String {
+    const DEFS: [(u32, &str); 8] = [
         (
             VG_CAP_TL as u32,
             "M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z",
@@ -107,8 +93,16 @@ pub fn vg_card_cap_registrations() -> String {
         ),
         (VG_CAP_TOP as u32, "M0 200 H100 V400 H0 Z"),
         (VG_CAP_BOT as u32, "M0 0 H100 V200 H0 Z"),
+        (
+            VG_BTN_L as u32,
+            "M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z",
+        ),
+        (
+            VG_BTN_R as u32,
+            "M0 0 L24 0 C58.2 0 86 50.1 86 112 L86 288 C86 349.9 58.2 400 24 400 L0 400 Z",
+        ),
     ];
-    let mut out = String::with_capacity(6 * 128);
+    let mut out = String::with_capacity(8 * 144);
     for (cp, path) in DEFS {
         use std::fmt::Write as _;
         let _ = write!(
@@ -503,24 +497,24 @@ fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Spa
     span_fg(s, bg)
 }
 
-/// Top rounded half-block cap for filled cards: smooth Kitty Glyph Protocol SVG when active,
-/// falling back to universal Unicode quadrant corners (`▗▄▖`) otherwise.
+/// Top rounded half-block cap for filled cards (Kitty Glyph Protocol `fmt=vg`).
 pub fn card_cap_top(width: usize, bg: Color) -> Span<'static> {
-    if vg_rounded_cards_enabled() {
-        build_cap_span(width, bg, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR)
-    } else {
-        build_cap_span(width, bg, QUAD_CAP_TL, '▄', QUAD_CAP_TR)
-    }
+    build_cap_span(width, bg, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR)
 }
 
-/// Bottom rounded half-block cap for filled cards: smooth Kitty Glyph Protocol SVG when active,
-/// falling back to universal Unicode quadrant corners (`▝▀▘`) otherwise.
+/// Bottom rounded half-block cap for filled cards (Kitty Glyph Protocol `fmt=vg`).
 pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
-    if vg_rounded_cards_enabled() {
-        build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
-    } else {
-        build_cap_span(width, bg, QUAD_CAP_BL, '▀', QUAD_CAP_BR)
-    }
+    build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
+}
+
+/// Left outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
+pub fn pill_left(bg: Color) -> Span<'static> {
+    span_fg(VG_BTN_L.to_string(), bg)
+}
+
+/// Right outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
+pub fn pill_right(bg: Color) -> Span<'static> {
+    span_fg(VG_BTN_R.to_string(), bg)
 }
 
 pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
@@ -786,8 +780,10 @@ pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
     let safe_label = ensure_pua_cow(label);
     let pad = if icon.ends_with(' ') { "" } else { " " };
     vec![
-        span_styled(format!(" {icon}{pad}"), Some(color), Some(cap_bg), false),
-        span_styled(format!(" {safe_label} "), Some(TEXT), Some(body_bg), false),
+        pill_left(cap_bg),
+        span_styled(format!("{icon}{pad}"), Some(color), Some(cap_bg), false),
+        span_styled(format!(" {safe_label}"), Some(TEXT), Some(body_bg), false),
+        pill_right(body_bg),
     ]
 }
 
@@ -813,19 +809,23 @@ pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'s
     };
     if compact {
         return vec![
-            span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
-            span_styled(format!(" {} ", btn.label), Some(TEXT), Some(b_bg), bold),
+            pill_left(k_bg),
+            span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
+            span_styled(format!(" {}", btn.label), Some(TEXT), Some(b_bg), bold),
+            pill_right(b_bg),
         ];
     }
     vec![
-        span_styled(format!(" {} ", btn.key), Some(k_fg), Some(k_bg), true),
+        pill_left(k_bg),
+        span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
         span_styled(format!(" {}", btn.icon), Some(ic_fg), Some(b_bg), false),
         span_styled(
-            format!("{}{} ", icon_gap(btn.icon), btn.label),
+            format!("{}{}", icon_gap(btn.icon), btn.label),
             Some(TEXT),
             Some(b_bg),
             bold,
         ),
+        pill_right(b_bg),
     ]
 }
 
@@ -994,8 +994,8 @@ mod tests {
         assert_eq!(truncate("\u{f0e8} hello", 2), "…");
         assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
         assert_eq!(truncate("\u{f0e8} hello", 5), "\u{f0e8} he…");
-        assert_eq!(chip_spans("●", "t6x", GREEN)[0].content.as_ref(), " ● ");
-        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[0].content.as_ref(), " \u{f0256} ");
+        assert_eq!(chip_spans("●", "t6x", GREEN)[1].content.as_ref(), "● ");
+        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(), "\u{f0256} ");
     }
 
     #[test]
@@ -1075,9 +1075,9 @@ mod tests {
     }
 
     #[test]
-    fn glyph_protocol_vg_caps_and_quad_fallback() {
+    fn glyph_protocol_vg_ui_glyphs() {
         for ch in [
-            VG_CAP_TL, VG_CAP_TR, VG_CAP_BL, VG_CAP_BR, VG_CAP_TOP, VG_CAP_BOT,
+            VG_CAP_TL, VG_CAP_TR, VG_CAP_BL, VG_CAP_BR, VG_CAP_TOP, VG_CAP_BOT, VG_BTN_L, VG_BTN_R,
         ] {
             assert!(is_glyph_protocol_cp(ch));
             assert!(!is_pua(ch));
@@ -1086,13 +1086,15 @@ mod tests {
             assert_eq!(ensure_pua_spacing(&s), s);
         }
 
-        // Default fallback caps emit universal Unicode quadrant corners (▗▄▖ / ▝▀▘).
-        assert_eq!(build_cap_span(5, TILE_BG, QUAD_CAP_TL, '▄', QUAD_CAP_TR).content.as_ref(), "▗▄▄▄▖");
-        assert_eq!(build_cap_span(5, TILE_BG, QUAD_CAP_BL, '▀', QUAD_CAP_BR).content.as_ref(), "▝▀▀▀▘");
-        let vg_span = build_cap_span(4, TILE_BG, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR);
+        let top_span = card_cap_top(4, TILE_BG);
         assert_eq!(
-            vg_span.content.as_ref(),
+            top_span.content.as_ref(),
             format!("{VG_CAP_TL}{VG_CAP_TOP}{VG_CAP_TOP}{VG_CAP_TR}")
+        );
+        let bot_span = card_cap_bot(4, TILE_BG);
+        assert_eq!(
+            bot_span.content.as_ref(),
+            format!("{VG_CAP_BL}{VG_CAP_BOT}{VG_CAP_BOT}{VG_CAP_BR}")
         );
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
@@ -1101,7 +1103,7 @@ mod tests {
             0,
             0,
             6,
-            vec![Span::raw(" "), vg_span, Span::raw(" ")],
+            vec![Span::raw(" "), top_span, Span::raw(" ")],
             None,
             None,
         );
@@ -1116,8 +1118,33 @@ mod tests {
             assert_eq!(buf[(x, 0)].bg, Color::Reset);
         }
 
-        let regs = vg_card_cap_registrations();
-        for cp in 0x100000u32..=0x100005u32 {
+        // Approach 1 SVG Rounded-Rect buttons & chips use VG_BTN_L / flat seam / VG_BTN_R endcap.
+        let btn = button_spans(
+            ActionBtn {
+                key: "a",
+                icon: ICON_PLUS,
+                label: "new",
+                color: GREEN,
+                primary: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(btn.first().unwrap().content.as_ref(), VG_BTN_L.to_string());
+        assert_eq!(btn[1].content.as_ref(), "a ");
+        assert_eq!(btn[1].style.bg, Some(blend(GREEN, 0.36)));
+        assert_eq!(btn[2].style.bg, Some(blend(GREEN, 0.22)));
+        assert_eq!(btn.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
+        assert_eq!(btn.last().unwrap().style.bg, None);
+
+        let chip = chip_spans(ICON_FOLDER, "~/code", PEACH);
+        assert_eq!(chip.first().unwrap().content.as_ref(), VG_BTN_L.to_string());
+        assert_eq!(chip[1].content.as_ref(), ICON_FOLDER);
+        assert_eq!(chip[2].content.as_ref(), " ~/code");
+        assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
+
+        let regs = vg_ui_glyph_registrations();
+        for cp in 0x100000u32..=0x100007u32 {
             let needle = format!("\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,100,400;fit=stretch;fill=nonzero,fg:");
             assert!(regs.contains(&needle), "missing registration for U+{cp:X}");
         }

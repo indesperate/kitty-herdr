@@ -73,12 +73,12 @@ fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
     if text.is_empty() {
         return Vec::new();
     }
-    vec![T::span_styled(
-        format!(" {text} "),
-        Some(T::BLUE),
-        Some(T::blend(T::BLUE, 0.22)),
-        true,
-    )]
+    let bg = T::blend(T::BLUE, 0.22);
+    vec![
+        T::pill_left(bg),
+        T::span_styled(text, Some(T::BLUE), Some(bg), true),
+        T::pill_right(bg),
+    ]
 }
 
 fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span<'static>> {
@@ -90,8 +90,7 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
     } else {
         T::SUB1
     };
-    let hub_cap = format!(" {}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB));
-    let hub_cap_w = T::display_width(&hub_cap);
+    let hub_cap_w = 1 + T::display_width(T::ICON_HUB) + 1;
 
     if state.session.is_empty() {
         let cap_bg = if hovered {
@@ -109,8 +108,15 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
             T::TILE_BG
         };
         return vec![
-            T::span_styled(hub_cap, Some(hub_fg), Some(cap_bg), true),
-            T::span_styled(" hub ", Some(T::TEXT), Some(body_bg), true),
+            T::pill_left(cap_bg),
+            T::span_styled(
+                format!("{}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB)),
+                Some(hub_fg),
+                Some(cap_bg),
+                true,
+            ),
+            T::span_styled(" hub", Some(T::TEXT), Some(body_bg), true),
+            T::pill_right(body_bg),
         ];
     }
 
@@ -136,8 +142,8 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
             T::blend(T::MAUVE, 0.14)
         };
 
-        let host_prefix = format!(" {}{}", T::ICON_REMOTE, T::icon_gap(T::ICON_REMOTE));
-        let host_prefix_w = T::display_width(&host_prefix);
+        let host_icon = format!("{}{}", T::ICON_REMOTE, T::icon_gap(T::ICON_REMOTE));
+        let host_prefix_w = 1 + T::display_width(&host_icon);
         if max_w >= host_prefix_w + 7 {
             let mut host = host_raw.to_owned();
             let mut short = short_raw.to_owned();
@@ -153,9 +159,11 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
                 short = T::truncate(&short, short_budget);
             }
             return vec![
-                T::span_styled(host_prefix, Some(cap_fg), Some(cap_bg), true),
+                T::pill_left(cap_bg),
+                T::span_styled(host_icon, Some(cap_fg), Some(cap_bg), true),
                 T::span_styled(format!("{host} "), Some(cap_fg), Some(cap_bg), true),
-                T::span_styled(format!(" {short} "), Some(T::TEXT), Some(body_bg), true),
+                T::span_styled(format!(" {short}"), Some(T::TEXT), Some(body_bg), true),
+                T::pill_right(body_bg),
             ];
         }
     }
@@ -178,8 +186,15 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
     let short = T::truncate(short_raw, short_budget);
 
     vec![
-        T::span_styled(hub_cap, Some(hub_fg), Some(cap_bg), true),
-        T::span_styled(format!(" {short} "), Some(T::TEXT), Some(body_bg), true),
+        T::pill_left(cap_bg),
+        T::span_styled(
+            format!("{}{}", T::ICON_HUB, T::icon_gap(T::ICON_HUB)),
+            Some(hub_fg),
+            Some(cap_bg),
+            true,
+        ),
+        T::span_styled(format!(" {short}"), Some(T::TEXT), Some(body_bg), true),
+        T::pill_right(body_bg),
     ]
 }
 
@@ -191,12 +206,16 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         } else {
             T::TILE_BG
         };
-        return vec![T::span_styled(
-            format!(" {}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
-            Some(if hovered { T::CYAN } else { T::OV0 }),
-            Some(bg),
-            hovered,
-        )];
+        return vec![
+            T::pill_left(bg),
+            T::span_styled(
+                T::ICON_PROGRAMS,
+                Some(if hovered { T::CYAN } else { T::OV0 }),
+                Some(bg),
+                hovered,
+            ),
+            T::pill_right(bg),
+        ];
     }
 
     let top_state = if state.errors > 0 {
@@ -241,8 +260,9 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     }
 
     let mut segs = vec![
+        T::pill_left(cap_bg),
         T::span_styled(
-            format!(" {}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
+            format!("{}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
             Some(if hovered { T::CYAN } else { accent }),
             Some(cap_bg),
             true,
@@ -255,7 +275,7 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         }
         segs.extend(item);
     }
-    segs.push(T::span_styled(" ", None, Some(body_bg), false));
+    segs.push(T::pill_right(body_bg));
     segs
 }
 
@@ -289,9 +309,6 @@ fn fit_tab_body(
 
     (kept_status, T::truncate(title, remaining), kept_suffixes)
 }
-
-const CLOSE_SLOT: &str = "\u{00d7} ";
-const CLOSE_SLOT_BLANK: &str = "  ";
 
 #[allow(clippy::too_many_arguments)]
 fn build_tab_pill(
@@ -353,13 +370,11 @@ fn build_tab_pill(
     if budget < cap_w + 3 {
         if budget >= cap_w {
             return (
-                vec![T::span_full(
-                    format!(" {idx_str} "),
-                    Some(cap_fg),
-                    Some(cap_bg),
-                    true,
-                    ul,
-                )],
+                vec![
+                    T::pill_left(cap_bg),
+                    T::span_full(idx_str, Some(cap_fg), Some(cap_bg), true, ul),
+                    T::pill_right(cap_bg),
+                ],
                 cap_w,
                 0,
             );
@@ -395,7 +410,8 @@ fn build_tab_pill(
         fit_tab_body(&title, status_span, &suffixes, body_budget);
 
     let mut segs = vec![
-        T::span_full(format!(" {idx_str} "), Some(cap_fg), Some(cap_bg), true, ul),
+        T::pill_left(cap_bg),
+        T::span_full(format!("{idx_str} "), Some(cap_fg), Some(cap_bg), true, ul),
         T::span_full(" ", Some(title_fg), Some(body_bg), false, ul),
     ];
     let mut need_sep = false;
@@ -429,24 +445,12 @@ fn build_tab_pill(
         segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
         close_offset = T::spans_width(&segs);
         if dragging {
-            segs.push(T::span_full(
-                CLOSE_SLOT_BLANK,
-                None,
-                Some(body_bg),
-                false,
-                ul,
-            ));
+            segs.push(T::span_full(" ", None, Some(body_bg), false, ul));
         } else if close_hovered {
-            segs.push(T::span_full(
-                CLOSE_SLOT,
-                Some(T::RED),
-                Some(body_bg),
-                true,
-                ul,
-            ));
+            segs.push(T::span_full("\u{00d7}", Some(T::RED), Some(body_bg), true, ul));
         } else if tab_hovered {
             segs.push(T::span_full(
-                CLOSE_SLOT,
+                "\u{00d7}",
                 Some(T::SUB1),
                 Some(body_bg),
                 false,
@@ -459,16 +463,15 @@ fn build_tab_pill(
                 T::SURFACE1
             };
             segs.push(T::span_full(
-                CLOSE_SLOT,
+                "\u{00d7}",
                 Some(idle_x),
                 Some(body_bg),
                 false,
                 ul,
             ));
         }
-    } else {
-        segs.push(T::span_full(" ", Some(title_fg), Some(body_bg), false, ul));
     }
+    segs.push(T::pill_right(body_bg));
 
     let total_w = T::spans_width(&segs);
     (segs, total_w, close_offset)
@@ -609,12 +612,11 @@ pub fn render_bar(
         T::TILE_BG
     };
     let plus_fg = if plus_hovered { T::GREEN } else { T::OV1 };
-    let plus_segs = vec![T::span_styled(
-        " + ",
-        Some(plus_fg),
-        Some(plus_bg),
-        plus_hovered,
-    )];
+    let plus_segs = vec![
+        T::pill_left(plus_bg),
+        T::span_styled("+", Some(plus_fg), Some(plus_bg), plus_hovered),
+        T::pill_right(plus_bg),
+    ];
     let plus_w = 3usize;
 
     struct CenterItem {
@@ -885,8 +887,10 @@ mod tests {
             .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
             .unwrap();
 
-        // Cap uses inverted cyan accent + underline; body uses elevated cyan blend + underline.
-        let cap_cell = &drag_buf[(tab1.x0, 0)];
+        // Cap uses rounded VG_BTN_L endcap + inverted cyan accent + underline; body uses elevated cyan blend + underline.
+        assert_eq!(drag_buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        assert_eq!(drag_buf[(tab1.x0, 0)].fg, T::CYAN);
+        let cap_cell = &drag_buf[(tab1.x0 + 1, 0)];
         assert_eq!(cap_cell.bg, T::CYAN);
         assert_eq!(cap_cell.fg, T::BASE);
         assert!(cap_cell.modifier.contains(Modifier::UNDERLINED));
@@ -899,7 +903,7 @@ mod tests {
         let close_text: String = (close1.x0..close1.x1)
             .map(|x| drag_buf[(x, 0)].symbol())
             .collect();
-        assert_eq!(close_text, CLOSE_SLOT_BLANK);
+        assert_eq!(close_text, format!(" {}", T::VG_BTN_R));
         assert!(!close_text.contains('×'));
     }
 
@@ -970,7 +974,9 @@ mod tests {
         assert!(line.contains('4'), "unseen done count missing: {line:?}");
 
         let sess = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
-        assert_eq!(buf[(sess.x0, 0)].bg, T::SURFACE0);
+        assert_eq!(buf[(sess.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        assert_eq!(buf[(sess.x0, 0)].fg, T::SURFACE0);
+        assert_eq!(buf[(sess.x0 + 1, 0)].bg, T::SURFACE0);
 
         let tab1 = hits
             .iter()
@@ -981,9 +987,11 @@ mod tests {
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
         // Active idle tab uses Mauve cap; inactive tab uses calm neutral SURFACE0 cap + TILE_BG body.
-        assert_eq!(buf[(tab1.x0, 0)].fg, T::MAUVE);
-        assert_eq!(buf[(tab2.x0, 0)].bg, T::SURFACE0);
-        assert_eq!(buf[(tab2.x0, 0)].fg, T::OV1);
+        assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::MAUVE);
+        assert_eq!(buf[(tab2.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        assert_eq!(buf[(tab2.x0 + 1, 0)].bg, T::SURFACE0);
+        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::OV1);
+        assert_eq!(buf[(tab2.x0 + 2, 0)].bg, T::SURFACE0);
         assert_eq!(buf[(tab2.x0 + 3, 0)].bg, T::TILE_BG);
 
         // Subtle close glyph is visible at idle with SURFACE1 on inactive tab.
@@ -993,10 +1001,12 @@ mod tests {
             .unwrap();
         assert_eq!(buf[(close2.x0, 0)].symbol(), "×");
         assert_eq!(buf[(close2.x0, 0)].fg, T::SURFACE1);
+        assert_eq!(buf[(close2.x1 - 1, 0)].symbol(), T::VG_BTN_R.to_string());
 
         // Done-only alerts pill uses GREEN cap accent.
         let alerts = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
-        assert_eq!(buf[(alerts.x0, 0)].fg, T::GREEN);
+        assert_eq!(buf[(alerts.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        assert_eq!(buf[(alerts.x0 + 1, 0)].fg, T::GREEN);
 
         // When all counts (including unseen done) are 0, alerts pill collapses to compact 4-cell chip.
         state.done = 0;
@@ -1007,7 +1017,9 @@ mod tests {
             .find(|h| h.kind == HitKind::Alerts)
             .unwrap();
         assert_eq!(alerts_empty.x1 - alerts_empty.x0, 4);
-        assert_eq!(buf_empty[(alerts_empty.x0, 0)].bg, T::TILE_BG);
+        assert_eq!(buf_empty[(alerts_empty.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        assert_eq!(buf_empty[(alerts_empty.x0 + 1, 0)].bg, T::TILE_BG);
+        assert_eq!(buf_empty[(alerts_empty.x1 - 1, 0)].symbol(), T::VG_BTN_R.to_string());
     }
 
     #[test]
@@ -1076,7 +1088,8 @@ mod tests {
                 .unwrap();
             let al = h0.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
             assert_ne!(b0[(t2.x0 + 4, 0)].bg, b1[(t2.x0 + 4, 0)].bg, "{st} tab body should pulse");
-            assert_ne!(b0[(al.x0, 0)].bg, b1[(al.x0, 0)].bg, "{st} alerts pill should pulse");
+            assert_ne!(b0[(al.x0, 0)].fg, b1[(al.x0, 0)].fg, "{st} alerts pill cap should pulse");
+            assert_ne!(b0[(al.x0 + 1, 0)].bg, b1[(al.x0 + 1, 0)].bg, "{st} alerts pill should pulse");
         }
     }
 }

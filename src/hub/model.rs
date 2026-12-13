@@ -511,7 +511,7 @@ pub fn actions_for(
             return out;
         }
         let mut out = vec![ActionBtn {
-            key: "t",
+            key: "a",
             icon: T::ICON_TAB,
             label: "tab",
             color: T::CYAN,

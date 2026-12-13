@@ -326,14 +326,14 @@ fn build_host_pill(
 ) -> Vec<Span<'static>> {
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
     let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
-    let bg = if is_sel {
-        T::blend(icon_col, 0.24)
+    let (cap_bg, bg) = if is_sel {
+        (T::blend(icon_col, 0.42), T::blend(icon_col, 0.22))
     } else if is_hov {
-        T::blend(icon_col, 0.14)
+        (T::blend(icon_col, 0.28), T::blend(icon_col, 0.14))
     } else if offline {
-        T::blend(T::RED, 0.08)
+        (T::blend(T::RED, 0.20), T::blend(T::RED, 0.08))
     } else {
-        T::TILE_BG
+        (T::SURFACE0, T::TILE_BG)
     };
     let label_fg = if is_sel {
         T::TEXT
@@ -343,17 +343,14 @@ fn build_host_pill(
         T::SUB1
     };
     let mut segs = vec![
-        if is_sel {
-            T::span_styled("▎ ", Some(icon_col), Some(bg), true)
-        } else {
-            T::span_styled(" ", None, Some(bg), false)
-        },
+        T::pill_left(cap_bg),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
-            Some(bg),
+            Some(cap_bg),
             false,
         ),
+        T::span_styled(" ", None, Some(bg), false),
         T::span_styled(T::truncate(&m.label, 16), Some(label_fg), Some(bg), is_sel),
     ];
     if m.state == "connecting" {
@@ -368,7 +365,7 @@ fn build_host_pill(
     {
         segs.push(st_seg);
     }
-    segs.push(T::span_styled(" ", None, Some(bg), false));
+    segs.push(T::pill_right(bg));
     segs
 }
 
@@ -1884,23 +1881,25 @@ fn render_toast(
         "done"
     };
     let accent = T::state_color(st);
-    let bg = T::blend(accent, 0.22);
+    let cap_bg = T::blend(accent, 0.36);
+    let bg = T::blend(accent, 0.20);
     let max_txt = ((cols as usize) / 2)
         .clamp(10, 46)
         .min((cols as usize).saturating_sub(9));
     let txt = T::truncate(&clean, max_txt);
-    let mut segs = vec![
-        T::span_styled("▎", Some(accent), Some(bg), true),
-        T::span_styled(" ", None, Some(bg), false),
+    let (glyph, gcol) = T::state_glyph(st, ctrl.anim_frame);
+    let pad = if glyph.ends_with(' ') { "" } else { " " };
+    let segs = vec![
+        T::pill_left(cap_bg),
+        T::span_styled(
+            format!("{glyph}{pad}"),
+            Some(gcol),
+            Some(cap_bg),
+            st != "working",
+        ),
+        T::span_styled(format!(" {txt}"), Some(T::TEXT), Some(bg), true),
+        T::pill_right(bg),
     ];
-    segs.extend(T::state_spans(
-        st,
-        ctrl.anim_frame,
-        &format!("{txt} "),
-        T::TEXT,
-        Some(bg),
-        true,
-    ));
     let toast_w = T::spans_width(&segs) as u16;
     let right_limit = cols.saturating_sub(1);
     let settled_x = right_limit.saturating_sub(toast_w + 1).max(1);
@@ -1911,7 +1910,7 @@ fn render_toast(
         return;
     }
     let vis_w = (right_limit - draw_x).min(toast_w);
-    T::render_spans(buf, draw_x, y, vis_w, segs, Some(bg), None);
+    T::render_spans(buf, draw_x, y, vis_w, segs, None, None);
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }
 
@@ -2025,8 +2024,8 @@ fn render_frame_at(
     // Three independent rounded glass boxes with a 1-col breathing gap at normal widths.
     let gap: u16 = if cols >= 64 { 1 } else { 0 };
     let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
-    let left_w = ((avail * 24) / 100).clamp(1, 34) as u16;
-    let panes_w = ((avail * 28) / 100).clamp(1, 42) as u16;
+    let left_w = ((avail * 20) / 100).clamp(1, 28) as u16;
+    let panes_w = ((avail * 36) / 100).clamp(1, 54) as u16;
     let peek_w = (avail as u16).saturating_sub(left_w + panes_w).max(1);
 
     let left_box = Rect::new(0, box_y0, left_w + 2, box_h);
@@ -2265,7 +2264,7 @@ mod tests {
         let mut ctrl = HubController::new(HUB_VIEW_INBOX);
         ctrl.apply_snapshot(snap);
 
-        let area = Rect::new(0, 0, 120, 26);
+        let area = Rect::new(0, 0, 140, 26);
         let mut buf = Buffer::empty(area);
         let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
 
@@ -2530,8 +2529,13 @@ mod tests {
             "expected OSC + live ANSI Peek in 3-col layout:\n{right_text}"
         );
         assert!(
-            right_text.contains('▄') && right_text.contains('▀'),
-            "expected rounded half-block card caps in Peek:\n{right_text}"
+            right_text.contains(T::VG_CAP_TL)
+                && right_text.contains(T::VG_CAP_TOP)
+                && right_text.contains(T::VG_CAP_TR)
+                && right_text.contains(T::VG_CAP_BL)
+                && right_text.contains(T::VG_CAP_BOT)
+                && right_text.contains(T::VG_CAP_BR),
+            "expected Kitty Glyph Protocol SVG card caps in Peek:\n{right_text}"
         );
 
         let mut found_cwd_chip_bg = false;
@@ -2563,7 +2567,10 @@ mod tests {
         let left_mid_y = layout.hit_map.body_y0 + 1;
         let left_cell = &buf_live[(layout.hit_map.left_x0 + 2, left_mid_y)];
         assert_eq!(left_cell.bg, T::surface_bg("error", 0, true, true, false));
-        assert_eq!(buf_live[(layout.hit_map.left_x0 + 1, layout.hit_map.body_y0)].symbol(), "▗");
+        assert_eq!(
+            buf_live[(layout.hit_map.left_x0 + 1, layout.hit_map.body_y0)].symbol(),
+            T::VG_CAP_TL.to_string()
+        );
 
         // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar that pulses.
         let t2_tile = layout
@@ -2578,7 +2585,10 @@ mod tests {
             } else {
                 0
             };
-        assert_eq!(buf_live[(t2_tile.rect.x, t2_tile.rect.y)].symbol(), "▗");
+        assert_eq!(
+            buf_live[(t2_tile.rect.x, t2_tile.rect.y)].symbol(),
+            T::VG_CAP_TL.to_string()
+        );
         assert_eq!(buf_live[(t2_tile.rect.x, cy)].symbol(), " ");
         let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
         assert_eq!(bar_cell.symbol(), "▎");

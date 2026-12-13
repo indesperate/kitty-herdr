@@ -37,11 +37,13 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 ## 4. Layout & Surface Invariants
 
-1. **Glass layering & 3 independent Hub boxes**: Sessions/Programs, Panes, and Peek each live inside their own rounded glass box (`T::draw_glass_frame`, `Color::Reset` canvas, 1-col gap at `cols >= 64`) with the active column highlighted in `CYAN`. The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
-2. **Rounded filled cards**: Sessions, Programs, Pane Tiles, and Peek use full-width `T::card_cap_top` / `T::card_cap_bot` caps. On terminals advertising Kitty Glyph Protocol `fmt=vg` (`ESC _ 25a1;s ESC \`), smooth anti-aliased Bezier SVG caps (`U+100000..=U+100005`, `vb=0,0,100,400;fit=stretch`) are registered at startup; older terminals automatically fall back to universal Unicode quadrant corners (`▗▄▖` / `▝▀▘`).
+1. **Glass layering & 3 independent Hub boxes**: Sessions/Programs (`20%`, max `28`), Panes (`36%`, max `54`), and Peek (`44%`) each live inside their own rounded glass box (`T::draw_glass_frame`, `Color::Reset` canvas, 1-col gap at `cols >= 64`) with the active column highlighted in `CYAN`. The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
+2. **Rounded cards & rounded-rect pills**:
+   - Multi-row cards (Sessions, Programs, Pane Tiles, Peek) use `T::card_cap_top` / `T::card_cap_bot` (`U+100000..=U+100005`).
+   - All 1-row buttons, chips, Host pills, Top Bar tabs/pills, and Toast badges use `T::pill_left` / `T::pill_right` (`U+100006` / `U+100007`, rounded-rect outer caps with flat internal seam, 0 extra columns). All 8 Kitty Glyph Protocol (`25a1`, `fmt=vg`) glyphs are registered automatically in `TuiHost::enter` and cleared on exit.
 3. **Transparent status backgrounds**: Status icons, labels, and `kind` tags always paint directly on their parent card's `bg` — never inside nested tinted boxes. Filled pills are reserved for interactive buttons, metadata chips (`● t1`, folder path), and Toast `+N` overflow count.
 4. **At most one `▎` per row or tile**: Selected items render a single `▎` via `T::box_gutter`. Unselected items display shortcut digit `1..9`; only unselected `blocked`/`error` Pane tiles add a subtle pulsing col-0 edge rail.
-5. **Hub Host Bar**: Shown floating on row 0 when `machines.len() > 1` with clickable host pills on the left and right-aligned global status counts. `[` and `]` keys cycle machines without visual bracket chrome.
+5. **Hub Host Bar**: Shown floating on row 0 when `machines.len() > 1` with invariant-width two-tone rounded host pills on the left and right-aligned global status counts. `[` and `]` keys cycle machines without visual bracket chrome.
 6. **Kitty PUA & live ANSI cell fidelity**:
    - Every Nerd Font icon constant in `src/theme.rs` carries a trailing space (2 Kitty cells) and uses `T::icon_gap` / `T::icon_text` before text; 1-cell Braille spinners add no extra gap.
    - `T::is_pua` covers 2-cell Nerd Font PUA ranges **excluding** 1-cell Powerline connectors (`0xE0B0..=0xE0D7`), the Glyph Protocol block (`0x100000..=0x1003FF`), and non-PUA blocks (emoji, fullwidth CJK).
@@ -55,7 +57,8 @@ Prefer reusing these helpers instead of hand-formatting spans:
 - `T::state_color(state)` / `T::state_glyph(state, frame)` — canonical color + glyph per state.
 - `T::status_accent(state)` / `T::status_card_bg(state)` / `T::surface_bg(...)` — alert-only surface tinting.
 - `T::draw_glass_frame(...)` — shared rounded glass box (`╭─ ... ─╮ / │ ... │ / ╰───╯`).
-- `T::card_cap_top(width, bg)` / `T::card_cap_bot(width, bg)` — rounded SVG / `▗▄▖` card caps.
+- `T::card_cap_top(width, bg)` / `T::card_cap_bot(width, bg)` — Kitty Glyph Protocol SVG rounded card caps.
+- `T::pill_left(bg)` / `T::pill_right(bg)` — Kitty Glyph Protocol SVG rounded-rect pill endcaps.
 - `T::box_gutter(...)` — unified single-`▎` selection / `PEACH` shortcut-digit gutter.
 - `T::icon_gap(icon)` / `T::icon_text(icon, label)` — Kitty-safe PUA spacing.
 - `T::state_spans(...)` / `T::kind_spans(kind, bg)` — transparent inline status & `kind` atoms.

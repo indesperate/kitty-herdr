@@ -87,8 +87,7 @@ impl ToastController {
             TermEvent::Key(_)
             | TermEvent::Text { .. }
             | TermEvent::MouseDrag { .. }
-            | TermEvent::MouseWheel { .. }
-            | TermEvent::GlyphProtocolVg => {}
+            | TermEvent::MouseWheel { .. } => {}
         }
         false
     }
@@ -116,12 +115,12 @@ fn build_header_spans(
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let badge_text = (state.extra_count > 0).then(|| format!("+{}", state.extra_count));
     let badge_spans = badge_text.as_ref().map_or_else(Vec::new, |b| {
-        vec![T::span_styled(
-            format!(" {b} "),
-            Some(accent),
-            Some(T::blend(accent, 0.24)),
-            true,
-        )]
+        let bg = T::blend(accent, 0.24);
+        vec![
+            T::pill_left(bg),
+            T::span_styled(b.clone(), Some(accent), Some(bg), true),
+            T::pill_right(bg),
+        ]
     });
     let badge_reserve = if badge_spans.is_empty() {
         0

@@ -1077,7 +1077,7 @@ impl HubController {
             return false;
         }
 
-        if key == "a" {
+        if key == "a" && self.focus_col != FocusCol::Right {
             let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
             if self.is_machine_offline(machine.as_deref()) {
                 self.set_toast(
@@ -1127,12 +1127,12 @@ impl HubController {
                     false
                 }
             }
-            "t" | "|" | "-" => {
+            "a" | "|" | "-" => {
                 let Some(t) = tile else {
                     return false;
                 };
                 let (location, note) = match key {
-                    "t" => ("tab", "created tab"),
+                    "a" => ("tab", "created tab"),
                     "|" => ("vsplit", "split right"),
                     _ => ("hsplit", "split down"),
                 };
@@ -1308,7 +1308,7 @@ impl HubController {
                 }
                 '\\' | '|' => self.trigger_action("|"),
                 'p' => self.trigger_action("p"),
-                't' => self.trigger_action("t"),
+                'a' => self.trigger_action("a"),
                 '-' => self.trigger_action("-"),
                 'x' => self.trigger_action("x"),
                 _ => false,
@@ -2067,6 +2067,19 @@ mod tests {
                 hc_id: tile.entry.hc_id
             }
         );
+
+        // In Panes column, `a` creates a new tab and `t` is unused.
+        assert!(!ctrl.handle_char('t'));
+        assert!(ctrl.handle_char('a'));
+        assert_eq!(ctrl.mode, Mode::Normal);
+        let tab_acts = ctrl.take_actions();
+        assert!(matches!(
+            tab_acts.last().map(|a| &a.action),
+            Some(HubAction::NewPane {
+                location: "tab",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2113,8 +2126,14 @@ mod tests {
         assert_eq!(top_boxes.matches('╮').count(), 3);
         assert_eq!(ibuf[(0, 1)].fg, crate::theme::CYAN);
 
+        let pills_local = ctrl.hit_map.host_pills.clone();
         assert!(ctrl.handle_click(px0 + 1, py, false));
         assert_eq!(ctrl.active_machine, "vps");
+        render_and_commit(&mut ctrl, 120, 26);
+        assert_eq!(
+            ctrl.hit_map.host_pills, pills_local,
+            "selecting another machine must not shift host pill widths or positions"
+        );
         let (ly, lx0, _, _) = ctrl
             .hit_map
             .host_pills
