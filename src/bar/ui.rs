@@ -740,20 +740,17 @@ fn layout_bar(
     let center_avail = avail_end.saturating_sub(avail_start);
 
     let plus_hovered = !is_dragging_any && hover.kind == Some(HitKind::NewTab);
-    let plus_segs = if plus_hovered {
-        let plus_bg = T::blend(T::GREEN, 0.22);
-        vec![
-            T::pill_left(plus_bg),
-            T::span_styled("+", Some(T::GREEN), Some(plus_bg), true),
-            T::pill_right(plus_bg),
-        ]
+    let plus_bg = if plus_hovered {
+        T::blend(T::GREEN, 0.22)
     } else {
-        vec![
-            Span::raw(" "),
-            T::span_styled("+", Some(T::OV1), None, false),
-            Span::raw(" "),
-        ]
+        T::TILE_BG
     };
+    let plus_fg = if plus_hovered { T::GREEN } else { T::OV1 };
+    let plus_segs = vec![
+        T::pill_left(plus_bg),
+        T::span_styled("+", Some(plus_fg), Some(plus_bg), plus_hovered),
+        T::pill_right(plus_bg),
+    ];
     let plus_w = 3usize;
 
     struct CenterItem {
@@ -1564,16 +1561,19 @@ mod tests {
         assert_eq!(buf2[(close2.x1 - 1, 0)].symbol(), T::VG_TAB_TR.to_string());
         assert_eq!(buf2[(tab2.x0, 1)].bg, T::TILE_BG);
 
-        // Unhovered '+' sits cleanly on the bar (blank Row 0, VG_TAB_RULE flanks on Row 1);
-        // hovering '+' elevates it to a green attached tab without shifting any hitboxes.
+        // '+' renders as a 3-cell attached TILE_BG button at idle (with no broken hairline gap),
+        // and shifts to green glass on hover without changing any hitboxes.
         let plus = hits2.iter().find(|h| h.kind == HitKind::NewTab).unwrap();
         assert_eq!(plus.x1 - plus.x0, 3);
-        assert_eq!(buf2[(plus.x0, 0)].symbol(), " ");
-        assert_eq!(buf2[(plus.x0 + 1, 0)].symbol(), " ");
-        assert_eq!(buf2[(plus.x0, 1)].symbol(), T::VG_TAB_RULE.to_string());
+        assert_eq!(buf2[(plus.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf2[(plus.x0, 0)].fg, T::TILE_BG);
+        assert_eq!(buf2[(plus.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
+        assert_eq!(buf2[(plus.x0 + 2, 0)].symbol(), T::VG_TAB_TR.to_string());
+        assert_eq!(buf2[(plus.x0, 1)].bg, T::TILE_BG);
         assert_eq!(buf2[(plus.x0 + 1, 1)].symbol(), "+");
-        assert_eq!(buf2[(plus.x0 + 1, 1)].bg, Color::Reset);
-        assert_eq!(buf2[(plus.x0 + 2, 1)].symbol(), T::VG_TAB_RULE.to_string());
+        assert_eq!(buf2[(plus.x0 + 1, 1)].fg, T::OV1);
+        assert_eq!(buf2[(plus.x0 + 1, 1)].bg, T::TILE_BG);
+        assert_eq!(buf2[(plus.x0 + 2, 1)].bg, T::TILE_BG);
 
         let mut buf_hov = Buffer::empty(area2);
         let hits_hov = render_bar(
