@@ -127,6 +127,13 @@ def test_bar(bin_path: str) -> None:
                         "status_text": "50%",
                         "zoomed": False,
                         "needs_attention": False,
+                        "layout": "splits",
+                        "window_ids": [1, 2, 3],
+                        "splits": {
+                            "h": True,
+                            "one": 1,
+                            "two": {"h": False, "one": 2, "two": 3},
+                        },
                     },
                     {
                         "tab_id": 8,
@@ -136,6 +143,8 @@ def test_bar(bin_path: str) -> None:
                         "status_text": "",
                         "zoomed": False,
                         "needs_attention": True,
+                        "layout": "splits",
+                        "window_ids": [4],
                     },
                     {
                         "tab_id": 9,
@@ -145,6 +154,8 @@ def test_bar(bin_path: str) -> None:
                         "status_text": "",
                         "zoomed": False,
                         "needs_attention": False,
+                        "layout": "splits",
+                        "window_ids": [5],
                     },
                 ],
                 "errors": 0,
@@ -159,6 +170,12 @@ def test_bar(bin_path: str) -> None:
         rendered = read_until_bytes(fd, b"Sending file", timeout=1.5)
         assert b"Sending file" in rendered, (
             f"expected status_notice pill in bar output: {rendered!r}"
+        )
+        assert "\U0010004A".encode() in rendered, (
+            f"expected 3l split-layout map in bar output: {rendered!r}"
+        )
+        assert "\U00100030".encode() in rendered, (
+            f"expected 50% radial progress donut in bar output: {rendered!r}"
         )
 
         # Left-click on session pill at col 3 (px = 35, py = 10) -> toggle_hub tree.
@@ -368,10 +385,15 @@ def test_toast(bin_path: str) -> None:
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
         # Drain the initial frame before pushing the toast payload.
+        vg_frame_tl = "\U00100008".encode()
+        vg_frame_bl = "\U0010000A".encode()
+        vg_frame_br = "\U0010000B".encode()
+        vg_frame_h = "\U0010000C".encode()
+        vg_toast_full = "\U00100058".encode()
         initial = raw
-        if "╯".encode() not in initial:
-            initial += read_until_bytes(fd, "╯".encode(), timeout=1.0)
-        assert "╰".encode() in initial and "╯".encode() in initial, (
+        if vg_frame_br not in initial:
+            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
+        assert vg_frame_bl in initial and vg_frame_br in initial, (
             f"toast bottom border missing: {initial!r}"
         )
 
@@ -388,11 +410,19 @@ def test_toast(bin_path: str) -> None:
                     "title": "Need approval",
                     "msg": "Run cargo test?",
                     "extra_count": 2,
+                    "duration_ms": 6000,
                 }
             ),
         )
         rendered = read_until_bytes(fd, b"Run cargo test?", timeout=1.5)
-        assert "╭─".encode() in rendered, f"toast glass top frame missing: {rendered!r}"
+        if vg_toast_full not in rendered:
+            rendered += read_until_bytes(fd, vg_toast_full, timeout=1.0)
+        assert (vg_frame_tl + vg_frame_h) in rendered, (
+            f"toast glass top frame missing: {rendered!r}"
+        )
+        assert vg_toast_full in rendered, (
+            f"toast hairline countdown bar missing: {rendered!r}"
+        )
         assert b"claude" in rendered, f"toast app missing: {rendered!r}"
         assert b"vps:dev" in rendered, f"toast session missing: {rendered!r}"
         assert b"+2" in rendered, f"toast extra_count badge missing: {rendered!r}"

@@ -31,8 +31,6 @@ pub const CYAN: Color = Color::Rgb(0x94, 0xe2, 0xd5);
 pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
 pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
-pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 // Every PUA Nerd Font icon (codepoint >= 0xE000) carries a trailing ASCII space so
 // Kitty allocates 2 cells and never clips the right half of the glyph.
 pub const ICON_SESSIONS: &str = "\u{f0e8} ";
@@ -57,9 +55,17 @@ pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
 
-// Kitty Glyph Protocol (25a1, fmt=vg) rounded card caps & pill endcaps in reserved PUA-B.
-// ViewBox 0,0,100,400 with fit=stretch guarantees 1-cell width at every font aspect ratio
-// and aligns card corners/bars to exact half-cell (y = 200..400 / 0..200) coordinates.
+// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+100058, 89 slots).
+// U+100059..=U+1003FF (935 slots) stays free for future custom icon sets.
+//
+// Sizing contract (verified against kitty/fonts.c):
+// - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
+//   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map) use `vb=0,0,100,240;fit=contain`
+//   (0.417 aspect ratio <= normal monospace cell aspect) so they render as true uniform circles/squares
+//   while ALWAYS occupying exactly 1 cell even when followed by an ASCII space.
+
+// 1. Glass-rim + drop-shadow rounded card caps & pill endcaps (U+100000..=U+100007).
 pub const VG_CAP_TL: char = '\u{100000}';
 pub const VG_CAP_TR: char = '\u{100001}';
 pub const VG_CAP_BL: char = '\u{100002}';
@@ -69,47 +75,372 @@ pub const VG_CAP_BOT: char = '\u{100005}';
 pub const VG_BTN_L: char = '\u{100006}';
 pub const VG_BTN_R: char = '\u{100007}';
 
+// 2. Precision glass frame, glowing rounded gutter bar & curved tree end (U+100008..=U+10000F).
+pub const VG_FRAME_TL: char = '\u{100008}';
+pub const VG_FRAME_TR: char = '\u{100009}';
+pub const VG_FRAME_BL: char = '\u{10000A}';
+pub const VG_FRAME_BR: char = '\u{10000B}';
+pub const VG_FRAME_H: char = '\u{10000C}';
+pub const VG_FRAME_V: char = '\u{10000D}';
+pub const VG_GUTTER_BAR: char = '\u{10000E}';
+pub const VG_TREE_END: char = '\u{10000F}';
+
+// 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F).
+pub const VG_SPINNER_BASE: u32 = 0x100010;
+pub const VG_SPINNER_COUNT: usize = 16;
+
+// 4. 8-frame Sonar Radar Beacon for blocked/error alerts (U+100020..=U+100027).
+pub const VG_SONAR_BASE: u32 = 0x100020;
+pub const VG_SONAR_COUNT: usize = 8;
+
+// 5. 17-step 1-cell Radial Progress Donut 0%..100% (U+100028..=U+100038).
+pub const VG_DONUT_BASE: u32 = 0x100028;
+pub const VG_DONUT_STEPS: usize = 16; // 0..=16 inclusive = 17 glyphs
+
+// 6. Curved sub-agent tree mid-branch `├` (U+100039).
+pub const VG_TREE_TEE: char = '\u{100039}';
+
+// 7. Sub-cell Capsule Progress Bar + Shimmer (U+10003A..=U+100047, 14 slots).
+pub const VG_PROG_L_EMPTY: char = '\u{10003A}';
+pub const VG_PROG_L_FULL: char = '\u{10003B}';
+pub const VG_PROG_R_EMPTY: char = '\u{10003C}';
+pub const VG_PROG_R_FULL: char = '\u{10003D}';
+pub const VG_PROG_MID_BASE: u32 = 0x10003E; // 9 glyphs: 0/8..=8/8 (U+10003E..=U+100046)
+pub const VG_PROG_SHIMMER: char = '\u{100047}';
+
+// 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F, 8 topologies).
+pub const VG_SPLIT_2H: char = '\u{100048}';
+pub const VG_SPLIT_2V: char = '\u{100049}';
+pub const VG_SPLIT_3L: char = '\u{10004A}';
+pub const VG_SPLIT_3R: char = '\u{10004B}';
+pub const VG_SPLIT_3T: char = '\u{10004C}';
+pub const VG_SPLIT_3B: char = '\u{10004D}';
+pub const VG_SPLIT_4G: char = '\u{10004E}';
+pub const VG_SPLIT_MULTI: char = '\u{10004F}';
+
+// 9. Hairline Floating Toast bottom-border countdown segments 0/8..=8/8 (U+100050..=U+100058).
+pub const VG_TOAST_BAR_BASE: u32 = 0x100050; // 9 glyphs (U+100050..=U+100058)
+
+#[cfg(test)]
+pub const VG_LAST_REGISTERED_CP: u32 = 0x100058;
+
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
-/// Build APC registration sequences for the 8 smooth SVG UI glyphs (`U+100000..=U+100007`):
-/// 6 half-block card caps + 2 rounded-rect 1-row button/pill endcaps.
+fn push_vg(out: &mut String, cp: u32, vb: &str, fit: &str, layers: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={vb};fit={fit};{layers}\x1b\\"
+    );
+}
+
+fn svg_arc_cw(cx: f64, cy: f64, r: f64, start_deg: f64, sweep_deg: f64) -> String {
+    let a0 = start_deg.to_radians();
+    let a1 = (start_deg + sweep_deg).to_radians();
+    let x0 = cx + r * a0.sin();
+    let y0 = cy - r * a0.cos();
+    let x1 = cx + r * a1.sin();
+    let y1 = cy - r * a1.cos();
+    let large = usize::from(sweep_deg > 180.0);
+    format!("M{x0:.1} {y0:.1} A{r:.1} {r:.1} 0 {large} 1 {x1:.1} {y1:.1}")
+}
+
+fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
+    let top = cy - r;
+    let bot = cy + r;
+    format!("M{cx:.1} {top:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {bot:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {top:.1}")
+}
+
+fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
+    let r = rad.min(w * 0.5).min(h * 0.5);
+    let x1 = x + w;
+    let y1 = y + h;
+    format!(
+        "M{:.1} {:.1} H{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} V{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} H{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} V{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} Z",
+        x + r, y, x1 - r, x1, y + r, y1 - r, x1 - r, y1, x + r, x, y1 - r, y + r, x + r, y
+    )
+}
+
+/// Build APC registration sequences for the full 89-slot `fmt=vg` UI glyph atlas
+/// (`U+100000..=U+100058`), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
-    const DEFS: [(u32, &str); 8] = [
+    let mut out = String::with_capacity(89 * 220);
+
+    // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
+    const STRETCH_VB: &str = "0,0,100,400";
+    const CONTAIN_VB: &str = "0,0,100,240";
+
+    push_vg(
+        &mut out,
+        VG_CAP_TL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|clip=1,nonzero:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 360 C0 271.6 36.7 200 82 200 L100 200",
+    );
+    push_vg(
+        &mut out,
+        VG_CAP_TR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|clip=1,nonzero:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 200 L18 200 C63.3 200 100 271.6 100 360",
+    );
+    push_vg(
+        &mut out,
+        VG_CAP_BL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 90 L100 90 L100 290 L82 290 C36.7 290 0 218.4 0 130 Z|fill=nonzero,fg:M0 0 L100 0 L100 200 L82 200 C36.7 200 0 128.4 0 40 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_CAP_BR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 90 L100 90 L100 130 C100 218.4 63.3 290 18 290 L0 290 Z|fill=nonzero,fg:M0 0 L100 0 L100 40 C100 128.4 63.3 200 18 200 L0 200 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_CAP_TOP as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 200 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 200 H100 V216 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_CAP_BOT as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 200 H100 V290 H0 Z|fill=nonzero,fg:M0 0 H100 V200 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_BTN_L as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_BTN_R as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 0 L24 0 C58.2 0 86 50.1 86 112 L86 288 C86 349.9 58.2 400 24 400 L0 400 Z|clip=1,nonzero:M0 0 L24 0 C58.2 0 86 50.1 86 112 L86 288 C86 349.9 58.2 400 24 400 L0 400 Z|fill=nonzero,lin(0 0 86 0 / 0 #cdd6f400 / 1 #cdd6f426):M0 0 H86 V40 H0 Z",
+    );
+
+    // 2. Precision glass frame (uniform visual weight: 14 X-units vertical / 28 Y-units horizontal),
+    //    rounded glowing gutter bar, and curved sub-agent tree branches.
+    push_vg(
+        &mut out,
+        VG_FRAME_TL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 186 L76 186 C57.8 186 43 220 43 262 L43 400 L57 400 L57 262 C57 235.5 65.5 214 76 214 L100 214 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_TR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 186 L24 186 C42.2 186 57 220 57 262 L57 400 L43 400 L43 262 C43 235.5 34.5 214 24 214 L0 214 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_BL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_BR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M57 0 L57 138 C57 180 42.2 214 24 214 L0 214 L0 186 L24 186 C34.5 186 43 164.5 43 138 L43 0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_H as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 186 H100 V214 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_V as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M43 0 H57 V400 H43 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_GUTTER_BAR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 0 H100 V400 H38 Z|fill=nonzero,fg:M18 32 C18 14 28 0 40 0 C52 0 62 14 62 32 L62 368 C62 386 52 400 40 400 C28 400 18 386 18 368 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TREE_END as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
+    );
+
+    // 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F).
+    let track = svg_circle(50.0, 120.0, 38.0);
+    for i in 0..VG_SPINNER_COUNT {
+        let head_end = (i as f64) * (360.0 / VG_SPINNER_COUNT as f64);
+        let tail = svg_arc_cw(50.0, 120.0, 38.0, head_end - 135.0, 80.0);
+        let head = svg_arc_cw(50.0, 120.0, 38.0, head_end - 65.0, 65.0);
+        let layers = format!(
+            "stroke=10,fg@0.16:{track}|stroke=10.5,fg@0.38:{tail}|stroke=11.5,fg:{head}"
+        );
+        push_vg(&mut out, VG_SPINNER_BASE + i as u32, CONTAIN_VB, "contain", &layers);
+    }
+
+    // 4. 8-frame Sonar Radar Beacon (U+100020..=U+100027).
+    let core = format!("{} Z", svg_circle(50.0, 120.0, 15.0));
+    let halo = format!("{} Z", svg_circle(50.0, 120.0, 24.0));
+    for i in 0..VG_SONAR_COUNT {
+        let t = i as f64 / VG_SONAR_COUNT as f64;
+        let rr = 20.0 + 23.0 * t;
+        let alpha = (1.0 - t) * 0.78;
+        let ring = svg_circle(50.0, 120.0, rr);
+        let layers = format!(
+            "stroke=7,fg@{alpha:.2}:{ring}|fill=nonzero,fg@0.24:{halo}|fill=nonzero,fg:{core}"
+        );
+        push_vg(&mut out, VG_SONAR_BASE + i as u32, CONTAIN_VB, "contain", &layers);
+    }
+
+    // 5. 17-step Radial Progress Donut (U+100028..=U+100038).
+    for step in 0..=VG_DONUT_STEPS {
+        let layers = if step == 0 {
+            format!("stroke=10,fg@0.20:{track}")
+        } else if step == VG_DONUT_STEPS {
+            format!("stroke=10,fg@0.20:{track}|stroke=11,fg:{track}")
+        } else {
+            let sweep = (step as f64 / VG_DONUT_STEPS as f64) * 360.0;
+            let arc = svg_arc_cw(50.0, 120.0, 38.0, 0.0, sweep);
+            format!("stroke=10,fg@0.20:{track}|stroke=11,fg:{arc}")
+        };
+        push_vg(&mut out, VG_DONUT_BASE + step as u32, CONTAIN_VB, "contain", &layers);
+    }
+
+    // 6. Curved sub-agent tree mid-branch (U+100039).
+    push_vg(
+        &mut out,
+        VG_TREE_TEE as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M43 0 H57 V400 H43 Z|fill=nonzero,fg:M50 186 H100 V214 H50 Z",
+    );
+
+    // 7. Sub-cell Capsule Progress Bar + Shimmer (U+10003A..=U+100047).
+    const PROG_L_PATH: &str = "M100 120 L62 120 C35.5 120 14 155.8 14 200 C14 244.2 35.5 280 62 280 L100 280 Z";
+    const PROG_R_PATH: &str = "M0 120 L38 120 C64.5 120 86 155.8 86 200 C86 244.2 64.5 280 38 280 L0 280 Z";
+    push_vg(&mut out, VG_PROG_L_EMPTY as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg@0.20:{PROG_L_PATH}"));
+    push_vg(&mut out, VG_PROG_L_FULL as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg:{PROG_L_PATH}"));
+    push_vg(&mut out, VG_PROG_R_EMPTY as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg@0.20:{PROG_R_PATH}"));
+    push_vg(&mut out, VG_PROG_R_FULL as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg:{PROG_R_PATH}"));
+    for e in 0..=8u32 {
+        let layers = if e == 0 {
+            "fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z".to_owned()
+        } else if e == 8 {
+            "fill=nonzero,fg:M0 120 H100 V280 H0 Z".to_owned()
+        } else {
+            let x = (e as f64) * 12.5;
+            format!("fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z|fill=nonzero,fg:M0 120 H{x:.1} V280 H0 Z")
+        };
+        push_vg(&mut out, VG_PROG_MID_BASE + e, STRETCH_VB, "stretch", &layers);
+    }
+    push_vg(
+        &mut out,
+        VG_PROG_SHIMMER as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 120 H100 V280 H0 Z|fill=nonzero,lin(0 0 100 0 / 0 #ffffff00 / 0.5 #ffffff70 / 1 #ffffff00):M0 120 H100 V280 H0 Z",
+    );
+
+    // 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F).
+    // Box x: 8..92 (w=84), y: 78..162 (h=84), gap=8, corner radius=8.
+    type SplitRect = (&'static str, f64, f64, f64, f64);
+    let split_specs: [(char, &[SplitRect]); 8] = [
+        (VG_SPLIT_2H, &[("fg", 8.0, 78.0, 38.0, 84.0), ("fg@0.38", 54.0, 78.0, 38.0, 84.0)]),
+        (VG_SPLIT_2V, &[("fg", 8.0, 78.0, 84.0, 38.0), ("fg@0.38", 8.0, 124.0, 84.0, 38.0)]),
         (
-            VG_CAP_TL as u32,
-            "M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z",
+            VG_SPLIT_3L,
+            &[
+                ("fg", 8.0, 78.0, 38.0, 84.0),
+                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+            ],
         ),
         (
-            VG_CAP_TR as u32,
-            "M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z",
+            VG_SPLIT_3R,
+            &[
+                ("fg@0.38", 8.0, 78.0, 38.0, 38.0),
+                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
+                ("fg", 54.0, 78.0, 38.0, 84.0),
+            ],
         ),
         (
-            VG_CAP_BL as u32,
-            "M0 0 L100 0 L100 200 L82 200 C36.7 200 0 128.4 0 40 Z",
+            VG_SPLIT_3T,
+            &[
+                ("fg", 8.0, 78.0, 84.0, 38.0),
+                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+            ],
         ),
         (
-            VG_CAP_BR as u32,
-            "M0 0 L100 0 L100 40 C100 128.4 63.3 200 18 200 L0 200 Z",
-        ),
-        (VG_CAP_TOP as u32, "M0 200 H100 V400 H0 Z"),
-        (VG_CAP_BOT as u32, "M0 0 H100 V200 H0 Z"),
-        (
-            VG_BTN_L as u32,
-            "M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z",
+            VG_SPLIT_3B,
+            &[
+                ("fg@0.38", 8.0, 78.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
+                ("fg", 8.0, 124.0, 84.0, 38.0),
+            ],
         ),
         (
-            VG_BTN_R as u32,
-            "M0 0 L24 0 C58.2 0 86 50.1 86 112 L86 288 C86 349.9 58.2 400 24 400 L0 400 Z",
+            VG_SPLIT_4G,
+            &[
+                ("fg", 8.0, 78.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
+                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+            ],
+        ),
+        (
+            VG_SPLIT_MULTI,
+            &[
+                ("fg", 8.0, 78.0, 24.0, 38.0),
+                ("fg@0.38", 38.0, 78.0, 24.0, 38.0),
+                ("fg@0.38", 68.0, 78.0, 24.0, 38.0),
+                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
+                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+            ],
         ),
     ];
-    let mut out = String::with_capacity(8 * 144);
-    for (cp, path) in DEFS {
-        use std::fmt::Write as _;
-        let _ = write!(
-            out,
-            "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,100,400;fit=stretch;fill=nonzero,fg:{path}\x1b\\"
-        );
+    for (ch, rects) in split_specs {
+        let layers: Vec<String> = rects
+            .iter()
+            .map(|&(col, x, y, w, h)| format!("fill=nonzero,{col}:{}", svg_rrect(x, y, w, h, 8.0)))
+            .collect();
+        push_vg(&mut out, ch as u32, CONTAIN_VB, "contain", &layers.join("|"));
     }
+
+    // 9. Hairline Floating Toast bottom-border countdown segments (U+100050..=U+100058).
+    // Aligns seamlessly with VG_FRAME_BL/BR at y=186..214, with active countdown slightly bolder (y=172..228).
+    for e in 0..=8u32 {
+        let layers = if e == 0 {
+            "fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z".to_owned()
+        } else if e == 8 {
+            "fill=nonzero,fg:M0 172 H100 V228 H0 Z".to_owned()
+        } else {
+            let x = (e as f64) * 12.5;
+            format!("fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z|fill=nonzero,fg:M0 172 H{x:.1} V228 H0 Z")
+        };
+        push_vg(&mut out, VG_TOAST_BAR_BASE + e, STRETCH_VB, "stretch", &layers);
+    }
+
     out
 }
 
@@ -393,8 +724,8 @@ pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
 }
 
 fn build_frame_rule(
-    left_corner: &'static str,
-    right_corner: &'static str,
+    left_corner: char,
+    right_corner: char,
     inner: usize,
     border_col: Color,
     left_spans: Vec<Span<'static>>,
@@ -406,9 +737,9 @@ fn build_frame_rule(
     let left_need = if has_left { 2 + lw + 1 } else { 0 };
     let has_right = rw > 0 && inner >= left_need + rw + 3;
 
-    let mut rule = vec![span_fg(left_corner, border_col)];
+    let mut rule = vec![span_fg(left_corner.to_string(), border_col)];
     if has_left {
-        rule.push(span_fg("─ ", border_col));
+        rule.push(span_fg(format!("{VG_FRAME_H} "), border_col));
         rule.extend(left_spans);
         rule.push(Span::raw(" "));
     }
@@ -416,26 +747,57 @@ fn build_frame_rule(
     let used = spans_width(&rule).saturating_sub(1);
     let fill = inner.saturating_sub(used + right_need);
     if fill > 0 {
-        rule.push(span_fg("─".repeat(fill), border_col));
+        rule.push(span_fg(VG_FRAME_H.to_string().repeat(fill), border_col));
     }
     if has_right {
         rule.push(Span::raw(" "));
         rule.extend(right_spans);
-        rule.push(span_fg(" ─", border_col));
+        rule.push(span_fg(format!(" {VG_FRAME_H}"), border_col));
     }
-    rule.push(span_fg(right_corner, border_col));
+    rule.push(span_fg(right_corner.to_string(), border_col));
     rule
 }
 
-/// Draw the shared Catppuccin Glass Minimal rounded frame (`╭─ ... ─╮ / │ ... │ / ╰───╯`)
-/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, modals, and Toast).
-pub fn draw_glass_frame(
+/// Build the bottom border row of a precision glass frame with an optional sub-cell hairline
+/// countdown bar (`remaining_frac` in `0.0..=1.0`, rendered via `VG_TOAST_BAR_BASE..+8`).
+pub fn frame_bottom_countdown_row(
+    inner: usize,
+    border_col: Color,
+    remaining_frac: Option<f64>,
+) -> Vec<Span<'static>> {
+    let mut s = String::with_capacity((inner + 2) * 4);
+    s.push(VG_FRAME_BL);
+    match remaining_frac {
+        None => {
+            for _ in 0..inner {
+                s.push(VG_FRAME_H);
+            }
+        }
+        Some(frac) => {
+            let total_eighths = (inner * 8) as f64;
+            let filled = (frac.clamp(0.0, 1.0) * total_eighths).round() as usize;
+            for i in 0..inner {
+                let cell_start = i * 8;
+                let e = filled.saturating_sub(cell_start).min(8) as u32;
+                s.push(char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_FRAME_H));
+            }
+        }
+    }
+    s.push(VG_FRAME_BR);
+    vec![span_fg(s, border_col)]
+}
+
+/// Draw the shared Catppuccin Glass Minimal precision SVG rounded frame on Kitty's native
+/// `Color::Reset` translucent canvas, optionally replacing the bottom border with a sub-cell
+/// hairline countdown bar (`countdown_frac` in `0.0..=1.0`).
+pub fn draw_glass_frame_with_countdown(
     buf: &mut Buffer,
     rect: Rect,
     border_col: Color,
     header_left: Vec<Span<'static>>,
     header_right: Vec<Span<'static>>,
     inner_bg: Option<Color>,
+    countdown_frac: Option<f64>,
 ) {
     if rect.width < 3 || rect.height < 3 {
         return;
@@ -443,16 +805,24 @@ pub fn draw_glass_frame(
     clear_rect(buf, rect);
     let inner = rect.width.saturating_sub(2) as usize;
 
-    let top = build_frame_rule("╭", "╮", inner, border_col, header_left, header_right);
+    let top = build_frame_rule(
+        VG_FRAME_TL,
+        VG_FRAME_TR,
+        inner,
+        border_col,
+        header_left,
+        header_right,
+    );
     render_spans(buf, rect.x, rect.y, rect.width, top, None, None);
 
+    let vbar = VG_FRAME_V.to_string();
     for y in rect.y + 1..rect.bottom().saturating_sub(1) {
         render_spans(
             buf,
             rect.x,
             y,
             1,
-            vec![span_fg("│", border_col)],
+            vec![span_fg(vbar.clone(), border_col)],
             None,
             None,
         );
@@ -472,15 +842,28 @@ pub fn draw_glass_frame(
             rect.right() - 1,
             y,
             1,
-            vec![span_fg("│", border_col)],
+            vec![span_fg(vbar.clone(), border_col)],
             None,
             None,
         );
     }
 
     let bot_y = rect.bottom() - 1;
-    let bot = vec![span_fg(format!("╰{}╯", "─".repeat(inner)), border_col)];
+    let bot = frame_bottom_countdown_row(inner, border_col, countdown_frac);
     render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
+}
+
+/// Draw the shared Catppuccin Glass Minimal precision rounded frame
+/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, modals, and Toast).
+pub fn draw_glass_frame(
+    buf: &mut Buffer,
+    rect: Rect,
+    border_col: Color,
+    header_left: Vec<Span<'static>>,
+    header_right: Vec<Span<'static>>,
+    inner_bg: Option<Color>,
+) {
+    draw_glass_frame_with_countdown(buf, rect, border_col, header_left, header_right, inner_bg, None);
 }
 
 fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Span<'static> {
@@ -537,16 +920,111 @@ pub fn pulse_wave(frame: usize, period: usize) -> f64 {
     0.5 - 0.5 * (phase * std::f64::consts::TAU).cos()
 }
 
-/// Spinner glyph stepped every 3 frames (~100 ms/step at 30 FPS).
-pub fn spinner_char(frame: usize) -> &'static str {
-    SPINNER_FRAMES[(frame / 3) % SPINNER_FRAMES.len()]
+/// 16-frame Orbital Comet Spinner glyph stepped every 2 frames (~66 ms/step at 30 FPS).
+pub fn spinner_char(frame: usize) -> char {
+    let idx = (frame / 2) % VG_SPINNER_COUNT;
+    char::from_u32(VG_SPINNER_BASE + idx as u32).unwrap_or('·')
 }
 
 pub fn spinner_glyph(frame: usize) -> String {
     format!("{} ", spinner_char(frame))
 }
 
-/// Whether a status state continuously animates (Bar 30 FPS / Hub 10 FPS).
+/// 8-frame Sonar Radar Beacon glyph for urgent states (`error` 1.0s, `blocked` 1.4s at 30 FPS).
+pub fn sonar_char(state: &str, frame: usize) -> char {
+    let period = match state {
+        "error" => 30usize,
+        "blocked" => 42usize,
+        _ => 36usize,
+    };
+    let idx = ((frame % period) * VG_SONAR_COUNT) / period;
+    char::from_u32(VG_SONAR_BASE + idx.min(VG_SONAR_COUNT - 1) as u32).unwrap_or('●')
+}
+
+pub fn sonar_glyph(state: &str, frame: usize) -> String {
+    format!("{} ", sonar_char(state, frame))
+}
+
+/// 17-step 1-cell Radial Progress Donut glyph (`0..=100` mapped to `U+100028..=U+100038`).
+pub fn donut_char(progress: i64) -> char {
+    let pct = progress.clamp(0, 100) as f64;
+    let step = ((pct / 100.0) * VG_DONUT_STEPS as f64).round() as usize;
+    char::from_u32(VG_DONUT_BASE + step.min(VG_DONUT_STEPS) as u32).unwrap_or('○')
+}
+
+/// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (`None` for single-pane tabs).
+pub fn split_map_char(kind: &str) -> Option<char> {
+    match kind {
+        "2h" => Some(VG_SPLIT_2H),
+        "2v" => Some(VG_SPLIT_2V),
+        "3l" => Some(VG_SPLIT_3L),
+        "3r" => Some(VG_SPLIT_3R),
+        "3t" => Some(VG_SPLIT_3T),
+        "3b" => Some(VG_SPLIT_3B),
+        "4g" => Some(VG_SPLIT_4G),
+        "multi" => Some(VG_SPLIT_MULTI),
+        _ => None,
+    }
+}
+
+/// Sub-cell rounded capsule progress bar (`VG_PROG_*`) with optional animated specular shimmer.
+pub fn progress_bar_spans(
+    progress: i64,
+    width: usize,
+    color: Color,
+    bg: Color,
+    frame: usize,
+    shimmer: bool,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let pct = progress.clamp(0, 100) as f64 / 100.0;
+    if width == 1 {
+        return vec![span_styled(donut_char(progress).to_string(), Some(color), Some(bg), false)];
+    }
+    let inner = width.saturating_sub(2);
+    let total_eighths = (width * 8) as f64;
+    let filled_eighths = (pct * total_eighths).round() as usize;
+
+    // Count how many consecutive middle cells are completely full (8/8) for shimmer placement.
+    let full_mid_cells = if filled_eighths > 8 {
+        ((filled_eighths - 8) / 8).min(inner)
+    } else {
+        0
+    };
+    let shimmer_idx = if shimmer && full_mid_cells >= 2 {
+        let cycle = full_mid_cells + 8;
+        let pos = (frame / 2) % cycle;
+        (pos < full_mid_cells).then_some(pos)
+    } else {
+        None
+    };
+
+    let mut s = String::with_capacity(width * 4);
+    s.push(if filled_eighths > 0 {
+        VG_PROG_L_FULL
+    } else {
+        VG_PROG_L_EMPTY
+    });
+    for i in 0..inner {
+        let cell_start = (i + 1) * 8;
+        let e = filled_eighths.saturating_sub(cell_start).min(8) as u32;
+        if e == 8 && shimmer_idx == Some(i) {
+            s.push(VG_PROG_SHIMMER);
+        } else {
+            s.push(char::from_u32(VG_PROG_MID_BASE + e).unwrap_or('━'));
+        }
+    }
+    s.push(if filled_eighths >= width * 8 {
+        VG_PROG_R_FULL
+    } else {
+        VG_PROG_R_EMPTY
+    });
+    vec![span_styled(s, Some(color), Some(bg), false)]
+}
+
+/// Whether a status state continuously animates (Bar 30 FPS / Hub 30 FPS).
 pub fn is_pulsing_state(state: &str) -> bool {
     matches!(state, "working" | "blocked" | "error")
 }
@@ -586,8 +1064,8 @@ pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
     let col = pulse_color(state, frame);
     match state {
         "working" => (spinner_glyph(frame), col),
-        "blocked" => (ICON_WARN.to_owned(), col),
-        "error" => (ICON_ERR.to_owned(), col),
+        "blocked" => (sonar_glyph("blocked", frame), col),
+        "error" => (sonar_glyph("error", frame), col),
         "done" => (ICON_CHECK.to_owned(), col),
         _ => ("· ".to_owned(), col),
     }
@@ -697,7 +1175,13 @@ pub fn box_gutter(
             None if col_focused => CYAN,
             None => OV1,
         };
-        return vec![span_full(" ▎ ", Some(bar), Some(bg), true, seam)];
+        return vec![span_full(
+            format!(" {VG_GUTTER_BAR} "),
+            Some(bar),
+            Some(bg),
+            true,
+            seam,
+        )];
     }
     let Some(d) = digit else {
         return vec![span_full("   ", None, Some(bg), false, seam)];
@@ -1076,12 +1560,11 @@ mod tests {
 
     #[test]
     fn glyph_protocol_vg_ui_glyphs() {
-        for ch in [
-            VG_CAP_TL, VG_CAP_TR, VG_CAP_BL, VG_CAP_BR, VG_CAP_TOP, VG_CAP_BOT, VG_BTN_L, VG_BTN_R,
-        ] {
-            assert!(is_glyph_protocol_cp(ch));
-            assert!(!is_pua(ch));
-            assert_eq!(char_width(ch), 1);
+        for cp in 0x100000u32..=VG_LAST_REGISTERED_CP {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(is_glyph_protocol_cp(ch), "U+{cp:X} must be in GP block");
+            assert!(!is_pua(ch), "U+{cp:X} must not trigger 2-cell Nerd Font PUA spacing");
+            assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
             let s = ch.to_string();
             assert_eq!(ensure_pua_spacing(&s), s);
         }
@@ -1143,10 +1626,149 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
+        // Verify all 89 registrations (U+100000..=U+100058) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
-        for cp in 0x100000u32..=0x100007u32 {
-            let needle = format!("\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,100,400;fit=stretch;fill=nonzero,fg:");
-            assert!(regs.contains(&needle), "missing registration for U+{cp:X}");
+        let messages: Vec<&str> = regs
+            .split("\x1b\\")
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(messages.len(), (VG_LAST_REGISTERED_CP - 0x100000 + 1) as usize);
+        for (idx, msg) in messages.iter().enumerate() {
+            let expected_cp = 0x100000u32 + idx as u32;
+            let body = msg
+                .strip_prefix("\x1b_25a1;r;")
+                .expect("APC prefix must start with 25a1;r;");
+            let parts: Vec<&str> = body.split(';').collect();
+            assert_eq!(
+                parts.len(),
+                6,
+                "U+{expected_cp:X} must have 5 header params + 1 payload (no stray ';' inside vg payload): {body}"
+            );
+            assert_eq!(parts[0], format!("cp={expected_cp:x}"));
+            assert_eq!(parts[1], "fmt=vg");
+            assert_eq!(parts[2], "reply=0");
+            assert!(
+                parts[3] == "vb=0,0,100,400" || parts[3] == "vb=0,0,100,240",
+                "unexpected vb for U+{expected_cp:X}: {}",
+                parts[3]
+            );
+            assert!(
+                parts[4] == "fit=stretch" || parts[4] == "fit=contain",
+                "unexpected fit for U+{expected_cp:X}: {}",
+                parts[4]
+            );
+            let payload = parts[5];
+            assert!(!payload.is_empty());
+            assert!(
+                payload.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
+                "non-ASCII or ';' in payload for U+{expected_cp:X}: {payload}"
+            );
+            for layer in payload.split('|') {
+                let (hdr, path) = layer
+                    .split_once(':')
+                    .expect("each vg layer must have header:path");
+                assert!(
+                    hdr.starts_with("fill=") || hdr.starts_with("stroke=") || hdr.starts_with("clip="),
+                    "invalid layer header in U+{expected_cp:X}: {hdr}"
+                );
+                assert!(
+                    path.starts_with('M') || path.starts_with('m'),
+                    "vg path must start with moveto in U+{expected_cp:X}: {path}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn vg_animation_and_widget_helpers() {
+        // 16-frame orbital spinner cycles across VG_SPINNER_BASE..+16 every 2 frames.
+        assert_eq!(spinner_char(0) as u32, VG_SPINNER_BASE);
+        assert_eq!(spinner_char(1) as u32, VG_SPINNER_BASE);
+        assert_eq!(spinner_char(2) as u32, VG_SPINNER_BASE + 1);
+        assert_eq!(spinner_char(32) as u32, VG_SPINNER_BASE);
+
+        // 8-frame sonar beacon covers VG_SONAR_BASE..+8 and wraps cleanly.
+        assert_eq!(sonar_char("error", 0) as u32, VG_SONAR_BASE);
+        assert_eq!(sonar_char("error", 29) as u32, VG_SONAR_BASE + 7);
+        assert_eq!(sonar_char("error", 30) as u32, VG_SONAR_BASE);
+        assert_eq!(sonar_char("blocked", 0) as u32, VG_SONAR_BASE);
+        assert_eq!(sonar_char("blocked", 41) as u32, VG_SONAR_BASE + 7);
+        assert_eq!(sonar_char("blocked", 42) as u32, VG_SONAR_BASE);
+
+        // state_glyph routes working -> orbital, blocked/error -> sonar, done -> static check.
+        assert_eq!(state_glyph("working", 0).0, format!("{} ", spinner_char(0)));
+        assert_eq!(state_glyph("blocked", 10).0, format!("{} ", sonar_char("blocked", 10)));
+        assert_eq!(state_glyph("error", 10).0, format!("{} ", sonar_char("error", 10)));
+        assert_eq!(state_glyph("done", 10).0, ICON_CHECK);
+
+        // 17-step radial donut clamps 0..=100 into U+100028..=U+100038.
+        assert_eq!(donut_char(-10) as u32, VG_DONUT_BASE);
+        assert_eq!(donut_char(0) as u32, VG_DONUT_BASE);
+        assert_eq!(donut_char(50) as u32, VG_DONUT_BASE + 8);
+        assert_eq!(donut_char(100) as u32, VG_DONUT_BASE + 16);
+        assert_eq!(donut_char(140) as u32, VG_DONUT_BASE + 16);
+
+        // Split-layout map lookup returns None for single-pane / unknown and glyph for splits.
+        assert_eq!(split_map_char(""), None);
+        assert_eq!(split_map_char("single"), None);
+        assert_eq!(split_map_char("2h"), Some(VG_SPLIT_2H));
+        assert_eq!(split_map_char("2v"), Some(VG_SPLIT_2V));
+        assert_eq!(split_map_char("3l"), Some(VG_SPLIT_3L));
+        assert_eq!(split_map_char("3r"), Some(VG_SPLIT_3R));
+        assert_eq!(split_map_char("3t"), Some(VG_SPLIT_3T));
+        assert_eq!(split_map_char("3b"), Some(VG_SPLIT_3B));
+        assert_eq!(split_map_char("4g"), Some(VG_SPLIT_4G));
+        assert_eq!(split_map_char("multi"), Some(VG_SPLIT_MULTI));
+
+        // Sub-cell capsule progress bar: empty, half, full, and shimmer sweep.
+        let p0 = progress_bar_spans(0, 6, BLUE, TILE_BG, 0, true);
+        let s0: Vec<char> = p0[0].content.chars().collect();
+        assert_eq!(s0.len(), 6);
+        assert_eq!(s0[0], VG_PROG_L_EMPTY);
+        assert_eq!(s0[5], VG_PROG_R_EMPTY);
+        assert!(s0[1..5].iter().all(|&c| c as u32 == VG_PROG_MID_BASE));
+
+        let p50 = progress_bar_spans(50, 6, BLUE, TILE_BG, 0, false);
+        let s50: Vec<char> = p50[0].content.chars().collect();
+        assert_eq!(s50[0], VG_PROG_L_FULL);
+        assert_eq!(s50[1] as u32, VG_PROG_MID_BASE + 8);
+        assert_eq!(s50[2] as u32, VG_PROG_MID_BASE + 8);
+        assert_eq!(s50[3] as u32, VG_PROG_MID_BASE);
+        assert_eq!(s50[5], VG_PROG_R_EMPTY);
+
+        let p100 = progress_bar_spans(100, 6, GREEN, TILE_BG, 2, true);
+        let s100: Vec<char> = p100[0].content.chars().collect();
+        assert_eq!(s100[0], VG_PROG_L_FULL);
+        assert_eq!(s100[5], VG_PROG_R_FULL);
+        assert!(s100[1..5].contains(&VG_PROG_SHIMMER));
+
+        // Hairline Toast countdown bottom border.
+        let bot_full = frame_bottom_countdown_row(4, YELLOW, Some(1.0));
+        let bf: Vec<char> = bot_full[0].content.chars().collect();
+        assert_eq!(bf[0], VG_FRAME_BL);
+        assert_eq!(bf[5], VG_FRAME_BR);
+        assert!(bf[1..5].iter().all(|&c| c as u32 == VG_TOAST_BAR_BASE + 8));
+
+        let bot_half = frame_bottom_countdown_row(4, YELLOW, Some(0.5));
+        let bh: Vec<char> = bot_half[0].content.chars().collect();
+        assert_eq!(bh[1] as u32, VG_TOAST_BAR_BASE + 8);
+        assert_eq!(bh[2] as u32, VG_TOAST_BAR_BASE + 8);
+        assert_eq!(bh[3] as u32, VG_TOAST_BAR_BASE);
+        assert_eq!(bh[4] as u32, VG_TOAST_BAR_BASE);
+
+        // Glass frame with countdown draws VG_FRAME_* and countdown bottom row.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 3));
+        draw_glass_frame_with_countdown(&mut buf, Rect::new(0, 0, 8, 3), YELLOW, vec![], vec![], None, Some(0.0));
+        assert_eq!(buf[(0, 0)].symbol(), VG_FRAME_TL.to_string());
+        assert_eq!(buf[(7, 0)].symbol(), VG_FRAME_TR.to_string());
+        assert_eq!(buf[(0, 1)].symbol(), VG_FRAME_V.to_string());
+        assert_eq!(buf[(7, 1)].symbol(), VG_FRAME_V.to_string());
+        assert_eq!(buf[(0, 2)].symbol(), VG_FRAME_BL.to_string());
+        assert_eq!(buf[(1, 2)].symbol(), char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string());
+        assert_eq!(buf[(7, 2)].symbol(), VG_FRAME_BR.to_string());
+
+        // Selected box_gutter uses VG_GUTTER_BAR.
+        let gut = box_gutter(Some(1), true, false, true, TILE_BG, None, None);
+        assert_eq!(gut[0].content.as_ref(), format!(" {VG_GUTTER_BAR} "));
     }
 }

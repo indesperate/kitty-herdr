@@ -292,5 +292,84 @@ class PreviewTests(unittest.TestCase):
             self.assertTrue(restored_hidden.hidden)
 
 
+class BarSplitAndToastTests(unittest.TestCase):
+    def test_tab_raw_splits_strips_bias_and_skips_single_pane_tabs(self) -> None:
+        from herdr.bar.bridge import _tab_raw_splits
+
+        class FakeTab(list[Any]):
+            def __init__(self, wids: list[int], layout_state: dict[str, Any] | None) -> None:
+                super().__init__(SimpleNamespace(id=w) for w in wids)
+                self._lstate = layout_state
+                self.serialize_calls = 0
+
+            def serialize_layout_state_for_session(self) -> dict[str, Any] | None:
+                self.serialize_calls += 1
+                return self._lstate
+
+        # Single-pane tabs never call serialize_layout_state_for_session.
+        single = FakeTab([1], {"pairs": {"horizontal": True, "one": 1, "two": 2}})
+        self.assertEqual(_tab_raw_splits(single, [1]), (None, []))
+        self.assertEqual(single.serialize_calls, 0)
+
+        # Multi-pane tabs strip volatile float bias and keep clean window_groups.
+        multi = FakeTab(
+            [1, 2, 3],
+            {
+                "pairs": {
+                    "horizontal": True,
+                    "bias": 0.4321,
+                    "one": 1,
+                    "two": {"horizontal": False, "bias": 0.65, "one": 10, "two": 3},
+                },
+                "all_windows": {
+                    "window_groups": [
+                        {"id": 10, "window_ids": [2], "active_window_id": 2},
+                    ]
+                },
+            },
+        )
+        splits, groups = _tab_raw_splits(multi, [1, 2, 3])
+        self.assertEqual(
+            splits,
+            {
+                "h": True,
+                "one": 1,
+                "two": {"h": False, "one": 10, "two": 3},
+            },
+        )
+        self.assertEqual(groups, [{"id": 10, "window_ids": [2]}])
+
+    def test_toast_payload_includes_duration_ms(self) -> None:
+        from herdr.toast import ToastController
+
+        windows, hub = Mock(), Mock()
+        tm = SimpleNamespace(os_window_id=1)
+        toast_win = SimpleNamespace(id=77, os_window_id=1)
+        windows.find_window_by_hc_id.return_value = None
+        windows.boss.os_window_map = {1: tm}
+        windows.find_last_session_tm.return_value = tm
+        windows.boss.child_monitor.needs_write.return_value = True
+        hub.show_toast_in_tm.return_value = toast_win
+        hub.is_toast_launching.return_value = False
+
+        ctrl = ToastController(
+            windows,
+            hub,
+            jump_to_attention=Mock(),
+            is_shutting_down=lambda: False,
+        )
+        ctrl._ready_wids.add(77)
+
+        with patch("herdr.toast.schedule_kitty_timer", return_value=1):
+            ctrl.on_attention({"addr": "t1", "state": "blocked", "unseen_count": 3})
+            sent_blocked = windows.boss.child_monitor.needs_write.call_args.args[1]
+            self.assertIn(b'"duration_ms":6000', sent_blocked)
+            self.assertIn(b'"extra_count":2', sent_blocked)
+
+            ctrl.on_attention({"addr": "t2", "state": "done", "unseen_count": 1})
+            sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
+            self.assertIn(b'"duration_ms":3500', sent_done)
+
+
 if __name__ == "__main__":
     unittest.main()

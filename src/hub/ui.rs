@@ -691,6 +691,21 @@ fn render_left_pane(
                 }
                 _ => Vec::new(),
             };
+            if let Some(p) = e.progress
+                && matches!(e.state.as_str(), "working" | "blocked")
+                && rem >= want_label + 2 + T::spans_width(&badge)
+            {
+                badge.insert(
+                    0,
+                    T::span_full(
+                        format!("{} ", T::donut_char(p)),
+                        Some(dot_col),
+                        Some(bg),
+                        false,
+                        seam,
+                    ),
+                );
+            }
             let has_delete = can_delete
                 && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
 
@@ -1017,7 +1032,7 @@ fn push_peek_tail(
     let prefix = || {
         vec![
             Span::raw(" "),
-            T::span_styled("▎", Some(bar_col), Some(card_bg), is_alert),
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(bar_col), Some(card_bg), is_alert),
             T::span_styled(" ", None, Some(card_bg), false),
         ]
     };
@@ -1140,7 +1155,7 @@ fn build_inspector(
     let card_prefix = || -> Vec<Span<'static>> {
         vec![
             Span::raw(" "),
-            T::span_styled("▎", Some(bar_col), Some(card_bg), is_alert),
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(bar_col), Some(card_bg), is_alert),
             T::span_styled(" ", None, Some(card_bg), false),
         ]
     };
@@ -1255,15 +1270,14 @@ fn build_inspector(
         let bw = inner_w
             .saturating_sub(4 + T::display_width(&pct_str))
             .clamp(8, 30);
-        let filled = ((prog.clamp(0, 100) as f64 / 100.0) * bw as f64).round() as usize;
-        let filled = filled.min(bw);
         let mut bar_segs = card_prefix();
-        bar_segs.push(T::span_styled("━".repeat(filled), Some(scol), Some(card_bg), false));
-        bar_segs.push(T::span_styled(
-            "━".repeat(bw - filled),
-            Some(T::SURFACE1),
-            Some(card_bg),
-            false,
+        bar_segs.extend(T::progress_bar_spans(
+            prog,
+            bw,
+            scol,
+            card_bg,
+            ctrl.anim_frame,
+            e.state == "working",
         ));
         bar_segs.push(T::span_styled(pct_str, Some(scol), Some(card_bg), true));
         out.push(bar_segs);
@@ -1285,7 +1299,9 @@ fn build_inspector(
                 "sub"
             };
             let pct_v = match sub.progress {
-                Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => format!(" {p}%"),
+                Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => {
+                    format!(" {} {p}%", T::donut_char(p))
+                }
                 _ => String::new(),
             };
             let max_label = if !sub.msg.is_empty() {
@@ -1294,12 +1310,12 @@ fn build_inspector(
                 inner_w.saturating_sub(10).max(8)
             };
             let mut segs = card_prefix();
-            segs.push(T::span_styled(
-                if i + 1 == shown.len() { "╰ " } else { "├ " },
-                Some(T::SURFACE2),
-                Some(card_bg),
-                false,
-            ));
+            let branch = if i + 1 == shown.len() {
+                format!("{} ", T::VG_TREE_END)
+            } else {
+                format!("{} ", T::VG_TREE_TEE)
+            };
+            segs.push(T::span_styled(branch, Some(T::SURFACE2), Some(card_bg), false));
             segs.push(T::span_styled(
                 T::icon_text(&sg, &T::truncate(raw_label, max_label)),
                 Some(sgc),
@@ -2540,15 +2556,31 @@ mod tests {
             "expected two-tone peach cwd chip on Peek header:\n{right_text}"
         );
 
-        // 3 independent rounded glass boxes with Left active in CYAN and Panes/Peek in BORDER.
+        // 3 independent precision glass boxes with Left active in CYAN and Panes/Peek in BORDER.
         let top_row: String = (0..area.width).map(|x| buf_live[(x, 0)].symbol()).collect();
         let bot_box_row: String = (0..area.width)
             .map(|x| buf_live[(x, layout.hit_map.body_y1)].symbol())
             .collect();
-        assert_eq!(top_row.matches('╭').count(), 3, "expected 3 rounded boxes:\n{top_row}");
-        assert_eq!(top_row.matches('╮').count(), 3, "expected 3 rounded boxes:\n{top_row}");
-        assert_eq!(bot_box_row.matches('╰').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
-        assert_eq!(bot_box_row.matches('╯').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
+        assert_eq!(
+            top_row.matches(T::VG_FRAME_TL).count(),
+            3,
+            "expected 3 precision glass boxes:\n{top_row}"
+        );
+        assert_eq!(
+            top_row.matches(T::VG_FRAME_TR).count(),
+            3,
+            "expected 3 precision glass boxes:\n{top_row}"
+        );
+        assert_eq!(
+            bot_box_row.matches(T::VG_FRAME_BL).count(),
+            3,
+            "expected 3 precision glass box bottoms:\n{bot_box_row}"
+        );
+        assert_eq!(
+            bot_box_row.matches(T::VG_FRAME_BR).count(),
+            3,
+            "expected 3 precision glass box bottoms:\n{bot_box_row}"
+        );
         assert_eq!(buf_live[(0, 0)].fg, T::CYAN);
         assert_eq!(buf_live[(layout.hit_map.panes_x0 - 1, 0)].fg, T::BORDER);
 
@@ -2580,7 +2612,7 @@ mod tests {
         );
         assert_eq!(buf_live[(t2_tile.rect.x, cy)].symbol(), " ");
         let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
-        assert_eq!(bar_cell.symbol(), "▎");
+        assert_eq!(bar_cell.symbol(), T::VG_GUTTER_BAR.to_string());
         assert_eq!(bar_cell.fg, T::blend(T::YELLOW, 0.58));
         assert_eq!(bar_cell.bg, T::surface_bg("blocked", 0, true, false, false));
 
@@ -2694,8 +2726,16 @@ mod tests {
             assert_eq!(has_animated_entries(&snap), want, "animation gating for {st}");
         }
 
-        // Focused working pane renders a single CYAN ▎ and neutral TILE_BG Peek card with no nested status box.
+        // Focused working pane renders a single CYAN VG_GUTTER_BAR and neutral TILE_BG Peek card
+        // with capsule progress bar, curved sub-agent tree connectors, and radial progress donuts.
         let mut ctrl = HubController::new("tree");
+        assert_eq!(ctrl.anim_frame, 0);
+        ctrl.advance_anim();
+        assert_eq!(ctrl.anim_frame, 1, "30 FPS Hub advances 1 frame per 33ms tick");
+        ctrl.anim_frame = 1259;
+        ctrl.advance_anim();
+        assert_eq!(ctrl.anim_frame, 0, "anim_frame wraps cleanly at LCM 1260");
+
         let now_ms = 5_000_000u64;
         let mut snap = StatusSnapshot::default();
         snap.entries.push(StatusEntry {
@@ -2706,6 +2746,7 @@ mod tests {
             ..Default::default()
         });
         snap.entries.push(StatusEntry {
+            key: "osc:t1".into(),
             section: "osc".into(),
             session: "dev".into(),
             hc_id: "t1".into(),
@@ -2714,8 +2755,36 @@ mod tests {
             state: "working".into(),
             msg: "Compiling".into(),
             kind: Some("bash".into()),
+            progress: Some(75),
             window_id: Some(1),
             status_since_ms: now_ms - 10_000,
+            ..Default::default()
+        });
+        snap.entries.push(StatusEntry {
+            key: "osc:t1:sub/1".into(),
+            section: "osc".into(),
+            session: "dev".into(),
+            hc_id: "t1".into(),
+            record_id: "sub/1".into(),
+            app: "claude".into(),
+            title: "tests".into(),
+            state: "working".into(),
+            progress: Some(50),
+            window_id: Some(1),
+            status_since_ms: now_ms - 5_000,
+            ..Default::default()
+        });
+        snap.entries.push(StatusEntry {
+            key: "osc:t1:sub/2".into(),
+            section: "osc".into(),
+            session: "dev".into(),
+            hc_id: "t1".into(),
+            record_id: "sub/2".into(),
+            app: "claude".into(),
+            title: "lint".into(),
+            state: "done".into(),
+            window_id: Some(1),
+            status_since_ms: now_ms - 2_000,
             ..Default::default()
         });
         snap.session_panes.insert(
@@ -2727,6 +2796,7 @@ mod tests {
                 app: "claude".into(),
                 title: "claude".into(),
                 state: "working".into(),
+                progress: Some(75),
                 window_id: Some(1),
                 ..Default::default()
             }],
@@ -2745,6 +2815,7 @@ mod tests {
             view: Some(HUB_VIEW_TREE.into()),
         });
         ctrl.focus_col = FocusCol::Panes;
+        ctrl.anim_frame = 2;
 
         let area = Rect::new(0, 0, 120, 22);
         let mut buf = Buffer::empty(area);
@@ -2752,8 +2823,36 @@ mod tests {
         let tile = &layout.hit_map.tiles[0];
         let cy = tile.rect.y + if tile.rect.height >= 3 { (tile.rect.height - 1) / 2 } else { 0 };
         assert_eq!(buf[(tile.rect.x, cy)].symbol(), " ");
-        assert_eq!(buf[(tile.rect.x + 2, cy)].symbol(), "▎");
+        assert_eq!(buf[(tile.rect.x + 2, cy)].symbol(), T::VG_GUTTER_BAR.to_string());
         assert_eq!(buf[(tile.rect.x + 2, cy)].fg, T::CYAN);
+
+        let tile_row: String = (tile.rect.x..tile.rect.right())
+            .map(|x| buf[(x, cy)].symbol())
+            .collect();
+        assert!(
+            tile_row.contains(T::donut_char(75)),
+            "pane tile should display 75% radial donut: {tile_row:?}"
+        );
+
+        let right_area = Rect::new(
+            layout.hit_map.panes_x1,
+            layout.hit_map.body_y0,
+            area.width - layout.hit_map.panes_x1,
+            layout.hit_map.body_y1 - layout.hit_map.body_y0,
+        );
+        let peek_txt = buf_text(&buf, right_area);
+        assert!(
+            peek_txt.contains(T::VG_PROG_L_FULL) && !peek_txt.contains('━'),
+            "Peek should render capsule progress bar instead of '━':\n{peek_txt}"
+        );
+        assert!(
+            peek_txt.contains(T::VG_TREE_TEE) && peek_txt.contains(T::VG_TREE_END),
+            "Peek sub-agents should use curved VG_TREE_TEE and VG_TREE_END:\n{peek_txt}"
+        );
+        assert!(
+            peek_txt.contains(T::donut_char(50)),
+            "Peek working sub-agent should render 50% radial donut:\n{peek_txt}"
+        );
 
         // Locate "WORKING" in Peek and verify both card bg and status label bg are neutral TILE_BG.
         let working_pos = (0..area.height)

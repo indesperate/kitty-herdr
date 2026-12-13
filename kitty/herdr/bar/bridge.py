@@ -108,6 +108,56 @@ def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
     return ""
 
 
+def _strip_pair_bias(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {
+            "h": bool(node.get("horizontal", True)),
+            "one": _strip_pair_bias(node.get("one")),
+            "two": _strip_pair_bias(node.get("two")),
+        }
+    return node if isinstance(node, int) and not isinstance(node, bool) else None
+
+
+def _tab_raw_splits(
+    tab: Any, main_wids: list[int]
+) -> tuple[Any | None, list[dict[str, Any]]]:
+    if len(main_wids) <= 1:
+        return None, []
+    serialize_fn = getattr(tab, "serialize_layout_state_for_session", None)
+    if not callable(serialize_fn):
+        return None, []
+    lstate = None
+    with suppress(*RECOVERABLE_ERRORS):
+        lstate = serialize_fn()
+    if not isinstance(lstate, dict):
+        return None, []
+    pairs = lstate.get("pairs")
+    if not isinstance(pairs, dict):
+        other = lstate.get("other_layouts")
+        splits_obj = other.get("splits") if isinstance(other, dict) else None
+        pairs = splits_obj.get("pairs") if isinstance(splits_obj, dict) else None
+    if not isinstance(pairs, dict):
+        return None, []
+    groups: list[dict[str, Any]] = []
+    all_wins = lstate.get("all_windows")
+    raw_groups = (
+        all_wins.get("window_groups") if isinstance(all_wins, dict) else None
+    )
+    if isinstance(raw_groups, list):
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            gid = grp.get("id")
+            wids = grp.get("window_ids")
+            if isinstance(gid, int) and isinstance(wids, list):
+                clean_wids = [
+                    w for w in wids if isinstance(w, int) and not isinstance(w, bool)
+                ]
+                if clean_wids:
+                    groups.append({"id": gid, "window_ids": clean_wids})
+    return _strip_pair_bias(pairs), groups
+
+
 class BarBridge:
     """Coordinates Boss-side state pushes and OSC actions for top os-window-dock bars."""
 
@@ -187,17 +237,24 @@ class BarBridge:
                 or getattr(layout, "name", "")
                 or ""
             )
-            tabs.append(
-                {
-                    "tab_id": int(tab.id),
-                    "title": _tab_display_title(tab, is_float),
-                    "active": tab is active_tab,
-                    "status": status,
-                    "status_text": status_text,
-                    "zoomed": layout_name == "stack",
-                    "needs_attention": bool(getattr(tab, "needs_attention", False)),
-                }
-            )
+            main_wids = [int(w.id) for w in tab if not is_float(w)]
+            splits, window_groups = _tab_raw_splits(tab, main_wids)
+            entry: dict[str, Any] = {
+                "tab_id": int(tab.id),
+                "title": _tab_display_title(tab, is_float),
+                "active": tab is active_tab,
+                "status": status,
+                "status_text": status_text,
+                "zoomed": layout_name == "stack",
+                "needs_attention": bool(getattr(tab, "needs_attention", False)),
+                "layout": layout_name,
+                "window_ids": main_wids,
+            }
+            if splits is not None:
+                entry["splits"] = splits
+            if window_groups:
+                entry["window_groups"] = window_groups
+            tabs.append(entry)
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)

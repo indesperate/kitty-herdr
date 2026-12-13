@@ -3,6 +3,19 @@ use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::io;
+use std::time::{Duration, Instant};
+
+const ANIM_INTERVAL: Duration = Duration::from_millis(33);
+const DEFAULT_URGENT_MS: u64 = 6000;
+const DEFAULT_DONE_MS: u64 = 3500;
+
+fn default_duration_ms(state: &str) -> u64 {
+    if matches!(state, "blocked" | "error") {
+        DEFAULT_URGENT_MS
+    } else {
+        DEFAULT_DONE_MS
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ToastController {
@@ -10,6 +23,9 @@ pub struct ToastController {
     pub hovered: bool,
     pub pointer_hand: bool,
     pub dirty: bool,
+    pub shown_at: Option<Instant>,
+    pub duration: Duration,
+    pub anim_frame: usize,
     pressed: Option<MouseBtn>,
     outgoing: Vec<ToastAction>,
 }
@@ -26,21 +42,48 @@ impl ToastController {
         std::mem::take(&mut self.outgoing)
     }
 
-    /// Process a single terminal event; returns `true` if the toast loop should exit.
-    pub fn handle_event(&mut self, ev: TermEvent) -> bool {
+    pub fn remaining_frac(&self, now: Instant) -> Option<f64> {
+        let shown = self.shown_at?;
+        let total = self.duration.as_secs_f64();
+        if total <= 0.0 {
+            return Some(0.0);
+        }
+        let elapsed = now.saturating_duration_since(shown).as_secs_f64();
+        Some((1.0 - elapsed / total).clamp(0.0, 1.0))
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.remaining_frac(now).is_some_and(|f| f > 0.0)
+    }
+
+    pub fn advance_anim(&mut self) {
+        self.anim_frame = (self.anim_frame + 1) % 1260;
+    }
+
+    /// Process a single terminal event at `now`; returns `true` if the toast loop should exit.
+    pub fn handle_event_at(&mut self, ev: TermEvent, now: Instant) -> bool {
         match ev {
             TermEvent::Quit | TermEvent::Interrupt | TermEvent::Eot => return true,
             TermEvent::Resize => self.dirty = true,
             TermEvent::Boss(msg) => match *msg {
                 BossMessage::Toast(new_state) => {
+                    let ms = if new_state.duration_ms > 0 {
+                        new_state.duration_ms
+                    } else {
+                        default_duration_ms(&new_state.state)
+                    };
                     self.state = new_state;
+                    self.shown_at = Some(now);
+                    self.duration = Duration::from_millis(ms);
+                    self.anim_frame = 0;
                     self.dirty = true;
                 }
                 BossMessage::Hidden => {
-                    if self.hovered {
-                        self.hovered = false;
+                    if self.hovered || self.shown_at.is_some() {
                         self.dirty = true;
                     }
+                    self.hovered = false;
+                    self.shown_at = None;
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
@@ -93,24 +136,24 @@ impl ToastController {
     }
 }
 
-fn toast_accent(state: &str) -> (&'static str, Color) {
+fn toast_accent(state: &str, frame: usize) -> (String, Color, Color) {
     let color = match state {
         "blocked" | "error" | "done" => T::state_color(state),
         _ => T::BLUE,
     };
-    let icon = match state {
-        "blocked" => T::ICON_WARN,
-        "error" => T::ICON_ERR,
-        "done" => T::ICON_CHECK,
-        _ => T::ICON_BELL,
+    let (icon, icon_col) = match state {
+        "blocked" | "error" => (T::sonar_glyph(state, frame), T::pulse_color(state, frame)),
+        "done" => (T::ICON_CHECK.to_owned(), color),
+        _ => (T::ICON_BELL.to_owned(), color),
     };
-    (icon, color)
+    (icon, color, icon_col)
 }
 
 fn build_header_spans(
     state: &ToastMessage,
     inner_w: usize,
     accent: Color,
+    icon_col: Color,
     icon: &str,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let badge_text = (state.extra_count > 0).then(|| format!("+{}", state.extra_count));
@@ -137,7 +180,7 @@ fn build_header_spans(
     let icon_w = T::display_width(&icon_prefix);
     let mut used = 0usize;
     if icon_w <= left_budget {
-        left.push(T::span_styled(icon_prefix, Some(accent), None, true));
+        left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
         used += icon_w;
     }
 
@@ -263,11 +306,18 @@ fn build_body_spans(
     spans
 }
 
-pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered: bool) {
+pub fn render_toast(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &ToastMessage,
+    hovered: bool,
+    frame: usize,
+    countdown_frac: Option<f64>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (icon, accent) = toast_accent(&state.state);
+    let (icon, accent, icon_col) = toast_accent(&state.state, frame);
 
     if area.width < 6 || area.height < 3 {
         let fallback = if !state.msg.is_empty() {
@@ -293,15 +343,16 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
     let border_col = if hovered { T::CYAN } else { accent };
     let inner_bg = hovered.then(|| T::blend(accent, 0.14));
     let inner_w = area.width.saturating_sub(2) as usize;
-    let (header_left, header_right) = build_header_spans(state, inner_w, accent, icon);
+    let (header_left, header_right) = build_header_spans(state, inner_w, accent, icon_col, &icon);
 
-    T::draw_glass_frame(
+    T::draw_glass_frame_with_countdown(
         buf,
         area,
         border_col,
         header_left,
         header_right,
         inner_bg,
+        countdown_frac,
     );
 
     let content_x = area.x + 2;
@@ -316,22 +367,55 @@ pub fn render_toast(buf: &mut Buffer, area: Rect, state: &ToastMessage, hovered:
 pub fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
     let mut ctrl = ToastController::new();
+    let mut next_anim: Option<Instant> = None;
 
     host.emit_action(&ToastAction::ToastReady)?;
 
     loop {
         if ctrl.dirty {
+            let now = Instant::now();
+            let countdown = ctrl.remaining_frac(now);
             host.draw_frame(|f| {
                 let area = f.area();
-                render_toast(f.buffer_mut(), area, &ctrl.state, ctrl.hovered);
+                render_toast(
+                    f.buffer_mut(),
+                    area,
+                    &ctrl.state,
+                    ctrl.hovered,
+                    ctrl.anim_frame,
+                    countdown,
+                );
                 None
             })?;
             ctrl.dirty = false;
         }
 
-        let events = host.poll_events(None)?;
+        let now = Instant::now();
+        if ctrl.is_animating(now) {
+            if next_anim.is_none() {
+                next_anim = Some(now + ANIM_INTERVAL);
+            }
+        } else {
+            next_anim = None;
+        }
+        let timeout = next_anim.map(|deadline| deadline.saturating_duration_since(now));
+        let events = host.poll_events(timeout)?;
+
+        let wake = Instant::now();
+        if let Some(deadline) = next_anim
+            && wake >= deadline
+        {
+            ctrl.advance_anim();
+            ctrl.dirty = true;
+            if ctrl.is_animating(wake) {
+                next_anim = Some(wake + ANIM_INTERVAL);
+            } else {
+                next_anim = None;
+            }
+        }
+
         for ev in events {
-            let quit = ctrl.handle_event(ev);
+            let quit = ctrl.handle_event_at(ev, wake);
             host.set_pointer_hand(ctrl.pointer_hand)?;
             for act in ctrl.take_actions() {
                 host.emit_action(&act)?;
@@ -365,6 +449,7 @@ mod tests {
             title: "Need approval".into(),
             msg: "Run cargo test --all-targets?".into(),
             extra_count: 2,
+            duration_ms: 6000,
         }
     }
 
@@ -373,22 +458,34 @@ mod tests {
         let area = Rect::new(0, 0, 46, 3);
         let mut buf = Buffer::empty(area);
         let msg = sample_toast("blocked");
-        render_toast(&mut buf, area, &msg, false);
+        render_toast(&mut buf, area, &msg, false, 6, Some(0.5));
 
         let r0 = row_text(&buf, 0);
         let r1 = row_text(&buf, 1);
         let r2 = row_text(&buf, 2);
 
-        assert!(r0.starts_with("╭─ ") && r0.ends_with('╮'), "row0: {r0:?}");
+        let top_prefix = format!("{}{} ", T::VG_FRAME_TL, T::VG_FRAME_H);
+        assert!(r0.starts_with(&top_prefix) && r0.ends_with(T::VG_FRAME_TR), "row0: {r0:?}");
+        assert!(r0.contains(T::sonar_char("blocked", 6)), "row0 missing sonar: {r0:?}");
         assert!(r0.contains("claude"), "row0 missing app: {r0:?}");
         assert!(r0.contains("vps:dev"), "row0 missing session: {r0:?}");
         assert!(r0.contains("+2"), "row0 missing +2 badge: {r0:?}");
 
-        assert!(r1.starts_with('│') && r1.ends_with('│'), "row1: {r1:?}");
+        assert!(r1.starts_with(T::VG_FRAME_V) && r1.ends_with(T::VG_FRAME_V), "row1: {r1:?}");
         assert!(r1.contains("permission"), "row1 missing kind chip: {r1:?}");
         assert!(r1.contains("Run cargo"), "row1 missing msg: {r1:?}");
 
-        assert!(r2.starts_with("╰─") && r2.ends_with('╯'), "row2: {r2:?}");
+        assert!(r2.starts_with(T::VG_FRAME_BL) && r2.ends_with(T::VG_FRAME_BR), "row2: {r2:?}");
+        assert_eq!(
+            buf[(1, 2)].symbol(),
+            char::from_u32(T::VG_TOAST_BAR_BASE + 8).unwrap().to_string(),
+            "left half of 50% countdown bar should be full"
+        );
+        assert_eq!(
+            buf[(area.width - 2, 2)].symbol(),
+            char::from_u32(T::VG_TOAST_BAR_BASE).unwrap().to_string(),
+            "right half of 50% countdown bar should be empty track"
+        );
 
         // Translucent Kitty canvas (`Color::Reset`) when idle, including inline `kind` (no nested box).
         assert_eq!(buf[(0, 0)].fg, T::YELLOW);
@@ -401,7 +498,7 @@ mod tests {
 
         // Hover highlights border in Hub Cyan + soft blended interior tint.
         let mut hover_buf = Buffer::empty(area);
-        render_toast(&mut hover_buf, area, &msg, true);
+        render_toast(&mut hover_buf, area, &msg, true, 6, Some(0.5));
         assert_eq!(hover_buf[(0, 0)].fg, T::CYAN);
         assert_eq!(hover_buf[(1, 1)].bg, T::blend(T::YELLOW, 0.14));
         assert_eq!(hover_buf[(kind_col, 1)].bg, T::blend(T::YELLOW, 0.14));
@@ -416,7 +513,7 @@ mod tests {
             msg.kind.clear();
             msg.msg.clear();
             msg.extra_count = 0;
-            render_toast(&mut buf, area, &msg, false);
+            render_toast(&mut buf, area, &msg, false, 0, None);
             assert_eq!(buf[(0, 0)].fg, expected);
             let r1 = row_text(&buf, 1);
             assert!(
@@ -430,41 +527,53 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (4, 2), (8, 3), (18, 3), (46, 4)] {
             let small = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(small);
-            render_toast(&mut buf, small, &msg, false);
-            render_toast(&mut buf, small, &msg, true);
+            render_toast(&mut buf, small, &msg, false, 0, Some(0.75));
+            render_toast(&mut buf, small, &msg, true, 0, None);
         }
     }
 
     #[test]
-    fn handles_toast_hover_clicks_and_hidden_cleanly() {
+    fn handles_toast_hover_clicks_countdown_and_hidden_cleanly() {
+        let t0 = Instant::now();
         let mut ctrl = ToastController::new();
-        assert!(
-            !ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast(
-                "blocked"
-            )))))
-        );
+        assert!(!ctrl.is_animating(t0), "hidden toast must idle at 0 FPS");
+
+        assert!(!ctrl.handle_event_at(
+            TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast("blocked")))),
+            t0,
+        ));
         assert!(ctrl.dirty);
+        assert!(ctrl.is_animating(t0));
+        assert!((ctrl.remaining_frac(t0).unwrap() - 1.0).abs() < 1e-6);
+        assert!((ctrl.remaining_frac(t0 + Duration::from_secs(3)).unwrap() - 0.5).abs() < 1e-6);
+        assert!(!ctrl.is_animating(t0 + Duration::from_secs(6)));
         ctrl.dirty = false;
 
-        assert!(!ctrl.handle_event(TermEvent::MouseMove { x: 5, y: 1 }));
+        assert!(!ctrl.handle_event_at(TermEvent::MouseMove { x: 5, y: 1 }, t0));
         assert!(ctrl.hovered);
         assert!(ctrl.pointer_hand);
         assert!(ctrl.dirty);
 
-        assert!(!ctrl.handle_event(TermEvent::MouseClick {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Left,
-        }));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseClick {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Left,
+            },
+            t0,
+        ));
         assert!(
             ctrl.take_actions().is_empty(),
             "press alone must not jump while X11 pointer grab is active"
         );
-        assert!(!ctrl.handle_event(TermEvent::MouseUp {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Left,
-        }));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseUp {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Left,
+            },
+            t0,
+        ));
         assert_eq!(
             ctrl.take_actions(),
             vec![ToastAction::JumpAttention {
@@ -473,37 +582,50 @@ mod tests {
         );
 
         // Press then leave cancels the click on subsequent release.
-        assert!(!ctrl.handle_event(TermEvent::MouseClick {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Left,
-        }));
-        assert!(!ctrl.handle_event(TermEvent::MouseLeave));
-        assert!(!ctrl.handle_event(TermEvent::MouseUp {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Left,
-        }));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseClick {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Left,
+            },
+            t0,
+        ));
+        assert!(!ctrl.handle_event_at(TermEvent::MouseLeave, t0));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseUp {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Left,
+            },
+            t0,
+        ));
         assert!(ctrl.take_actions().is_empty());
 
-        assert!(!ctrl.handle_event(TermEvent::MouseClick {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Right,
-        }));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseClick {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Right,
+            },
+            t0,
+        ));
         assert!(ctrl.take_actions().is_empty());
-        assert!(!ctrl.handle_event(TermEvent::MouseUp {
-            x: 5,
-            y: 1,
-            btn: MouseBtn::Right,
-        }));
+        assert!(!ctrl.handle_event_at(
+            TermEvent::MouseUp {
+                x: 5,
+                y: 1,
+                btn: MouseBtn::Right,
+            },
+            t0,
+        ));
         assert_eq!(ctrl.take_actions(), vec![ToastAction::DismissToast]);
 
-        assert!(!ctrl.handle_event(TermEvent::MouseMove { x: 5, y: 1 }));
-        assert!(!ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Hidden))));
+        assert!(!ctrl.handle_event_at(TermEvent::MouseMove { x: 5, y: 1 }, t0));
+        assert!(!ctrl.handle_event_at(TermEvent::Boss(Box::new(BossMessage::Hidden)), t0));
         assert!(!ctrl.hovered);
         assert!(!ctrl.pointer_hand);
+        assert!(!ctrl.is_animating(t0), "Hidden must immediately stop countdown animation");
 
-        assert!(ctrl.handle_event(TermEvent::Quit));
+        assert!(ctrl.handle_event_at(TermEvent::Quit, t0));
     }
 }

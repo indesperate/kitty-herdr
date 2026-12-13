@@ -33,35 +33,62 @@ pub fn is_animated(state: &BarState) -> bool {
         || state.tabs.iter().any(|t| T::is_pulsing_state(&t.status))
 }
 
+fn parse_status_text_progress(status_text: &str) -> (String, Option<i64>) {
+    let mut rest: Vec<&str> = Vec::new();
+    let mut pct: Option<i64> = None;
+    for tok in status_text.split_whitespace() {
+        if pct.is_none()
+            && let Some(raw) = tok.strip_suffix('%')
+            && let Ok(val) = raw.parse::<i64>()
+        {
+            pct = Some(val.clamp(0, 100));
+            continue;
+        }
+        rest.push(tok);
+    }
+    (rest.join(" "), pct)
+}
+
 fn tab_status_span(
     tab: &BarTab,
     frame: usize,
     bg: Color,
     bold: bool,
     ul: Option<Color>,
-) -> Option<Span<'static>> {
+) -> (Option<Span<'static>>, Option<i64>) {
     let st = tab.status.as_str();
+    let (rest, pct) = parse_status_text_progress(&tab.status_text);
     let txt = match st {
         "working" => {
             let ch = T::spinner_char(frame);
-            if tab.status_text.is_empty() {
-                ch.to_owned()
+            if rest.is_empty() {
+                ch.to_string()
             } else {
-                format!("{ch} {}", tab.status_text)
+                format!("{ch} {rest}")
             }
         }
-        "blocked" => T::icon_text(T::ICON_WARN, &tab.status_text),
-        "error" => T::icon_text(T::ICON_ERR, &tab.status_text),
-        "done" if !tab.active => T::icon_text(T::ICON_CHECK, &tab.status_text),
-        _ => return None,
+        "blocked" | "error" => {
+            let ch = T::sonar_char(st, frame);
+            if rest.is_empty() {
+                ch.to_string()
+            } else {
+                format!("{ch} {rest}")
+            }
+        }
+        "done" if !tab.active => T::icon_text(T::ICON_CHECK, &rest),
+        _ => return (None, None),
     };
-    Some(T::span_full(
-        txt,
-        Some(T::pulse_color(st, frame)),
-        Some(bg),
-        bold,
-        ul,
-    ))
+    let donut_pct = matches!(st, "working" | "blocked").then_some(pct).flatten();
+    (
+        Some(T::span_full(
+            txt,
+            Some(T::pulse_color(st, frame)),
+            Some(bg),
+            bold,
+            ul,
+        )),
+        donut_pct,
+    )
 }
 
 fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
@@ -279,21 +306,23 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     segs
 }
 
+type TabSuffix = (std::borrow::Cow<'static, str>, Color);
+
 fn fit_tab_body(
     title: &str,
     status_span: Option<Span<'static>>,
-    suffixes: &[(&'static str, Color)],
+    suffixes: &[TabSuffix],
     budget: usize,
-) -> (Option<Span<'static>>, String, Vec<(&'static str, Color)>) {
+) -> (Option<Span<'static>>, String, Vec<TabSuffix>) {
     let min_title = usize::from(!title.is_empty());
     let mut remaining = budget;
-    let mut kept_suffixes: Vec<(&'static str, Color)> = Vec::new();
+    let mut kept_suffixes: Vec<TabSuffix> = Vec::new();
 
-    for &(icon, col) in suffixes {
-        let need = T::display_width(icon)
+    for (icon, col) in suffixes {
+        let need = T::display_width(icon.as_ref())
             + usize::from(!title.is_empty() || status_span.is_some() || !kept_suffixes.is_empty());
         if remaining >= need + min_title {
-            kept_suffixes.push((icon, col));
+            kept_suffixes.push((icon.clone(), *col));
             remaining -= need;
         }
     }
@@ -394,13 +423,31 @@ fn build_tab_pill(
     } else {
         cleaned
     };
-    let status_span = tab_status_span(tab, frame, body_bg, title_bold, ul);
-    let mut suffixes: Vec<(&'static str, Color)> = Vec::new();
-    if tab.zoomed {
-        suffixes.push((T::ICON_ZOOM, if tab.active { T::MAUVE } else { T::OV1 }));
+    let (status_span, donut_pct) = tab_status_span(tab, frame, body_bg, title_bold, ul);
+    let mut suffixes: Vec<(std::borrow::Cow<'static, str>, Color)> = Vec::new();
+    if let Some(pct) = donut_pct {
+        suffixes.push((
+            std::borrow::Cow::Owned(T::donut_char(pct).to_string()),
+            T::pulse_color(&tab.status, frame),
+        ));
+    }
+    if tab.is_zoomed() {
+        suffixes.push((
+            std::borrow::Cow::Borrowed(T::ICON_ZOOM),
+            if tab.active { T::MAUVE } else { T::OV1 },
+        ));
+    } else if let Some(split_ch) = T::split_map_char(tab.split_kind()) {
+        let split_col = if tab.active {
+            accent
+        } else if matches!(tab.status.as_str(), "error" | "blocked") {
+            T::pulse_color(&tab.status, frame)
+        } else {
+            T::OV1
+        };
+        suffixes.push((std::borrow::Cow::Owned(split_ch.to_string()), split_col));
     }
     if tab.needs_attention && !tab.active && tab.status != "done" {
-        suffixes.push(("•", T::YELLOW));
+        suffixes.push((std::borrow::Cow::Borrowed("•"), T::YELLOW));
     }
 
     let has_close_slot = closable && budget >= cap_w + 6;
@@ -795,15 +842,16 @@ mod tests {
                     status_text: "50%".into(),
                     zoomed: true,
                     needs_attention: false,
+                    layout: "splits".into(),
+                    window_ids: vec![1, 2, 3],
+                    ..Default::default()
                 },
                 BarTab {
                     tab_id: 2,
                     title: "shell".into(),
                     active: false,
-                    status: String::new(),
-                    status_text: String::new(),
-                    zoomed: false,
                     needs_attention: true,
+                    ..Default::default()
                 },
             ],
             errors: 0,
@@ -940,18 +988,14 @@ mod tests {
                     title: "nvim".into(),
                     active: true,
                     status: "done".into(),
-                    status_text: String::new(),
-                    zoomed: false,
-                    needs_attention: false,
+                    ..Default::default()
                 },
                 BarTab {
                     tab_id: 2,
                     title: "fish".into(),
                     active: false,
                     status: "done".into(),
-                    status_text: String::new(),
-                    zoomed: false,
-                    needs_attention: false,
+                    ..Default::default()
                 },
             ],
             errors: 0,
@@ -1032,19 +1076,14 @@ mod tests {
                         tab_id: 1,
                         title: "nvim".into(),
                         active: true,
-                        status: String::new(),
-                        status_text: String::new(),
-                        zoomed: false,
-                        needs_attention: false,
+                        ..Default::default()
                     },
                     BarTab {
                         tab_id: 2,
                         title: "claude".into(),
                         active: false,
                         status: status.into(),
-                        status_text: String::new(),
-                        zoomed: false,
-                        needs_attention: false,
+                        ..Default::default()
                     },
                 ],
                 errors,
@@ -1091,5 +1130,107 @@ mod tests {
             assert_ne!(b0[(al.x0, 0)].fg, b1[(al.x0, 0)].fg, "{st} alerts pill cap should pulse");
             assert_ne!(b0[(al.x0 + 1, 0)].bg, b1[(al.x0 + 1, 0)].bg, "{st} alerts pill should pulse");
         }
+    }
+
+    #[test]
+    fn renders_vg_spinner_sonar_donut_and_split_maps() {
+        use crate::protocol::BarSplitNode;
+
+        let state = BarState {
+            session: "vps:dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "claude".into(),
+                    active: true,
+                    status: "working".into(),
+                    status_text: "2 50%".into(),
+                    layout: "splits".into(),
+                    window_ids: vec![1, 2, 3],
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(1))),
+                        two: Some(Box::new(BarSplitNode::Branch {
+                            h: false,
+                            one: Some(Box::new(BarSplitNode::Leaf(2))),
+                            two: Some(Box::new(BarSplitNode::Leaf(3))),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "codex".into(),
+                    active: false,
+                    status: "blocked".into(),
+                    layout: "splits".into(),
+                    window_ids: vec![4, 5],
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(4))),
+                        two: Some(Box::new(BarSplitNode::Leaf(5))),
+                    }),
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 3,
+                    title: "zoomed".into(),
+                    active: false,
+                    status: "error".into(),
+                    zoomed: true,
+                    layout: "stack".into(),
+                    window_ids: vec![6, 7, 8, 9],
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 4,
+                    title: "single".into(),
+                    active: false,
+                    layout: "splits".into(),
+                    window_ids: vec![10],
+                    ..Default::default()
+                },
+            ],
+            errors: 1,
+            blocked: 1,
+            working: 1,
+            done: 0,
+            hub_open: false,
+            status_notice: String::new(),
+        };
+        let area = Rect::new(0, 0, 140, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 6);
+
+        let tab_text = |id: i64| -> String {
+            let h = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
+        };
+
+        // Tab 1: orbital spinner + count "2", radial 50% donut (replaces "50%"), and 3l split map.
+        let t1 = tab_text(1);
+        assert!(t1.contains(T::spinner_char(6)), "t1 missing orbital spinner: {t1:?}");
+        assert!(t1.contains(" 2 "), "t1 lost count prefix: {t1:?}");
+        assert!(!t1.contains("50%"), "t1 should replace 50% with donut: {t1:?}");
+        assert!(t1.contains(T::donut_char(50)), "t1 missing 50% donut: {t1:?}");
+        assert!(t1.contains(T::VG_SPLIT_3L), "t1 missing 3l split map: {t1:?}");
+
+        // Tab 2: blocked sonar beacon + 2h split map.
+        let t2 = tab_text(2);
+        assert!(t2.contains(T::sonar_char("blocked", 6)), "t2 missing sonar: {t2:?}");
+        assert!(t2.contains(T::VG_SPLIT_2H), "t2 missing 2h split map: {t2:?}");
+
+        // Tab 3: error sonar beacon + zoom icon (zoom hides split map).
+        let t3 = tab_text(3);
+        assert!(t3.contains(T::sonar_char("error", 6)), "t3 missing error sonar: {t3:?}");
+        assert!(t3.contains(T::ICON_ZOOM.trim()), "t3 missing zoom icon: {t3:?}");
+        assert!(!t3.contains(T::VG_SPLIT_4G), "zoomed tab should not show split map: {t3:?}");
+
+        // Tab 4: single pane has no split-map glyph.
+        let t4 = tab_text(4);
+        assert!(!t4.chars().any(|c| (T::VG_SPLIT_2H..=T::VG_SPLIT_MULTI).contains(&c)));
     }
 }

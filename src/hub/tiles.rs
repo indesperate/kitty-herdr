@@ -287,7 +287,7 @@ fn draw_tile(
         }
         let edge = match accent {
             Some(col) if !is_sel => T::span_styled(
-                "▎",
+                T::VG_GUTTER_BAR.to_string(),
                 Some(if is_hovered {
                     col
                 } else {
@@ -321,13 +321,33 @@ fn draw_tile(
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
             let unseen_dot = tile.entry.unseen
                 && matches!(tile.entry.state.as_str(), "blocked" | "error" | "done");
+            let donut = tile
+                .entry
+                .progress
+                .filter(|_| matches!(tile.entry.state.as_str(), "working" | "blocked"))
+                .map(T::donut_char);
             let badge_txt = if show_word {
-                let word = if unseen_dot {
-                    format!("{} ● ", tile.entry.state)
+                let mut parts = String::new();
+                if let Some(d) = donut {
+                    parts.push(d);
+                    parts.push(' ');
+                }
+                parts.push_str(&tile.entry.state);
+                if unseen_dot {
+                    parts.push_str(" ● ");
                 } else {
-                    format!("{} ", tile.entry.state)
+                    parts.push(' ');
+                }
+                format!(" {}", T::icon_text(&glyph, &parts))
+            } else if let Some(d) = donut
+                && tw >= 20
+            {
+                let suffix = if unseen_dot {
+                    format!("{d} ● ")
+                } else {
+                    format!("{d} ")
                 };
-                format!(" {}", T::icon_text(&glyph, &word))
+                format!(" {}", T::icon_text(&glyph, &suffix))
             } else if unseen_dot && tw >= 20 {
                 format!(" {}", T::icon_text(&glyph, "● "))
             } else {

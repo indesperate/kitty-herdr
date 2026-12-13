@@ -96,11 +96,16 @@ class ToastController:
             return
 
         state = str(msg.get("state") or "")
+        duration = _duration_for_state(state)
         try:
             unseen_count = int(msg.get("unseen_count", 1) or 0)
         except (TypeError, ValueError):
             unseen_count = 1
-        payload = {**msg, "extra_count": max(0, unseen_count - 1)}
+        payload = {
+            **msg,
+            "extra_count": max(0, unseen_count - 1),
+            "duration_ms": int(duration * 1000),
+        }
 
         os_wid = int(tm.os_window_id)
         toast_win = self._hub.show_toast_in_tm(tm)
@@ -118,7 +123,7 @@ class ToastController:
         ):
             self._pending_payload_by_os_wid[os_wid] = payload
 
-        self._arm_hide_timer(_duration_for_state(state))
+        self._arm_hide_timer(duration)
 
     def handle_osc(self, toast_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")

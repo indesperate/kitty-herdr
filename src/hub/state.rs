@@ -240,7 +240,7 @@ impl HubController {
     }
 
     pub fn advance_anim(&mut self) {
-        self.anim_frame = (self.anim_frame + 3) % 1260;
+        self.anim_frame = (self.anim_frame + 1) % 1260;
     }
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
@@ -2110,10 +2110,10 @@ mod tests {
             !host_row.contains('[') && !host_row.contains(']'),
             "Host Bar row must not contain `[` or `]` chrome:\n{host_row}"
         );
-        // Three independent rounded glass boxes sit below row 0.
+        // Three independent precision glass boxes sit below row 0.
         let top_boxes: String = (0..120).map(|x| ibuf[(x, 1)].symbol()).collect();
-        assert_eq!(top_boxes.matches('╭').count(), 3);
-        assert_eq!(top_boxes.matches('╮').count(), 3);
+        assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TL).count(), 3);
+        assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TR).count(), 3);
         assert_eq!(ibuf[(0, 1)].fg, crate::theme::CYAN);
 
         let pills_local = ctrl.hit_map.host_pills.clone();
@@ -2193,7 +2193,10 @@ mod tests {
         let tr = t_layout.hit_map.toast_rect.expect("floating toast_rect");
         assert_eq!(tr.y, t_layout.hit_map.body_y0);
         assert!(tr.right() < area.width);
-        assert_eq!(toast_buf[(area.width - 1, tr.y)].symbol(), "│");
+        assert_eq!(
+            toast_buf[(area.width - 1, tr.y)].symbol(),
+            crate::theme::VG_FRAME_V.to_string()
+        );
         ctrl.commit_render(
             t_layout.hit_map,
             t_layout.tree_scroll,

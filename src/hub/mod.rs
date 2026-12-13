@@ -12,7 +12,7 @@ use ratatui::{buffer::Buffer, layout::Rect};
 use std::io;
 use std::time::{Duration, Instant};
 
-const ANIM_INTERVAL: Duration = Duration::from_millis(100);
+const ANIM_INTERVAL: Duration = Duration::from_millis(33);
 
 pub fn run(initial_view: &str) -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
