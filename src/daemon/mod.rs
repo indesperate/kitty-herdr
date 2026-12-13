@@ -2344,7 +2344,8 @@ mod tests {
             assert_eq!(pushed["counts"], json!([0, 1, 0, 0]));
             let pushed_snap: Value =
                 serde_json::from_str(pushed["snapshot_json"].as_str().unwrap()).unwrap();
-            assert_eq!(pushed_snap["session_tabs"]["detached"][0]["title"], "editor");
+            assert_eq!(pushed_snap["session_tabs"]["detached"][0]["panes"], json!(["t2"]));
+            assert_eq!(pushed_snap["session_tabs"]["detached"][0]["active_hc_id"], "t2");
             assert_eq!(pushed_snap["machines"], json!([["vps", "connected"]]));
             let t1_entry = pushed_snap["entries"]
                 .as_array()
@@ -2534,7 +2535,8 @@ mod tests {
             );
             assert_eq!(reply["ok"], true);
             assert_eq!(reply["result"]["kind"], "single");
-            assert_eq!(reply["result"]["session"], "local-dev");
+            assert!(reply["result"]["machine"].is_null());
+            assert_eq!(reply["result"]["name"], "local-dev");
             assert_eq!(reply["result"]["pane"]["hc_id"], "t1");
 
             ev_handle.abort();

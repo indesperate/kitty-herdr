@@ -45,7 +45,6 @@ impl TabPlan {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SessionPlan {
-    pub session: String,
     pub machine: Option<String>,
     pub name: String,
     pub active_tab_index: usize,
@@ -233,7 +232,6 @@ pub fn build_session_plan(
     }
 
     SessionPlan {
-        session: disp,
         machine: norm_machine.map(str::to_owned),
         name: name.to_owned(),
         active_tab_index,
@@ -253,7 +251,6 @@ pub fn single_created_session_plan(
     let addr = created.get("address").and_then(Value::as_str).unwrap_or("");
     let pane = pane_plan_from_term(addr, created, 0, &disp);
     SessionPlan {
-        session: disp,
         machine: norm_machine.map(str::to_owned),
         name: name.to_owned(),
         active_tab_index: 0,
@@ -395,13 +392,11 @@ pub fn rank_best_startup_candidate(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupClaim {
     Single {
-        session: String,
         machine: Option<String>,
         name: String,
         pane: PanePlan,
     },
     MultiDirect {
-        session: String,
         machine: Option<String>,
         name: String,
         first_pane: PanePlan,
@@ -409,7 +404,6 @@ pub enum StartupClaim {
         rest_plan: SessionPlan,
     },
     Multi {
-        session: String,
         machine: Option<String>,
         name: String,
         plan: SessionPlan,
@@ -423,7 +417,6 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
     }
     if plan.pane_count == 1 && plan.tabs.len() == 1 && plan.tabs[0].title.is_empty() {
         return Some(StartupClaim::Single {
-            session: plan.session,
             machine: plan.machine,
             name: plan.name,
             pane: plan.tabs[0].panes[0].clone(),
@@ -441,7 +434,6 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
         let rest_tabs: Vec<TabPlan> = iter.collect();
         let rest_pane_count: usize = rest_tabs.iter().map(|t| t.panes.len()).sum();
         let rest_plan = SessionPlan {
-            session: plan.session.clone(),
             machine: plan.machine.clone(),
             name: plan.name.clone(),
             active_tab_index: 0,
@@ -449,7 +441,6 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
             pane_count: rest_pane_count,
         };
         return Some(StartupClaim::MultiDirect {
-            session: plan.session,
             machine: plan.machine,
             name: plan.name,
             first_pane,
@@ -458,7 +449,6 @@ pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
         });
     }
     Some(StartupClaim::Multi {
-        session: plan.session.clone(),
         machine: plan.machine.clone(),
         name: plan.name.clone(),
         plan,
@@ -508,7 +498,8 @@ mod tests {
         });
 
         let plan = build_session_plan(None, "dev", Some(&snap), &terms);
-        assert_eq!(plan.session, "dev");
+        assert_eq!(plan.machine, None);
+        assert_eq!(plan.name, "dev");
         assert_eq!(plan.pane_count, 4);
         assert_eq!(plan.tabs.len(), 2);
         // Dead tab 0 skipped, so saved active_tab_index 1 remapped to 0.

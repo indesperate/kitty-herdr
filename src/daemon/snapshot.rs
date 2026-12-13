@@ -410,11 +410,6 @@ pub fn tab_info_from_snap(
     }
 
     Some(TabInfo {
-        title: tab_snap
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
         panes,
         active_hc_id: active_hc,
         splits,
@@ -541,7 +536,6 @@ pub fn build_status_snapshot(
                     key: format!("pane:{addr}"),
                     section: "pane".to_owned(),
                     state,
-                    kind: Some("terminal".to_owned()),
                     app,
                     title,
                     session,

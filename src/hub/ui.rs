@@ -151,8 +151,8 @@ fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> 
     s.min(max_s)
 }
 
-fn card_layout(cap: usize, allow_half: bool) -> (usize, usize) {
-    if allow_half && cap >= 3 {
+fn card_layout(cap: usize, allow_caps: bool) -> (usize, usize) {
+    if allow_caps && cap >= 3 {
         (3, cap / 3)
     } else {
         (1, cap.max(1))
@@ -486,8 +486,8 @@ fn render_left_pane(
         .collect();
     let height = area.height as usize;
     let avail = height.saturating_sub(1).max(2);
-    let use_half = avail >= 6;
-    let (s_want, p_want) = if use_half {
+    let use_caps = avail >= 6;
+    let (s_want, p_want) = if use_caps {
         (
             if sess_pairs.is_empty() {
                 3
@@ -511,8 +511,8 @@ fn render_left_pane(
         (sc, avail.saturating_sub(sc).max(1))
     };
 
-    let (s_card_h, s_vis) = card_layout(s_cap, use_half);
-    let (p_card_h, p_vis) = card_layout(p_cap, use_half);
+    let (s_card_h, s_vis) = card_layout(s_cap, use_caps);
+    let (p_card_h, p_vis) = card_layout(p_cap, use_caps);
 
     let sel_s = sess_pairs
         .iter()
@@ -524,7 +524,7 @@ fn render_left_pane(
     let a_scr = clamp_scroll(sel_p, ctrl.agent_scroll, prog_pairs.len(), p_vis);
 
     let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
-    let left_active = ctrl.focus_col == FocusCol::Middle;
+    let left_active = ctrl.focus_col == FocusCol::Left;
     let mut cur_y = 0u16;
     let s_limit_y = area.y + (s_cap as u16).min(area.height);
     let cw = area.width.saturating_sub(2) as usize;
@@ -729,7 +729,7 @@ fn render_left_pane(
     };
 
     if sess_pairs.is_empty() {
-        if use_half && s_cap >= 2 {
+        if use_caps && s_cap >= 2 {
             cur_y += 1;
         }
         if (cur_y as usize) < s_cap && area.y + cur_y < area.bottom() {
@@ -780,7 +780,7 @@ fn render_left_pane(
     }
 
     if prog_pairs.is_empty() {
-        if use_half && (cur_y as usize) + 2 <= height {
+        if use_caps && (cur_y as usize) + 2 <= height {
             cur_y += 1;
         }
         if cur_y < area.height {
@@ -864,7 +864,7 @@ struct InspectedPane<'a> {
 }
 
 struct InspectorView {
-    divider_spans: Vec<Span<'static>>,
+    header_spans: Vec<Span<'static>>,
     card_bg: Color,
     lines: Vec<Vec<Span<'static>>>,
 }
@@ -921,8 +921,8 @@ fn resolve_inspected_pane<'a>(
         });
     }
 
-    // 2. Keyboard-focused tile in Column 3 drives the Inspector live.
-    if ctrl.focus_col == FocusCol::Right && !tile_ids.is_empty() {
+    // 2. Keyboard-focused tile in Panes drives the Inspector live.
+    if ctrl.focus_col == FocusCol::Panes && !tile_ids.is_empty() {
         let idx = ctrl.detail_sel_idx.min(tile_ids.len() - 1);
         let hc = &tile_ids[idx];
         return Some(InspectedPane {
@@ -1108,7 +1108,7 @@ fn build_inspector(
         if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
             return None;
         }
-        let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
+        let header_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
         let mut out = Vec::new();
         push_peek_tail(
             &mut out,
@@ -1121,7 +1121,7 @@ fn build_inspector(
             false,
         );
         return Some(InspectorView {
-            divider_spans,
+            header_spans,
             card_bg: T::TILE_BG,
             lines: out,
         });
@@ -1135,7 +1135,7 @@ fn build_inspector(
     } else {
         T::SURFACE2
     };
-    let divider_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
+    let header_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
 
     let card_prefix = || -> Vec<Span<'static>> {
         vec![
@@ -1354,7 +1354,7 @@ fn build_inspector(
     );
 
     Some(InspectorView {
-        divider_spans,
+        header_spans,
         card_bg,
         lines: out,
     })
@@ -1367,18 +1367,18 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
     }
     let card_w = area.width.saturating_sub(2) as usize;
     if iv.lines.is_empty() {
-        if !iv.divider_spans.is_empty() {
-            T::render_spans(buf, area.x, area.y, area.width, iv.divider_spans, None, None);
+        if !iv.header_spans.is_empty() {
+            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, None, None);
         }
         return;
     }
-    let draw_divider = rem >= 2;
-    let use_caps = draw_divider && rem >= 4 && card_w > 0;
-    let chrome_rows = usize::from(draw_divider) + if use_caps { 2 } else { 0 };
+    let draw_header = rem >= 2;
+    let use_caps = draw_header && rem >= 4 && card_w > 0;
+    let chrome_rows = usize::from(draw_header) + if use_caps { 2 } else { 0 };
     let max_card_lines = (rem as usize).saturating_sub(chrome_rows).max(1);
     let mut sy = area.y;
-    if draw_divider {
-        T::render_spans(buf, area.x, sy, area.width, iv.divider_spans, None, None);
+    if draw_header {
+        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, None, None);
         sy += 1;
     }
     if use_caps {
@@ -1486,7 +1486,7 @@ fn render_right_details(
             .or_else(|| ins.osc.and_then(|o| o.window_id))
     });
 
-    let detail_focus = ctrl.focus_col == FocusCol::Right;
+    let detail_focus = ctrl.focus_col == FocusCol::Panes;
     let hover_delete_tile = match ctrl.hover_delete.as_ref() {
         Some(DeleteTarget::Tile(k)) => Some(k.as_str()),
         _ => None,
@@ -1560,15 +1560,6 @@ pub(crate) fn dim_buffer(buf: &mut Buffer, area: Rect) {
     }
 }
 
-fn draw_modal_frame(
-    buf: &mut Buffer,
-    rect: Rect,
-    border_col: Color,
-    header_spans: Vec<Span<'static>>,
-) {
-    T::draw_glass_frame(buf, rect, border_col, header_spans, Vec::new(), None);
-}
-
 fn render_prompt_modal(
     buf: &mut Buffer,
     area: Rect,
@@ -1623,7 +1614,7 @@ fn render_prompt_modal(
         header.push(T::span_fg(T::truncate(host_lbl, 14), T::SUB1));
     }
 
-    draw_modal_frame(buf, modal, ring, header);
+    T::draw_glass_frame(buf, modal, ring, header, Vec::new(), None);
 
     let content_x = modal.x + 2;
     let content_w = modal.width.saturating_sub(4).max(4);
@@ -1789,7 +1780,7 @@ fn render_confirm_modal(
             true,
         ),
     ];
-    draw_modal_frame(buf, modal, T::RED, header);
+    T::draw_glass_frame(buf, modal, T::RED, header, Vec::new(), None);
 
     let content_x = modal.x + 2;
     let content_w = modal.width.saturating_sub(4).max(4);
@@ -2038,21 +2029,21 @@ fn render_frame_at(
 
     hit_map.left_x0 = left_x0;
     hit_map.left_x1 = left_x0 + left_w;
-    hit_map.right_x0 = panes_x0;
-    hit_map.right_x1 = peek_x0 + peek_w;
+    hit_map.panes_x0 = panes_x0;
+    hit_map.panes_x1 = panes_x0 + panes_w;
     hit_map.body_y0 = body_y0;
     hit_map.body_y1 = body_y0 + body_h;
 
     let fc = frame_colors(ctrl.focus_col, ctrl.mode == Mode::Normal);
     let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
-    let sess_col = if fc.f_mid && in_tree {
+    let sess_col = if fc.f_left && in_tree {
         T::CYAN
     } else if in_tree {
         T::TEXT
     } else {
         T::SURFACE2
     };
-    let panes_col = if fc.f_right { T::CYAN } else { T::SUB1 };
+    let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
 
     if has_host_bar {
         render_host_bar(buf, 0, cols, machines, counts, ctrl, &mut hit_map);
@@ -2067,7 +2058,7 @@ fn render_frame_at(
     T::draw_glass_frame(
         buf,
         left_box,
-        fc.mid,
+        fc.left,
         vec![T::span_styled(T::ICON_SESSIONS, Some(sess_col), None, in_tree)],
         Vec::new(),
         None,
@@ -2075,8 +2066,8 @@ fn render_frame_at(
     T::draw_glass_frame(
         buf,
         panes_box,
-        fc.right,
-        vec![T::span_styled(T::ICON_TAB, Some(panes_col), None, fc.f_right)],
+        fc.panes,
+        vec![T::span_styled(T::ICON_TAB, Some(panes_col), None, fc.f_panes)],
         Vec::new(),
         None,
     );
@@ -2189,7 +2180,6 @@ mod tests {
         session_tabs.insert(
             "dev".to_owned(),
             vec![TabInfo {
-                title: "main".into(),
                 panes: vec!["t1".into()],
                 active_hc_id: "t1".into(),
                 splits: None,
@@ -2413,7 +2403,6 @@ mod tests {
         session_tabs.insert(
             "dev".to_owned(),
             vec![TabInfo {
-                title: "tab1".into(),
                 panes: vec!["t1".into(), "t2".into(), "t3".into()],
                 active_hc_id: "t1".into(),
                 splits: None,
@@ -2492,10 +2481,10 @@ mod tests {
         assert_eq!(layout.hit_map.host_bar_y, None);
         assert_eq!(layout.hit_map.body_y0, 1);
         let left_w = layout.hit_map.left_x1 - layout.hit_map.left_x0;
-        let right_w = layout.hit_map.right_x1 - layout.hit_map.right_x0;
+        let panes_w = layout.hit_map.panes_x1 - layout.hit_map.panes_x0;
         assert!(
-            (24..=34).contains(&left_w) && right_w >= 90,
-            "expected spacious 3-column Sessions | Panes | Peek at 136w, got left={left_w} right={right_w}"
+            (24..=28).contains(&left_w) && (40..=54).contains(&panes_w),
+            "expected spacious 3-column Sessions | Panes | Peek at 136w, got left={left_w} panes={panes_w}"
         );
 
         // Feed live ANSI terminal preview for blocked pane `t2` (window_id = 2).
@@ -2509,9 +2498,9 @@ mod tests {
         let mut buf_live = Buffer::empty(area);
         let layout = render_frame_at(&mut buf_live, area, &ctrl, now_ms, Instant::now());
         let right_area = Rect::new(
-            layout.hit_map.right_x0,
+            layout.hit_map.panes_x0,
             layout.hit_map.body_y0,
-            layout.hit_map.right_x1 - layout.hit_map.right_x0,
+            area.width.saturating_sub(layout.hit_map.panes_x0 + 1),
             layout.hit_map.body_y1 - layout.hit_map.body_y0,
         );
         let right_text = buf_text(&buf_live, right_area);
@@ -2561,7 +2550,7 @@ mod tests {
         assert_eq!(bot_box_row.matches('╰').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
         assert_eq!(bot_box_row.matches('╯').count(), 3, "expected 3 rounded box bottoms:\n{bot_box_row}");
         assert_eq!(buf_live[(0, 0)].fg, T::CYAN);
-        assert_eq!(buf_live[(layout.hit_map.right_x0 - 1, 0)].fg, T::BORDER);
+        assert_eq!(buf_live[(layout.hit_map.panes_x0 - 1, 0)].fg, T::BORDER);
 
         // Selected session row with error+blocked syncs highlight background to highest_status (RED) and pulses.
         let left_mid_y = layout.hit_map.body_y0 + 1;
@@ -2611,7 +2600,7 @@ mod tests {
         ctrl.anim_frame = 0;
 
         // Focusing tile 3 (`t3`, error) switches inspected_window_id to 3 and renders cargo error + preview.
-        ctrl.focus_col = FocusCol::Right;
+        ctrl.focus_col = FocusCol::Panes;
         ctrl.detail_sel_idx = 2;
         let mut buf2 = Buffer::empty(area);
         let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
@@ -2755,7 +2744,7 @@ mod tests {
             shown: true,
             view: Some(HUB_VIEW_TREE.into()),
         });
-        ctrl.focus_col = FocusCol::Right;
+        ctrl.focus_col = FocusCol::Panes;
 
         let area = Rect::new(0, 0, 120, 22);
         let mut buf = Buffer::empty(area);
@@ -2769,7 +2758,7 @@ mod tests {
         // Locate "WORKING" in Peek and verify both card bg and status label bg are neutral TILE_BG.
         let working_pos = (0..area.height)
             .find_map(|y| {
-                (layout.hit_map.right_x0..area.width.saturating_sub(6)).find_map(|x| {
+                (layout.hit_map.panes_x1..area.width.saturating_sub(6)).find_map(|x| {
                     let word: String = (0..7).map(|i| buf[(x + i, y)].symbol()).collect();
                     (word == "WORKING").then_some((x, y))
                 })

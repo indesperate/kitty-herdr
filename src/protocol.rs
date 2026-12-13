@@ -258,7 +258,6 @@ fn default_bias() -> f64 {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TabInfo {
-    pub title: String,
     pub panes: Vec<String>,
     pub active_hc_id: String,
     pub splits: Option<SplitNode>,

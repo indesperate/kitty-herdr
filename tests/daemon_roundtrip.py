@@ -981,7 +981,8 @@ def main() -> None:
             )
             assert isinstance(snap_res["snapshot_json"], str)
             parsed_snap = json.loads(snap_res["snapshot_json"])
-            assert parsed_snap["session_tabs"]["detached"][0]["title"] == "editor"
+            assert parsed_snap["session_tabs"]["detached"][0]["panes"] == ["t2"]
+            assert parsed_snap["session_tabs"]["detached"][0]["active_hc_id"] == "t2"
             # Verify local core_id parent normalization (t4 -> t1 -> session "dev")
             dev_panes = {p["hc_id"] for p in parsed_snap["session_panes"]["dev"]}
             assert "t4" in dev_panes, f"t4 missing normalized local parent: {dev_panes}"

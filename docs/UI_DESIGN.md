@@ -10,7 +10,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 | `SURFACE0` | `#313244` | Unfocused selection background & inactive Top Bar tab index cap |
 | `YELLOW` | `#f9e2af` | `blocked` status (pulsing glyph + alert surface tint) & `ICON_CMD` (`kind` icon) |
 | `RED` | `#f38ba8` | `error` status (pulsing glyph + alert surface tint), offline host tint & delete hover |
-| `BLUE` | `#89b4fa` | `working` status (pulsing spinner + rail; neutral `TILE_BG` on Hub cards/tiles) |
+| `BLUE` | `#89b4fa` | `working` status (pulsing spinner, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek `▎` rail) |
 | `GREEN` | `#a6e3a1` | `done` status (calm static check), open/attached `●` dot & local host icon |
 | `MAUVE` | `#cba6f7` | Active idle Top Bar tab, remote host pill & remote session cap |
 | `PEACH` | `#fab387` | Shortcut digits `1..9`, folder path chip & Claude program icon |

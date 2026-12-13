@@ -532,7 +532,6 @@ pub struct TuiHost {
     int_rx: UnixStream,
     kitty_keyboard: bool,
     pointer_pushed: bool,
-    glyphs_registered: bool,
 }
 
 impl TuiHost {
@@ -574,7 +573,6 @@ impl TuiHost {
             int_rx,
             kitty_keyboard,
             pointer_pushed: false,
-            glyphs_registered: true,
         })
     }
 
@@ -696,9 +694,7 @@ impl TuiHost {
 impl Drop for TuiHost {
     fn drop(&mut self) {
         let mut w = io::stdout().lock();
-        if self.glyphs_registered {
-            let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
-        }
+        let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
         if self.pointer_pushed {
             let _ = w.write_all(POINTER_POP.as_bytes());
         }

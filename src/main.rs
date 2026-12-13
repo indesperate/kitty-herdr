@@ -30,9 +30,9 @@ struct Cli {
 enum Command {
     /// Run the 1-row top os-window-dock status and tab bar.
     Bar,
-    /// Run the floating Hub overlay (sessions, agents, machines, pane tiles).
+    /// Run the floating Hub overlay (sessions, programs, pane tiles, live peek).
     Hub {
-        /// Initial focused section in the middle column.
+        /// Initial focused section in the left column.
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
     },

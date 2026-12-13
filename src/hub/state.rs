@@ -93,7 +93,7 @@ impl HubController {
             snapshot: StatusSnapshot::default(),
             machines: Vec::new(),
             active_machine: MACHINE_LOCAL.to_owned(),
-            focus_col: FocusCol::Middle,
+            focus_col: FocusCol::Left,
             rows: Vec::new(),
             selected_key: String::new(),
             detail_sel_idx: 0,
@@ -222,7 +222,7 @@ impl HubController {
     }
 
     pub fn current_tile(&self) -> Option<&Tile> {
-        if self.focus_col == FocusCol::Right {
+        if self.focus_col == FocusCol::Panes {
             self.hit_map.tiles.get(self.detail_sel_idx)
         } else {
             None
@@ -259,9 +259,9 @@ impl HubController {
                 }
             }
         }
-        if self.focus_col == FocusCol::Right {
+        if self.focus_col == FocusCol::Panes {
             if tiles.is_empty() {
-                self.focus_col = FocusCol::Middle;
+                self.focus_col = FocusCol::Left;
                 self.detail_sel_idx = 0;
                 dirty = true;
             } else if self.detail_sel_idx >= tiles.len() {
@@ -511,9 +511,9 @@ impl HubController {
         if !self.machines.iter().any(|m| m.key == machine_key) {
             return false;
         }
-        let changed = self.active_machine != machine_key || self.focus_col != FocusCol::Middle;
+        let changed = self.active_machine != machine_key || self.focus_col != FocusCol::Left;
         self.active_machine = machine_key.to_owned();
-        self.focus_col = FocusCol::Middle;
+        self.focus_col = FocusCol::Left;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
         self.tree_scroll = 0;
@@ -546,7 +546,7 @@ impl HubController {
         } else {
             (idx as isize + delta).clamp(0, len as isize - 1) as usize
         };
-        if nxt != idx || self.focus_col != FocusCol::Middle {
+        if nxt != idx || self.focus_col != FocusCol::Left {
             let key = self.machines[nxt].key.clone();
             return self.select_machine(&key);
         }
@@ -554,9 +554,9 @@ impl HubController {
     }
 
     pub fn select_row_key(&mut self, key: &str) -> bool {
-        let changed = self.selected_key != key || self.focus_col != FocusCol::Middle;
+        let changed = self.selected_key != key || self.focus_col != FocusCol::Left;
         self.selected_key = key.to_owned();
-        self.focus_col = FocusCol::Middle;
+        self.focus_col = FocusCol::Left;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
         self.hover_host = None;
@@ -570,7 +570,7 @@ impl HubController {
         let Some(tile) = self.hit_map.tiles.get(idx) else {
             return false;
         };
-        self.focus_col = FocusCol::Right;
+        self.focus_col = FocusCol::Panes;
         self.detail_sel_idx = idx;
         if update_nav_x {
             self.nav_x = (tile.rect.x as f64 + tile.rect.right() as f64) / 2.0;
@@ -584,8 +584,8 @@ impl HubController {
         let norm = normalize_hub_view(target_pane);
         let pane_rows: Vec<&LeftRow> = self.rows.iter().filter(|r| r.pane == norm).collect();
         if pane_rows.is_empty() {
-            if self.focus_col != FocusCol::Middle {
-                self.focus_col = FocusCol::Middle;
+            if self.focus_col != FocusCol::Left {
+                self.focus_col = FocusCol::Left;
                 self.hover_btn = "";
                 return true;
             }
@@ -649,7 +649,7 @@ impl HubController {
         let has_machine = |k: &str| self.machines.iter().any(|m| m.key == k);
 
         if shown {
-            self.focus_col = FocusCol::Middle;
+            self.focus_col = FocusCol::Left;
             self.detail_sel_idx = 0;
             self.nav_x = 0.0;
             if !self.snapshot.current_session.is_empty() {
@@ -672,15 +672,15 @@ impl HubController {
         if self.rows.is_empty() {
             self.selected_key.clear();
             self.detail_sel_idx = 0;
-            if self.focus_col == FocusCol::Right {
-                self.focus_col = FocusCol::Middle;
+            if self.focus_col == FocusCol::Panes {
+                self.focus_col = FocusCol::Left;
             }
             return;
         }
 
         if shown || pane_changed {
-            if self.focus_col == FocusCol::Right {
-                self.focus_col = FocusCol::Middle;
+            if self.focus_col == FocusCol::Panes {
+                self.focus_col = FocusCol::Left;
             }
             self.detail_sel_idx = 0;
             self.nav_x = 0.0;
@@ -715,20 +715,20 @@ impl HubController {
             && self.rows.iter().any(|r| r.key == self.pending_select_key)
         {
             self.selected_key = std::mem::take(&mut self.pending_select_key);
-            self.focus_col = FocusCol::Middle;
+            self.focus_col = FocusCol::Left;
             self.detail_sel_idx = 0;
         } else if !self.rows.iter().any(|r| r.key == prev_key) {
             self.selected_key = self
                 .default_row(self.focused_pane)
                 .map(|r| r.key.clone())
                 .unwrap_or_default();
-            if self.focus_col == FocusCol::Right {
-                self.focus_col = FocusCol::Middle;
+            if self.focus_col == FocusCol::Panes {
+                self.focus_col = FocusCol::Left;
             }
             self.detail_sel_idx = 0;
         }
         self.sync_focused_pane();
-        if self.focus_col == FocusCol::Right && !prev_tile.is_empty() {
+        if self.focus_col == FocusCol::Panes && !prev_tile.is_empty() {
             self.pending_tile_key = prev_tile;
         }
     }
@@ -835,8 +835,8 @@ impl HubController {
         self.mode = Mode::Prompt;
         self.prompt = Some(prompt);
         self.confirm = None;
-        if self.focus_col == FocusCol::Right {
-            self.focus_col = FocusCol::Middle;
+        if self.focus_col == FocusCol::Panes {
+            self.focus_col = FocusCol::Left;
         }
         self.clear_toast();
         self.prompt_input = Input::new(initial_text.to_owned());
@@ -1061,13 +1061,6 @@ impl HubController {
     }
 
     pub fn trigger_action(&mut self, key: &str) -> bool {
-        if key == "[" {
-            return self.move_machine(-1, true);
-        }
-        if key == "]" {
-            return self.move_machine(1, true);
-        }
-
         let row = self.current_row().cloned();
         if key != "↵"
             && !actions_for(row.as_ref(), self.focus_col, &self.snapshot)
@@ -1077,7 +1070,7 @@ impl HubController {
             return false;
         }
 
-        if key == "a" && self.focus_col != FocusCol::Right {
+        if key == "a" && self.focus_col != FocusCol::Panes {
             let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
             if self.is_machine_offline(machine.as_deref()) {
                 self.set_toast(
@@ -1277,19 +1270,19 @@ impl HubController {
             return false;
         }
         if ch == '[' {
-            return self.trigger_action("[");
+            return self.move_machine(-1, true);
         }
         if ch == ']' {
-            return self.trigger_action("]");
+            return self.move_machine(1, true);
         }
 
         match self.focus_col {
-            FocusCol::Right => match ch {
+            FocusCol::Panes => match ch {
                 'h' => {
                     if self.move_tile(Dir::Left) {
                         return true;
                     }
-                    self.focus_col = FocusCol::Middle;
+                    self.focus_col = FocusCol::Left;
                     self.hover_btn = "";
                     true
                 }
@@ -1313,7 +1306,7 @@ impl HubController {
                 'x' => self.trigger_action("x"),
                 _ => false,
             },
-            FocusCol::Middle => match ch {
+            FocusCol::Left => match ch {
                 'l' => {
                     if !self.hit_map.tiles.is_empty() {
                         let cur_hc = self
@@ -1392,7 +1385,7 @@ impl HubController {
             let ch = chars[i];
             if self.mode == Mode::Normal
                 && self.has_snapshot
-                && self.focus_col == FocusCol::Middle
+                && self.focus_col == FocusCol::Left
                 && matches!(ch, 'j' | 'k')
             {
                 let mut j = i + 1;
@@ -1446,7 +1439,7 @@ impl HubController {
         if self.hit_map.host_bar_y == Some(cy) {
             return self.move_machine(delta, false);
         }
-        if self.focus_col == FocusCol::Right {
+        if self.focus_col == FocusCol::Panes {
             return self.move_tile(if up { Dir::Up } else { Dir::Down });
         }
         self.move_left(delta)
@@ -1554,7 +1547,7 @@ impl HubController {
             if right {
                 return self.peek_entry(&row.entry);
             }
-            if self.selected_key == row.key && self.focus_col == FocusCol::Middle {
+            if self.selected_key == row.key && self.focus_col == FocusCol::Left {
                 return self.trigger_action("↵");
             }
             return self.select_row_key(&row.key);
@@ -1565,7 +1558,7 @@ impl HubController {
             if right {
                 return self.peek_entry(&tile.entry);
             }
-            if self.focus_col == FocusCol::Right && self.detail_sel_idx == ti {
+            if self.focus_col == FocusCol::Panes && self.detail_sel_idx == ti {
                 self.activate_pane(&tile.entry, &tile.session);
                 return false;
             }
@@ -1580,10 +1573,10 @@ impl HubController {
                 };
                 return self.focus_section(target);
             }
-            if cx >= self.hit_map.right_x0
-                && cx < self.hit_map.right_x1
+            if cx >= self.hit_map.panes_x0
+                && cx < self.hit_map.panes_x1
                 && !self.hit_map.tiles.is_empty()
-                && self.focus_col != FocusCol::Right
+                && self.focus_col != FocusCol::Panes
             {
                 let idx = self.detail_sel_idx.min(self.hit_map.tiles.len() - 1);
                 return self.select_tile(idx, true);
@@ -1611,7 +1604,6 @@ mod tests {
                     key: "pane:t1".into(),
                     section: "pane".into(),
                     state: "working".into(),
-                    kind: Some("terminal".into()),
                     app: "claude".into(),
                     title: "claude".into(),
                     session: "dev".into(),
@@ -1625,7 +1617,6 @@ mod tests {
                     key: "pane:t2".into(),
                     section: "pane".into(),
                     state: "live".into(),
-                    kind: Some("terminal".into()),
                     app: "nvim".into(),
                     title: "nvim".into(),
                     session: "dev".into(),
@@ -1642,7 +1633,6 @@ mod tests {
         session_tabs.insert(
             "dev".to_owned(),
             vec![TabInfo {
-                title: "code".into(),
                 panes: vec!["t1".into(), "t2".into()],
                 active_hc_id: "t1".into(),
                 splits: Some(SplitNode::Branch {
@@ -1742,7 +1732,7 @@ mod tests {
 
         // Move right into pane tiles, move to second tile, split right -> emits new_pane vsplit.
         assert!(ctrl.handle_char('l'));
-        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
         assert!(ctrl.handle_char('l'));
         assert_eq!(ctrl.detail_sel_idx, 1);
         ctrl.take_actions();
@@ -1759,10 +1749,10 @@ mod tests {
             }
         );
 
-        // Move back left twice -> Middle, then `]` switches to remote machine `vps`.
+        // Move back left twice -> Left, then `]` switches to remote machine `vps`.
         assert!(ctrl.handle_char('h'));
         assert!(ctrl.handle_char('h'));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
         assert_eq!(ctrl.rows.len(), 1);
@@ -2052,13 +2042,13 @@ mod tests {
         render_and_commit(&mut ctrl, 100, 20);
         assert!(ctrl.handle_char('l'));
         assert!(ctrl.handle_char('l'));
-        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
         assert_eq!(ctrl.detail_sel_idx, 1);
         ctrl.take_actions();
         let tile = ctrl.hit_map.tiles[1].clone();
         assert!(!ctrl.handle_click(tile.rect.x, tile.rect.y, true));
         assert!(!ctrl.hiding);
-        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
         assert_eq!(ctrl.detail_sel_idx, 1);
         let acts = ctrl.take_actions();
         assert_eq!(
@@ -2096,7 +2086,7 @@ mod tests {
         assert_eq!(ctrl.active_machine, "");
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert!(ctrl.handle_char('['));
         assert_eq!(ctrl.active_machine, "");
 
@@ -2144,11 +2134,11 @@ mod tests {
         assert!(ctrl.handle_click(lx0 + 1, ly, false));
         assert_eq!(ctrl.active_machine, "");
 
-        ctrl.focus_col = FocusCol::Right;
+        ctrl.focus_col = FocusCol::Panes;
         render_and_commit(&mut ctrl, 120, 26);
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert!(ctrl.handle_char('['));
         assert_eq!(ctrl.active_machine, "");
 
@@ -2226,39 +2216,44 @@ mod tests {
         let mut ctrl = HubController::new("tree");
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
         render_and_commit(&mut ctrl, 130, 28);
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
 
         let left_x = ctrl.hit_map.left_x0 + 2;
-        let right_x = ctrl.hit_map.right_x0 + 2;
+        let panes_x = ctrl.hit_map.panes_x0 + 2;
+        let peek_x = ctrl.hit_map.panes_x1 + 4;
         let empty_y = ctrl.hit_map.body_y1 - 2;
         let inbox_div_y = ctrl.hit_map.inbox_div_y.expect("expected inbox divider");
         let header_y = ctrl.hit_map.body_y0 - 1;
 
-        // 1. Clicking empty space in Panes/Peek right area focuses Right.
-        assert!(ctrl.handle_click(right_x, empty_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Right);
+        // 1. Clicking empty space inside the Panes box focuses Panes.
+        assert!(ctrl.handle_click(panes_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
 
-        // 2. Clicking empty space in Middle (below inbox divider) focuses Middle + Inbox.
+        // 2. Clicking empty space in Left (below inbox divider) focuses Left + Inbox.
         assert!(!ctrl.hit_map.left_rows.contains_key(&empty_y));
         assert!(ctrl.handle_click(left_x, empty_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
 
-        // 3. Clicking Middle column header row switches back to Sessions (tree).
+        // 3. Clicking Left column header row switches back to Sessions (tree).
         assert!(ctrl.handle_click(left_x, header_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
 
-        // 4. Clicking Programs divider switches to Inbox in Middle.
+        // 4. Clicking Programs divider switches to Inbox in Left.
         assert!(ctrl.handle_click(left_x + 8, inbox_div_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
         assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
 
-        // 5. Clicking empty space on the bottom action bar does NOT change focus_col.
+        // 5. Clicking empty space inside the Peek box does NOT steal focus to Panes.
+        assert!(!ctrl.handle_click(peek_x, empty_y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+
+        // 6. Clicking empty space on the bottom action bar does NOT change focus_col.
         let bar_y = ctrl.hit_map.body_y1 + 1;
-        let bar_empty_x = ctrl.hit_map.right_x1 - 4;
+        let bar_empty_x = ctrl.hit_map.panes_x1.saturating_sub(4);
         assert!(!ctrl.handle_click(bar_empty_x, bar_y, false));
-        assert_eq!(ctrl.focus_col, FocusCol::Middle);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
     }
 }

@@ -136,7 +136,7 @@ fn block_height(units: u16, unit_h: u16) -> u16 {
     }
 }
 
-fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_half: bool) {
+fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_caps: bool) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -155,16 +155,16 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
                         one,
                         Rect::new(rect.x, rect.y, rect.width, h1),
                         out,
-                        use_half,
+                        use_caps,
                     );
                     layout_tree(
                         two,
                         Rect::new(rect.x, rect.y + h1, rect.width, rect.height - h1),
                         out,
-                        use_half,
+                        use_caps,
                     );
                 } else {
-                    layout_tree(one, rect, out, use_half);
+                    layout_tree(one, rect, out, use_caps);
                 }
                 return;
             }
@@ -176,13 +176,13 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
                 one,
                 Rect::new(rect.x, rect.y, w1, rect.height),
                 out,
-                use_half,
+                use_caps,
             );
             layout_tree(
                 two,
                 Rect::new(rect.x + w1 + 1, rect.y, usable - w1, rect.height),
                 out,
-                use_half,
+                use_caps,
             );
         }
         SplitNode::Branch {
@@ -192,12 +192,12 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
             two,
         } => {
             if rect.height <= 1 {
-                layout_tree(one, rect, out, use_half);
+                layout_tree(one, rect, out, use_caps);
                 return;
             }
             let (u1, u2) = (height_units(one), height_units(two));
-            let half_fit = use_half && rect.height >= 3 * (u1 + u2);
-            let gap: u16 = if half_fit {
+            let caps_fit = use_caps && rect.height >= 3 * (u1 + u2);
+            let gap: u16 = if caps_fit {
                 0
             } else if rect.height >= 3 {
                 1
@@ -210,21 +210,21 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
             } else {
                 u1 as f64 / (u1 + u2) as f64
             };
-            let min1 = if half_fit { 3 * u1 } else { 1 };
-            let min2 = if half_fit { 3 * u2 } else { 1 };
+            let min1 = if caps_fit { 3 * u1 } else { 1 };
+            let min2 = if caps_fit { 3 * u2 } else { 1 };
             let h1 =
                 ((usable as f64 * ratio).round() as u16).clamp(min1, usable.saturating_sub(min2));
             layout_tree(
                 one,
                 Rect::new(rect.x, rect.y, rect.width, h1),
                 out,
-                use_half,
+                use_caps,
             );
             layout_tree(
                 two,
                 Rect::new(rect.x, rect.y + h1 + gap, rect.width, usable - h1),
                 out,
-                use_half,
+                use_caps,
             );
         }
     }
@@ -483,7 +483,7 @@ pub fn render_tabs_tiles(
             break;
         }
     }
-    let use_half = unit_h == 3;
+    let use_caps = unit_h == 3;
 
     let mut tiles: Vec<Tile> = Vec::new();
     let mut delete_hits: Vec<TileDeleteHit> = Vec::new();
@@ -524,7 +524,7 @@ pub fn render_tabs_tiles(
             &tree,
             Rect::new(area.x, area.y + cur_y, area.width, block_h),
             &mut rects,
-            use_half,
+            use_caps,
         );
 
         for (hc_id, rect) in rects {

@@ -17,8 +17,8 @@ pub const DELETE_RESERVE_W: usize = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusCol {
-    Middle,
-    Right,
+    Left,
+    Panes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +95,8 @@ pub struct HitMap {
     pub delete_hits: Vec<DeleteHit>,
     pub left_x0: u16,
     pub left_x1: u16,
-    pub right_x0: u16,
-    pub right_x1: u16,
+    pub panes_x0: u16,
+    pub panes_x1: u16,
     pub body_y0: u16,
     pub body_y1: u16,
     pub inbox_div_y: Option<u16>,
@@ -134,21 +134,21 @@ impl HitMap {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameColors {
-    pub mid: Color,
-    pub right: Color,
-    pub f_mid: bool,
-    pub f_right: bool,
+    pub left: Color,
+    pub panes: Color,
+    pub f_left: bool,
+    pub f_panes: bool,
 }
 
 pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
-    let f_mid = in_normal && active_col == FocusCol::Middle;
-    let f_right = in_normal && active_col == FocusCol::Right;
+    let f_left = in_normal && active_col == FocusCol::Left;
+    let f_panes = in_normal && active_col == FocusCol::Panes;
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
-        mid: if f_mid { fc } else { bc },
-        right: if f_right { fc } else { bc },
-        f_mid,
-        f_right,
+        left: if f_left { fc } else { bc },
+        panes: if f_panes { fc } else { bc },
+        f_left,
+        f_panes,
     }
 }
 
@@ -384,14 +384,7 @@ pub fn tabs_and_panes_for_row(
     if row.is_session() {
         if raw_tabs.is_empty() && !pane_order.is_empty() {
             let active = pane_order[0].clone();
-            let title = panes
-                .first()
-                .map(|p| p.tab_title.as_str())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("main")
-                .to_owned();
             raw_tabs.push(TabInfo {
-                title,
                 panes: pane_order,
                 active_hc_id: active,
                 splits: None,
@@ -419,7 +412,6 @@ pub fn tabs_and_panes_for_row(
                 key: format!("pane:{hc_id}"),
                 section: "pane".to_owned(),
                 state: e.state.clone(),
-                kind: Some("terminal".to_owned()),
                 app: e.app.clone(),
                 title,
                 session: sname.clone(),
@@ -437,13 +429,7 @@ pub fn tabs_and_panes_for_row(
         .filter(|tab| tab.panes.iter().any(|p| p == hc_id))
         .collect();
     if matching.is_empty() {
-        let title = if row.entry.tab_title.is_empty() {
-            "main".to_owned()
-        } else {
-            row.entry.tab_title.clone()
-        };
         matching.push(TabInfo {
-            title,
             panes: vec![hc_id.clone()],
             active_hc_id: hc_id.clone(),
             splits: Some(SplitNode::Leaf(hc_id.clone())),
@@ -467,7 +453,7 @@ pub fn actions_for(
         }];
     };
 
-    if focus_col == FocusCol::Right {
+    if focus_col == FocusCol::Panes {
         let sess = find_session_entry(row, snapshot);
         let is_open = sess.is_some_and(|s| s.state == "open");
         let splits = if is_open {

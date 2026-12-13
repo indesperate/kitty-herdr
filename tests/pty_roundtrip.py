@@ -238,7 +238,6 @@ def test_hub(bin_path: str) -> None:
                             "key": "pane:t1",
                             "section": "pane",
                             "state": "blocked",
-                            "kind": "terminal",
                             "app": "claude",
                             "title": "claude",
                             "session": "dev",
@@ -254,7 +253,6 @@ def test_hub(bin_path: str) -> None:
                 "session_tabs": {
                     "dev": [
                         {
-                            "title": "main",
                             "panes": ["t1"],
                             "active_hc_id": "t1",
                             "splits": "t1",
