@@ -42,6 +42,24 @@ _TOAST_FLOAT_SPEC = (
 )
 
 
+def _zero_border() -> int:
+    return 0
+
+
+def _disable_dock_border(win: Any, tm: Any) -> None:
+    """Disable Kitty's os-window-dock bottom border on the Top Bar so the active
+    attached tab merges seamlessly into the terminal pane below (browser-tab look)
+    while keeping internal split borders between terminal panes intact."""
+    if win is None or getattr(win, "effective_border", None) is _zero_border:
+        return
+    with suppress(*RECOVERABLE_ERRORS, AttributeError, TypeError):
+        win.effective_border = _zero_border
+        tab = getattr(tm, "active_tab", None)
+        relayout = getattr(tab, "relayout", None) if tab is not None else None
+        if callable(relayout):
+            relayout()
+
+
 class HubWindowManager:
     """Manages native Kitty float-os-window Hub, Toast, top dock bars, and Peek overlays."""
 
@@ -162,8 +180,11 @@ class HubWindowManager:
             launching_set.discard(os_wid)
         return win
 
+    def disable_bar_border(self, win: Any, tm: Any) -> None:
+        _disable_dock_border(win, tm)
+
     def ensure_bar_in_tm(self, tm: Any) -> Any:
-        return self._ensure_chrome_window(
+        win = self._ensure_chrome_window(
             tm,
             finder=self.find_bar_in_tm,
             launching_set=self._launching_bar_os_wids,
@@ -179,6 +200,8 @@ class HubWindowManager:
             ],
             subcmd="bar",
         )
+        self.disable_bar_border(win, tm)
+        return win
 
     def ensure_toast_in_tm(self, tm: Any) -> Any:
         return self._ensure_chrome_window(

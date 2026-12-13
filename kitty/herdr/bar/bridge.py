@@ -436,6 +436,7 @@ class BarBridge:
         if not had_bars and self._on_bars_changed is not None:
             self._on_bars_changed()
         if (tm := self._windows.window_tm(bar_win)) is not None:
+            self._hub.disable_bar_border(bar_win, tm)
             self.push_for_tm(tm)
 
     def _dismiss_overlays(self) -> None:

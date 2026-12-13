@@ -538,6 +538,35 @@ class BarSplitAndToastTests(unittest.TestCase):
         engine.on_cwd_change(win, {"cwd": "/home/u/proj"})
         self.assertEqual(engine._bar_bridge.schedule_push.call_count, 1)
 
+    def test_ensure_bar_disables_kitty_dock_border_idempotently(self) -> None:
+        from herdr.common import USER_VAR_HC_BAR
+        from herdr.hub.manager import HubWindowManager
+
+        bar_win = SimpleNamespace(
+            id=42,
+            os_window_id=7,
+            user_vars={USER_VAR_HC_BAR: "1"},
+            effective_border=lambda: 1,
+        )
+        tab = SimpleNamespace(relayout=Mock())
+        tm = SimpleNamespace(
+            os_window_id=7,
+            tabs=[tab],
+            active_tab=tab,
+            os_window_docks=[[bar_win]],
+        )
+        hub = HubWindowManager(SimpleNamespace())
+
+        got = hub.ensure_bar_in_tm(tm)
+        self.assertIs(got, bar_win)
+        self.assertEqual(bar_win.effective_border(), 0)
+        tab.relayout.assert_called_once()
+
+        # Calling again is a no-op (no redundant relayout).
+        hub.ensure_bar_in_tm(tm)
+        self.assertEqual(bar_win.effective_border(), 0)
+        tab.relayout.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
