@@ -523,52 +523,52 @@ pub fn vg_ui_glyph_registrations() -> String {
         VG_BTN_L_RAIL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 84 H100 V316 H48 Z|fill=nonzero,#94e2d5:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 84 H100 V316 H48 Z|fill=nonzero,#94e2d5:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
     );
-    // Attached 2-row tab top caps occupy bottom 34% of Row 0 (y=264..400, circular rx=64/ry=128)
-    // leaving 66% open breathing air above tabs with padding-v=0 and full 1.0x text on Row 1.
+    // Attached 2-row tab top caps occupy bottom 40% of Row 0 (y=240..400, circular rx=76/ry=144)
+    // leaving 60% open breathing air above tabs with padding-v=0 and full 1.0x text on Row 1.
     push_vg(
         &mut out,
         VG_TAB_TL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|clip=1,nonzero:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 392 C0 321.3 28.7 264 64 264 L100 264",
+        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=1,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 384 C0 304.5 34.0 240 76 240 L100 240",
     );
     push_vg(
         &mut out,
         VG_TAB_TOP as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 264 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 264 H100 V280 H0 Z",
+        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 240 H100 V256 H0 Z",
     );
     push_vg(
         &mut out,
         VG_TAB_TR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|clip=1,nonzero:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 264 L36 264 C71.3 264 100 321.3 100 392",
+        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=1,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 240 L24 240 C66.0 240 100 304.5 100 384",
     );
-    // Focused/dragged tab top caps carry a clipped ~2px glowing CYAN top accent bar + soft downward wash.
+    // Focused/dragged tab top caps carry a clipped (clip=2) ~2px glowing CYAN top accent bar + soft downward wash.
     push_vg(
         &mut out,
         VG_TAB_TL_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|clip=1,nonzero:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
     );
     push_vg(
         &mut out,
         VG_TAB_TOP_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 264 H100 V400 H0 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
     );
     push_vg(
         &mut out,
         VG_TAB_TR_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|clip=1,nonzero:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
     );
     // 1px bottom hairline divider for open Top Bar gaps on Row 1 (y=382..400).
     push_vg(
@@ -850,6 +850,98 @@ pub fn render_spans(
         clipped.push(Span::styled(pad, mk_style(None, fill_bg, false, None)));
     }
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
+}
+
+/// Render logical 1-row pill spans (`VG_BTN_L`/`VG_BTN_L_RAIL`..`VG_BTN_R`) as a 2-row
+/// attached browser-style tab strip shared by the Top Bar and the Hub Host Bar (`machines`):
+/// - `y`: bottom 40% rounded top caps (`VG_TAB_TL`/`TOP`/`TR`, or `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN`
+///   for runs opened with `VG_BTN_L_RAIL`), leaving 60% open breathing air above.
+/// - `y + 1`: full `1.0x` native text & `2x1` icons with flat solid shoulder cells (`" "` on cap `bg`),
+///   plus a 1px `SURFACE0` bottom hairline divider (`VG_TAB_RULE`) across open gaps when `draw_rule` is true.
+pub fn render_attached_tab_bar(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    line_segs: Vec<Span<'static>>,
+    draw_rule: bool,
+) {
+    if width == 0 || y.saturating_add(1) >= buf.area.bottom() || x >= buf.area.right() {
+        return;
+    }
+    let cols = (width as usize).min((buf.area.right() - x) as usize);
+    let mut row0_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
+    let mut row1_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
+    let mut col = 0usize;
+    let mut in_accent = false;
+
+    for span in line_segs {
+        if col >= cols {
+            break;
+        }
+        let text = span.content.as_ref();
+        let mut chars = text.chars();
+        let single_char = match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        };
+        if single_char == Some(VG_BTN_L) || single_char == Some(VG_BTN_L_RAIL) {
+            in_accent = single_char == Some(VG_BTN_L_RAIL);
+            let cap_bg = span.style.fg.unwrap_or(TILE_BG);
+            let cap_ch = if in_accent {
+                VG_TAB_TL_CYAN
+            } else {
+                VG_TAB_TL
+            };
+            row0_segs.push(span_fg(cap_ch.to_string(), cap_bg));
+            row1_segs.push(span_styled(" ", None, Some(cap_bg), false));
+            col += 1;
+            continue;
+        }
+        if single_char == Some(VG_BTN_R) {
+            let cap_bg = span.style.fg.unwrap_or(TILE_BG);
+            let cap_ch = if in_accent {
+                VG_TAB_TR_CYAN
+            } else {
+                VG_TAB_TR
+            };
+            in_accent = false;
+            row0_segs.push(span_fg(cap_ch.to_string(), cap_bg));
+            row1_segs.push(span_styled(" ", None, Some(cap_bg), false));
+            col += 1;
+            continue;
+        }
+
+        let w = display_width(text).min(cols.saturating_sub(col));
+        if w == 0 {
+            continue;
+        }
+        if let Some(bg) = span.style.bg {
+            let cap_ch = if in_accent {
+                VG_TAB_TOP_CYAN
+            } else {
+                VG_TAB_TOP
+            };
+            row0_segs.push(span_fg(cap_ch.to_string().repeat(w), bg));
+            row1_segs.push(span);
+        } else {
+            row0_segs.push(Span::raw(" ".repeat(w)));
+            if draw_rule && text.chars().all(|c| c == ' ') {
+                row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(w), SURFACE0));
+            } else {
+                row1_segs.push(span);
+            }
+        }
+        col += w;
+    }
+
+    if draw_rule && col < cols {
+        let rem = cols - col;
+        row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(rem), SURFACE0));
+    }
+
+    render_spans(buf, x, y, width, row0_segs, None);
+    render_spans(buf, x, y + 1, width, row1_segs, None);
 }
 
 /// Clear a rectangular region to Kitty's native `Color::Reset` background so floating

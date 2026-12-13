@@ -1436,7 +1436,7 @@ impl HubController {
             return false;
         }
         let delta = if up { -1 } else { 1 };
-        if self.hit_map.host_bar_y == Some(cy) {
+        if self.hit_map.in_host_bar(cy) {
             return self.move_machine(delta, false);
         }
         if self.focus_col == FocusCol::Panes {
@@ -2077,9 +2077,10 @@ mod tests {
         assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
         render_and_commit(&mut ctrl, 120, 26);
 
-        // 1. Floating top host bar renders host pills on row 0 without `[` / `]` buttons;
-        //    `[` / `]` keys still cycle machines from any column and host pills are clickable.
+        // 1. Attached 2-row top host bar renders machine tabs on rows 0..2 without `[` / `]` buttons;
+        //    `[` / `]` keys still cycle machines from any column and both cap/body rows are clickable.
         assert_eq!(ctrl.hit_map.host_bar_y, Some(0));
+        assert_eq!(ctrl.hit_map.host_bar_h, 2);
         assert_eq!(ctrl.active_machine, "");
         assert!(ctrl.handle_char(']'));
         assert_eq!(ctrl.active_machine, "vps");
@@ -2102,19 +2103,35 @@ mod tests {
 
         let mut ibuf = Buffer::empty(Rect::new(0, 0, 120, 26));
         let _ = render_frame(&mut ibuf, Rect::new(0, 0, 120, 26), &ctrl);
-        let host_row: String = (0..120).map(|x| ibuf[(x, 0)].symbol()).collect();
+        let host_cap_row: String = (0..120).map(|x| ibuf[(x, 0)].symbol()).collect();
+        let host_body_row: String = (0..120).map(|x| ibuf[(x, 1)].symbol()).collect();
         assert!(
-            !host_row.contains('[') && !host_row.contains(']'),
-            "Host Bar row must not contain `[` or `]` chrome:\n{host_row}"
+            !host_body_row.contains('[') && !host_body_row.contains(']'),
+            "Host Bar row must not contain `[` or `]` chrome:\n{host_body_row}"
         );
-        // Three independent precision glass boxes sit below row 0.
-        let top_boxes: String = (0..120).map(|x| ibuf[(x, 1)].symbol()).collect();
+        // Active machine (`local`) carries glowing CYAN top cap; inactive (`vps`) uses standard cap; Row 1 has hairline rule.
+        assert!(
+            host_cap_row.contains(crate::theme::VG_TAB_TL_CYAN)
+                && host_cap_row.contains(crate::theme::VG_TAB_TOP_CYAN),
+            "expected CYAN top accent cap on active machine:\n{host_cap_row:?}"
+        );
+        assert!(
+            host_cap_row.contains(crate::theme::VG_TAB_TL),
+            "expected standard top cap on inactive machine:\n{host_cap_row:?}"
+        );
+        assert!(
+            host_body_row.contains(crate::theme::VG_TAB_RULE),
+            "expected bottom hairline rule on Row 1:\n{host_body_row:?}"
+        );
+        // Three independent precision glass boxes sit directly below the 2-row Host Bar (row 2).
+        let top_boxes: String = (0..120).map(|x| ibuf[(x, 2)].symbol()).collect();
         assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TL).count(), 3);
         assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TR).count(), 3);
-        assert_eq!(ibuf[(0, 1)].fg, crate::theme::CYAN);
+        assert_eq!(ibuf[(0, 2)].fg, crate::theme::CYAN);
 
         let pills_local = ctrl.hit_map.host_pills.clone();
-        assert!(ctrl.handle_click(px0 + 1, py, false));
+        // Clicking Row 1 (body) selects vps; clicking Row 0 (top cap) selects local; wheel on Row 1 cycles.
+        assert!(ctrl.handle_click(px0 + 1, py + 1, false));
         assert_eq!(ctrl.active_machine, "vps");
         render_and_commit(&mut ctrl, 120, 26);
         assert_eq!(
@@ -2129,6 +2146,10 @@ mod tests {
             .cloned()
             .expect("local host pill hitbox");
         assert!(ctrl.handle_click(lx0 + 1, ly, false));
+        assert_eq!(ctrl.active_machine, "");
+        assert!(ctrl.handle_mouse_wheel(lx0 + 1, 1, false));
+        assert_eq!(ctrl.active_machine, "vps");
+        assert!(ctrl.handle_mouse_wheel(lx0 + 1, 0, true));
         assert_eq!(ctrl.active_machine, "");
 
         ctrl.focus_col = FocusCol::Panes;

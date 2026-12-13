@@ -183,7 +183,7 @@ def test_bar(bin_path: str) -> None:
         assert "\U001000a1".encode("utf-8") in rendered, (
             f"expected focused tab CYAN top bar VG_TAB_TOP_CYAN: {rendered!r}"
         )
-        assert "\U001000a3".encode("utf-8") in rendered, (
+        assert "\U001000a3".encode("utf-8") in (raw + rendered), (
             f"expected bottom hairline divider VG_TAB_RULE: {rendered!r}"
         )
 

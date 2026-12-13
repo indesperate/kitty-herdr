@@ -89,6 +89,7 @@ pub struct DeleteHit {
 pub struct HitMap {
     pub host_pills: Vec<(u16, u16, u16, String)>,
     pub host_bar_y: Option<u16>,
+    pub host_bar_h: u16,
     pub left_rows: HashMap<u16, usize>,
     pub tiles: Vec<Tile>,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
@@ -105,10 +106,16 @@ pub struct HitMap {
 }
 
 impl HitMap {
+    pub fn in_host_bar(&self, cy: u16) -> bool {
+        self.host_bar_y
+            .is_some_and(|y0| cy >= y0 && cy < y0.saturating_add(self.host_bar_h.max(1)))
+    }
+
     pub fn hit_host_pill(&self, cx: u16, cy: u16) -> Option<&str> {
+        let h = self.host_bar_h.max(1);
         self.host_pills
             .iter()
-            .find(|(y, x0, x1, _)| cy == *y && cx >= *x0 && cx < *x1)
+            .find(|(y, x0, x1, _)| cy >= *y && cy < y.saturating_add(h) && cx >= *x0 && cx < *x1)
             .map(|(_, _, _, k)| k.as_str())
     }
 

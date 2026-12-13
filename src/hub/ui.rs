@@ -78,6 +78,7 @@ fn global_status_spans(
     working: usize,
     done: usize,
     frame: usize,
+    bg: Option<Color>,
 ) -> Vec<Span<'static>> {
     let mut items: Vec<Vec<Span<'static>>> = Vec::new();
     for (st, count) in [
@@ -92,18 +93,18 @@ fn global_status_spans(
                 frame,
                 &count.to_string(),
                 T::SUB1,
-                None,
+                bg,
                 false,
             ));
         }
     }
     let mut out = Vec::new();
     if items.is_empty() {
-        out.push(T::span_fg(T::ICON_CHECK, T::GREEN));
+        out.push(T::span_styled(T::ICON_CHECK, Some(T::GREEN), bg, false));
     } else {
         for (i, item) in items.into_iter().enumerate() {
             if i > 0 {
-                out.push(Span::raw("  "));
+                out.push(T::span_styled("  ", None, bg, false));
             }
             out.extend(item);
         }
@@ -324,11 +325,11 @@ fn build_host_pill(
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
     let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
     let (cap_bg, bg) = if is_sel {
-        (T::blend(icon_col, 0.42), T::blend(icon_col, 0.22))
-    } else if is_hov {
         (T::blend(icon_col, 0.28), T::blend(icon_col, 0.14))
+    } else if is_hov {
+        (T::blend(icon_col, 0.22), T::blend(icon_col, 0.12))
     } else if offline {
-        (T::blend(T::RED, 0.20), T::blend(T::RED, 0.08))
+        (T::blend(T::RED, 0.18), T::blend(T::RED, 0.08))
     } else {
         (T::SURFACE0, T::TILE_BG)
     };
@@ -339,8 +340,13 @@ fn build_host_pill(
     } else {
         T::SUB1
     };
+    let left_cap = if is_sel {
+        T::pill_left_rail(cap_bg)
+    } else {
+        T::pill_left(cap_bg)
+    };
     let mut segs = vec![
-        T::pill_left(cap_bg),
+        left_cap,
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
@@ -370,6 +376,7 @@ fn build_host_pill(
 fn render_host_bar(
     buf: &mut Buffer,
     y: u16,
+    host_bar_h: u16,
     cols: u16,
     machines: &[MachineItem],
     counts: (usize, usize, usize, usize),
@@ -377,6 +384,7 @@ fn render_host_bar(
     hit_map: &mut HitMap,
 ) {
     hit_map.host_bar_y = Some(y);
+    hit_map.host_bar_h = host_bar_h;
     let total_w = cols as usize;
     if total_w < 8 || machines.is_empty() {
         return;
@@ -387,7 +395,29 @@ fn render_host_bar(
         .position(|m| m.key == ctrl.active_machine)
         .unwrap_or(0);
 
-    let status = global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame);
+    let attached = host_bar_h >= 2;
+    let status = if attached {
+        let mut s = vec![T::pill_left(T::TILE_BG)];
+        s.extend(global_status_spans(
+            counts.0,
+            counts.1,
+            counts.2,
+            counts.3,
+            ctrl.anim_frame,
+            Some(T::TILE_BG),
+        ));
+        s.push(T::pill_right(T::TILE_BG));
+        s
+    } else {
+        global_status_spans(
+            counts.0,
+            counts.1,
+            counts.2,
+            counts.3,
+            ctrl.anim_frame,
+            None,
+        )
+    };
     let status_w = T::spans_width(&status);
     let right_reserve = if status_w > 0 && status_w + 4 < total_w {
         status_w + 3
@@ -458,7 +488,11 @@ fn render_host_bar(
             segs.push(Span::raw(" ".repeat(tail)));
         }
     }
-    T::render_spans(buf, 0, y, cols, segs, None);
+    if attached {
+        T::render_attached_tab_bar(buf, 0, y, cols, segs, true);
+    } else {
+        T::render_spans(buf, 0, y, cols, segs, None);
+    }
 }
 
 fn render_left_pane(
@@ -2157,7 +2191,12 @@ fn render_frame_at(
         &ctrl.machines
     };
     let has_host_bar = machines.len() > 1 && term_rows >= 7;
-    let box_y0: u16 = u16::from(has_host_bar);
+    let host_bar_h: u16 = if has_host_bar {
+        if term_rows >= 10 { 2 } else { 1 }
+    } else {
+        0
+    };
+    let box_y0: u16 = host_bar_h;
     let bar_y = term_rows.saturating_sub(1);
     let box_h = bar_y.saturating_sub(box_y0).max(3);
     let body_y0 = box_y0 + 1;
@@ -2192,13 +2231,13 @@ fn render_frame_at(
     let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
 
     if has_host_bar {
-        render_host_bar(buf, 0, cols, machines, counts, ctrl, &mut hit_map);
+        render_host_bar(buf, 0, host_bar_h, cols, machines, counts, ctrl, &mut hit_map);
     }
 
     let peek_status = if has_host_bar {
         Vec::new()
     } else {
-        global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame)
+        global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame, None)
     };
 
     T::draw_glass_frame(

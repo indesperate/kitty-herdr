@@ -919,7 +919,7 @@ fn layout_bar(
 ///
 /// - In the default 2-row dock (`area.height >= 2`, `padding-v=0`): Row 0 paints attached rounded
 ///   top caps (`VG_TAB_TL`/`TOP`/`TR`, or `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN` for the focused
-///   or dragged tab) occupying the bottom 34% of Row 0 (leaving 66% open breathing room above);
+///   or dragged tab) occupying the bottom 40% of Row 0 (leaving 60% open breathing room above);
 ///   Row 1 paints full `1.0x` native text & `2x1` icons with flat shoulder cells and a 1px bottom
 ///   hairline divider (`VG_TAB_RULE`) across open gaps.
 /// - In a 1-row fallback (`area.height == 1`): paints compact 1-row rounded pills (`VG_BTN_L`/`VG_BTN_L_RAIL`/`VG_BTN_R`).
@@ -940,85 +940,7 @@ pub fn render_bar(
         T::render_spans(buf, area.x, area.y, area.width, line_segs, None);
         return hits;
     }
-
-    let mut row0_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
-    let mut row1_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
-    let mut col = 0usize;
-    let mut in_accent = false;
-
-    for span in line_segs {
-        if col >= cols {
-            break;
-        }
-        let text = span.content.as_ref();
-        let mut chars = text.chars();
-        let single_char = match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(c),
-            _ => None,
-        };
-        if single_char == Some(T::VG_BTN_L) || single_char == Some(T::VG_BTN_L_RAIL) {
-            in_accent = single_char == Some(T::VG_BTN_L_RAIL);
-            let cap_bg = span.style.fg.unwrap_or(T::TILE_BG);
-            let cap_ch = if in_accent {
-                T::VG_TAB_TL_CYAN
-            } else {
-                T::VG_TAB_TL
-            };
-            row0_segs.push(T::span_fg(cap_ch.to_string(), cap_bg));
-            row1_segs.push(T::span_styled(" ", None, Some(cap_bg), false));
-            col += 1;
-            continue;
-        }
-        if single_char == Some(T::VG_BTN_R) {
-            let cap_bg = span.style.fg.unwrap_or(T::TILE_BG);
-            let cap_ch = if in_accent {
-                T::VG_TAB_TR_CYAN
-            } else {
-                T::VG_TAB_TR
-            };
-            in_accent = false;
-            row0_segs.push(T::span_fg(cap_ch.to_string(), cap_bg));
-            row1_segs.push(T::span_styled(" ", None, Some(cap_bg), false));
-            col += 1;
-            continue;
-        }
-
-        let w = T::display_width(text).min(cols.saturating_sub(col));
-        if w == 0 {
-            continue;
-        }
-        if let Some(bg) = span.style.bg {
-            let cap_ch = if in_accent {
-                T::VG_TAB_TOP_CYAN
-            } else {
-                T::VG_TAB_TOP
-            };
-            row0_segs.push(T::span_fg(cap_ch.to_string().repeat(w), bg));
-            row1_segs.push(span);
-        } else {
-            row0_segs.push(Span::raw(" ".repeat(w)));
-            if text.chars().all(|c| c == ' ') {
-                row1_segs.push(T::span_fg(
-                    T::VG_TAB_RULE.to_string().repeat(w),
-                    T::SURFACE0,
-                ));
-            } else {
-                row1_segs.push(span);
-            }
-        }
-        col += w;
-    }
-
-    if col < cols {
-        let rem = cols - col;
-        row1_segs.push(T::span_fg(
-            T::VG_TAB_RULE.to_string().repeat(rem),
-            T::SURFACE0,
-        ));
-    }
-
-    T::render_spans(buf, area.x, area.y, area.width, row0_segs, None);
-    T::render_spans(buf, area.x, area.y + 1, area.width, row1_segs, None);
+    T::render_attached_tab_bar(buf, area.x, area.y, area.width, line_segs, true);
     hits
 }
 
