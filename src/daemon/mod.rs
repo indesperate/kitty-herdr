@@ -222,21 +222,22 @@ impl Shared {
         Ok(result)
     }
 
-    async fn mutate_sessions_doc<F>(
+    async fn cas_update_sessions_doc<T, F>(
         &self,
         machine: Option<&str>,
-        mut mutate: F,
-    ) -> Result<bool, RpcError>
+        allow_busy_cache: bool,
+        mut transform: F,
+    ) -> Result<T, RpcError>
     where
-        F: FnMut(&mut Map<String, Value>) -> bool,
+        F: FnMut(Map<String, Value>) -> (Map<String, Value>, bool, T),
     {
         for attempt in 0..CAS_RETRIES {
-            let cached = if !self.mirror.borrow().is_busy(machine) {
+            let cached = if allow_busy_cache || !self.mirror.borrow().is_busy(machine) {
                 self.mirror.borrow().cached_doc(machine)
             } else {
                 None
             };
-            let (mut sessions, version, gen_before) = match cached {
+            let (base_sessions, version, gen_before) = match cached {
                 Some((s, v)) => (s, v, self.mirror.borrow().invalidation_gen(machine)),
                 None => {
                     let g = self.mirror.borrow().invalidation_gen(machine);
@@ -247,16 +248,20 @@ impl Shared {
                     (s, v, g)
                 }
             };
-            if !mutate(&mut sessions) {
-                self.mirror
-                    .borrow_mut()
-                    .set_cached_doc(machine, sessions, version, gen_before);
-                return Ok(false);
+            let (next_sessions, doc_changed, outcome) = transform(base_sessions);
+            if !doc_changed {
+                self.mirror.borrow_mut().set_cached_doc(
+                    machine,
+                    next_sessions,
+                    version,
+                    gen_before,
+                );
+                return Ok(outcome);
             }
-            let doc_val = if sessions.is_empty() {
+            let doc_val = if next_sessions.is_empty() {
                 Value::Null
             } else {
-                Value::Object(sessions.clone())
+                Value::Object(next_sessions.clone())
             };
             let set_gen_before = self.mirror.borrow().invalidation_gen(machine);
             match self
@@ -276,17 +281,20 @@ impl Shared {
                         .get("version")
                         .and_then(Value::as_i64)
                         .unwrap_or(version + 1);
-                    let qualified = qualify_all_snapshots(&sessions, machine);
+                    let mut qualified = qualify_all_snapshots(&next_sessions, machine);
+                    self.mirror
+                        .borrow()
+                        .apply_pending_to_qualified(machine, &mut qualified);
                     self.detached_cache
                         .borrow_mut()
                         .put(machine, qualified, Instant::now());
                     self.mirror.borrow_mut().set_cached_doc(
                         machine,
-                        sessions,
+                        next_sessions,
                         new_ver,
                         set_gen_before,
                     );
-                    return Ok(true);
+                    return Ok(outcome);
                 }
                 Err(err)
                     if err.class == "rpc"
@@ -483,112 +491,30 @@ fn spawn_mirror_flush(shared: Rc<Shared>, machine: Option<String>) {
 }
 
 async fn flush_one_batch(shared: &Shared, machine: Option<&str>, batch: FlushBatch) {
-    let mut last_err: Option<RpcError> = None;
-    for attempt in 0..CAS_RETRIES {
-        let cached = shared.mirror.borrow().cached_doc(machine);
-        let (base_sessions, version, gen_before) = match cached {
-            Some((s, v)) => (s, v, shared.mirror.borrow().invalidation_gen(machine)),
-            None => {
-                let gen_before = shared.mirror.borrow().invalidation_gen(machine);
-                match shared
-                    .rpc("doc.get", json!({"name": SESSIONS_DOC, "on": machine}))
-                    .await
-                {
-                    Ok(doc) => {
-                        let (s, v) = parse_sessions_doc(&doc);
-                        (s, v, gen_before)
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                }
-            }
-        };
-
-        let (next_sessions, changed_keys, doc_changed) = apply_batch(&base_sessions, &batch);
-        if !doc_changed {
-            shared
-                .mirror
-                .borrow_mut()
-                .set_cached_doc(machine, base_sessions, version, gen_before);
+    match shared
+        .cas_update_sessions_doc(machine, true, |base_sessions| {
+            let (next_sessions, changed_keys, doc_changed) = apply_batch(&base_sessions, &batch);
+            (next_sessions, doc_changed, changed_keys)
+        })
+        .await
+    {
+        Ok(changed_keys) => {
             for w in batch.waiters {
                 w.resolve_ok(&changed_keys);
             }
-            return;
         }
-
-        let doc_val = if next_sessions.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(next_sessions.clone())
-        };
-        let set_gen_before = shared.mirror.borrow().invalidation_gen(machine);
-        match shared
-            .rpc(
-                "doc.set",
-                json!({
-                    "name": SESSIONS_DOC,
-                    "value": doc_val,
-                    "version": version,
-                    "on": machine,
-                }),
-            )
-            .await
-        {
-            Ok(reply) => {
-                let new_ver = reply
-                    .get("version")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(version + 1);
-                let qualified = qualify_all_snapshots(&next_sessions, machine);
-                shared
-                    .detached_cache
-                    .borrow_mut()
-                    .put(machine, qualified, Instant::now());
-                shared.mirror.borrow_mut().set_cached_doc(
-                    machine,
-                    next_sessions,
-                    new_ver,
-                    set_gen_before,
-                );
+        Err(err) => {
+            if batch.waiters.is_empty() {
+                shared.send_log(format!(
+                    "herdr mirror flush ({}) failed: {}",
+                    machine.unwrap_or("local"),
+                    err.display_message()
+                ));
+            } else {
                 for w in batch.waiters {
-                    w.resolve_ok(&changed_keys);
+                    w.resolve_err(&err);
                 }
-                return;
             }
-            Err(err)
-                if err.class == "rpc" && err.kind == "conflict" && attempt + 1 < CAS_RETRIES =>
-            {
-                shared.mirror.borrow_mut().invalidate(machine);
-                continue;
-            }
-            Err(err) if err.class == "rpc" && err.kind == "conflict" => {
-                shared.mirror.borrow_mut().invalidate(machine);
-                last_err = Some(RpcError::runtime(format!(
-                    "Failed to update {SESSIONS_DOC:?} (on={}) after {CAS_RETRIES} retries",
-                    machine.unwrap_or("local")
-                )));
-                break;
-            }
-            Err(err) => {
-                shared.mirror.borrow_mut().invalidate(machine);
-                last_err = Some(err);
-                break;
-            }
-        }
-    }
-
-    let err = last_err.unwrap_or_else(|| RpcError::runtime("mirror flush failed"));
-    if batch.waiters.is_empty() {
-        shared.send_log(format!(
-            "herdr mirror flush ({}) failed: {}",
-            machine.unwrap_or("local"),
-            err.display_message()
-        ));
-    } else {
-        for w in batch.waiters {
-            w.resolve_err(&err);
         }
     }
 }
@@ -884,12 +810,12 @@ async fn op_store_rename(
     }
     let addrs = session_addresses(machine, old_name, &terms);
 
-    let doc_fut = shared.mutate_sessions_doc(machine, |sessions| {
+    let doc_fut = shared.cas_update_sessions_doc(machine, false, |mut sessions| {
         if let Some(moved) = sessions.remove(old_name) {
             sessions.insert(clean_new.clone(), moved);
-            true
+            (sessions, true, true)
         } else {
-            false
+            (sessions, false, false)
         }
     });
     let label_futs = join_all(
@@ -968,7 +894,9 @@ async fn fetch_qualified_snaps_with_cap(
     machine: Option<String>,
     remote_cap: Option<Duration>,
 ) -> (Option<String>, HashMap<String, Value>) {
-    if let Some(sessions) = shared.mirror.borrow().cached_sessions(machine.as_deref()) {
+    if !shared.mirror.borrow().is_busy(machine.as_deref())
+        && let Some(sessions) = shared.mirror.borrow().cached_sessions(machine.as_deref())
+    {
         return (
             machine.clone(),
             qualify_all_snapshots(sessions, machine.as_deref()),
@@ -994,13 +922,14 @@ async fn fetch_qualified_snaps_with_cap(
     let snaps = match fetched {
         Ok(doc_val) => {
             let (sessions, version) = parse_sessions_doc(&doc_val);
-            let qualified = qualify_all_snapshots(&sessions, machine.as_deref());
-            shared.mirror.borrow_mut().set_cached_doc(
-                machine.as_deref(),
-                sessions,
-                version,
-                gen_before,
-            );
+            let mut qualified = qualify_all_snapshots(&sessions, machine.as_deref());
+            let mut mirror = shared.mirror.borrow_mut();
+            if !mirror.is_busy(machine.as_deref()) {
+                mirror.set_cached_doc(machine.as_deref(), sessions, version, gen_before);
+            } else {
+                mirror.apply_pending_to_qualified(machine.as_deref(), &mut qualified);
+            }
+            drop(mirror);
             shared.detached_cache.borrow_mut().put(
                 machine.as_deref(),
                 qualified.clone(),
@@ -1495,29 +1424,10 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             notify_ui_dirty(&shared, true);
             Ok(r)
         }
-        "lookup_machine" => {
-            let target = if !req.name.is_empty() {
-                req.name.as_str()
-            } else {
-                req.machine.as_deref().unwrap_or("")
-            };
-            op_lookup_machine(&shared, target).await
-        }
-        "terminal_info" => {
-            let addr = if !req.addr.is_empty() {
-                req.addr.as_str()
-            } else {
-                req.terminal.as_str()
-            };
-            op_terminal_info(&shared, addr, &req.session).await
-        }
+        "lookup_machine" => op_lookup_machine(&shared, &req.name).await,
+        "terminal_info" => op_terminal_info(&shared, &req.addr, &req.session).await,
         "is_stream_loss" => {
-            let addr = if !req.addr.is_empty() {
-                req.addr.as_str()
-            } else {
-                req.terminal.as_str()
-            };
-            op_is_stream_loss(&shared, req.machine.as_deref(), addr).await
+            op_is_stream_loss(&shared, req.machine.as_deref(), &req.addr).await
         }
         "pick_new_session_key" => {
             op_pick_new_session_key(&shared, req.machine.as_deref(), &req.open_sessions).await
@@ -1611,7 +1521,7 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
             return;
         }
         "cancel" => {
-            if let Some(target) = req.target_id.or(req.id)
+            if let Some(target) = req.target_id
                 && let Some(handle) = shared.in_flight.borrow_mut().remove(&target)
             {
                 handle.abort();
@@ -1753,10 +1663,12 @@ async fn run_event_processor(
                                     .borrow_mut()
                                     .on_doc_changed(machine.as_deref(), version)
                             {
-                                shared
-                                    .detached_cache
-                                    .borrow_mut()
-                                    .invalidate(machine.as_deref());
+                                if !shared.mirror.borrow().is_busy(machine.as_deref()) {
+                                    shared
+                                        .detached_cache
+                                        .borrow_mut()
+                                        .invalidate(machine.as_deref());
+                                }
                                 notify_ui_dirty(&shared, false);
                             }
                         }
@@ -2335,12 +2247,12 @@ mod tests {
             // S2: sync_kitty_windows switches daemon to 1-hop hub_snapshot pushes with 0 terminal.list RPCs!
             dispatch_line(
                 &shared,
-                r#"{"op":"sync_kitty_windows","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{},"hub_visible":true,"has_bars":true,"force_push":true,"shown":true,"view":"tree","target_wid":99}"#,
+                r#"{"op":"sync_kitty_windows","open_sessions":["dev"],"win_by_hc_id":{"t1":{"window_id":5,"tab_title":"code","window_title":"nvim","session":"dev"}},"open_snaps":{},"hub_visible":true,"has_bars":true,"force_push":true,"shown":true,"view":"sessions","target_wid":99}"#,
             );
             let pushed = next_matching(&mut out_rx, |v| v["event"] == "hub_snapshot").await;
             assert_eq!(terminal_list_calls.get(), 0, "must perform 0 terminal.list RPCs");
             assert_eq!(pushed["shown"], true);
-            assert_eq!(pushed["view"], "tree");
+            assert_eq!(pushed["view"], "sessions");
             assert_eq!(pushed["target_wid"], 99);
             assert_eq!(pushed["counts"], json!([0, 1, 0, 0]));
             let pushed_snap: Value =

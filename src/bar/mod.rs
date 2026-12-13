@@ -1,7 +1,9 @@
 pub mod ui;
 
 use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar, render_bar_osc66};
-use crate::protocol::{BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_TREE};
+use crate::protocol::{
+    BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_SESSIONS,
+};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use std::collections::HashMap;
 use std::io;
@@ -271,7 +273,7 @@ impl BarController {
                         view: HUB_VIEW_INBOX,
                     }),
                     MouseBtn::Left => self.outgoing.push(BarAction::ToggleHub {
-                        view: HUB_VIEW_TREE,
+                        view: HUB_VIEW_SESSIONS,
                     }),
                     _ => {}
                 }

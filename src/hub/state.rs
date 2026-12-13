@@ -5,7 +5,7 @@ use crate::hub::model::{
 };
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, HubOutgoing, PreviewMessage, ReplyMessage,
+    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, HubOutgoing, PreviewMessage, ReplyMessage,
     SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
 };
 use crate::session::{
@@ -54,8 +54,8 @@ pub struct HubController {
     pub selected_key: String,
     pub detail_sel_idx: usize,
     pub nav_x: f64,
-    pub tree_scroll: usize,
-    pub agent_scroll: usize,
+    pub sessions_scroll: usize,
+    pub inbox_scroll: usize,
     pub hover_host: Option<String>,
     pub hover_left: String,
     pub hover_detail: String,
@@ -98,8 +98,8 @@ impl HubController {
             selected_key: String::new(),
             detail_sel_idx: 0,
             nav_x: 0.0,
-            tree_scroll: 0,
-            agent_scroll: 0,
+            sessions_scroll: 0,
+            inbox_scroll: 0,
             hover_host: None,
             hover_left: String::new(),
             hover_detail: String::new(),
@@ -275,13 +275,13 @@ impl HubController {
     pub fn commit_render(
         &mut self,
         hit_map: HitMap,
-        tree_scroll: usize,
-        agent_scroll: usize,
+        sessions_scroll: usize,
+        inbox_scroll: usize,
         inspected_window_id: Option<i64>,
     ) {
         self.hit_map = hit_map;
-        self.tree_scroll = tree_scroll;
-        self.agent_scroll = agent_scroll;
+        self.sessions_scroll = sessions_scroll;
+        self.inbox_scroll = inbox_scroll;
         if !self.hiding && self.inspected_window_id != inspected_window_id {
             self.inspected_window_id = inspected_window_id;
             if self
@@ -516,8 +516,8 @@ impl HubController {
         self.focus_col = FocusCol::Left;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
-        self.tree_scroll = 0;
-        self.agent_scroll = 0;
+        self.sessions_scroll = 0;
+        self.inbox_scroll = 0;
         self.hover_host = None;
         self.hover_left.clear();
         self.hover_detail.clear();
@@ -631,10 +631,10 @@ impl HubController {
     }
 
     pub fn toggle_section(&mut self) -> bool {
-        let next = if self.focused_pane == HUB_VIEW_TREE {
+        let next = if self.focused_pane == HUB_VIEW_SESSIONS {
             HUB_VIEW_INBOX
         } else {
-            HUB_VIEW_TREE
+            HUB_VIEW_SESSIONS
         };
         self.focus_section(next)
     }
@@ -687,7 +687,7 @@ impl HubController {
             let mut chosen: Option<&LeftRow> = None;
             if shown && !self.snapshot.current_session.is_empty() {
                 let cur_sess = &self.snapshot.current_session;
-                chosen = if self.focused_pane == HUB_VIEW_TREE {
+                chosen = if self.focused_pane == HUB_VIEW_SESSIONS {
                     self.rows
                         .iter()
                         .find(|r| r.is_session() && &r.entry.session == cur_sess)
@@ -759,8 +759,8 @@ impl HubController {
             self.optimistic_backup = None;
             self.optimistic_action = None;
             self.anim_frame = 0;
-            self.tree_scroll = 0;
-            self.agent_scroll = 0;
+            self.sessions_scroll = 0;
+            self.inbox_scroll = 0;
             self.mode = Mode::Normal;
             self.prompt = None;
             self.confirm = None;
@@ -1569,7 +1569,7 @@ impl HubController {
             if cx >= self.hit_map.left_x0 && cx < self.hit_map.left_x1 {
                 let target = match self.hit_map.inbox_div_y {
                     Some(div_y) if cy >= div_y => HUB_VIEW_INBOX,
-                    _ => HUB_VIEW_TREE,
+                    _ => HUB_VIEW_SESSIONS,
                 };
                 return self.focus_section(target);
             }
@@ -1607,7 +1607,6 @@ mod tests {
                     app: "claude".into(),
                     title: "claude".into(),
                     session: "dev".into(),
-                    tab_title: "code".into(),
                     cwd: "/tmp/proj".into(),
                     window_id: Some(10),
                     hc_id: "t1".into(),
@@ -1620,7 +1619,6 @@ mod tests {
                     app: "nvim".into(),
                     title: "nvim".into(),
                     session: "dev".into(),
-                    tab_title: "code".into(),
                     cwd: "/tmp/proj".into(),
                     window_id: Some(11),
                     hc_id: "t2".into(),
@@ -1656,7 +1654,6 @@ mod tests {
                     title: "Claude".into(),
                     msg: "Run cargo test?".into(),
                     session: "dev".into(),
-                    tab_title: "code".into(),
                     cwd: "/tmp/proj".into(),
                     window_id: Some(10),
                     hc_id: "t1".into(),
@@ -1704,8 +1701,8 @@ mod tests {
         let cursor = layout.cursor_xy;
         ctrl.commit_render(
             layout.hit_map,
-            layout.tree_scroll,
-            layout.agent_scroll,
+            layout.sessions_scroll,
+            layout.inbox_scroll,
             layout.inspected_window_id,
         );
         cursor
@@ -1717,7 +1714,7 @@ mod tests {
         render_and_commit(&mut ctrl, 100, 24);
         assert!(ctrl.needs_animation());
 
-        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
         assert_eq!(ctrl.selected_key, "session:dev");
         assert_eq!(ctrl.machines.len(), 2);
 
@@ -1761,8 +1758,8 @@ mod tests {
 
     #[test]
     fn prompt_editing_validation_and_confirm_flow() {
-        let mut ctrl = HubController::new("tree");
-        ctrl.apply_snapshot(sample_snapshot(true, Some("tree")));
+        let mut ctrl = HubController::new("sessions");
+        ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
         render_and_commit(&mut ctrl, 100, 24);
         ctrl.take_actions();
 
@@ -1855,8 +1852,8 @@ mod tests {
         use crate::theme as T;
         use ratatui::style::Modifier;
 
-        let mut ctrl = HubController::new("tree");
-        ctrl.apply_snapshot(sample_snapshot(true, Some("tree")));
+        let mut ctrl = HubController::new("sessions");
+        ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
         let area = Rect::new(0, 0, 120, 26);
 
         let render_buf = |ctrl: &mut HubController| -> Buffer {
@@ -1864,8 +1861,8 @@ mod tests {
             let layout = render_frame(&mut buf, area, ctrl);
             ctrl.commit_render(
                 layout.hit_map,
-                layout.tree_scroll,
-                layout.agent_scroll,
+                layout.sessions_scroll,
+                layout.inbox_scroll,
                 layout.inspected_window_id,
             );
             buf
@@ -1952,8 +1949,8 @@ mod tests {
 
     #[test]
     fn optimistic_create_delete_rename_and_error_rollback() {
-        let mut ctrl = HubController::new("tree");
-        let base_snap = sample_snapshot(true, Some("tree"));
+        let mut ctrl = HubController::new("sessions");
+        let base_snap = sample_snapshot(true, Some("sessions"));
         assert!(ctrl.apply_snapshot(base_snap.clone()));
 
         // 1. Optimistic create inserts and selects the new session immediately on frame 0.
@@ -2038,7 +2035,7 @@ mod tests {
         );
 
         // In tree view, right-clicking a pane tile emits `peek` without hiding or moving selection.
-        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
         render_and_commit(&mut ctrl, 100, 20);
         assert!(ctrl.handle_char('l'));
         assert!(ctrl.handle_char('l'));
@@ -2076,8 +2073,8 @@ mod tests {
     fn floating_modals_slide_in_toasts_and_top_host_bar() {
         use ratatui::style::Color;
 
-        let mut ctrl = HubController::new("tree");
-        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        let mut ctrl = HubController::new("sessions");
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
         render_and_commit(&mut ctrl, 120, 26);
 
         // 1. Floating top host bar renders host pills on row 0 without `[` / `]` buttons;
@@ -2158,8 +2155,8 @@ mod tests {
         assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::TILE_BG);
         ctrl.commit_render(
             layout.hit_map,
-            layout.tree_scroll,
-            layout.agent_scroll,
+            layout.sessions_scroll,
+            layout.inbox_scroll,
             layout.inspected_window_id,
         );
         assert!(ctrl.handle_click(0, 0, false));
@@ -2175,8 +2172,8 @@ mod tests {
         assert_eq!(cf_buf[(cf_modal.x + 2, cf_modal.y + 2)].bg, Color::Reset);
         ctrl.commit_render(
             cf_layout.hit_map,
-            cf_layout.tree_scroll,
-            cf_layout.agent_scroll,
+            cf_layout.sessions_scroll,
+            cf_layout.inbox_scroll,
             cf_layout.inspected_window_id,
         );
         assert!(ctrl.handle_click(0, 0, false));
@@ -2199,8 +2196,8 @@ mod tests {
         );
         ctrl.commit_render(
             t_layout.hit_map,
-            t_layout.tree_scroll,
-            t_layout.agent_scroll,
+            t_layout.sessions_scroll,
+            t_layout.inbox_scroll,
             t_layout.inspected_window_id,
         );
         assert!(ctrl.handle_click(tr.x + 1, tr.y, false));
@@ -2216,11 +2213,11 @@ mod tests {
 
     #[test]
     fn clicking_anywhere_in_column_switches_focus_col() {
-        let mut ctrl = HubController::new("tree");
-        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("tree"))));
+        let mut ctrl = HubController::new("sessions");
+        assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
         render_and_commit(&mut ctrl, 130, 28);
         assert_eq!(ctrl.focus_col, FocusCol::Left);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
 
         let left_x = ctrl.hit_map.left_x0 + 2;
         let panes_x = ctrl.hit_map.panes_x0 + 2;
@@ -2242,7 +2239,7 @@ mod tests {
         // 3. Clicking Left column header row switches back to Sessions (tree).
         assert!(ctrl.handle_click(left_x, header_y, false));
         assert_eq!(ctrl.focus_col, FocusCol::Left);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_TREE);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
 
         // 4. Clicking Programs divider switches to Inbox in Left.
         assert!(ctrl.handle_click(left_x + 8, inbox_div_y, false));

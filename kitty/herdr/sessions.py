@@ -440,7 +440,7 @@ class SessionManager:
         on_done: Callable[[Any], None],
         on_error: Callable[[Exception], None],
     ) -> None:
-        if location not in ("tab", "split", "vsplit", "hsplit"):
+        if location not in ("tab", "vsplit", "hsplit"):
             raise ValueError(f"Unsupported pane location: {location!r}")
         tm = self._windows.find_open_session_tm(key)
         if tm is None:

@@ -175,10 +175,32 @@ impl ScreenGeom {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SgrState {
+    Idle,
+    SawEsc,
+    SawCsi,
+    InSgrMouse,
+}
+
+fn parse_sgr_mouse_body(buf: &[u8]) -> Option<(u16, i32, i32)> {
+    let s = std::str::from_utf8(buf).ok()?;
+    let mut parts = s.split(';');
+    let cb = parts.next()?.parse::<u16>().ok()?;
+    let x = parts.next()?.parse::<i32>().ok()?;
+    let y = parts.next()?.parse::<i32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((cb, x, y))
+}
+
 pub struct VtInput {
     parser: Parser,
     performer: InputPerformer,
     pending_esc_since: Option<Instant>,
+    sgr_state: SgrState,
+    sgr_buf: Vec<u8>,
 }
 
 impl VtInput {
@@ -187,6 +209,8 @@ impl VtInput {
             parser: Parser::new(),
             performer: InputPerformer::new(geom),
             pending_esc_since: None,
+            sgr_state: SgrState::Idle,
+            sgr_buf: Vec::with_capacity(32),
         }
     }
 
@@ -194,13 +218,93 @@ impl VtInput {
         self.performer.geom = geom;
     }
 
+    fn replay_sgr_buf(&mut self, tail: Option<u8>) {
+        self.parser.advance(&mut self.performer, b"\x1b[<");
+        self.parser.advance(&mut self.performer, &self.sgr_buf);
+        if let Some(b) = tail {
+            self.parser.advance(&mut self.performer, &[b]);
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         self.pending_esc_since = None;
-        self.parser.advance(&mut self.performer, bytes);
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.sgr_state {
+                SgrState::Idle => {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+                        if rel > 0 {
+                            self.parser
+                                .advance(&mut self.performer, &bytes[i..i + rel]);
+                            i += rel;
+                        }
+                        if self.performer.in_dcs || self.performer.in_bracketed_paste {
+                            self.parser.advance(&mut self.performer, &bytes[i..i + 1]);
+                        } else {
+                            self.sgr_state = SgrState::SawEsc;
+                        }
+                        i += 1;
+                    } else {
+                        self.parser.advance(&mut self.performer, &bytes[i..]);
+                        break;
+                    }
+                }
+                SgrState::SawEsc => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'[' {
+                        self.sgr_state = SgrState::SawCsi;
+                    } else if b == 0x1b {
+                        self.parser.advance(&mut self.performer, &[0x1b]);
+                    } else {
+                        self.sgr_state = SgrState::Idle;
+                        self.parser.advance(&mut self.performer, &[0x1b, b]);
+                    }
+                }
+                SgrState::SawCsi => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'<' {
+                        self.sgr_buf.clear();
+                        self.sgr_state = SgrState::InSgrMouse;
+                    } else if b == 0x1b {
+                        self.parser.advance(&mut self.performer, &[0x1b, b'[']);
+                        self.sgr_state = SgrState::SawEsc;
+                    } else {
+                        self.sgr_state = SgrState::Idle;
+                        self.parser.advance(&mut self.performer, &[0x1b, b'[', b]);
+                    }
+                }
+                SgrState::InSgrMouse => {
+                    let b = bytes[i];
+                    i += 1;
+                    if matches!(b, b'M' | b'm') {
+                        if let Some((cb, x, y)) = parse_sgr_mouse_body(&self.sgr_buf) {
+                            self.performer.handle_sgr_mouse_coords(cb, x, y, b as char);
+                        } else {
+                            self.replay_sgr_buf(Some(b));
+                        }
+                        self.sgr_buf.clear();
+                        self.sgr_state = SgrState::Idle;
+                    } else if matches!(b, b'0'..=b'9' | b';' | b'-') && self.sgr_buf.len() < 64 {
+                        self.sgr_buf.push(b);
+                    } else if b == 0x1b {
+                        self.replay_sgr_buf(None);
+                        self.sgr_buf.clear();
+                        self.sgr_state = SgrState::SawEsc;
+                    } else {
+                        self.replay_sgr_buf(Some(b));
+                        self.sgr_buf.clear();
+                        self.sgr_state = SgrState::Idle;
+                    }
+                }
+            }
+        }
         self.performer.flush_text();
         // If input ended with a standalone ESC byte (legacy terminals without CSI u),
         // arm a short timeout so Escape still fires if no sequence byte follows.
-        if bytes.last() == Some(&0x1b) && !self.performer.in_dcs {
+        if self.sgr_state == SgrState::SawEsc && bytes.last() == Some(&0x1b) && !self.performer.in_dcs
+        {
             self.pending_esc_since = Some(Instant::now());
         }
     }
@@ -210,6 +314,8 @@ impl VtInput {
         let elapsed = since.elapsed();
         if elapsed >= ESC_FLUSH_TIMEOUT {
             self.pending_esc_since = None;
+            self.sgr_state = SgrState::Idle;
+            self.sgr_buf.clear();
             self.parser = Parser::new();
             self.performer.events.push_back(TermEvent::Key(KeyEvent {
                 code: KeyCode::Escape,
@@ -265,9 +371,12 @@ impl InputPerformer {
     fn handle_sgr_mouse(&mut self, params: &Params, action: char) {
         let mut iter = params.iter();
         let cb = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
-        let raw_x = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
-        let raw_y = iter.next().and_then(|s| s.first().copied()).unwrap_or(0);
+        let raw_x = iter.next().and_then(|s| s.first().copied()).unwrap_or(0) as i32;
+        let raw_y = iter.next().and_then(|s| s.first().copied()).unwrap_or(0) as i32;
+        self.handle_sgr_mouse_coords(cb, raw_x, raw_y, action);
+    }
 
+    fn handle_sgr_mouse_coords(&mut self, cb: u16, raw_x: i32, raw_y: i32, action: char) {
         if (cb & LEAVE_INDICATOR) != 0 {
             self.push_event(TermEvent::MouseLeave);
             return;
@@ -276,7 +385,9 @@ impl InputPerformer {
             return;
         }
 
-        let (cx, cy) = self.geom.pixel_to_cell(raw_x, raw_y);
+        let px = raw_x.clamp(0, u16::MAX as i32) as u16;
+        let py = raw_y.clamp(0, u16::MAX as i32) as u16;
+        let (cx, cy) = self.geom.pixel_to_cell(px, py);
 
         if action == 'm' {
             if (cb & WHEEL_INDICATOR) == 0
@@ -948,6 +1059,48 @@ mod tests {
         assert!(matches!(
             &events[4],
             TermEvent::Text { text, bracketed_paste: true } if text == "xy"
+        ));
+    }
+
+    #[test]
+    fn parses_negative_sgr_pixel_mouse_and_split_chunks() {
+        let mut vt = VtInput::new(test_geom());
+        // Dragging into top padding (y < 0), releasing in top padding, leaving via top padding,
+        // and split reads right across ESC / CSI / negative sign, plus DCS immediately before leave.
+        vt.feed(b"\x1b[<32;405;-3M");
+        vt.feed(b"\x1b[");
+        vt.feed(b"<0;405;-");
+        vt.feed(b"3m");
+        vt.feed(b"\x1bP@kitty-cmd{\"herdr\":\"bar\",\"session\":\"dev\",\"tabs\":[]}\x1b\\\x1b[<288;35;-4M");
+        vt.feed(b"\x1b[<32;-12;-5M");
+
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 5, "unexpected events: {events:?}");
+        assert!(matches!(
+            events[0],
+            TermEvent::MouseDrag {
+                x: 40,
+                y: 0,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::MouseUp {
+                x: 40,
+                y: 0,
+                btn: MouseBtn::Left
+            }
+        ));
+        assert!(matches!(events[2], TermEvent::Boss(_)));
+        assert!(matches!(events[3], TermEvent::MouseLeave));
+        assert!(matches!(
+            events[4],
+            TermEvent::MouseDrag {
+                x: 0,
+                y: 0,
+                btn: MouseBtn::Left
+            }
         ));
     }
 }

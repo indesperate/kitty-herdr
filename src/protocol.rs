@@ -13,11 +13,11 @@ where
 
 pub const USER_VAR_HC_ACTION: &str = "hc_act";
 pub const HUB_VIEW_INBOX: &str = "inbox";
-pub const HUB_VIEW_TREE: &str = "tree";
+pub const HUB_VIEW_SESSIONS: &str = "sessions";
 
 pub fn normalize_hub_view(raw: &str) -> &'static str {
-    if raw == HUB_VIEW_TREE {
-        HUB_VIEW_TREE
+    if matches!(raw, HUB_VIEW_SESSIONS | "tree") {
+        HUB_VIEW_SESSIONS
     } else {
         HUB_VIEW_INBOX
     }
@@ -400,7 +400,6 @@ pub struct StatusEntry {
     pub title: String,
     pub msg: String,
     pub session: String,
-    pub tab_title: String,
     pub cwd: String,
     pub window_id: Option<i64>,
     pub hc_id: String,
@@ -639,12 +638,15 @@ mod tests {
             _ => panic!("expected Bar"),
         }
 
-        let snap_json = r#"{"herdr":"snapshot","entries":[],"session_panes":{},"session_tabs":{"s":[{"title":"t","panes":["t1","t2"],"active_hc_id":"t1","splits":{"h":true,"bias":0.5,"one":"t1","two":"t2"}}]},"machines":[["vps","connected"]],"error":"","shown":true,"view":"tree","current_session":"s"}"#;
+        let snap_json = r#"{"herdr":"snapshot","entries":[],"session_panes":{},"session_tabs":{"s":[{"panes":["t1","t2"],"active_hc_id":"t1","splits":{"h":true,"bias":0.5,"one":"t1","two":"t2"}}]},"machines":[["vps","connected"]],"error":"","shown":true,"view":"sessions","current_session":"s"}"#;
         let msg: BossMessage = serde_json::from_str(snap_json).unwrap();
         match msg {
             BossMessage::Snapshot(s) => {
                 assert!(s.shown);
-                assert_eq!(s.view.as_deref(), Some("tree"));
+                assert_eq!(s.view.as_deref(), Some("sessions"));
+                assert_eq!(normalize_hub_view("sessions"), HUB_VIEW_SESSIONS);
+                assert_eq!(normalize_hub_view("tree"), HUB_VIEW_SESSIONS);
+                assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_INBOX);
                 assert_eq!(s.snapshot.current_session, "s");
                 assert_eq!(s.snapshot.session_tabs["s"][0].panes, vec!["t1", "t2"]);
                 assert!(matches!(

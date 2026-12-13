@@ -157,7 +157,6 @@ fn build_osc_group(
     records: &[(String, &serde_json::Map<String, Value>)],
     key_prefix: &str,
     session: &str,
-    tab_title: &str,
     cwd: &str,
     window_id: Option<i64>,
     hc_id: &str,
@@ -217,7 +216,6 @@ fn build_osc_group(
                     .unwrap_or("")
                     .to_owned(),
                 session: session.to_owned(),
-                tab_title: tab_title.to_owned(),
                 cwd: cwd.to_owned(),
                 window_id,
                 hc_id: hc_id.to_owned(),
@@ -475,7 +473,6 @@ pub fn build_status_snapshot(
                 &hc_recs,
                 &key_prefix,
                 &session,
-                tab_title,
                 &cwd,
                 open_wid,
                 addr,
@@ -518,10 +515,17 @@ pub fn build_status_snapshot(
                 .unwrap_or_else(|| "live".to_owned());
             let kind = primary_osc.as_ref().and_then(|p| p.kind.clone());
             let progress = primary_osc.as_ref().and_then(|p| p.progress);
-            let app = primary_osc
-                .as_ref()
-                .map(|p| p.app.clone())
-                .unwrap_or_default();
+            let osc_app = primary_osc.as_ref().map(|p| p.app.as_str()).unwrap_or("");
+            let app = if !osc_app.is_empty() {
+                osc_app.to_owned()
+            } else if primary_osc.is_some()
+                && !cmd.is_empty()
+                && !crate::icons::is_shell_program(&cmd)
+            {
+                cmd.clone()
+            } else {
+                String::new()
+            };
             let msg = primary_osc
                 .as_ref()
                 .map(|p| p.msg.clone())
@@ -554,7 +558,6 @@ pub fn build_status_snapshot(
                     title,
                     msg,
                     session,
-                    tab_title: tab_title.to_owned(),
                     cwd,
                     window_id: open_wid,
                     hc_id: addr.clone(),
@@ -567,9 +570,17 @@ pub fn build_status_snapshot(
 
     for panes in session_panes.values_mut() {
         panes.sort_by(|a, b| {
+            let ta = win_by_hc_id
+                .get(&a.hc_id)
+                .map(|o| o.tab_title.as_str())
+                .unwrap_or("");
+            let tb = win_by_hc_id
+                .get(&b.hc_id)
+                .map(|o| o.tab_title.as_str())
+                .unwrap_or("");
             (!a.is_open())
                 .cmp(&(!b.is_open()))
-                .then_with(|| a.tab_title.cmp(&b.tab_title))
+                .then_with(|| ta.cmp(tb))
                 .then_with(|| a.hc_id.cmp(&b.hc_id))
         });
     }
@@ -684,6 +695,12 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
 /// Extract per-pane `[app, osc_title, cwd]` hints keyed by `hc_id` so Boss Top Bar
 /// never has to parse `snapshot_json` or scan `/proc`.
 pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String; 3]> {
+    let primary_osc = crate::protocol::primary_inbox_entries(&snapshot.entries);
+    let osc_hcs: HashSet<&str> = primary_osc
+        .iter()
+        .map(|e| e.hc_id.as_str())
+        .filter(|hc| !hc.is_empty())
+        .collect();
     let mut meta: HashMap<String, [String; 3]> = HashMap::new();
     for panes in snapshot.session_panes.values() {
         for pane in panes {
@@ -692,7 +709,10 @@ pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String;
             }
             let app = if !pane.app.is_empty() {
                 pane.app.as_str()
-            } else if !pane.title.is_empty() && pane.title != pane.hc_id {
+            } else if !osc_hcs.contains(pane.hc_id.as_str())
+                && !pane.title.is_empty()
+                && pane.title != pane.hc_id
+            {
                 pane.title.as_str()
             } else {
                 ""
@@ -708,7 +728,7 @@ pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String;
             }
         }
     }
-    for entry in crate::protocol::primary_inbox_entries(&snapshot.entries) {
+    for entry in primary_osc {
         if entry.hc_id.is_empty() {
             continue;
         }
@@ -868,6 +888,22 @@ mod tests {
                     "state": "live",
                     "cwd": "/srv/remote/app",
                     "status": {"state": "done", "app": "opencode"}
+                },
+                {
+                    "address": "t5",
+                    "state": "live",
+                    "cwd": "/home/u/kitty-herdr",
+                    "labels": {"kitty_session": "dev"},
+                    "status": {"state": "working", "title": "Running tests"},
+                    "foreground": {"argv": ["cargo", "test"]}
+                },
+                {
+                    "address": "t6",
+                    "state": "live",
+                    "cwd": "/home/u/kitty-herdr",
+                    "labels": {"kitty_session": "dev"},
+                    "status": {"state": "working", "title": "Deploying"},
+                    "foreground": {"argv": ["fish"]}
                 }
             ]
         });
@@ -907,6 +943,22 @@ mod tests {
                 "/srv/remote/app".to_owned()
             ])
         );
+        assert_eq!(
+            meta.get("t5"),
+            Some(&[
+                "cargo test".to_owned(),
+                "Running tests".to_owned(),
+                "/home/u/kitty-herdr".to_owned()
+            ])
+        );
+        assert_eq!(
+            meta.get("t6"),
+            Some(&[
+                String::new(),
+                "Deploying".to_owned(),
+                "/home/u/kitty-herdr".to_owned()
+            ])
+        );
 
         let t1_pane = snap.session_panes["dev"]
             .iter()
@@ -914,5 +966,19 @@ mod tests {
             .unwrap();
         assert_eq!(t1_pane.title, "Fix auth");
         assert_eq!(t1_pane.progress, Some(65));
+
+        let t5_pane = snap.session_panes["dev"]
+            .iter()
+            .find(|p| p.hc_id == "t5")
+            .unwrap();
+        assert_eq!(t5_pane.app, "cargo test");
+        assert_eq!(t5_pane.title, "Running tests");
+
+        let t6_pane = snap.session_panes["dev"]
+            .iter()
+            .find(|p| p.hc_id == "t6")
+            .unwrap();
+        assert_eq!(t6_pane.app, "");
+        assert_eq!(t6_pane.title, "Deploying");
     }
 }

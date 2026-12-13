@@ -1363,7 +1363,7 @@ def main() -> None:
                 has_bars=True,
                 force_push=True,
                 shown=True,
-                view="tree",
+                view="sessions",
                 target_wid=77,
             )
             deadline = time.monotonic() + 2.0
@@ -1371,7 +1371,7 @@ def main() -> None:
                 fake_boss.pump_main_loop(0.05)
             assert pushed_snaps, "expected 1-hop hub_snapshot push from sync_kitty_windows"
             sj, cnt, sh, vw, tw = pushed_snaps[-1]
-            assert len(cnt) == 4 and sh is True and vw == "tree" and tw == 77
+            assert len(cnt) == 4 and sh is True and vw == "sessions" and tw == 77
             assert "work" in json.loads(sj)["session_panes"]
 
             # RAM lookups & planning (0 terminal.list RPCs)

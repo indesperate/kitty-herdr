@@ -31,7 +31,7 @@ struct Cli {
 enum Command {
     /// Run the 2-row top os-window-dock status and tab bar.
     Bar,
-    /// Run the floating Hub overlay (sessions, programs, pane tiles, live peek).
+    /// Run the floating Hub overlay (sessions, inbox, pane tiles, live peek).
     Hub {
         /// Initial focused section in the left column.
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
@@ -67,7 +67,8 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum HubView {
     Inbox,
-    Tree,
+    #[value(alias = "tree")]
+    Sessions,
 }
 
 fn main() -> io::Result<()> {
@@ -77,7 +78,7 @@ fn main() -> io::Result<()> {
         Command::Hub { view } => {
             let v = match view {
                 HubView::Inbox => protocol::HUB_VIEW_INBOX,
-                HubView::Tree => protocol::HUB_VIEW_TREE,
+                HubView::Sessions => protocol::HUB_VIEW_SESSIONS,
             };
             hub::run(v)
         }

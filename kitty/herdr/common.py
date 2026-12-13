@@ -16,7 +16,7 @@ HOME = os.path.expanduser("~")
 HUB_WIDTH_PCT = 80
 HUB_HEIGHT_PCT = 65
 HUB_VIEW_INBOX = "inbox"
-HUB_VIEW_TREE = "tree"
+HUB_VIEW_SESSIONS = "sessions"
 
 _DEFAULT_HISTORY_LINES = 2000
 
@@ -203,7 +203,7 @@ def addr_machine(address: str) -> str | None:
 
 
 def normalize_hub_view(raw: str | None) -> str:
-    return HUB_VIEW_TREE if raw == HUB_VIEW_TREE else HUB_VIEW_INBOX
+    return HUB_VIEW_SESSIONS if raw in (HUB_VIEW_SESSIONS, "tree") else HUB_VIEW_INBOX
 
 
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")

@@ -1,6 +1,6 @@
 use crate::hub::tiles::Tile;
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
+    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
     addr_machine,
 };
 use crate::session::split_session_display;
@@ -45,14 +45,14 @@ pub struct MachineItem {
 #[derive(Debug, Clone)]
 pub struct LeftRow {
     pub key: String,
-    pub pane: &'static str, // HUB_VIEW_TREE | HUB_VIEW_INBOX
+    pub pane: &'static str, // HUB_VIEW_SESSIONS | HUB_VIEW_INBOX
     pub entry: StatusEntry,
     pub digit: Option<usize>,
 }
 
 impl LeftRow {
     pub fn is_session(&self) -> bool {
-        self.pane == HUB_VIEW_TREE
+        self.pane == HUB_VIEW_SESSIONS
     }
 }
 
@@ -144,7 +144,7 @@ pub struct FrameColors {
 
 pub fn frame_colors(active_col: FocusCol, focused_pane: &str, in_normal: bool) -> FrameColors {
     let f_left = in_normal && active_col == FocusCol::Left;
-    let f_sessions = f_left && focused_pane == HUB_VIEW_TREE;
+    let f_sessions = f_left && focused_pane == HUB_VIEW_SESSIONS;
     let f_inbox = f_left && focused_pane == HUB_VIEW_INBOX;
     let f_panes = in_normal && active_col == FocusCol::Panes;
     let (fc, bc) = (T::CYAN, T::BORDER);
@@ -302,7 +302,7 @@ pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow>
     for (i, e) in sess.into_iter().enumerate() {
         rows.push(LeftRow {
             key: e.key.clone(),
-            pane: HUB_VIEW_TREE,
+            pane: HUB_VIEW_SESSIONS,
             entry: e.clone(),
             digit: if i < 9 { Some(i + 1) } else { None },
         });
@@ -421,7 +421,6 @@ pub fn tabs_and_panes_for_row(
                 app: e.app.clone(),
                 title,
                 session: sname.clone(),
-                tab_title: e.tab_title.clone(),
                 cwd: e.cwd.clone(),
                 window_id: e.window_id,
                 hc_id: hc_id.clone(),

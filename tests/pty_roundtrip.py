@@ -187,22 +187,23 @@ def test_bar(bin_path: str) -> None:
             f"expected 2-row focused rail bottom endcap VG_PILL2_BL_RAIL: {rendered!r}"
         )
 
-        # Left-click on bottom half (row 1, py = 30) of session pill at col 3 (px = 35) -> toggle_hub tree.
+        # Left-click on bottom half (row 1, py = 30) of session pill at col 3 (px = 35) -> toggle_hub sessions.
         os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")
         # Wheel up anywhere -> cycle_tab -1.
         os.write(fd, b"\x1b[<64;35;10M")
         _, acts = read_osc_actions(fd, wait_count=2)
-        assert {"action": "toggle_hub", "view": "tree"} in acts, (
+        assert {"action": "toggle_hub", "view": "sessions"} in acts, (
             f"missing toggle_hub from row-1 click: {acts!r}"
         )
         assert {"action": "cycle_tab", "delta": -1} in acts, (
             f"missing cycle_tab: {acts!r}"
         )
 
-        # Tab bar drag-to-reorder on row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint (col 40, px=405), release.
+        # Tab bar drag-to-reorder on row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint
+        # into Kitty's negative top padding (py = -3), release there, and leave into negative top padding (py = -4).
         os.write(fd, b"\x1b[<0;245;30M")
         time.sleep(0.03)
-        os.write(fd, b"\x1b[<32;315;30M\x1b[<32;405;30M\x1b[<0;405;30m")
+        os.write(fd, b"\x1b[<32;315;30M\x1b[<32;405;-3M\x1b[<0;405;-3m\x1b[<288;35;-4M")
         _, acts = read_osc_actions(fd, wait_count=2)
         assert {"action": "focus_tab", "tab_id": 7} in acts, (
             f"missing focus_tab on row-1 drag press: {acts!r}"
@@ -289,7 +290,7 @@ def test_bar(bin_path: str) -> None:
 
 def test_hub(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "hub", "--view", "tree"], rows=24, cols=100, xpx=1000, ypx=480
+        [bin_path, "hub", "--view", "sessions"], rows=24, cols=100, xpx=1000, ypx=480
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -330,7 +331,6 @@ def test_hub(bin_path: str) -> None:
                             "app": "claude",
                             "title": "claude",
                             "session": "dev",
-                            "tab_title": "main",
                             "cwd": "/tmp",
                             "window_id": 10,
                             "hc_id": "t1",
@@ -369,7 +369,7 @@ def test_hub(bin_path: str) -> None:
         os.write(
             fd,
             encode_hub_snapshot_dcs(
-                snap_json, shown=True, view="tree", current_session="dev"
+                snap_json, shown=True, view="sessions", current_session="dev"
             ),
         )
         rendered = read_until_bytes(fd, b"vps", timeout=1.5)

@@ -8,7 +8,7 @@ use crate::hub::model::{
 use crate::hub::state::HubController;
 use crate::hub::tiles::{TileRenderParams, ordered_tile_hc_ids, render_tabs_tiles};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_TREE, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
+    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 pub struct FrameLayout {
     pub hit_map: HitMap,
-    pub tree_scroll: usize,
-    pub agent_scroll: usize,
+    pub sessions_scroll: usize,
+    pub inbox_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
     pub inspected_window_id: Option<i64>,
 }
@@ -159,16 +159,11 @@ fn card_layout(cap: usize, allow_caps: bool) -> (usize, usize) {
     }
 }
 
-fn summary_icon_span(
-    status: &str,
-    bg: Color,
-    frame: usize,
-    seam: Option<Color>,
-) -> Option<Span<'static>> {
+fn summary_icon_span(status: &str, bg: Color, frame: usize) -> Option<Span<'static>> {
     matches!(status, "error" | "blocked" | "working" | "done").then(|| {
         let (g, col) = T::state_glyph(status, frame);
         let bold = matches!(status, "error" | "blocked");
-        T::span_full(format!(" {g}"), Some(col), Some(bg), bold, seam)
+        T::span_styled(format!(" {g}"), Some(col), Some(bg), bold)
     })
 }
 
@@ -185,7 +180,6 @@ fn draw_surface_card(
     label_bold: bool,
     badge: Vec<Span<'static>>,
     bg: Color,
-    seam: Option<Color>,
     min_budget: usize,
     max_y: u16,
 ) -> usize {
@@ -196,17 +190,16 @@ fn draw_surface_card(
         .saturating_sub(T::spans_width(&prefix) + bw + 1)
         .max(min_budget);
     let mut inner = prefix;
-    inner.push(T::span_full(
+    inner.push(T::span_styled(
         T::truncate(label, budget),
         Some(label_fg),
         Some(bg),
         label_bold,
-        seam,
     ));
     if !badge.is_empty() {
         let pad = inner_w.saturating_sub(T::spans_width(&inner) + bw);
         if pad > 0 {
-            inner.push(T::span_full(" ".repeat(pad), None, Some(bg), false, seam));
+            inner.push(T::span_styled(" ".repeat(pad), None, Some(bg), false));
         }
         inner.extend(badge);
     }
@@ -218,7 +211,7 @@ fn draw_surface_card(
             if sy >= max_y {
                 break;
             }
-            T::render_spans(buf, x, sy, width, inner.clone(), Some(bg), seam);
+            T::render_spans(buf, x, sy, width, inner.clone(), Some(bg));
             drawn += 1;
         }
         return drawn;
@@ -238,14 +231,13 @@ fn draw_surface_card(
                     Span::raw(" "),
                 ],
                 None,
-                None,
             );
             drawn += 1;
         }
         if y + 1 < max_y {
-            T::render_spans(buf, x, y + 1, 1, vec![Span::raw(" ")], None, None);
-            T::render_spans(buf, x + 1, y + 1, cw, inner, Some(bg), seam);
-            T::render_spans(buf, x + 1 + cw, y + 1, 1, vec![Span::raw(" ")], None, None);
+            T::render_spans(buf, x, y + 1, 1, vec![Span::raw(" ")], None);
+            T::render_spans(buf, x + 1, y + 1, cw, inner, Some(bg));
+            T::render_spans(buf, x + 1 + cw, y + 1, 1, vec![Span::raw(" ")], None);
             drawn += 1;
         }
         if y + 2 < max_y {
@@ -260,14 +252,13 @@ fn draw_surface_card(
                     Span::raw(" "),
                 ],
                 None,
-                None,
             );
             drawn += 1;
         }
     } else if y < max_y {
-        T::render_spans(buf, x, y, 1, vec![Span::raw(" ")], None, None);
-        T::render_spans(buf, x + 1, y, cw, inner, Some(bg), seam);
-        T::render_spans(buf, x + 1 + cw, y, 1, vec![Span::raw(" ")], None, None);
+        T::render_spans(buf, x, y, 1, vec![Span::raw(" ")], None);
+        T::render_spans(buf, x + 1, y, cw, inner, Some(bg));
+        T::render_spans(buf, x + 1 + cw, y, 1, vec![Span::raw(" ")], None);
         drawn += 1;
     }
     drawn
@@ -300,7 +291,6 @@ fn append_card_close_slot(
     row_hovered: bool,
     delete_hovered: bool,
     bg: Color,
-    seam: Option<Color>,
 ) -> bool {
     if cw < DELETE_MIN_W {
         return false;
@@ -316,11 +306,11 @@ fn append_card_close_slot(
         trim_trailing_space_span(badge);
     }
     badge.push(if delete_hovered {
-        T::span_full(CLOSE_SLOT, Some(T::RED), Some(bg), true, seam)
+        T::span_styled(CLOSE_SLOT, Some(T::RED), Some(bg), true)
     } else if show {
-        T::span_full(CLOSE_SLOT, Some(T::OV1), Some(bg), false, seam)
+        T::span_styled(CLOSE_SLOT, Some(T::OV1), Some(bg), false)
     } else {
-        T::span_full(CLOSE_SLOT_BLANK, None, Some(bg), false, seam)
+        T::span_styled(CLOSE_SLOT_BLANK, None, Some(bg), false)
     });
     true
 }
@@ -368,7 +358,7 @@ fn build_host_pill(
             false,
         ));
     } else if !offline
-        && let Some(st_seg) = summary_icon_span(&m.status, bg, anim_frame, None)
+        && let Some(st_seg) = summary_icon_span(&m.status, bg, anim_frame)
     {
         segs.push(st_seg);
     }
@@ -468,7 +458,7 @@ fn render_host_bar(
             segs.push(Span::raw(" ".repeat(tail)));
         }
     }
-    T::render_spans(buf, 0, y, cols, segs, None, None);
+    T::render_spans(buf, 0, y, cols, segs, None);
 }
 
 fn render_left_pane(
@@ -484,7 +474,7 @@ fn render_left_pane(
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.pane == HUB_VIEW_TREE)
+        .filter(|(_, r)| r.pane == HUB_VIEW_SESSIONS)
         .collect();
     let prog_pairs: Vec<(usize, &LeftRow)> = ctrl
         .rows
@@ -493,18 +483,18 @@ fn render_left_pane(
         .filter(|(_, r)| r.pane == HUB_VIEW_INBOX)
         .collect();
 
-    let in_tree = ctrl.focused_pane == HUB_VIEW_TREE;
+    let in_sessions = ctrl.focused_pane == HUB_VIEW_SESSIONS;
     let left_active = ctrl.focus_col == FocusCol::Left;
     let sess_icon_col = if fc.f_sessions {
         T::CYAN
-    } else if in_tree {
+    } else if in_sessions {
         T::TEXT
     } else {
         T::SURFACE2
     };
     let inbox_icon_col = if fc.f_inbox {
         T::CYAN
-    } else if !in_tree {
+    } else if !in_sessions {
         T::TEXT
     } else {
         T::SURFACE2
@@ -562,7 +552,7 @@ fn render_left_pane(
                 T::ICON_SESSIONS,
                 Some(sess_icon_col),
                 None,
-                in_tree,
+                in_sessions,
             )],
             Vec::new(),
             None,
@@ -572,10 +562,10 @@ fn render_left_pane(
             inbox_box,
             fc.inbox,
             vec![T::span_styled(
-                T::ICON_PROGRAMS,
+                T::ICON_INBOX,
                 Some(inbox_icon_col),
                 None,
-                !in_tree,
+                !in_sessions,
             )],
             Vec::new(),
             None,
@@ -602,7 +592,7 @@ fn render_left_pane(
                 T::ICON_SESSIONS,
                 Some(sess_icon_col),
                 None,
-                in_tree,
+                in_sessions,
             )],
             Vec::new(),
             None,
@@ -623,12 +613,12 @@ fn render_left_pane(
             hit_map.inbox_div_y = Some(div_y);
             let div = icon_rule_spans(
                 inner_w as usize,
-                T::ICON_PROGRAMS,
+                T::ICON_INBOX,
                 inbox_icon_col,
-                !in_tree,
+                !in_sessions,
                 T::DIVIDER,
             );
-            T::render_spans(buf, inner_x, div_y, inner_w, div, None, None);
+            T::render_spans(buf, inner_x, div_y, inner_w, div, None);
             div_y + 1
         } else {
             div_y
@@ -652,8 +642,8 @@ fn render_left_pane(
     let sel_p = prog_pairs
         .iter()
         .position(|(_, r)| r.key == ctrl.selected_key);
-    let t_scr = clamp_scroll(sel_s, ctrl.tree_scroll, sess_pairs.len(), s_vis);
-    let a_scr = clamp_scroll(sel_p, ctrl.agent_scroll, prog_pairs.len(), p_vis);
+    let s_scr = clamp_scroll(sel_s, ctrl.sessions_scroll, sess_pairs.len(), s_vis);
+    let i_scr = clamp_scroll(sel_p, ctrl.inbox_scroll, prog_pairs.len(), p_vis);
 
     let cw = inner_w.saturating_sub(2) as usize;
 
@@ -668,7 +658,6 @@ fn render_left_pane(
         let is_sel = r.key == ctrl.selected_key;
         let row_hovered = r.key == ctrl.hover_left;
         let is_hov = row_hovered && !is_sel;
-        let seam = (card_h == 1).then_some(T::BLACK);
         let can_delete = r.is_session() || !e.hc_id.is_empty();
         let del_hovered = can_delete
             && matches!(
@@ -690,39 +679,36 @@ fn render_left_pane(
                 r.digit,
                 is_sel,
                 is_hov,
-                left_active && in_tree,
+                left_active && in_sessions,
                 bg,
-                seam,
                 T::VG_GUTTER_BAR,
             );
             let has_unseen = session_has_unseen(&e.session, primary_osc);
-            let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
+            let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame)
                 .map(|seg| {
                     let mut b = Vec::new();
                     if has_unseen && (section_area.width as usize) >= 22 {
-                        b.push(T::span_full(
+                        b.push(T::span_styled(
                             " ●",
                             Some(T::pulse_color(sess_st, ctrl.anim_frame)),
                             Some(bg),
                             true,
-                            seam,
                         ));
                     }
                     b.push(seg);
-                    b.push(T::span_full(" ", None, Some(bg), false, seam));
+                    b.push(T::span_styled(" ", None, Some(bg), false));
                     b
                 })
                 .unwrap_or_default();
             let has_delete =
-                append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
+                append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg);
             let (_, short) = split_session_display(&e.session);
             let (att_icon, att_col) = T::attach_icon(is_open);
-            prefix.push(T::span_full(
+            prefix.push(T::span_styled(
                 format!("{att_icon}{}", T::icon_gap(att_icon)),
                 Some(att_col),
                 Some(bg),
                 false,
-                seam,
             ));
             let drawn = draw_surface_card(
                 buf,
@@ -736,7 +722,6 @@ fn render_left_pane(
                 is_open || is_sel,
                 badge,
                 bg,
-                seam,
                 2,
                 limit_y,
             );
@@ -747,9 +732,8 @@ fn render_left_pane(
                 r.digit,
                 is_sel,
                 is_hov,
-                left_active && !in_tree,
+                left_active && !in_sessions,
                 bg,
-                seam,
                 T::VG_GUTTER_BAR,
             );
             let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
@@ -771,19 +755,17 @@ fn render_left_pane(
                 e.hc_id.as_str()
             };
             let mut prefix = gutter;
-            prefix.push(T::span_full(
+            prefix.push(T::span_styled(
                 format!("{g}{}", T::icon_gap(&g)),
                 Some(gc),
                 Some(bg),
                 unseen,
-                seam,
             ));
-            prefix.push(T::span_full(
+            prefix.push(T::span_styled(
                 format!("{pi}{}", T::icon_gap(pi)),
                 Some(pc),
                 Some(bg),
                 false,
-                seam,
             ));
 
             let inner_w = cw.max(4);
@@ -797,19 +779,18 @@ fn render_left_pane(
             let dot_col = T::pulse_color(&e.state, ctrl.anim_frame);
             let mut badge = match (unseen, elapsed.as_deref()) {
                 (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
-                    T::span_full("● ", Some(dot_col), Some(bg), true, seam),
-                    T::span_full(format!("{dur} "), Some(T::SUB0), Some(bg), false, seam),
+                    T::span_styled("● ", Some(dot_col), Some(bg), true),
+                    T::span_styled(format!("{dur} "), Some(T::SUB0), Some(bg), false),
                 ],
                 (true, _) if rem >= want_label.min(4) + 2 => {
-                    vec![T::span_full("● ", Some(dot_col), Some(bg), true, seam)]
+                    vec![T::span_styled("● ", Some(dot_col), Some(bg), true)]
                 }
                 (false, Some(dur)) if rem >= want_label + 1 + dur.len() => {
-                    vec![T::span_full(
+                    vec![T::span_styled(
                         format!("{dur} "),
                         Some(T::OV1),
                         Some(bg),
                         false,
-                        seam,
                     )]
                 }
                 _ => Vec::new(),
@@ -820,17 +801,16 @@ fn render_left_pane(
             {
                 badge.insert(
                     0,
-                    T::span_full(
+                    T::span_styled(
                         format!("{} ", T::donut_glyph(p)),
                         Some(dot_col),
                         Some(bg),
                         false,
-                        seam,
                     ),
                 );
             }
             let has_delete = can_delete
-                && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
+                && append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg);
 
             let emph = is_sel || unseen || T::is_pulsing_state(&e.state);
             let label_fg = if emph {
@@ -852,7 +832,6 @@ fn render_left_pane(
                 emph,
                 badge,
                 bg,
-                seam,
                 1,
                 limit_y,
             );
@@ -886,13 +865,12 @@ fn render_left_pane(
                     T::span_fg("  new session", T::OV1),
                 ],
                 None,
-                None,
             );
         }
     } else {
         let mut cur_y = 0u16;
-        let end = (t_scr + s_vis).min(sess_pairs.len());
-        for &(row_idx, r) in &sess_pairs[t_scr..end] {
+        let end = (s_scr + s_vis).min(sess_pairs.len());
+        for &(row_idx, r) in &sess_pairs[s_scr..end] {
             if sess_area.y + cur_y >= sess_area.bottom() {
                 break;
             }
@@ -914,13 +892,12 @@ fn render_left_pane(
                     T::span_fg(" all clear", T::OV1),
                 ],
                 None,
-                None,
             );
         }
     } else {
         let mut cur_y = 0u16;
-        let end = (a_scr + p_vis).min(prog_pairs.len());
-        for &(row_idx, r) in &prog_pairs[a_scr..end] {
+        let end = (i_scr + p_vis).min(prog_pairs.len());
+        for &(row_idx, r) in &prog_pairs[i_scr..end] {
             if inbox_area.y + cur_y >= inbox_area.bottom() {
                 break;
             }
@@ -928,7 +905,7 @@ fn render_left_pane(
         }
     }
 
-    (t_scr, a_scr)
+    (s_scr, i_scr)
 }
 
 fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
@@ -1044,7 +1021,7 @@ fn resolve_inspected_pane<'a>(
         });
     }
 
-    // 3. In Inbox view, inspect the selected program row directly.
+    // 3. When an Inbox row is selected, inspect it directly.
     if !row.is_session() {
         let hc = row.entry.hc_id.clone();
         return Some(InspectedPane {
@@ -1054,7 +1031,7 @@ fn resolve_inspected_pane<'a>(
         });
     }
 
-    // 4. In Tree view (session selected), auto-inspect the most urgent pane in the session.
+    // 4. When a Session row is selected, auto-inspect the most urgent pane in the session.
     if tile_ids.is_empty() {
         return None;
     }
@@ -1078,25 +1055,21 @@ fn resolve_inspected_pane<'a>(
     })
 }
 
+fn has_active_toast(ctrl: &HubController) -> bool {
+    ctrl.mode == Mode::Normal && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
+}
+
 fn resolve_inspector_prog(inspected: &InspectedPane<'_>) -> Option<((&'static str, Color), String)> {
-    if let Some(e) = inspected.osc {
-        let app = collapse_ws(&e.app);
+    // Prefer explicit app (OSC 7501 app, then foreground command fallback on pane) over titles.
+    for entry in [inspected.osc, inspected.pane].into_iter().flatten() {
+        let app = collapse_ws(&entry.app);
         if !app.is_empty() {
             return Some((T::program_icon(&app), app));
-        }
-        let title = collapse_ws(&e.title);
-        if !title.is_empty() && title != e.hc_id && !T::is_title_dir_path(&title) {
-            let icon = T::program_icon_match_title(&title).unwrap_or((T::ICON_TERM, T::OV1));
-            return Some((icon, title));
         }
     }
-    if let Some(p) = inspected.pane {
-        let app = collapse_ws(&p.app);
-        if !app.is_empty() {
-            return Some((T::program_icon(&app), app));
-        }
-        let title = collapse_ws(&p.title);
-        if !title.is_empty() && title != p.hc_id && !T::is_title_dir_path(&title) {
+    for entry in [inspected.pane, inspected.osc].into_iter().flatten() {
+        let title = collapse_ws(&entry.title);
+        if !title.is_empty() && title != entry.hc_id && !T::is_title_dir_path(&title) {
             let icon = T::program_icon_match_title(&title).unwrap_or((T::ICON_TERM, T::OV1));
             return Some((icon, title));
         }
@@ -1252,6 +1225,7 @@ fn build_inspector(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(fallback_cwd);
+    let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
     let is_open = inspected_wid.is_some();
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
     let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
@@ -1264,8 +1238,14 @@ fn build_inspector(
         if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
             return None;
         }
-        let header_spans =
-            build_inspector_header(width, &inspected.hc_id, is_open, prog_ref, cwd, is_remote);
+        let header_spans = build_inspector_header(
+            width,
+            &inspected.hc_id,
+            is_open,
+            prog_ref,
+            header_cwd,
+            is_remote,
+        );
         let mut out = Vec::new();
         push_peek_tail(
             &mut out,
@@ -1292,8 +1272,14 @@ fn build_inspector(
     } else {
         T::SURFACE2
     };
-    let header_spans =
-        build_inspector_header(width, &inspected.hc_id, is_open, prog_ref, cwd, is_remote);
+    let header_spans = build_inspector_header(
+        width,
+        &inspected.hc_id,
+        is_open,
+        prog_ref,
+        header_cwd,
+        is_remote,
+    );
 
     let card_prefix = || -> Vec<Span<'static>> {
         vec![
@@ -1527,7 +1513,7 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
     let card_w = area.width.saturating_sub(2) as usize;
     if iv.lines.is_empty() {
         if !iv.header_spans.is_empty() {
-            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, None, None);
+            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, None);
         }
         return;
     }
@@ -1537,7 +1523,7 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
     let max_card_lines = (rem as usize).saturating_sub(chrome_rows).max(1);
     let mut sy = area.y;
     if draw_header {
-        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, None, None);
+        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, None);
         sy += 1;
     }
     if use_caps {
@@ -1551,7 +1537,6 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
                 T::card_cap_top(card_w, iv.card_bg),
                 Span::raw(" "),
             ],
-            None,
             None,
         );
         sy += 1;
@@ -1569,7 +1554,6 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
             area.width.saturating_sub(1),
             sl,
             Some(iv.card_bg),
-            None,
         );
         sy += 1;
     }
@@ -1584,7 +1568,6 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
                 T::card_cap_bot(card_w, iv.card_bg),
                 Span::raw(" "),
             ],
-            None,
             None,
         );
     }
@@ -1618,7 +1601,6 @@ fn render_right_details(
             peek_area.y + peek_area.height / 2,
             peek_area.width,
             line,
-            None,
             None,
         );
         return None;
@@ -1808,7 +1790,6 @@ fn render_prompt_modal(
                     ),
                 ],
                 None,
-                None,
             );
         } else {
             T::render_spans(
@@ -1817,7 +1798,6 @@ fn render_prompt_modal(
                 hint_y,
                 content_w,
                 vec![T::span_fg(T::truncate(sub_hint, content_w as usize), T::OV1)],
-                None,
                 None,
             );
         }
@@ -1867,7 +1847,6 @@ fn render_prompt_modal(
         content_w,
         field,
         Some(T::TILE_BG),
-        None,
     );
 
     if btn_y + 1 < modal.bottom() {
@@ -1906,7 +1885,7 @@ fn render_prompt_modal(
             ok_x + ok_w as u16 + 1 + no_w as u16,
             "esc",
         ));
-        T::render_spans(buf, content_x, btn_y, content_w, line, None, None);
+        T::render_spans(buf, content_x, btn_y, content_w, line, None);
     }
 
     let cx = (content_x + 1 + cur_off as u16).min(content_x + content_w.saturating_sub(1));
@@ -1960,7 +1939,6 @@ fn render_confirm_modal(
             content_w,
             vec![T::span_styled(target, Some(T::TEXT), None, true)],
             None,
-            None,
         );
     }
 
@@ -2001,15 +1979,14 @@ fn render_confirm_modal(
             yx + yw as u16 + 1 + nw as u16,
             "n",
         ));
-        T::render_spans(buf, content_x, btn_y, content_w, line, None, None);
+        T::render_spans(buf, content_x, btn_y, content_w, line, None);
     }
 }
 
-/// Floating top-right slide-in toast clipped cleanly inside the outer right frame border.
+/// Floating top-right slide-in toast clipped cleanly inside the Peek glass box.
 fn render_toast(
     buf: &mut Buffer,
-    cols: u16,
-    y: u16,
+    peek_inner: Rect,
     ctrl: &HubController,
     now: Instant,
     hit_map: &mut HitMap,
@@ -2023,7 +2000,12 @@ fn render_toast(
     };
     let joined = collapse_ws(raw_text);
     let clean = T::ensure_pua_spacing(&joined);
-    if clean.is_empty() || cols < 16 || y >= buf.area.bottom().saturating_sub(1) {
+    let y = peek_inner.y;
+    if clean.is_empty()
+        || peek_inner.width < 10
+        || peek_inner.height == 0
+        || y >= buf.area.bottom().saturating_sub(1)
+    {
         return;
     }
 
@@ -2038,12 +2020,16 @@ fn render_toast(
     let accent = T::state_color(st);
     let cap_bg = T::blend(accent, 0.36);
     let bg = T::blend(accent, 0.20);
-    let max_txt = ((cols as usize) / 2)
-        .clamp(10, 46)
-        .min((cols as usize).saturating_sub(9));
-    let txt = T::truncate(&clean, max_txt);
     let (glyph, gcol) = T::state_glyph(st, ctrl.anim_frame);
     let pad = if glyph.ends_with(' ') { "" } else { " " };
+    let chrome_w = 1 + T::display_width(&format!("{glyph}{pad}")) + 1 + 1;
+    let max_txt = (peek_inner.width as usize)
+        .saturating_sub(chrome_w + 1)
+        .min(46);
+    if max_txt == 0 {
+        return;
+    }
+    let txt = T::truncate(&clean, max_txt);
     let segs = vec![
         T::pill_left(cap_bg),
         T::span_styled(
@@ -2056,8 +2042,10 @@ fn render_toast(
         T::pill_right(bg),
     ];
     let toast_w = T::spans_width(&segs) as u16;
-    let right_limit = cols.saturating_sub(1);
-    let settled_x = right_limit.saturating_sub(toast_w + 1).max(1);
+    let right_limit = peek_inner.right();
+    let settled_x = right_limit
+        .saturating_sub(toast_w + 1)
+        .max(peek_inner.x);
     let ease = 1.0 - (1.0 - slide_p).powi(3);
     let slide_cols = ((1.0 - ease) * 8.0).round() as u16;
     let draw_x = settled_x.saturating_add(slide_cols);
@@ -2065,7 +2053,9 @@ fn render_toast(
         return;
     }
     let vis_w = (right_limit - draw_x).min(toast_w);
-    T::render_spans(buf, draw_x, y, vis_w, segs, None, None);
+    let clear_x = draw_x.saturating_sub(1).max(peek_inner.x);
+    T::clear_rect(buf, Rect::new(clear_x, y, right_limit - clear_x, 1));
+    T::render_spans(buf, draw_x, y, vis_w, segs, None);
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }
 
@@ -2108,7 +2098,7 @@ fn render_action_bar(
     if gap > 0 {
         segs.push(Span::raw(" ".repeat(gap)));
     }
-    T::render_spans(buf, 0, bar_y, cols, segs, None, None);
+    T::render_spans(buf, 0, bar_y, cols, segs, None);
 }
 
 pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> FrameLayout {
@@ -2133,13 +2123,12 @@ pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> Frame
                 T::span_fg(T::spinner_glyph(frame), T::state_color("working")),
             ],
             None,
-            None,
         );
     }
     FrameLayout {
         hit_map: HitMap::default(),
-        tree_scroll: 0,
-        agent_scroll: 0,
+        sessions_scroll: 0,
+        inbox_scroll: 0,
         cursor_xy: None,
         inspected_window_id: None,
     }
@@ -2190,6 +2179,7 @@ fn render_frame_at(
     let left_x0 = left_box.x + 1;
     let panes_x0 = panes_box.x + 1;
     let peek_x0 = peek_box.x + 1;
+    let peek_inner = Rect::new(peek_x0, body_y0, peek_w, body_h);
 
     hit_map.left_x0 = left_x0;
     hit_map.left_x1 = left_x0 + left_w;
@@ -2228,7 +2218,7 @@ fn render_frame_at(
         None,
     );
 
-    let (t_scr, a_scr) = render_left_pane(
+    let (s_scr, i_scr) = render_left_pane(
         buf,
         left_box,
         fc,
@@ -2241,7 +2231,7 @@ fn render_frame_at(
     let inspected_window_id = render_right_details(
         buf,
         Rect::new(panes_x0, body_y0, panes_w, body_h),
-        Rect::new(peek_x0, body_y0, peek_w, body_h),
+        peek_inner,
         cur,
         ctrl,
         &primary_osc,
@@ -2261,14 +2251,14 @@ fn render_frame_at(
         render_confirm_modal(buf, area, ctrl, cf, &mut hit_map);
         None
     } else {
-        render_toast(buf, cols, body_y0, ctrl, now, &mut hit_map);
+        render_toast(buf, peek_inner, ctrl, now, &mut hit_map);
         None
     };
 
     FrameLayout {
         hit_map,
-        tree_scroll: t_scr,
-        agent_scroll: a_scr,
+        sessions_scroll: s_scr,
+        inbox_scroll: i_scr,
         cursor_xy,
         inspected_window_id,
     }
@@ -2610,9 +2600,9 @@ mod tests {
         let snap = SnapshotMessage {
             snapshot,
             shown: true,
-            view: Some(HUB_VIEW_TREE.into()),
+            view: Some(HUB_VIEW_SESSIONS.into()),
         };
-        let mut ctrl = HubController::new(HUB_VIEW_TREE);
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
         ctrl.apply_snapshot(snap);
 
         let area = Rect::new(0, 0, 136, 24);
@@ -2621,8 +2611,8 @@ mod tests {
         assert_eq!(layout.inspected_window_id, Some(2));
         ctrl.commit_render(
             layout.hit_map.clone(),
-            layout.tree_scroll,
-            layout.agent_scroll,
+            layout.sessions_scroll,
+            layout.inbox_scroll,
             layout.inspected_window_id,
         );
 
@@ -2771,7 +2761,7 @@ mod tests {
         let mut buf2 = Buffer::empty(area);
         let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l2.inspected_window_id, Some(3));
-        ctrl.commit_render(l2.hit_map, l2.tree_scroll, l2.agent_scroll, l2.inspected_window_id);
+        ctrl.commit_render(l2.hit_map, l2.sessions_scroll, l2.inbox_scroll, l2.inspected_window_id);
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 3,
             lines: vec!["\x1b[1;31merror[E0308]\x1b[0m: mismatched types".into()],
@@ -2792,7 +2782,7 @@ mod tests {
         let mut buf3 = Buffer::empty(area);
         let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l3.inspected_window_id, Some(1));
-        ctrl.commit_render(l3.hit_map, l3.tree_scroll, l3.agent_scroll, l3.inspected_window_id);
+        ctrl.commit_render(l3.hit_map, l3.sessions_scroll, l3.inbox_scroll, l3.inspected_window_id);
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 1,
             lines: vec!["\x1b[32m~/app\x1b[0m ❯ git status".into()],
@@ -2862,7 +2852,7 @@ mod tests {
 
         // Focused working pane renders a single CYAN VG_GUTTER_BAR and neutral TILE_BG Peek card
         // with capsule progress bar, curved sub-agent tree connectors, and radial progress donuts.
-        let mut ctrl = HubController::new("tree");
+        let mut ctrl = HubController::new("sessions");
         assert_eq!(ctrl.anim_frame, 0);
         ctrl.advance_anim();
         assert_eq!(ctrl.anim_frame, 1, "30 FPS Hub advances 1 frame per 33ms tick");
@@ -2946,7 +2936,7 @@ mod tests {
         ctrl.apply_snapshot(SnapshotMessage {
             snapshot: snap,
             shown: true,
-            view: Some(HUB_VIEW_TREE.into()),
+            view: Some(HUB_VIEW_SESSIONS.into()),
         });
         ctrl.focus_col = FocusCol::Panes;
         ctrl.anim_frame = 2;
@@ -3069,11 +3059,11 @@ mod tests {
             current_session: "alpha".into(),
         };
 
-        let mut ctrl = HubController::new(HUB_VIEW_TREE);
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
         ctrl.apply_snapshot(SnapshotMessage {
             snapshot,
             shown: true,
-            view: Some(HUB_VIEW_TREE.into()),
+            view: Some(HUB_VIEW_SESSIONS.into()),
         });
 
         let area = Rect::new(0, 0, 120, 24);
@@ -3239,11 +3229,11 @@ mod tests {
             }],
         );
 
-        let mut ctrl = HubController::new(HUB_VIEW_TREE);
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
         ctrl.apply_snapshot(SnapshotMessage {
             snapshot: snap,
             shown: true,
-            view: Some(HUB_VIEW_TREE.into()),
+            view: Some(HUB_VIEW_SESSIONS.into()),
         });
         ctrl.focus_col = FocusCol::Panes;
 
@@ -3317,5 +3307,109 @@ mod tests {
         .map(|s| s.content.into_owned())
         .collect();
         assert!(hdr_narrow.contains("t1"), "narrow header lost hc_id: {hdr_narrow:?}");
+    }
+
+    #[test]
+    fn toast_clips_inside_peek_box_without_bleed_and_osc_without_app_uses_pane_cmd() {
+        let now_ms = 5_000_000u64;
+        let mut snap = StatusSnapshot::default();
+        snap.entries.push(StatusEntry {
+            section: "session".into(),
+            session: "dev".into(),
+            state: "open".into(),
+            cwd: "/srv/very/long/project/path".into(),
+            ..Default::default()
+        });
+        snap.entries.push(StatusEntry {
+            key: "osc:t1".into(),
+            section: "osc".into(),
+            session: "dev".into(),
+            hc_id: "t1".into(),
+            app: String::new(),
+            title: "Running tests".into(),
+            state: "working".into(),
+            cwd: "/srv/very/long/project/path".into(),
+            window_id: Some(1),
+            status_since_ms: now_ms - 5_000,
+            ..Default::default()
+        });
+        snap.session_panes.insert(
+            "dev".into(),
+            vec![StatusEntry {
+                key: "pane:t1".into(),
+                section: "pane".into(),
+                session: "dev".into(),
+                hc_id: "t1".into(),
+                app: "cargo test".into(),
+                title: "Running tests".into(),
+                state: "working".into(),
+                cwd: "/srv/very/long/project/path".into(),
+                window_id: Some(1),
+                ..Default::default()
+            }],
+        );
+        snap.session_tabs.insert(
+            "dev".into(),
+            vec![TabInfo {
+                active_hc_id: "t1".into(),
+                panes: vec!["t1".into()],
+                ..Default::default()
+            }],
+        );
+
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snap,
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+
+        // 1. Without toast, OSC pane omitting `app` resolves program chip from `pane.app` (`cargo test`)
+        //    and displays the CWD folder chip on the right.
+        let area = Rect::new(0, 0, 120, 22);
+        let mut buf_plain = Buffer::empty(area);
+        let l_plain = render_frame_at(&mut buf_plain, area, &ctrl, now_ms, Instant::now());
+        let peek_x0 = l_plain.hit_map.panes_x1 + 3; // panes right border + 1-col gap + peek left border
+        let hdr_plain = buf_text(
+            &buf_plain,
+            Rect::new(peek_x0, l_plain.hit_map.body_y0, area.width - 1 - peek_x0, 1),
+        );
+        assert!(
+            hdr_plain.contains(crate::icons::ICON_PROG_CARGO.trim())
+                && hdr_plain.contains("cargo test")
+                && hdr_plain.contains("path"),
+            "expected cargo test chip and CWD chip in Inspector header: {hdr_plain:?}"
+        );
+
+        // 2. With a long slide-in toast, toast stays strictly inside peek_inner, clears underlying bg
+        //    so pill endcaps sit on Color::Reset (no PEACH bleed), and Inspector suppresses CWD chip.
+        ctrl.set_toast(
+            "created a very long session notification message that would otherwise cross panes",
+            false,
+        );
+        let settled_now = Instant::now() + Duration::from_secs(1);
+        let mut buf_toast = Buffer::empty(area);
+        let l_toast = render_frame_at(&mut buf_toast, area, &ctrl, now_ms, settled_now);
+        let tr = l_toast.hit_map.toast_rect.expect("toast_rect");
+        assert!(
+            tr.x >= peek_x0 && tr.right() < area.width,
+            "toast leaked outside peek_inner ({peek_x0}..{}): {tr:?}",
+            area.width - 1
+        );
+        assert_eq!(buf_toast[(tr.x, tr.y)].bg, Color::Reset);
+        assert_eq!(buf_toast[(tr.right() - 1, tr.y)].bg, Color::Reset);
+        assert_eq!(
+            buf_toast[(peek_x0 - 1, tr.y)].symbol(),
+            T::VG_FRAME_V.to_string(),
+            "peek left border must stay intact"
+        );
+        let hdr_toast = buf_text(
+            &buf_toast,
+            Rect::new(peek_x0, tr.y, area.width - 1 - peek_x0, 1),
+        );
+        assert!(
+            !hdr_toast.contains(T::ICON_FOLDER.trim()),
+            "CWD folder chip should yield while toast is visible: {hdr_toast:?}"
+        );
     }
 }

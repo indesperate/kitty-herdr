@@ -9,7 +9,6 @@ use unicode_width::UnicodeWidthChar;
 
 // Catppuccin Mocha Glass Minimal palette.
 pub const BASE: Color = Color::Rgb(0x11, 0x11, 0x1b);
-pub const BLACK: Color = Color::Rgb(0x00, 0x00, 0x00);
 pub const TEXT: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
 pub const SUB1: Color = Color::Rgb(0xba, 0xc2, 0xde);
 pub const SUB0: Color = Color::Rgb(0xa6, 0xad, 0xc8);
@@ -31,7 +30,7 @@ pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 pub use crate::icons::{
     ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_CMD, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB,
-    ICON_LOCAL, ICON_OFFLINE, ICON_PLUS, ICON_PROGRAMS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D,
+    ICON_INBOX, ICON_LOCAL, ICON_OFFLINE, ICON_PLUS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D,
     ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token,
     is_shell_program, is_title_dir_path, is_wrapper_cmd_for, program_icon, program_icon_match,
     program_icon_match_title,
@@ -775,7 +774,7 @@ pub fn truncate(text: &str, max_cols: usize) -> String {
 }
 
 /// Render a list of styled spans into `buf` at `(x, y)` clipped to `width`,
-/// padding any remaining cells with `fill_bg` (and optional underline seam).
+/// padding any remaining cells with `fill_bg`.
 pub fn render_spans(
     buf: &mut Buffer,
     x: u16,
@@ -783,7 +782,6 @@ pub fn render_spans(
     width: u16,
     spans: Vec<Span<'static>>,
     fill_bg: Option<Color>,
-    fill_ul: Option<Color>,
 ) {
     if width == 0 || y >= buf.area.bottom() || x >= buf.area.right() {
         return;
@@ -836,9 +834,8 @@ pub fn render_spans(
 
     if used < max_w {
         let pad = " ".repeat(max_w - used);
-        clipped.push(Span::styled(pad, mk_style(None, fill_bg, false, fill_ul)));
+        clipped.push(Span::styled(pad, mk_style(None, fill_bg, false, None)));
     }
-
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
@@ -943,7 +940,7 @@ pub fn draw_glass_frame_with_countdown(
         header_left,
         header_right,
     );
-    render_spans(buf, rect.x, rect.y, rect.width, top, None, None);
+    render_spans(buf, rect.x, rect.y, rect.width, top, None);
 
     let vbar = VG_FRAME_V.to_string();
     for y in rect.y + 1..rect.bottom().saturating_sub(1) {
@@ -954,7 +951,6 @@ pub fn draw_glass_frame_with_countdown(
             1,
             vec![span_fg(vbar.clone(), border_col)],
             None,
-            None,
         );
         if let Some(bg) = inner_bg {
             render_spans(
@@ -964,7 +960,6 @@ pub fn draw_glass_frame_with_countdown(
                 rect.width - 2,
                 Vec::new(),
                 Some(bg),
-                None,
             );
         }
         render_spans(
@@ -974,13 +969,12 @@ pub fn draw_glass_frame_with_countdown(
             1,
             vec![span_fg(vbar.clone(), border_col)],
             None,
-            None,
         );
     }
 
     let bot_y = rect.bottom() - 1;
     let bot = frame_bottom_countdown_row(inner, border_col, countdown_frac);
-    render_spans(buf, rect.x, bot_y, rect.width, bot, None, None);
+    render_spans(buf, rect.x, bot_y, rect.width, bot, None);
 }
 
 /// Draw the shared Catppuccin Glass Minimal precision rounded frame
@@ -1302,20 +1296,13 @@ pub fn card_gutter(
     is_hov: bool,
     section_focused: bool,
     bg: Color,
-    seam: Option<Color>,
     rail_ch: char,
 ) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(2);
     if let Some((rc, bold)) = card_rail_color(is_sel, section_focused) {
-        out.push(span_full(
-            rail_ch.to_string(),
-            Some(rc),
-            Some(bg),
-            bold,
-            seam,
-        ));
+        out.push(span_styled(rail_ch.to_string(), Some(rc), Some(bg), bold));
     } else {
-        out.push(span_full(" ", None, Some(bg), false, seam));
+        out.push(span_styled(" ", None, Some(bg), false));
     }
     match digit {
         Some(d) => {
@@ -1326,10 +1313,10 @@ pub fn card_gutter(
             } else {
                 blend(MAUVE, if section_focused { 0.72 } else { 0.44 })
             };
-            out.push(span_full(format!("{d} "), Some(fg), Some(bg), true, seam));
+            out.push(span_styled(format!("{d} "), Some(fg), Some(bg), true));
         }
         None => {
-            out.push(span_full("  ", None, Some(bg), false, seam));
+            out.push(span_styled("  ", None, Some(bg), false));
         }
     }
     out
@@ -1600,7 +1587,7 @@ mod tests {
     #[test]
     fn pua_width_and_truncation() {
         assert_eq!(display_width(ICON_SESSIONS), 2);
-        assert_eq!(display_width(ICON_PROGRAMS), 2);
+        assert_eq!(display_width(ICON_INBOX), 2);
         assert_eq!(ensure_pua_spacing("\u{f0e8}abc"), "\u{f0e8} abc");
         assert_eq!(ensure_pua_spacing("\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}"), "\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}");
         assert_eq!(char_width('\u{e0b0}'), 1);
@@ -1722,7 +1709,6 @@ mod tests {
             0,
             6,
             vec![Span::raw(" "), top_span, Span::raw(" ")],
-            None,
             None,
         );
         assert_eq!(buf[(0, 0)].symbol(), " ");
@@ -1914,28 +1900,28 @@ mod tests {
         assert_eq!(buf[(7, 2)].symbol(), VG_FRAME_BR.to_string());
 
         // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.
-        let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, None, VG_GUTTER_BAR);
+        let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, VG_GUTTER_BAR);
         assert_eq!(spans_width(&sel_foc), 3);
         assert_eq!(sel_foc[0].content.as_ref(), VG_GUTTER_BAR.to_string());
         assert_eq!(sel_foc[0].style.fg, Some(CYAN));
         assert_eq!(sel_foc[1].content.as_ref(), "1 ");
         assert_eq!(sel_foc[1].style.fg, Some(CYAN));
 
-        let sel_unfoc = card_gutter(Some(1), true, false, false, TILE_BG, None, VG_RAIL_MID);
+        let sel_unfoc = card_gutter(Some(1), true, false, false, TILE_BG, VG_RAIL_MID);
         assert_eq!(spans_width(&sel_unfoc), 3);
         assert_eq!(sel_unfoc[0].content.as_ref(), VG_RAIL_MID.to_string());
         assert_eq!(sel_unfoc[0].style.fg, Some(OV1));
         assert_eq!(sel_unfoc[1].content.as_ref(), "1 ");
         assert_eq!(sel_unfoc[1].style.fg, Some(TEXT));
 
-        let unsel_unfoc = card_gutter(Some(1), false, false, false, TILE_BG, None, VG_GUTTER_BAR);
+        let unsel_unfoc = card_gutter(Some(1), false, false, false, TILE_BG, VG_GUTTER_BAR);
         assert_eq!(spans_width(&unsel_unfoc), 3);
         assert_eq!(unsel_unfoc[0].content.as_ref(), " ");
         assert_eq!(unsel_unfoc[1].content.as_ref(), "1 ");
         assert_eq!(unsel_unfoc[1].style.bg, Some(TILE_BG));
         assert_eq!(unsel_unfoc[1].style.fg, Some(blend(MAUVE, 0.44)));
 
-        let unsel_foc = card_gutter(Some(2), false, false, true, TILE_BG, None, VG_GUTTER_BAR);
+        let unsel_foc = card_gutter(Some(2), false, false, true, TILE_BG, VG_GUTTER_BAR);
         assert_eq!(spans_width(&unsel_foc), 3);
         assert_eq!(unsel_foc[0].content.as_ref(), " ");
         assert_eq!(unsel_foc[1].content.as_ref(), "2 ");

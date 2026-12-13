@@ -227,7 +227,7 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         return vec![
             T::pill_left(bg),
             T::span_styled(
-                T::ICON_PROGRAMS,
+                T::ICON_INBOX,
                 Some(if hovered { T::CYAN } else { T::OV0 }),
                 Some(bg),
                 hovered,
@@ -280,7 +280,7 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     let mut segs = vec![
         T::pill_left(cap_bg),
         T::span_styled(
-            format!("{}{}", T::ICON_PROGRAMS, T::icon_gap(T::ICON_PROGRAMS)),
+            format!("{}{}", T::ICON_INBOX, T::icon_gap(T::ICON_INBOX)),
             Some(if hovered { T::CYAN } else { accent }),
             Some(cap_bg),
             true,
@@ -929,7 +929,7 @@ pub fn render_bar(
         return Vec::new();
     }
     let (line_segs, hits) = layout_bar(area.width as usize, state, hover, dragging_tab_id, frame);
-    T::render_spans(buf, area.x, area.y, area.width, line_segs, None, None);
+    T::render_spans(buf, area.x, area.y, area.width, line_segs, None);
     hits
 }
 

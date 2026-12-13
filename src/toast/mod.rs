@@ -335,7 +335,6 @@ pub fn render_toast(
             area.width,
             vec![T::span_fg(text, T::TEXT)],
             None,
-            None,
         );
         return;
     }
@@ -359,9 +358,7 @@ pub fn render_toast(
     let content_w = area.width.saturating_sub(4);
     let body_y = area.y + 1;
     let body_spans = build_body_spans(state, content_w as usize, inner_bg);
-    T::render_spans(
-        buf, content_x, body_y, content_w, body_spans, inner_bg, None,
-    );
+    T::render_spans(buf, content_x, body_y, content_w, body_spans, inner_bg);
 }
 
 pub fn run() -> io::Result<()> {

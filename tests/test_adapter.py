@@ -150,7 +150,7 @@ class PreviewTests(unittest.TestCase):
         hub = Mock()
         hub.is_float_window.return_value = False
         hub.is_float_visible.return_value = True
-        hub.view_for_os_window.return_value = "tree"
+        hub.view_for_os_window.return_value = "sessions"
         bridge = HubBridge(
             windows,
             hub,
@@ -370,7 +370,7 @@ class BarSplitAndToastTests(unittest.TestCase):
             sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":3500', sent_done)
 
-    def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_apps(self) -> None:
+    def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_meta(self) -> None:
         from herdr.bar.bridge import BarBridge
 
         class FakeTab(list[Any]):

@@ -23,7 +23,7 @@ pub fn is_vg_icon_cp(c: char) -> bool {
 // 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
 
 pub const ICON_SESSIONS: &str = "\u{10005e} ";
-pub const ICON_PROGRAMS: &str = "\u{10005f} ";
+pub const ICON_INBOX: &str = "\u{10005f} ";
 pub const ICON_BELL: &str = "\u{100060} ";
 pub const ICON_LOCAL: &str = "\u{100061} ";
 pub const ICON_REMOTE: &str = "\u{100062} ";
@@ -93,7 +93,7 @@ const VG_ICON_SPECS: &[(u32, &str)] = &[
     // --- 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072) ---
     // ICON_SESSIONS
     (0x10005E, "stroke=2,fg,m 4 0 0 4 2 24.5:M17 16 H21 A1 1 0 0 1 22 17 V21 A1 1 0 0 1 21 22 H17 A1 1 0 0 1 16 21 V17 A1 1 0 0 1 17 16 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M3 16 H7 A1 1 0 0 1 8 17 V21 A1 1 0 0 1 7 22 H3 A1 1 0 0 1 2 21 V17 A1 1 0 0 1 3 16 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M10 2 H14 A1 1 0 0 1 15 3 V7 A1 1 0 0 1 14 8 H10 A1 1 0 0 1 9 7 V3 A1 1 0 0 1 10 2 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3|stroke=2,fg,m 4 0 0 4 2 24.5:M12 12V8"),
-    // ICON_PROGRAMS
+    // ICON_INBOX
     (0x10005F, "stroke=2,fg,m 4 0 0 4 2 24.5:M12 8V4H8|stroke=2,fg,m 4 0 0 4 2 24.5:M6 8 H18 A2 2 0 0 1 20 10 V18 A2 2 0 0 1 18 20 H6 A2 2 0 0 1 4 18 V10 A2 2 0 0 1 6 8 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M2 14h2|stroke=2,fg,m 4 0 0 4 2 24.5:M20 14h2|stroke=2,fg,m 4 0 0 4 2 24.5:M15 13v2|stroke=2,fg,m 4 0 0 4 2 24.5:M9 13v2"),
     // ICON_BELL
     (0x100060, "stroke=2,fg,m 4 0 0 4 2 24.5:M10.268 21a2 2 0 0 0 3.464 0|stroke=2,fg,m 4 0 0 4 2 24.5:M22 8c0-2.3-.8-4.3-2-6|stroke=2,fg,m 4 0 0 4 2 24.5:M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326|stroke=2,fg,m 4 0 0 4 2 24.5:M4 2C2.8 3.7 2 5.7 2 8"),

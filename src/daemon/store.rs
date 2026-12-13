@@ -534,6 +534,30 @@ impl MirrorSync {
             .is_some_and(|s| s.flushing || s.has_pending())
     }
 
+    /// Overlay queued (not-yet-flushed) saves and drops onto a qualified snapshot map so
+    /// completing an earlier batch never regresses optimistic local writes in `detached_cache`.
+    pub fn apply_pending_to_qualified(
+        &self,
+        machine: Option<&str>,
+        snaps: &mut HashMap<String, Value>,
+    ) {
+        let key = Self::machine_key(machine);
+        let Some(slot) = self.slots.get(&key) else {
+            return;
+        };
+        for name in &slot.pending_drops {
+            snaps.remove(name);
+        }
+        for (name, (portable, _)) in &slot.pending_saves {
+            if portable.as_object().is_some_and(|o| o.contains_key("tabs")) {
+                snaps.insert(
+                    name.clone(),
+                    rewrite_snapshot_addresses(portable, key.as_deref(), true),
+                );
+            }
+        }
+    }
+
     pub fn invalidation_gen(&self, machine: Option<&str>) -> u64 {
         let key = Self::machine_key(machine);
         let slot_gen = self
@@ -805,5 +829,26 @@ mod tests {
         // invalidate_all clears all machines.
         sync.invalidate_all();
         assert!(sync.cached_sessions(Some("vps")).is_none());
+    }
+
+    #[test]
+    fn apply_pending_to_qualified_preserves_queued_saves_and_drops() {
+        let mut sync = MirrorSync::default();
+        assert!(sync.enqueue_save(Some("vps"), "alpha", &sample_snap("a", "vps/t1", 1), true, None));
+        let _batch1 = sync.take_batch(Some("vps")).expect("first batch");
+        // Enqueue a second save + a drop while batch1 is in flight.
+        assert!(!sync.enqueue_save(Some("vps"), "alpha", &sample_snap("b", "vps/t2", 2), true, None));
+        assert!(!sync.enqueue_drop(Some("vps"), "stale", None));
+
+        let mut qualified = HashMap::from([
+            ("alpha".to_owned(), sample_snap("a", "vps/t1", 1)),
+            ("stale".to_owned(), sample_snap("x", "vps/t9", 9)),
+            ("keep".to_owned(), sample_snap("k", "vps/t3", 3)),
+        ]);
+        sync.apply_pending_to_qualified(Some("vps"), &mut qualified);
+
+        assert!(!qualified.contains_key("stale"));
+        assert!(qualified.contains_key("keep"));
+        assert_eq!(qualified["alpha"]["tabs"][0]["active_hc_id"], "vps/t2");
     }
 }

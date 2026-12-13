@@ -6,14 +6,14 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 | Token | Hex | Semantic Role |
 |---|---|---|
-| `CYAN` | `#94e2d5` | Focused selection (`VG_GUTTER_BAR`, focused Hub card & Top Bar tab tint, Top Bar focused left rail `VG_PILL2_TL_RAIL`/`BL_RAIL`, & active Hub pane glass box border) |
+| `CYAN` | `#94e2d5` | Focused selection (`VG_GUTTER_BAR`, focused Hub card & Top Bar tab tint, Top Bar focused left rail `VG_PILL2_TL_RAIL`/`BL_RAIL`, & active Hub pane glass box border) & local host icon |
 | `SURFACE0` | `#313244` | Unfocused selection background & local session pill cap |
 | `YELLOW` | `#f9e2af` | `blocked` status (sonar beacon + alert surface tint) & `ICON_CMD` (`kind` icon) |
 | `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete hover |
 | `BLUE` | `#89b4fa` | `working` status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
-| `GREEN` | `#a6e3a1` | `done` status (calm static check), attached chain-link (`VG_ATTACHED`) & local host icon |
+| `GREEN` | `#a6e3a1` | `done` status (calm static check) & attached chain-link (`VG_ATTACHED`) |
 | `MAUVE` | `#cba6f7` | Remote host pill, remote session cap & unboxed shortcut digits `1..9` on unselected Hub cards and inactive Top Bar tabs |
-| `PEACH` | `#fab387` | Folder path chip, empty-session `a` hint & Claude accent fallback |
+| `PEACH` | `#fab387` | Folder path chip, empty-session `a` hint & warm Inspector program chip accents (Claude, Zsh, Git, Cargo, Pi) |
 | `TILE_BG` | `#181825` | Unified default card/tile surface across Sessions, Inbox, Panes, Peek, and inactive Top Bar tabs over Kitty transparent outer glass (`Color::Reset`) |
 | `OV1` / `OV0` | `#7f849c` / `#6c7086` | Detached split-link (`VG_DETACHED`), `idle` state, muted metadata, split-layout map on idle tabs & unfocused `VG_GUTTER_BAR` |
 
@@ -22,7 +22,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 | State | Glyph | Color | Pulse (30 FPS period) | Hub Surface Pulse (`surface_bg` / `status_card_bg`) | Top Bar Inactive Tab | Floating Toast |
 |---|---|---|---|---|---|---|
 | `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | Unified `TILE_BG` + unboxed `MAUVE` digit | Bell (`BLUE`) fallback |
-| `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | Soft pulsing blue surface + orbital spinner + 1-cell donut | Bell (`BLUE`) fallback |
+| `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | Soft pulsing blue surface + orbital spinner + 2-cell donut | Bell (`BLUE`) fallback |
 | `done` | `ICON_CHECK` (`U+100068`, Lucide `fmt=vg`) | `GREEN` | None (static) | Static `TILE_BG` | Unified `TILE_BG` + green `✓` | Green glass border + `✓` + hairline countdown bar |
 | `blocked` | Sonar radar beacon (`U+100020..=U+100027`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `YELLOW` surface + sonar beacon | Yellow glass border + sonar beacon + hairline countdown bar |
 | `error` | Sonar radar beacon (`U+100020..=U+100027`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `RED` surface + sonar beacon | Red glass border + sonar beacon + hairline countdown bar |
@@ -37,7 +37,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 
 ## 4. Layout & Surface Invariants
 
-1. **Glass layering & independent Hub boxes**: Left column (`20%`, max `28`) stacks two independent rounded glass boxes — **Sessions** (`ICON_SESSIONS`) on top and **Inbox** (`ICON_PROGRAMS`) below — alongside **Panes** (`36%`, max `54`) and **Peek** (`44%`), each drawn with `T::draw_glass_frame` (`U+100008..=U+10000D`, `Color::Reset` canvas, 1-col gap at `cols >= 64`). Only the actively focused box's border glows `CYAN`. All Hub cards (Sessions, Inbox, and Panes) share one consistent surface (`TILE_BG`) and 3-cell col-0 rail + unboxed `MAUVE` shortcut-digit grammar (`T::card_gutter`). The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
+1. **Glass layering & independent Hub boxes**: Left column (`20%`, max `28`) stacks two independent rounded glass boxes — **Sessions** (`ICON_SESSIONS`) on top and **Inbox** (`ICON_INBOX`) below — alongside **Panes** (`36%`, max `54`) and **Peek** (`44%`), each drawn with `T::draw_glass_frame` (`U+100008..=U+10000D`, `Color::Reset` canvas, 1-col gap at `cols >= 64`). Only the actively focused box's border glows `CYAN`. All Hub cards (Sessions, Inbox, and Panes) share one consistent surface (`TILE_BG`) and 3-cell col-0 rail + unboxed `MAUVE` shortcut-digit grammar (`T::card_gutter`). The Host Bar (row 0, multi-host) and Action Bar (bottom row) float cleanly above and below with no outer double-box wrapper.
 2. **163-slot Kitty Glyph Protocol (`25a1`, `fmt=vg`) Atlas (`U+100000..=U+1000A2`)**:
    - Registered once per session in `TuiHost::enter` (`reply=0`) and cleared on exit (`GLYPH_PROTOCOL_CLEAR`); animations only swap codepoints and SGR `fg` with zero runtime re-registration.
    - `U+100000..=U+100005`: Multi-row rounded card caps with top glass rim highlight and soft bottom drop shadow (`T::card_cap_top` / `T::card_cap_bot`).
@@ -47,7 +47,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
    - `U+10000F`, `U+100039`: Curved sub-agent tree branch connectors (`VG_TREE_END`, `VG_TREE_TEE`).
    - `U+100010..=U+10001F`: 16-frame Orbital Comet Spinner (`T::spinner_glyph`).
    - `U+100020..=U+100027`: 8-frame Sonar Radar Beacon (`T::sonar_glyph`).
-   - `U+100028..=U+100038`: 17-step Radial Progress Donut (`T::donut_glyph`) used on Top Bar tabs, Hub Programs rows, Hub Pane tiles, and Peek sub-agents.
+   - `U+100028..=U+100038`: 17-step Radial Progress Donut (`T::donut_glyph`) used on Top Bar tabs, Hub Inbox rows, Hub Pane tiles, and Peek sub-agents.
    - `U+10003A..=U+100047`: Sub-cell 1/8-increment capsule progress bar + specular shimmer (`T::progress_bar_spans`) used in Peek.
    - `U+100048..=U+10004F`: Top Bar 1:1 Tab Split-Layout Maps (`2h`, `2v`, `3l`, `3r`, `3t`, `3b`, `4g`, `multi` via `T::split_map_glyph`) shown **only** on non-zoomed Top Bar tabs with `> 1` pane (never on Hub Session rows, which can contain multiple tabs with distinct split trees).
    - `U+100050..=U+100058`: Hairline Floating Toast bottom-border countdown segments (`0/8..=8/8` via `T::draw_glass_frame_with_countdown`).

@@ -320,7 +320,6 @@ fn draw_tile(
                 r.width,
                 vec![T::card_cap_top(tw, bg)],
                 None,
-                None,
             );
             continue;
         }
@@ -331,7 +330,6 @@ fn draw_tile(
                 sy,
                 r.width,
                 vec![T::card_cap_bot(tw, bg)],
-                None,
                 None,
             );
             continue;
@@ -346,7 +344,7 @@ fn draw_tile(
                 Some((rc, bold)) => T::span_styled(rail_ch.to_string(), Some(rc), Some(bg), bold),
                 None => T::span_styled(" ", None, Some(bg), false),
             };
-            T::render_spans(buf, r.x, sy, r.width, vec![edge], Some(bg), None);
+            T::render_spans(buf, r.x, sy, r.width, vec![edge], Some(bg));
             continue;
         }
 
@@ -356,7 +354,6 @@ fn draw_tile(
             is_hovered,
             detail_focus,
             bg,
-            None,
             rail_ch,
         );
         let (icon, icon_col) = if !tile.entry.app.is_empty() {
@@ -460,7 +457,7 @@ fn draw_tile(
             }
             left.extend(tail);
         }
-        T::render_spans(buf, r.x, sy, r.width, left, Some(bg), None);
+        T::render_spans(buf, r.x, sy, r.width, left, Some(bg));
     }
 
     can_delete.then_some((r.y + content_y, r.x + r.width - 3, r.x + r.width))
@@ -572,7 +569,6 @@ pub fn render_tabs_tiles(
                 area.y + cur_y,
                 area.width,
                 vec![T::span_fg("─".repeat(area.width as usize), T::SURFACE0)],
-                None,
                 None,
             );
             cur_y += 1;

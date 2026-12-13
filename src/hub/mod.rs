@@ -35,8 +35,8 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 }
                 ctrl.commit_render(
                     layout.hit_map,
-                    layout.tree_scroll,
-                    layout.agent_scroll,
+                    layout.sessions_scroll,
+                    layout.inbox_scroll,
                     layout.inspected_window_id,
                 );
                 layout.cursor_xy
