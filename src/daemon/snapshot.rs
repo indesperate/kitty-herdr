@@ -516,13 +516,25 @@ pub fn build_status_snapshot(
                 .filter(|p| !p.state.is_empty())
                 .map(|p| p.state.clone())
                 .unwrap_or_else(|| "live".to_owned());
+            let kind = primary_osc.as_ref().and_then(|p| p.kind.clone());
+            let progress = primary_osc.as_ref().and_then(|p| p.progress);
             let app = primary_osc
                 .as_ref()
                 .map(|p| p.app.clone())
                 .unwrap_or_default();
+            let msg = primary_osc
+                .as_ref()
+                .map(|p| p.msg.clone())
+                .unwrap_or_default();
             let pane_since = primary_osc.as_ref().map(|p| p.status_since_ms).unwrap_or(0);
             let pane_unseen = primary_osc.as_ref().is_some_and(|p| p.unseen);
-            let title = if !cmd.is_empty() {
+            let osc_title = primary_osc
+                .as_ref()
+                .map(|p| p.title.as_str())
+                .filter(|s| !s.is_empty());
+            let title = if let Some(ot) = osc_title {
+                ot.to_owned()
+            } else if !cmd.is_empty() {
                 cmd
             } else if let Some(wt) = open_info.filter(|o| !o.window_title.is_empty()) {
                 wt.window_title.clone()
@@ -536,8 +548,11 @@ pub fn build_status_snapshot(
                     key: format!("pane:{addr}"),
                     section: "pane".to_owned(),
                     state,
+                    kind,
+                    progress,
                     app,
                     title,
+                    msg,
                     session,
                     tab_title: tab_title.to_owned(),
                     cwd,
@@ -666,34 +681,59 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
     [errors, blocked, working, done]
 }
 
-/// Extract per-pane foreground app/command hints keyed by `hc_id` so Boss Top Bar
+/// Extract per-pane `[app, osc_title, cwd]` hints keyed by `hc_id` so Boss Top Bar
 /// never has to parse `snapshot_json` or scan `/proc`.
-pub fn snapshot_pane_apps(snapshot: &StatusSnapshot) -> HashMap<String, String> {
-    let mut apps = HashMap::new();
+pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String; 3]> {
+    let mut meta: HashMap<String, [String; 3]> = HashMap::new();
     for panes in snapshot.session_panes.values() {
         for pane in panes {
             if pane.hc_id.is_empty() {
                 continue;
             }
-            let hint = if !pane.app.is_empty() {
+            let app = if !pane.app.is_empty() {
                 pane.app.as_str()
             } else if !pane.title.is_empty() && pane.title != pane.hc_id {
                 pane.title.as_str()
             } else {
                 ""
             };
-            if !hint.is_empty() {
-                apps.insert(pane.hc_id.clone(), hint.to_owned());
+            if !app.is_empty() || !pane.cwd.is_empty() {
+                let slot = meta.entry(pane.hc_id.clone()).or_default();
+                if !app.is_empty() {
+                    slot[0] = app.to_owned();
+                }
+                if !pane.cwd.is_empty() {
+                    slot[2] = pane.cwd.clone();
+                }
             }
         }
     }
-    for entry in &snapshot.entries {
-        if !entry.hc_id.is_empty() && !entry.app.is_empty() {
-            apps.entry(entry.hc_id.clone())
-                .or_insert_with(|| entry.app.clone());
+    for entry in crate::protocol::primary_inbox_entries(&snapshot.entries) {
+        if entry.hc_id.is_empty() {
+            continue;
+        }
+        let osc_title = if !entry.title.is_empty()
+            && entry.title != entry.hc_id
+            && !entry.title.eq_ignore_ascii_case(&entry.app)
+        {
+            entry.title.as_str()
+        } else {
+            ""
+        };
+        if !entry.app.is_empty() || !osc_title.is_empty() || !entry.cwd.is_empty() {
+            let slot = meta.entry(entry.hc_id.clone()).or_default();
+            if slot[0].is_empty() && !entry.app.is_empty() {
+                slot[0] = entry.app.clone();
+            }
+            if !osc_title.is_empty() {
+                slot[1] = osc_title.to_owned();
+            }
+            if slot[2].is_empty() && !entry.cwd.is_empty() {
+                slot[2] = entry.cwd.clone();
+            }
         }
     }
-    apps
+    meta
 }
 
 #[cfg(test)]
@@ -799,22 +839,24 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_pane_apps_extracts_osc_app_and_fg_cmd_without_raw_addr() {
+    fn snapshot_pane_meta_extracts_app_osc_title_and_cwd_without_raw_addr() {
         let listing = json!({
             "machines": [],
             "terminals": [
                 {
                     "address": "t1",
                     "state": "live",
+                    "cwd": "/home/u/kitty-herdr",
                     "labels": {"kitty_session": "dev"},
-                    "status": {"state": "working", "app": "codex"},
+                    "status": {"state": "working", "app": "codex", "title": "Fix auth", "progress": 65},
                     "foreground": {"argv": ["fish"]}
                 },
                 {
                     "address": "t2",
                     "state": "live",
+                    "cwd": "/home/u/kitty-herdr",
                     "labels": {"kitty_session": "dev"},
-                    "foreground": {"argv": ["/usr/bin/nvim", "src/main.rs"]}
+                    "foreground": {"argv": ["/usr/bin/nvim", "src/main.rs"], "cwd": "/home/u/app"}
                 },
                 {
                     "address": "t3",
@@ -824,6 +866,7 @@ mod tests {
                 {
                     "address": "t4",
                     "state": "live",
+                    "cwd": "/srv/remote/app",
                     "status": {"state": "done", "app": "opencode"}
                 }
             ]
@@ -838,10 +881,38 @@ mod tests {
             None,
             None,
         );
-        let apps = snapshot_pane_apps(&snap);
-        assert_eq!(apps.get("t1").map(String::as_str), Some("codex"));
-        assert_eq!(apps.get("t2").map(String::as_str), Some("nvim src/main.rs"));
-        assert!(!apps.contains_key("t3"));
-        assert_eq!(apps.get("t4").map(String::as_str), Some("opencode"));
+        let meta = snapshot_pane_meta(&snap);
+        assert_eq!(
+            meta.get("t1"),
+            Some(&[
+                "codex".to_owned(),
+                "Fix auth".to_owned(),
+                "/home/u/kitty-herdr".to_owned()
+            ])
+        );
+        assert_eq!(
+            meta.get("t2"),
+            Some(&[
+                "nvim src/main.rs".to_owned(),
+                String::new(),
+                "/home/u/app".to_owned()
+            ])
+        );
+        assert!(!meta.contains_key("t3"));
+        assert_eq!(
+            meta.get("t4"),
+            Some(&[
+                "opencode".to_owned(),
+                String::new(),
+                "/srv/remote/app".to_owned()
+            ])
+        );
+
+        let t1_pane = snap.session_panes["dev"]
+            .iter()
+            .find(|p| p.hc_id == "t1")
+            .unwrap();
+        assert_eq!(t1_pane.title, "Fix auth");
+        assert_eq!(t1_pane.progress, Some(65));
     }
 }

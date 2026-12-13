@@ -36,7 +36,7 @@ _PEEK_FLOAT_SPEC = (
     "border-color=#585b70 border-active-color=#94e2d5 "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
-_BAR_DOCK_SPEC = "edge=top size=1 focusable=no"
+_BAR_DOCK_SPEC = "edge=top size=2 focusable=no"
 _TOAST_FLOAT_SPEC = (
     f"size=46x3 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
 )

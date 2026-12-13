@@ -87,7 +87,14 @@ fn attention_priority(state: &str) -> u8 {
 fn is_bar_status_event(etype: &str) -> bool {
     matches!(
         etype,
-        "created" | "status" | "finished" | "removed" | "labels"
+        "created"
+            | "status"
+            | "finished"
+            | "removed"
+            | "labels"
+            | "foreground"
+            | "lost"
+            | "restarted"
     )
 }
 
@@ -1459,9 +1466,9 @@ mod tests {
         assert_eq!(tr.terminal("t1").unwrap()["cols"], 120);
         assert_eq!(tr.terminal("t1").unwrap()["rows"], 40);
 
-        // 8. foreground + terminal_cwd preference
+        // 8. foreground + terminal_cwd preference (must mark bar dirty so Top Bar icons/titles update)
         assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me"));
-        tr.handle_message_at(
+        let fg_acts = tr.handle_message_at(
             &ev_msg(
                 21,
                 "foreground",
@@ -1472,11 +1479,12 @@ mod tests {
             now,
             4600,
         );
+        assert!(fg_acts.contains(&EventAction::UiDirty { bar: true }));
         assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me/app"));
         assert_eq!(tr.terminal("t1").unwrap()["foreground"]["name"], "cargo");
 
-        // 9. lost -> state="live", pid=null, foreground removed, reason/finished_ms set
-        tr.handle_message_at(
+        // 9. lost -> state="live", pid=null, foreground removed, reason/finished_ms set, bar dirty
+        let lost_acts = tr.handle_message_at(
             &ev_msg(
                 22,
                 "lost",
@@ -1487,6 +1495,7 @@ mod tests {
             now,
             4700,
         );
+        assert!(lost_acts.contains(&EventAction::UiDirty { bar: true }));
         let t1_lost = tr.terminal("t1").unwrap();
         assert_eq!(t1_lost["state"], "live");
         assert!(t1_lost["pid"].is_null());
@@ -1495,7 +1504,7 @@ mod tests {
         assert_eq!(t1_lost["finished_ms"], 4700);
         assert_eq!(tr.terminal_cwd("t1").as_deref(), Some("/home/me"));
 
-        // 10. restarted -> replaces full record + emits Restarted
+        // 10. restarted -> replaces full record + emits Restarted + bar dirty
         let r_acts = tr.handle_message_at(
             &ev_msg(
                 23,
@@ -1515,6 +1524,7 @@ mod tests {
             4800,
         );
         assert!(r_acts.contains(&EventAction::Restarted("t1".to_owned())));
+        assert!(r_acts.contains(&EventAction::UiDirty { bar: true }));
         assert_eq!(tr.terminal("t1").unwrap()["pid"], 999);
 
         // 11. finished -> state="finished", no Attention emitted

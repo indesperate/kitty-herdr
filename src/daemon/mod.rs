@@ -14,7 +14,7 @@ use crate::daemon::plan::{
 };
 use crate::daemon::put::{PUT_FILE_TIMEOUT, put_files};
 use crate::daemon::snapshot::{
-    OpenWinInfo, build_status_snapshot, snapshot_counts, snapshot_pane_apps, tab_info_from_snap,
+    OpenWinInfo, build_status_snapshot, snapshot_counts, snapshot_pane_meta, tab_info_from_snap,
 };
 use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
@@ -386,7 +386,7 @@ fn spawn_snapshot_push(shared: Rc<Shared>) {
             "event": "hub_snapshot",
             "snapshot_json": snapshot_json,
             "counts": snapshot_counts(&snapshot),
-            "pane_apps": snapshot_pane_apps(&snapshot),
+            "pane_meta": snapshot_pane_meta(&snapshot),
             "shown": use_shown,
             "view": use_view,
             "target_wid": use_target_wid,

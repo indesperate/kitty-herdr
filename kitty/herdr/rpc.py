@@ -367,7 +367,7 @@ class HcEventSubscriber:
             [str, tuple[int, int, int, int], bool, str | None, int | None], None
         ]
         | None = None,
-        on_pane_apps: Callable[[dict[str, str]], None] | None = None,
+        on_pane_meta: Callable[[dict[str, tuple[str, str, str]]], None] | None = None,
     ) -> None:
         self._client = client
         self._on_attention = on_attention
@@ -375,7 +375,7 @@ class HcEventSubscriber:
         self._on_resync = on_resync
         self._on_ui_dirty = on_ui_dirty
         self._on_hub_snapshot = on_hub_snapshot
-        self._on_pane_apps = on_pane_apps
+        self._on_pane_meta = on_pane_meta
 
     def session_for_addr(self, addr: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -398,14 +398,14 @@ class HcEventSubscriber:
             if self._on_ui_dirty is not None:
                 self._on_ui_dirty(bool(msg.get("bar")))
         elif ev == "hub_snapshot":
-            if self._on_pane_apps is not None and isinstance(
-                raw_apps := msg.get("pane_apps"), dict
+            if self._on_pane_meta is not None and isinstance(
+                raw_meta := msg.get("pane_meta"), dict
             ):
-                self._on_pane_apps(
+                self._on_pane_meta(
                     {
-                        str(k): str(v)
-                        for k, v in raw_apps.items()
-                        if k and v
+                        str(k): (str(v[0]), str(v[1]), str(v[2]))
+                        for k, v in raw_meta.items()
+                        if k and isinstance(v, list) and len(v) == 3
                     }
                 )
             if self._on_hub_snapshot is not None:

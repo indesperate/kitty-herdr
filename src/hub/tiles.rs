@@ -230,6 +230,57 @@ fn layout_tree(node: &SplitNode, rect: Rect, out: &mut Vec<(String, Rect)>, use_
     }
 }
 
+/// Format Hub Panes tile text under Rule 3A (unified with Top Bar):
+/// - OSC 7501 panes: `app · title` (or `app` when title repeats app or is a wrapper cmd)
+/// - Running non-shell foreground programs: live command (`btop`, `gitui`, `nvim src/icons.rs`)
+/// - Idle shells: `shell · short_cwd` (or `short_cwd` when tight)
+fn format_pane_tile_label(entry: &StatusEntry, is_remote: bool, budget: usize) -> String {
+    let app = crate::protocol::collapse_ws(&entry.app);
+    let title = crate::protocol::collapse_ws(&entry.title);
+
+    if !app.is_empty() {
+        let title_distinct = !title.is_empty()
+            && title != entry.hc_id
+            && !title.eq_ignore_ascii_case(&app)
+            && !T::is_wrapper_cmd_for(&title, &app);
+        if title_distinct {
+            let prefix = format!("{} ", app.to_ascii_lowercase());
+            if title.to_ascii_lowercase().starts_with(&prefix) {
+                return title;
+            }
+            return format!("{app} · {title}");
+        }
+        return app;
+    }
+
+    if !title.is_empty() && title != entry.hc_id {
+        if T::is_shell_program(&title) && !entry.cwd.is_empty() {
+            let shell = title.split_whitespace().next().unwrap_or(&title);
+            let cwd_budget = budget.saturating_sub(T::display_width(shell) + 3);
+            if cwd_budget >= 6 {
+                let short = T::short_cwd(&entry.cwd, cwd_budget, is_remote);
+                if !short.is_empty() {
+                    return format!("{shell} · {short}");
+                }
+            }
+            let short = T::short_cwd(&entry.cwd, budget.max(6), is_remote);
+            if !short.is_empty() {
+                return short;
+            }
+        }
+        return title;
+    }
+
+    if !entry.cwd.is_empty() {
+        let short = T::short_cwd(&entry.cwd, budget.max(6), is_remote);
+        if !short.is_empty() {
+            return short;
+        }
+    }
+
+    entry.hc_id.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     buf: &mut Buffer,
@@ -308,12 +359,11 @@ fn draw_tile(
             None,
             rail_ch,
         );
-        let prog_src = if !tile.entry.app.is_empty() {
-            tile.entry.app.as_str()
+        let (icon, icon_col) = if !tile.entry.app.is_empty() {
+            T::program_icon(&tile.entry.app)
         } else {
-            tile.entry.title.as_str()
+            T::program_icon_match_title(&tile.entry.title).unwrap_or((T::ICON_TERM, T::OV1))
         };
-        let (icon, icon_col) = T::program_icon(prog_src);
         let show_badge = is_alert
             && if include_close_slot {
                 tw >= DELETE_RESERVE_W
@@ -386,13 +436,11 @@ fn draw_tile(
         ));
         let tail_w = T::spans_width(&tail);
         let reserve = if tail.is_empty() { 1 } else { tail_w + 1 };
-        let raw_title = if !tile.entry.title.is_empty() {
-            tile.entry.title.as_str()
-        } else {
-            tile.entry.hc_id.as_str()
-        };
         let title_budget = tw.saturating_sub(T::spans_width(&left) + reserve);
-        let title = T::truncate(raw_title, title_budget);
+        let is_remote = crate::protocol::addr_machine(&tile.entry.hc_id).is_some()
+            || crate::session::split_session_display(&tile.session).0.is_some();
+        let raw_title = format_pane_tile_label(&tile.entry, is_remote, title_budget);
+        let title = T::truncate(&raw_title, title_budget);
         if !title.is_empty() {
             left.push(T::span_styled(
                 title,
@@ -692,5 +740,83 @@ mod tests {
         assert_eq!(spatial_move(&tiles, 0, Dir::Down, 5.0), Some(2));
         assert_eq!(spatial_move(&tiles, 3, Dir::Left, 16.0), Some(2));
         assert_eq!(spatial_move(&tiles, 3, Dir::Up, 16.0), Some(1));
+    }
+
+    #[test]
+    fn format_pane_tile_label_unifies_osc_fg_and_idle_shell() {
+        // 1. OSC 7501 pane with distinct title -> `app · title`.
+        let osc_distinct = StatusEntry {
+            hc_id: "t1".into(),
+            app: "claude".into(),
+            title: "Fix push".into(),
+            cwd: "/srv/app".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&osc_distinct, true, 32), "claude · Fix push");
+
+        // 2. OSC 7501 pane whose title already starts with `app ` -> keep clean title without duplication.
+        let osc_prefixed = StatusEntry {
+            hc_id: "t2".into(),
+            app: "claude".into(),
+            title: "claude refactor".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&osc_prefixed, false, 32), "claude refactor");
+
+        // 3. OSC 7501 pane whose title is a wrapper cmd (`oscrun cargo` / `node .../claude`) -> `app` only.
+        let osc_wrapped = StatusEntry {
+            hc_id: "t3".into(),
+            app: "cargo".into(),
+            title: "oscrun cargo test".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&osc_wrapped, false, 32), "cargo");
+
+        let osc_node_wrapped = StatusEntry {
+            hc_id: "t3b".into(),
+            app: "claude".into(),
+            title: "node /usr/local/bin/claude --resume".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&osc_node_wrapped, false, 32), "claude");
+
+        // 4. Non-shell foreground program -> live command (`btop`, `gitui`, `nvim src/icons.rs`).
+        for cmd in ["btop", "gitui", "nvim src/icons.rs"] {
+            let fg = StatusEntry {
+                hc_id: "t4".into(),
+                title: cmd.into(),
+                cwd: "/srv/app".into(),
+                ..Default::default()
+            };
+            assert_eq!(format_pane_tile_label(&fg, true, 32), cmd);
+        }
+
+        // 5. Idle shell with cwd -> `shell · short_cwd`, dropping shell prefix when budget is tight.
+        let idle = StatusEntry {
+            hc_id: "t5".into(),
+            title: "fish".into(),
+            cwd: "/home/alice/kitty-herdr".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pane_tile_label(&idle, true, 32),
+            "fish · ~/kitty-herdr"
+        );
+        let tight = format_pane_tile_label(&idle, true, 12);
+        assert_eq!(tight, "~/kitty-her…");
+
+        // 6. Empty app/title falls back to short_cwd, then hc_id.
+        let cwd_only = StatusEntry {
+            hc_id: "t6".into(),
+            cwd: "/srv/app".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&cwd_only, true, 24), "/srv/app");
+
+        let id_only = StatusEntry {
+            hc_id: "t7".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_pane_tile_label(&id_only, true, 24), "t7");
     }
 }

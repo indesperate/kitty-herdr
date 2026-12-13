@@ -1,6 +1,6 @@
 pub mod ui;
 
-use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar};
+use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar, render_bar_osc66};
 use crate::protocol::{BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_TREE};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use std::collections::HashMap;
@@ -29,6 +29,7 @@ pub struct BarController {
     pub state: BarState,
     pub hover: BarHover,
     pub hits: Vec<BarHit>,
+    pub bar_rows: u16,
     pub drag: Option<TabDrag>,
     pending_move: Option<PendingMove>,
     last_empty_click: Option<Instant>,
@@ -40,6 +41,7 @@ pub struct BarController {
 impl BarController {
     pub fn new() -> Self {
         Self {
+            bar_rows: 2,
             dirty: true,
             ..Self::default()
         }
@@ -150,7 +152,7 @@ impl BarController {
     }
 
     fn update_hover(&mut self, x: u16, y: u16) {
-        let hit = hit_at(&self.hits, x, y);
+        let hit = hit_at(&self.hits, x, y, self.bar_rows);
         let next_hover = match hit {
             Some(h) => BarHover {
                 kind: Some(h.kind),
@@ -244,7 +246,7 @@ impl BarController {
     }
 
     fn handle_mouse_click(&mut self, x: u16, y: u16, btn: MouseBtn, now: Instant) {
-        let hit = hit_at(&self.hits, x, y);
+        let hit = hit_at(&self.hits, x, y, self.bar_rows);
         let Some(h) = hit else {
             self.clear_drag();
             if btn == MouseBtn::Left {
@@ -322,24 +324,44 @@ pub fn run() -> io::Result<()> {
     let mut ctrl = BarController::new();
     let mut frame: usize = 0;
     let mut next_anim: Option<Instant> = None;
+    let mut osc66_buf = String::with_capacity(2048);
+    let mut prev_osc66 = false;
 
     host.emit_action(&BarAction::BarReady)?;
 
     loop {
         if ctrl.dirty {
             let dragging = ctrl.dragging_tab_id();
-            host.draw_frame(|f| {
-                let area = f.area();
-                ctrl.hits = render_bar(
-                    f.buffer_mut(),
-                    area,
+            ctrl.bar_rows = host.geom.rows.clamp(1, 2);
+            if host.geom.rows >= 2 {
+                ctrl.hits = render_bar_osc66(
+                    &mut osc66_buf,
+                    host.geom.cols,
                     &ctrl.state,
                     ctrl.hover,
                     dragging,
                     frame,
                 );
-                None
-            })?;
+                host.write_raw_frame(osc66_buf.as_bytes())?;
+                prev_osc66 = true;
+            } else {
+                if prev_osc66 {
+                    host.terminal.clear()?;
+                    prev_osc66 = false;
+                }
+                host.draw_frame(|f| {
+                    let area = f.area();
+                    ctrl.hits = render_bar(
+                        f.buffer_mut(),
+                        area,
+                        &ctrl.state,
+                        ctrl.hover,
+                        dragging,
+                        frame,
+                    );
+                    None
+                })?;
+            }
             if is_animated(&ctrl.state) {
                 if next_anim.is_none() {
                     next_anim = Some(Instant::now() + ANIM_INTERVAL);
@@ -374,8 +396,8 @@ pub fn run() -> io::Result<()> {
     }
 }
 
-fn hit_at(hits: &[BarHit], x: u16, y: u16) -> Option<BarHit> {
-    if y != 0 {
+fn hit_at(hits: &[BarHit], x: u16, y: u16, bar_rows: u16) -> Option<BarHit> {
+    if y >= bar_rows.max(1) {
         return None;
     }
     hits.iter().copied().find(|h| x >= h.x0 && x < h.x1)
@@ -979,5 +1001,43 @@ mod tests {
         );
         assert!(ctrl.drag.is_none());
         assert_eq!(tab_ids(&ctrl), vec![2]);
+    }
+
+    #[test]
+    fn two_row_bar_hits_both_rows_and_ignores_out_of_bounds() {
+        let t0 = Instant::now();
+        let mut ctrl = BarController::new();
+        ctrl.handle_event(
+            TermEvent::Boss(Box::new(BossMessage::Bar(make_tabs(&[
+                (1, "alpha", true),
+                (2, "beta", false),
+            ])))),
+            t0,
+        );
+        render_into_ctrl(&mut ctrl);
+        assert_eq!(ctrl.bar_rows, 2);
+
+        let (x2_0, _) = tab_pill_range(&ctrl.hits, 2).unwrap();
+
+        // Hover and click on row 1 (bottom half of 2-row pill) hit tab 2 just like row 0.
+        ctrl.handle_event(TermEvent::MouseMove { x: x2_0 + 1, y: 1 }, t0);
+        assert_eq!(ctrl.hover.kind, Some(HitKind::Tab));
+        assert_eq!(ctrl.hover.tab_id, 2);
+        assert!(ctrl.pointer_hand);
+
+        ctrl.handle_event(
+            TermEvent::MouseClick {
+                x: x2_0 + 1,
+                y: 1,
+                btn: MouseBtn::Left,
+            },
+            t0,
+        );
+        assert_eq!(ctrl.take_actions(), vec![BarAction::FocusTab { tab_id: 2 }]);
+
+        // Row 2 is outside a 2-row dock and clears hover.
+        ctrl.handle_event(TermEvent::MouseMove { x: x2_0 + 1, y: 2 }, t0);
+        assert_eq!(ctrl.hover, BarHover::default());
+        assert!(!ctrl.pointer_hand);
     }
 }

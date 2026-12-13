@@ -169,7 +169,10 @@ pub struct BarWindowGroup {
 pub struct BarTab {
     pub tab_id: i64,
     pub title: String,
+    pub pinned_title: bool,
     pub app: String,
+    pub osc_title: String,
+    pub cwd: String,
     pub active: bool,
     pub status: String,
     pub status_text: String,

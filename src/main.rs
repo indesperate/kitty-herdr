@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the 1-row top os-window-dock status and tab bar.
+    /// Run the 2-row top os-window-dock status and tab bar.
     Bar,
     /// Run the floating Hub overlay (sessions, programs, pane tiles, live peek).
     Hub {

@@ -207,6 +207,36 @@ class MockHerdrCore:
             }
             _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
 
+    def push_foreground_event(
+        self,
+        terminal: str,
+        argv: list[str] | None,
+        *,
+        cwd: str | None = None,
+    ) -> None:
+        with self._ev_lock:
+            conn = self._ev_conn
+            assert conn is not None, "events.subscribe has not established a stream"
+            self._ev_seq += 1
+            data: dict[str, Any] = {}
+            if argv is not None:
+                data["pid"] = 777
+                data["name"] = argv[0] if argv else ""
+                data["argv"] = argv
+            if cwd is not None:
+                data["cwd"] = cwd
+            ev = {
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "seq": self._ev_seq,
+                    "type": "foreground",
+                    "terminal": terminal,
+                    "data": data,
+                },
+            }
+            _send_frame(conn, 7, 0, (json.dumps(ev) + "\n").encode("utf-8"))
+
     def close(self) -> None:
         self._stop.set()
         self._thread.join(timeout=2.0)
@@ -860,6 +890,7 @@ def main() -> None:
         attentions: list[dict[str, Any]] = []
         dirty: list[bool] = []
         pushed_snaps: list[tuple[str, tuple[int, int, int, int], bool, str | None, int | None]] = []
+        pushed_meta: list[dict[str, tuple[str, str, str]]] = []
         transport = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
         client = HerdrClient(transport)
         store = WorkspaceStore(client)
@@ -870,6 +901,7 @@ def main() -> None:
             on_hub_snapshot=lambda sj, cnt, sh, vw, tw: pushed_snaps.append(
                 (sj, cnt, sh, vw, tw)
             ),
+            on_pane_meta=pushed_meta.append,
         )
         transport.subscribe(sub.handle_message)
         # Start with KittyPeerMon wakeup (ZERO polling!).
@@ -1454,6 +1486,54 @@ def main() -> None:
             assert srv.terminal_list_calls == list_before_plan, (
                 "plan_recovery_async should run from EventTracker RAM with 0 terminal.list RPCs"
             )
+
+            # 8d. Live `foreground` open/close events push updated pane_meta even when Hub is hidden!
+            pushed_meta.clear()
+            client.sync_kitty_windows(
+                ["work"],
+                {
+                    "t1": {
+                        "window_id": 5,
+                        "tab_title": "code",
+                        "window_title": "nvim",
+                        "session": "work",
+                    }
+                },
+                {},
+                hub_visible=False,
+                has_bars=True,
+                force_push=True,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not pushed_meta:
+                fake_boss.pump_main_loop(0.05)
+            assert pushed_meta, "expected initial bar snapshot with hub_visible=False, has_bars=True"
+            assert pushed_meta[-1].get("t1", ("", "", ""))[1] == "Approve tool", (
+                f"expected osc_title for t1 in pane_meta, got {pushed_meta[-1]!r}"
+            )
+
+            pushed_meta.clear()
+            srv.push_foreground_event(addr, ["gitui"], cwd="/srv/remote/repo")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                meta.get(addr, ("", "", ""))[0] == "gitui" for meta in pushed_meta
+            ):
+                fake_boss.pump_main_loop(0.05)
+            assert any(
+                meta.get(addr) == ("gitui", "", "/srv/remote/repo")
+                for meta in pushed_meta
+            ), f"expected live foreground open push while Hub hidden, got {pushed_meta!r}"
+
+            pushed_meta.clear()
+            srv.push_foreground_event(addr, None)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                meta.get(addr, ("", "", ""))[0] == "fish" for meta in pushed_meta
+            ):
+                fake_boss.pump_main_loop(0.05)
+            assert any(
+                meta.get(addr, ("", "", ""))[0] == "fish" for meta in pushed_meta
+            ), f"expected live foreground close revert push while Hub hidden, got {pushed_meta!r}"
 
             assert not fake_boss.timers, f"expected 0 idle timers at end, got {fake_boss.timers}"
 

@@ -1078,24 +1078,68 @@ fn resolve_inspected_pane<'a>(
     })
 }
 
+fn resolve_inspector_prog(inspected: &InspectedPane<'_>) -> Option<((&'static str, Color), String)> {
+    if let Some(e) = inspected.osc {
+        let app = collapse_ws(&e.app);
+        if !app.is_empty() {
+            return Some((T::program_icon(&app), app));
+        }
+        let title = collapse_ws(&e.title);
+        if !title.is_empty() && title != e.hc_id && !T::is_title_dir_path(&title) {
+            let icon = T::program_icon_match_title(&title).unwrap_or((T::ICON_TERM, T::OV1));
+            return Some((icon, title));
+        }
+    }
+    if let Some(p) = inspected.pane {
+        let app = collapse_ws(&p.app);
+        if !app.is_empty() {
+            return Some((T::program_icon(&app), app));
+        }
+        let title = collapse_ws(&p.title);
+        if !title.is_empty() && title != p.hc_id && !T::is_title_dir_path(&title) {
+            let icon = T::program_icon_match_title(&title).unwrap_or((T::ICON_TERM, T::OV1));
+            return Some((icon, title));
+        }
+    }
+    None
+}
+
 fn build_inspector_header(
     width: usize,
     hc_id: &str,
     is_open: bool,
+    prog: Option<((&'static str, Color), &str)>,
     cwd: &str,
     is_remote: bool,
 ) -> Vec<Span<'static>> {
     let mut left: Vec<Span<'static>> = Vec::new();
-    let hc_max = (width / 2).saturating_sub(8).max(4);
+    let hc_max = if prog.is_some() {
+        (width / 3).saturating_sub(5).clamp(4, 14)
+    } else {
+        (width / 2).saturating_sub(8).max(4)
+    };
     if !hc_id.is_empty() && width >= 14 {
         let (st_icon, st_col) = T::attach_icon(is_open);
         left.push(Span::raw(" "));
         left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
     }
+    let left1_w = T::spans_width(&left);
+
+    if let Some(((p_icon, p_col), p_label)) = prog
+        && !p_label.is_empty()
+    {
+        let right_reserve = if cwd.is_empty() { 1 } else { 12 };
+        let avail_for_prog = width.saturating_sub(left1_w + right_reserve);
+        if avail_for_prog >= 9 {
+            let prog_max = (avail_for_prog - 6).min(18);
+            left.push(Span::raw(" "));
+            left.extend(T::chip_spans(p_icon, &T::truncate(p_label, prog_max), p_col));
+        }
+    }
     let left_w = T::spans_width(&left);
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let cwd_max = width.saturating_sub(left_w + 9);
+    let cwd_max = width.saturating_sub(left_w + 8);
     if !cwd.is_empty() && cwd_max >= 4 {
         let short = T::short_cwd(cwd, cwd_max, is_remote);
         if !short.is_empty() {
@@ -1211,12 +1255,17 @@ fn build_inspector(
     let is_open = inspected_wid.is_some();
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
     let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
+    let prog_owned = resolve_inspector_prog(inspected);
+    let prog_ref = prog_owned
+        .as_ref()
+        .map(|&(icon, ref label)| (icon, label.as_str()));
 
     let Some(e) = inspected.osc else {
         if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
             return None;
         }
-        let header_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
+        let header_spans =
+            build_inspector_header(width, &inspected.hc_id, is_open, prog_ref, cwd, is_remote);
         let mut out = Vec::new();
         push_peek_tail(
             &mut out,
@@ -1243,7 +1292,8 @@ fn build_inspector(
     } else {
         T::SURFACE2
     };
-    let header_spans = build_inspector_header(width, &inspected.hc_id, is_open, cwd, is_remote);
+    let header_spans =
+        build_inspector_header(width, &inspected.hc_id, is_open, prog_ref, cwd, is_remote);
 
     let card_prefix = || -> Vec<Span<'static>> {
         vec![
@@ -3116,5 +3166,156 @@ mod tests {
         let tiny = Rect::new(0, 0, 80, 5);
         let mut tiny_buf = Buffer::empty(tiny);
         let _ = render_frame_at(&mut tiny_buf, tiny, &ctrl, now_ms, Instant::now());
+    }
+
+    #[test]
+    fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
+        let now_ms = 5_000_000u64;
+        let mut snap = StatusSnapshot::default();
+        snap.entries.push(StatusEntry {
+            section: "session".into(),
+            session: "dev".into(),
+            state: "open".into(),
+            cwd: "/srv/repo".into(),
+            ..Default::default()
+        });
+        snap.entries.push(StatusEntry {
+            key: "osc:t2".into(),
+            section: "osc".into(),
+            session: "dev".into(),
+            hc_id: "t2".into(),
+            app: "claude".into(),
+            title: "Fix push".into(),
+            state: "working".into(),
+            msg: "Running checks".into(),
+            cwd: "/srv/repo".into(),
+            window_id: Some(2),
+            status_since_ms: now_ms - 5_000,
+            ..Default::default()
+        });
+        snap.session_panes.insert(
+            "dev".into(),
+            vec![
+                StatusEntry {
+                    key: "pane:t1".into(),
+                    section: "pane".into(),
+                    session: "dev".into(),
+                    hc_id: "t1".into(),
+                    title: "btop".into(),
+                    cwd: "/srv/repo".into(),
+                    window_id: Some(1),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:t2".into(),
+                    section: "pane".into(),
+                    session: "dev".into(),
+                    hc_id: "t2".into(),
+                    app: "claude".into(),
+                    title: "Fix push".into(),
+                    state: "working".into(),
+                    cwd: "/srv/repo".into(),
+                    window_id: Some(2),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:t3".into(),
+                    section: "pane".into(),
+                    session: "dev".into(),
+                    hc_id: "t3".into(),
+                    title: "~/go".into(),
+                    cwd: "/srv/go".into(),
+                    window_id: Some(3),
+                    ..Default::default()
+                },
+            ],
+        );
+        snap.session_tabs.insert(
+            "dev".into(),
+            vec![TabInfo {
+                active_hc_id: "t1".into(),
+                panes: vec!["t1".into(), "t2".into(), "t3".into()],
+                ..Default::default()
+            }],
+        );
+
+        let mut ctrl = HubController::new(HUB_VIEW_TREE);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snap,
+            shown: true,
+            view: Some(HUB_VIEW_TREE.into()),
+        });
+        ctrl.focus_col = FocusCol::Panes;
+
+        // 1. Plain non-OSC `btop` pane shows [attach t1] [btop icon + btop] ... [folder /srv/repo].
+        ctrl.detail_sel_idx = 0;
+        let area = Rect::new(0, 0, 140, 22);
+        let mut buf1 = Buffer::empty(area);
+        let l1 = render_frame_at(&mut buf1, area, &ctrl, now_ms, Instant::now());
+        let right1 = Rect::new(
+            l1.hit_map.panes_x1,
+            l1.hit_map.body_y0,
+            area.width - l1.hit_map.panes_x1,
+            l1.hit_map.body_y1 - l1.hit_map.body_y0,
+        );
+        let txt1 = buf_text(&buf1, right1);
+        let hdr1 = txt1.lines().find(|l| l.contains("t1")).unwrap_or("");
+        assert!(
+            hdr1.contains(T::VG_ATTACHED)
+                && hdr1.contains(crate::icons::ICON_PROG_BTOP.trim())
+                && hdr1.contains("btop")
+                && hdr1.contains("repo"),
+            "expected btop program chip in plain pane Inspector header:\n{txt1}"
+        );
+
+        // 2. OSC 7501 `claude` pane shows [attach t2] [claude icon + claude] ... [folder /srv/repo].
+        ctrl.detail_sel_idx = 1;
+        let mut buf2 = Buffer::empty(area);
+        let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
+        let right2 = Rect::new(
+            l2.hit_map.panes_x1,
+            l2.hit_map.body_y0,
+            area.width - l2.hit_map.panes_x1,
+            l2.hit_map.body_y1 - l2.hit_map.body_y0,
+        );
+        let txt2 = buf_text(&buf2, right2);
+        let hdr2 = txt2.lines().find(|l| l.contains("t2")).unwrap_or("");
+        assert!(
+            hdr2.contains(T::VG_ATTACHED)
+                && hdr2.contains(crate::icons::ICON_PROG_CLAUDE.trim())
+                && hdr2.contains("claude"),
+            "expected claude program chip in OSC pane Inspector header:\n{txt2}"
+        );
+
+        // 3. Directory-path title (`~/go`) does not emit a duplicate or false-matched Go chip.
+        ctrl.detail_sel_idx = 2;
+        let mut buf3 = Buffer::empty(area);
+        let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
+        let right3 = Rect::new(
+            l3.hit_map.panes_x1,
+            l3.hit_map.body_y0,
+            area.width - l3.hit_map.panes_x1,
+            l3.hit_map.body_y1 - l3.hit_map.body_y0,
+        );
+        let txt3 = buf_text(&buf3, right3);
+        let hdr3 = txt3.lines().find(|l| l.contains("t3")).unwrap_or("");
+        assert!(
+            !hdr3.contains(crate::icons::ICON_PROG_GO.trim()),
+            "directory title ~/go must not false-match Go chip:\n{txt3}"
+        );
+
+        // 4. Narrow width degrades gracefully without panicking and keeps hc_id visible.
+        let hdr_narrow: String = build_inspector_header(
+            18,
+            "t1",
+            true,
+            Some((T::program_icon("btop"), "btop")),
+            "/srv/repo",
+            true,
+        )
+        .into_iter()
+        .map(|s| s.content.into_owned())
+        .collect();
+        assert!(hdr_narrow.contains("t1"), "narrow header lost hc_id: {hdr_narrow:?}");
     }
 }

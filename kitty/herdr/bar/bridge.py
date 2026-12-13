@@ -97,75 +97,94 @@ def _tab_active_window(tab: Any, is_float: Callable[[Any], bool]) -> Any | None:
     return None
 
 
-def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
+def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> tuple[str, bool]:
     if name := str(getattr(tab, "name", "") or "").strip():
-        return name
+        return name, True
     active_win = _tab_active_window(tab, is_float)
     if active_win is not None and (
         title := str(getattr(active_win, "title", "") or "").strip()
     ):
-        return title
+        return title, False
     for win in tab:
         if is_float(win):
             continue
         if title := str(getattr(win, "title", "") or "").strip():
-            return title
-    return ""
+            return title, False
+    return "", False
 
 
-def _win_osc_app(win: Any) -> str:
-    ps = getattr(win, "program_status", None)
-    if ps is None:
-        return ""
-    rec = ps.most_urgent()
-    return str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
+PaneMeta = tuple[str, str, str]
 
 
-def _win_app_hint(
-    win: Any,
-    hc_id_fn: Callable[[Any], str | None],
-    hc_pane_apps: dict[str, str],
-) -> str:
-    if app := _win_osc_app(win):
-        return app
-    hc_id = None
-    with suppress(*RECOVERABLE_ERRORS):
-        hc_id = hc_id_fn(win)
-    if hc_id and (hc_app := hc_pane_apps.get(hc_id, "")):
-        return hc_app
-    return ""
-
-
-def _tab_app_info(
+def _tab_pane_meta(
     tab: Any,
     is_float: Callable[[Any], bool],
     hc_id_fn: Callable[[Any], str | None],
-    hc_pane_apps: dict[str, str],
-) -> str:
+    cached_cwd_fn: Callable[[Any], str],
+    hc_pane_meta: dict[str, PaneMeta],
+) -> PaneMeta:
     active_win = _tab_active_window(tab, is_float)
-    if active_win is not None and (
-        hint := _win_app_hint(active_win, hc_id_fn, hc_pane_apps)
-    ):
-        return hint
-    osc_items: list[tuple[str, Any]] = []
-    for win in tab:
-        if is_float(win):
-            continue
+    ordered = (
+        [active_win, *(w for w in tab if not is_float(w) and w is not active_win)]
+        if active_win is not None
+        else [w for w in tab if not is_float(w)]
+    )
+    app = osc_title = cwd = ""
+    best_osc_app: tuple[str, Any] | None = None
+    best_osc_title: tuple[str, Any] | None = None
+    fallback_app = fallback_title = ""
+
+    for win in ordered:
+        hc_id = None
+        with suppress(*RECOVERABLE_ERRORS):
+            hc_id = hc_id_fn(win)
+        hc_app, hc_title, hc_cwd = (
+            hc_pane_meta.get(hc_id, ("", "", "")) if hc_id else ("", "", "")
+        )
+
         ps = getattr(win, "program_status", None)
-        if ps is None:
+        rec = ps.most_urgent() if ps is not None else None
+        w_osc_app = str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
+        raw_t = str(getattr(rec, "title", "") or "").strip() if rec is not None else ""
+        w_osc_title = raw_t if raw_t and raw_t.lower() != w_osc_app.lower() else ""
+
+        local_cwd = ""
+        with suppress(*RECOVERABLE_ERRORS):
+            raw_cwd = cached_cwd_fn(win)
+            if isinstance(raw_cwd, str):
+                local_cwd = raw_cwd.strip()
+        w_cwd = (
+            (hc_cwd or local_cwd)
+            if (hc_id and "/" in hc_id)
+            else (local_cwd or hc_cwd)
+        )
+
+        if win is active_win:
+            app = w_osc_app or hc_app
+            osc_title = w_osc_title or hc_title
+            cwd = w_cwd
+            if app and osc_title and cwd:
+                return app, osc_title, cwd
             continue
-        rec = ps.most_urgent()
-        app = str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
-        if app:
-            osc_items.append((app, ps.rank(rec)))
-    if osc_items:
-        return max(osc_items, key=lambda item: item[1])[0]
-    for win in tab:
-        if is_float(win) or win is active_win:
-            continue
-        if hint := _win_app_hint(win, hc_id_fn, hc_pane_apps):
-            return hint
-    return ""
+
+        if ps is not None and rec is not None:
+            rank = ps.rank(rec)
+            if w_osc_app and (best_osc_app is None or rank > best_osc_app[1]):
+                best_osc_app = (w_osc_app, rank)
+            if w_osc_title and (best_osc_title is None or rank > best_osc_title[1]):
+                best_osc_title = (w_osc_title, rank)
+        if not fallback_app and hc_app:
+            fallback_app = hc_app
+        if not fallback_title and hc_title:
+            fallback_title = hc_title
+        if not cwd and w_cwd:
+            cwd = w_cwd
+
+    return (
+        app or (best_osc_app[0] if best_osc_app else fallback_app),
+        osc_title or (best_osc_title[0] if best_osc_title else fallback_title),
+        cwd,
+    )
 
 
 def _strip_pair_bias(node: Any) -> Any:
@@ -242,7 +261,7 @@ class BarBridge:
         self._ready_wids: set[int] = set()
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._hc_pane_apps: dict[str, str] = {}
+        self._hc_pane_meta: dict[str, PaneMeta] = {}
         self._status_notices: dict[int, str] = {}
         self._cooldown_timer: int | None = None
         self._trailing_os_wids: set[int] = set()
@@ -279,9 +298,9 @@ class BarBridge:
         if changed and self._ready_wids and not self._is_shutting_down():
             self.push_all()
 
-    def on_snapshot_pane_apps(self, pane_apps: dict[str, str]) -> None:
-        changed = pane_apps != self._hc_pane_apps
-        self._hc_pane_apps = pane_apps
+    def on_snapshot_pane_meta(self, pane_meta: dict[str, PaneMeta]) -> None:
+        changed = pane_meta != self._hc_pane_meta
+        self._hc_pane_meta = pane_meta
         if changed and self._ready_wids and not self._is_shutting_down():
             self.push_all()
 
@@ -293,6 +312,7 @@ class BarBridge:
 
     def build_payload_for_tm(self, tm: Any) -> dict[str, Any]:
         is_float = self._hub.is_float_window
+        cached_cwd_fn = getattr(self._windows, "cached_cwd", lambda _w: "")
         key = self._windows.tm_session_key(tm)
         active_tab = getattr(tm, "active_tab", None)
         tabs: list[dict[str, Any]] = []
@@ -306,12 +326,14 @@ class BarBridge:
             )
             main_wids = [int(w.id) for w in tab if not is_float(w)]
             splits, window_groups = _tab_raw_splits(tab, main_wids)
+            title, pinned_title = _tab_display_title(tab, is_float)
+            app, osc_title, cwd = _tab_pane_meta(
+                tab, is_float, self._windows.hc_id, cached_cwd_fn, self._hc_pane_meta
+            )
             entry: dict[str, Any] = {
                 "tab_id": int(tab.id),
-                "title": _tab_display_title(tab, is_float),
-                "app": _tab_app_info(
-                    tab, is_float, self._windows.hc_id, self._hc_pane_apps
-                ),
+                "title": title,
+                "app": app,
                 "active": tab is active_tab,
                 "status": status,
                 "status_text": status_text,
@@ -320,6 +342,12 @@ class BarBridge:
                 "layout": layout_name,
                 "window_ids": main_wids,
             }
+            if pinned_title:
+                entry["pinned_title"] = True
+            if osc_title:
+                entry["osc_title"] = osc_title
+            if cwd:
+                entry["cwd"] = cwd
             if splits is not None:
                 entry["splits"] = splits
             if window_groups:

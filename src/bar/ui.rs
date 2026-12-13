@@ -1,7 +1,12 @@
 use crate::protocol::{BarState, BarTab};
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::Span,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitKind {
@@ -358,6 +363,69 @@ fn fit_tab_body(
     }
 }
 
+fn resolve_tab_icon_and_title(
+    tab: &BarTab,
+    index: usize,
+    is_remote: bool,
+) -> ((&'static str, Color), String) {
+    let raw_title = crate::protocol::collapse_ws(&tab.title);
+    let raw_app = crate::protocol::collapse_ws(&tab.app);
+    let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
+    let raw_cwd = crate::protocol::collapse_ws(&tab.cwd);
+
+    // 0ms fast-path when daemon `app` is absent (unmanaged Kitty tab) or still reports a shell
+    // (e.g. fish already updated OSC 2 to "btop ~" or "gitui ~" right before herdr-core's
+    // 500ms watch_foreground emits "foreground").
+    let fast_title_prog = (!tab.pinned_title
+        && raw_osc_title.is_empty()
+        && (raw_app.is_empty() || T::is_shell_program(&raw_app))
+        && !T::is_shell_program(&raw_title))
+        .then(|| T::program_icon_match_title(&raw_title))
+        .flatten();
+
+    // Rule 2A (Always Show): 41 full-color brand icons when matched, ICON_TERM fallback on every tab.
+    let prog_icon = fast_title_prog
+        .or_else(|| T::program_icon_match(&raw_app))
+        .or_else(|| T::program_icon_match_title(&raw_title))
+        .unwrap_or((T::ICON_TERM, T::OV1));
+
+    // Rule 1A (Smart Unified Text):
+    //   1. Manual tab rename (`pinned_title`)
+    //   2. Live OSC 7501 title
+    //   3. 0ms shell-to-program fast-path command token from live title
+    //   4. Non-shell app / foreground command (`btop`, `gitui`, `nvim src/main.rs`, `claude`)
+    //   5. Idle shell: short cwd (`~/kitty-herdr`) → fallback Kitty title → fallback app
+    //   6. Fallback `"tab N"`
+    let title = if tab.pinned_title && !raw_title.is_empty() {
+        raw_title
+    } else if !raw_osc_title.is_empty() {
+        raw_osc_title
+    } else if fast_title_prog.is_some() {
+        T::first_command_token(&raw_title)
+            .unwrap_or(raw_title.as_str())
+            .to_owned()
+    } else if !raw_app.is_empty() && !T::is_shell_program(&raw_app) {
+        raw_app
+    } else if !raw_cwd.is_empty() {
+        let short = T::short_cwd(&raw_cwd, 28, is_remote);
+        if !short.is_empty() {
+            short
+        } else if !raw_title.is_empty() {
+            raw_title
+        } else {
+            raw_app
+        }
+    } else if !raw_title.is_empty() {
+        raw_title
+    } else if !raw_app.is_empty() {
+        raw_app
+    } else {
+        format!("tab {index}")
+    };
+
+    (prog_icon, title)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_tab_pill(
     tab: &BarTab,
@@ -367,6 +435,7 @@ fn build_tab_pill(
     tab_hovered: bool,
     close_hovered: bool,
     dragging: bool,
+    is_remote: bool,
     frame: usize,
 ) -> (Vec<Span<'static>>, usize, usize) {
     let idx_str = index.to_string();
@@ -436,15 +505,8 @@ fn build_tab_pill(
         );
     }
 
-    let cleaned = crate::protocol::collapse_ws(&tab.title);
-    let title = if cleaned.is_empty() {
-        format!("tab {index}")
-    } else {
-        cleaned
-    };
-    let prog_icon = T::program_icon_match(&tab.app)
-        .or_else(|| T::program_icon_match(&title))
-        .or_else(|| (!tab.app.is_empty()).then_some((T::ICON_TERM, T::OV1)));
+    let (prog_icon, title) = resolve_tab_icon_and_title(tab, index, is_remote);
+    let prog_icon = Some(prog_icon);
     let (status_span, donut_pct) = tab_status_span(tab, frame, body_bg, title_bold, ul);
     let mut suffixes: Vec<TabSuffix> = Vec::new();
     if let Some(pct) = donut_pct {
@@ -565,6 +627,7 @@ fn allocate_tab_widths(
     avail: usize,
     closable: bool,
     gap_w: usize,
+    is_remote: bool,
     frame: usize,
 ) -> Vec<usize> {
     let n = tabs.len();
@@ -586,6 +649,7 @@ fn allocate_tab_widths(
                 false,
                 false,
                 false,
+                is_remote,
                 frame,
             )
             .1
@@ -629,22 +693,22 @@ fn allocate_tab_widths(
     widths
 }
 
-/// Render the 1-row dock bar into `buf` at `area`, returning interactive hit regions.
-pub fn render_bar(
-    buf: &mut Buffer,
-    area: Rect,
+/// Build the logical 1-row bar spans and interactive hit regions for `cols`.
+/// All pill builders, width budgeting, truncation, centering, and column math live here
+/// and are shared identically by both 1-row (`Buffer`) and 2-row (`OSC 66`) renderers.
+fn layout_bar(
+    cols: usize,
     state: &BarState,
     hover: BarHover,
     dragging_tab_id: Option<i64>,
     frame: usize,
-) -> Vec<BarHit> {
-    let cols = area.width as usize;
-    if cols <= 2 || area.height == 0 {
-        T::render_spans(buf, area.x, area.y, area.width, Vec::new(), None, None);
-        return Vec::new();
+) -> (Vec<Span<'static>>, Vec<BarHit>) {
+    if cols <= 2 {
+        return (Vec::new(), Vec::new());
     }
 
     let is_dragging_any = dragging_tab_id.is_some();
+    let is_remote = crate::session::split_session_display(&state.session).0.is_some();
     let mut hits: Vec<BarHit> = Vec::new();
     let max_left = (cols / 3).clamp(10, 34);
     let left_segs = build_session_pill(
@@ -727,7 +791,7 @@ pub fn render_bar(
     };
 
     if !tabs.is_empty() && tabs_avail >= tabs.len() {
-        let tab_widths = allocate_tab_widths(tabs, tabs_avail, closable, gap_w, frame);
+        let tab_widths = allocate_tab_widths(tabs, tabs_avail, closable, gap_w, is_remote, frame);
         for (i, (tab, tw)) in tabs.iter().zip(tab_widths).enumerate() {
             let is_dragging = dragging_tab_id == Some(tab.tab_id);
             let close_hov = !is_dragging_any
@@ -743,6 +807,7 @@ pub fn render_bar(
                 tab_hov,
                 close_hov,
                 is_dragging,
+                is_remote,
                 frame,
             );
             center_items.push(CenterItem {
@@ -857,14 +922,263 @@ pub fn render_bar(
         }
     }
 
+    (line_segs, hits)
+}
+
+/// Render the 1-row dock bar into a Ratatui `Buffer` (used for 1-row fallback & buffer tests).
+pub fn render_bar(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &BarState,
+    hover: BarHover,
+    dragging_tab_id: Option<i64>,
+    frame: usize,
+) -> Vec<BarHit> {
+    if area.height == 0 {
+        return Vec::new();
+    }
+    let (line_segs, hits) = layout_bar(area.width as usize, state, hover, dragging_tab_id, frame);
     T::render_spans(buf, area.x, area.y, area.width, line_segs, None, None);
     hits
+}
+
+/// Render the 2-row dock bar directly into `out` using Kitty's Text Sizing Protocol
+/// (`OSC 66` `s=2:n=1:d=2:v=2`, effective `1.0x` scale vertically centered across 2 rows)
+/// and seamless 2-row rounded pill endcaps (`VG_PILL2_TL/BL/TR/BR`).
+pub fn render_bar_osc66(
+    out: &mut String,
+    cols: u16,
+    state: &BarState,
+    hover: BarHover,
+    dragging_tab_id: Option<i64>,
+    frame: usize,
+) -> Vec<BarHit> {
+    let (line_segs, hits) = layout_bar(cols as usize, state, hover, dragging_tab_id, frame);
+    encode_bar_spans_osc66(out, &line_segs, cols as usize);
+    hits
+}
+
+fn write_sgr_style(out: &mut String, style: Style) {
+    use std::fmt::Write as _;
+    out.push_str("\x1b[0");
+    if style.add_modifier.contains(Modifier::BOLD) {
+        out.push_str(";1");
+    }
+    if style.add_modifier.contains(Modifier::UNDERLINED) {
+        out.push_str(";4");
+    }
+    if let Some(Color::Rgb(r, g, b)) = style.fg {
+        let _ = write!(out, ";38;2;{r};{g};{b}");
+    }
+    if let Some(Color::Rgb(r, g, b)) = style.bg {
+        let _ = write!(out, ";48;2;{r};{g};{b}");
+    }
+    out.push('m');
+    if let Some(Color::Rgb(r, g, b)) = style.underline_color {
+        let _ = write!(out, "\x1b[58:2::{r}:{g}:{b}m");
+    }
+}
+
+fn emit_osc66_text(out: &mut String, text: &str, cols_used: usize) {
+    use std::fmt::Write as _;
+    if text.is_empty() || cols_used == 0 {
+        return;
+    }
+    let w = cols_used.div_ceil(2);
+    if cols_used.is_multiple_of(2) {
+        let _ = write!(out, "\x1b]66;s=2:w={w}:n=1:d=2:v=2;{text}\x1b\\");
+    } else {
+        let _ = write!(
+            out,
+            "\x1b]66;s=2:w={w}:c={cols_used}:n=1:d=2:v=2;{text}\x1b\\"
+        );
+    }
+}
+
+/// Encode logical 1-row styled spans as a 2-row Kitty `OSC 66` (`s=2:n=1:d=2:v=2`) frame.
+/// Every 1-col character advances 1 col, every 2-col `fmt=vg`/PUA/wide glyph advances 2 cols,
+/// and 1-col pill endcaps (`VG_BTN_L`/`VG_BTN_R`) emit seamless 2-row rounded endcaps
+/// (`VG_PILL2_TL/BL`, `VG_PILL2_TR/BR`) matching the full 2-row pill background height.
+pub fn encode_bar_spans_osc66(out: &mut String, spans: &[Span<'_>], cols: usize) {
+    use std::fmt::Write as _;
+    const MAX_ASCII_CHUNK: usize = 14; // s=2, max w=7 -> 14 grid cols
+
+    out.clear();
+    out.push_str("\x1b[0m\x1b[H\x1b[2J");
+    if cols == 0 {
+        return;
+    }
+
+    let mut col = 0usize;
+    let mut cur_style = Style::default();
+    let mut row1_caps: Vec<(usize, char, Style)> = Vec::new();
+    let mut ascii_buf = String::with_capacity(MAX_ASCII_CHUNK);
+
+    let ensure_style = |out: &mut String, cur: &mut Style, style: Style| {
+        if style != *cur {
+            write_sgr_style(out, style);
+            *cur = style;
+        }
+    };
+
+    let flush_ascii = |out: &mut String,
+                       cur: &mut Style,
+                       buf: &mut String,
+                       style: Style,
+                       col: &mut usize| {
+        if buf.is_empty() {
+            return;
+        }
+        let n = buf.len();
+        let transparent_gap = style.bg.is_none()
+            && !style.add_modifier.contains(Modifier::UNDERLINED)
+            && buf.bytes().all(|b| b == b' ');
+        if transparent_gap {
+            if *col + n < cols {
+                let _ = write!(out, "\x1b[{n}C");
+            }
+        } else {
+            ensure_style(out, cur, style);
+            emit_osc66_text(out, buf, n);
+        }
+        *col += n;
+        buf.clear();
+    };
+
+    for span in spans {
+        if col >= cols {
+            break;
+        }
+        let style = span.style;
+        let is_plain_bg =
+            style.bg.is_none() && !style.add_modifier.contains(Modifier::UNDERLINED);
+        let mut chars = span.content.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if col + ascii_buf.len() >= cols {
+                break;
+            }
+            if ch == T::VG_BTN_L || ch == T::VG_BTN_R {
+                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+                if col >= cols {
+                    break;
+                }
+                let (top_ch, bot_ch) = if ch == T::VG_BTN_L {
+                    (T::VG_PILL2_TL, T::VG_PILL2_BL)
+                } else {
+                    (T::VG_PILL2_TR, T::VG_PILL2_BR)
+                };
+                ensure_style(out, &mut cur_style, style);
+                out.push(top_ch);
+                row1_caps.push((col, bot_ch, style));
+                col += 1;
+                continue;
+            }
+            if T::is_vg_wide_icon(ch) {
+                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+                if chars.peek() == Some(&' ') {
+                    if col + 2 > cols {
+                        break;
+                    }
+                    chars.next();
+                    ensure_style(out, &mut cur_style, style);
+                    let _ = write!(out, "\x1b]66;s=2:w=2:c=2:n=1:d=2:v=2;{ch}\x1b\\");
+                    col += 2;
+                } else {
+                    if col >= cols {
+                        break;
+                    }
+                    ensure_style(out, &mut cur_style, style);
+                    let _ = write!(out, "\x1b]66;s=2:w=1:c=1:n=1:d=2:v=2;{ch}\x1b\\");
+                    col += 1;
+                }
+                continue;
+            }
+            if T::is_pua(ch) {
+                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+                if chars.peek() == Some(&' ') {
+                    if col + 2 > cols {
+                        break;
+                    }
+                    chars.next();
+                    ensure_style(out, &mut cur_style, style);
+                    let _ = write!(out, "\x1b]66;s=2:w=1:n=1:d=2:v=2;{ch} \x1b\\");
+                    col += 2;
+                } else {
+                    if col >= cols {
+                        break;
+                    }
+                    ensure_style(out, &mut cur_style, style);
+                    let _ = write!(out, "\x1b]66;s=2:w=1:c=1:n=1:d=2:v=2;{ch}\x1b\\");
+                    col += 1;
+                }
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            let has_combining = chars
+                .peek()
+                .is_some_and(|&next| !next.is_control() && T::char_width(next) == 0);
+            if matches!(ch, ' '..='~') && !has_combining {
+                if is_plain_bg && !ascii_buf.is_empty() {
+                    let prev_sp = ascii_buf.as_bytes()[0] == b' ';
+                    let cur_sp = ch == ' ';
+                    if prev_sp != cur_sp {
+                        flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+                    }
+                }
+                ascii_buf.push(ch);
+                let limit = if is_plain_bg && ascii_buf.as_bytes()[0] == b' ' {
+                    cols - col
+                } else {
+                    MAX_ASCII_CHUNK.min(cols - col)
+                };
+                if ascii_buf.len() >= limit {
+                    flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+                }
+                continue;
+            }
+
+            // Non-ASCII character (or ASCII with combining mark): emit isolated OSC 66 cell
+            // so Kitty picks per-glyph box/fallback fonts without affecting neighboring ASCII.
+            flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+            let cw = T::char_width(ch);
+            if cw == 0 {
+                continue;
+            }
+            if col + cw > cols {
+                break;
+            }
+            let mut cluster = String::new();
+            cluster.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_control() || T::char_width(next) != 0 {
+                    break;
+                }
+                cluster.push(next);
+                chars.next();
+            }
+            ensure_style(out, &mut cur_style, style);
+            emit_osc66_text(out, &cluster, cw);
+            col += cw;
+        }
+        flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+    }
+
+    for (cap_col, bot_ch, style) in row1_caps {
+        let _ = write!(out, "\x1b[2;{}H", cap_col + 1);
+        ensure_style(out, &mut cur_style, style);
+        out.push(bot_ch);
+    }
+    if cur_style != Style::default() {
+        out.push_str("\x1b[0m");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Modifier;
 
     fn sample_bar_state() -> BarState {
         BarState {
@@ -1273,42 +1587,81 @@ mod tests {
     }
 
     #[test]
-    fn renders_foreground_program_icons_for_non_osc_tabs() {
+    fn renders_foreground_program_icons_and_unified_1a_2a_titles() {
         let state = BarState {
-            session: "dev".into(),
+            session: "vps:dev".into(),
             tabs: vec![
+                // 1. OSC 7501 agent with title -> Rule 1A shows osc_title + Claude icon.
                 BarTab {
                     tab_id: 1,
-                    title: "~/code/app".into(),
-                    app: "nvim src/main.rs".into(),
+                    title: "✳ Claude Code".into(),
+                    app: "claude".into(),
+                    osc_title: "Fix push".into(),
+                    cwd: "/srv/app".into(),
                     active: true,
                     ..Default::default()
                 },
+                // 2. Non-shell fg cmd (`btop`) under bash/nu (stale title "bash") -> shows btop icon & "btop".
                 BarTab {
                     tab_id: 2,
-                    title: "repo".into(),
-                    app: "lazygit".into(),
-                    active: false,
+                    title: "bash".into(),
+                    app: "btop".into(),
+                    cwd: "/srv/app".into(),
                     ..Default::default()
                 },
+                // 3. 0ms fast-path: daemon app still "fish" while fish already updated OSC 2 to "gitui ~".
                 BarTab {
                     tab_id: 3,
-                    title: "monitor".into(),
-                    app: "htop".into(),
-                    active: false,
+                    title: "gitui ~/repo".into(),
+                    app: "fish".into(),
+                    cwd: "/srv/repo".into(),
                     ..Default::default()
                 },
+                // 4. Manually renamed tab (`pinned_title: true`) keeps "ops" with Codex icon.
                 BarTab {
                     tab_id: 4,
-                    title: "misc".into(),
-                    app: "custom-cli".into(),
-                    active: false,
+                    title: "ops".into(),
+                    pinned_title: true,
+                    app: "codex".into(),
+                    osc_title: "Approve push".into(),
+                    ..Default::default()
+                },
+                // 5. Idle shell in `/srv/go` -> shows Fish icon + short cwd, NEVER falsely Go!
+                BarTab {
+                    tab_id: 5,
+                    title: "~/go".into(),
+                    app: "fish".into(),
+                    cwd: "/srv/go".into(),
+                    ..Default::default()
+                },
+                // 6. Unknown CLI tool -> Rule 2A always shows ICON_TERM + live cmd text.
+                BarTab {
+                    tab_id: 6,
+                    title: "~/go".into(),
+                    app: "my-cli".into(),
+                    cwd: "/srv/go".into(),
+                    ..Default::default()
+                },
+                // 7. Unmanaged Kitty tab (`app: ""`) running `btop` with live cwd -> shows btop icon & "btop".
+                BarTab {
+                    tab_id: 7,
+                    title: "btop ~/repo".into(),
+                    app: String::new(),
+                    cwd: "/srv/repo".into(),
+                    ..Default::default()
+                },
+                // 8. Unmanaged Kitty tab (`app: ""`) idle at fish shell -> shows Fish icon & short cwd.
+                BarTab {
+                    tab_id: 8,
+                    title: "fish /srv/repo".into(),
+                    app: String::new(),
+                    cwd: "/srv/repo".into(),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
-        let area = Rect::new(0, 0, 140, 1);
+        let area = Rect::new(0, 0, 260, 1);
         let mut buf = Buffer::empty(area);
         let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
         let tab_text = |id: i64| -> String {
@@ -1319,9 +1672,218 @@ mod tests {
             (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
         };
 
-        assert!(tab_text(1).contains(crate::icons::ICON_PROG_NVIM.trim()));
-        assert!(tab_text(2).contains(crate::icons::ICON_PROG_GIT.trim()));
-        assert!(tab_text(3).contains(crate::icons::ICON_PROG_BTOP.trim()));
-        assert!(tab_text(4).contains(T::ICON_TERM.trim()));
+        let t1 = tab_text(1);
+        assert!(t1.contains(crate::icons::ICON_PROG_CLAUDE.trim()), "t1: {t1:?}");
+        assert!(t1.contains("Fix push"), "t1: {t1:?}");
+
+        let t2 = tab_text(2);
+        assert!(t2.contains(crate::icons::ICON_PROG_BTOP.trim()), "t2: {t2:?}");
+        assert!(t2.contains("btop"), "t2: {t2:?}");
+        assert!(!t2.contains("bash"), "t2 should replace stale bash title: {t2:?}");
+
+        let t3 = tab_text(3);
+        assert!(t3.contains(crate::icons::ICON_PROG_GIT.trim()), "t3: {t3:?}");
+        assert!(t3.contains("gitui"), "t3: {t3:?}");
+
+        let t4 = tab_text(4);
+        assert!(t4.contains(crate::icons::ICON_PROG_CODEX.trim()), "t4: {t4:?}");
+        assert!(t4.contains("ops"), "t4: {t4:?}");
+        assert!(!t4.contains("Approve"), "pinned tab name must win: {t4:?}");
+
+        let t5 = tab_text(5);
+        assert!(t5.contains(crate::icons::ICON_PROG_FISH.trim()), "t5: {t5:?}");
+        assert!(!t5.contains(crate::icons::ICON_PROG_GO.trim()), "t5 must not false-match Go: {t5:?}");
+        assert!(t5.contains("/srv/go"), "idle shell should show cwd: {t5:?}");
+
+        let t6 = tab_text(6);
+        assert!(t6.contains(T::ICON_TERM.trim()), "t6 missing ICON_TERM fallback: {t6:?}");
+        assert!(t6.contains("my-cli"), "t6: {t6:?}");
+
+        let t7 = tab_text(7);
+        assert!(t7.contains(crate::icons::ICON_PROG_BTOP.trim()), "t7: {t7:?}");
+        assert!(t7.contains("btop"), "unmanaged running btop should show btop, not cwd: {t7:?}");
+
+        let t8 = tab_text(8);
+        assert!(t8.contains(crate::icons::ICON_PROG_FISH.trim()), "t8: {t8:?}");
+        assert!(t8.contains("/srv/repo"), "unmanaged idle fish should show cwd: {t8:?}");
+    }
+
+    #[test]
+    fn osc66_2row_preserves_exact_column_math_icons_endcaps_and_styles() {
+        let mut st = sample_bar_state();
+        st.status_notice = "↑ Sending file…".into();
+        st.tabs[0].title = "中文title".into();
+        let cols = 120u16;
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, cols, 1));
+        let hits_buf = render_bar(&mut buf, Rect::new(0, 0, cols, 1), &st, BarHover::default(), Some(1), 6);
+
+        let mut raw = String::new();
+        let hits_osc = render_bar_osc66(&mut raw, cols, &st, BarHover::default(), Some(1), 6);
+
+        // Hit regions and column math are 100% identical between 1-row and 2-row renderers.
+        assert_eq!(hits_osc, hits_buf);
+        assert!(raw.starts_with("\x1b[0m\x1b[H\x1b[2J"));
+
+        // Walk the emitted wire stream and verify exact row-0 column accounting & row-1 endcap pairing.
+        let mut row0_col = 0usize;
+        let mut in_row1 = false;
+        let mut row0_caps: Vec<(usize, char)> = Vec::new();
+        let mut row1_caps: Vec<(usize, char)> = Vec::new();
+        let mut cur_row1_col = 0usize;
+        let mut osc66_seqs: Vec<(String, String)> = Vec::new();
+        let mut saw_cyan_ul = false;
+
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b']' => {
+                        let start = i + 2;
+                        let end = raw[start..].find("\x1b\\").expect("unterminated OSC") + start;
+                        let body = &raw[start..end];
+                        let rest = body.strip_prefix("66;").expect("expected OSC 66");
+                        let (meta, text) = rest.split_once(';').expect("OSC 66 metadata;text");
+                        osc66_seqs.push((meta.to_owned(), text.to_owned()));
+                        assert!(!in_row1, "OSC 66 should only be emitted on row 0");
+                        let mut w = 0usize;
+                        let mut c = 0usize;
+                        let mut s = 0usize;
+                        let mut n = 0usize;
+                        let mut d = 0usize;
+                        let mut v = 0usize;
+                        for kv in meta.split(':') {
+                            let (k, val) = kv.split_once('=').unwrap();
+                            let num: usize = val.parse().unwrap();
+                            match k {
+                                "s" => s = num,
+                                "w" => w = num,
+                                "c" => c = num,
+                                "n" => n = num,
+                                "d" => d = num,
+                                "v" => v = num,
+                                other => panic!("unexpected OSC 66 key {other}"),
+                            }
+                        }
+                        assert_eq!((s, n, d, v), (2, 1, 2, 2), "must stay 1.0x centered: {meta}");
+                        assert!((1..=7).contains(&w), "w out of 1..=7 range: {meta}");
+                        let adv = if c > 0 { c } else { s * w };
+                        assert!(adv <= s * w, "c exceeds s*w: {meta}");
+                        row0_col += adv;
+                        i = end + 2;
+                        continue;
+                    }
+                    b'[' => {
+                        let start = i + 2;
+                        let rel_end = raw[start..]
+                            .find(|ch: char| ch.is_ascii_alphabetic())
+                            .expect("unterminated CSI");
+                        let end = start + rel_end;
+                        let cmd = bytes[end] as char;
+                        let params = &raw[start..end];
+                        match cmd {
+                            'C' => {
+                                let step: usize = params.parse().unwrap_or(1);
+                                assert!(!in_row1);
+                                row0_col += step;
+                            }
+                            'H' => {
+                                if let Some((r, c)) = params.split_once(';') {
+                                    let row_1: usize = r.parse().unwrap();
+                                    let col_1: usize = c.parse().unwrap();
+                                    assert_eq!(row_1, 2, "explicit CUP only used for row 1 endcaps");
+                                    in_row1 = true;
+                                    cur_row1_col = col_1 - 1;
+                                }
+                            }
+                            'm' => {
+                                if params == "58:2::148:226:213" {
+                                    saw_cyan_ul = true;
+                                }
+                            }
+                            'J' => {}
+                            other => panic!("unexpected CSI {params}{other}"),
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                    _ => panic!("unexpected ESC sequence at {i}"),
+                }
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            if in_row1 {
+                assert!(ch == T::VG_PILL2_BL || ch == T::VG_PILL2_BR, "unexpected row-1 char: {ch:?}");
+                row1_caps.push((cur_row1_col, ch));
+                cur_row1_col += 1;
+            } else {
+                assert!(ch == T::VG_PILL2_TL || ch == T::VG_PILL2_TR, "unexpected raw row-0 char: {ch:?}");
+                row0_caps.push((row0_col, ch));
+                row0_col += 1;
+            }
+            i += ch.len_utf8();
+        }
+
+        // Row 0 never exceeds cols, and every row-0 pill endcap has an exact matching row-1 bottom half.
+        assert!(row0_col <= cols as usize, "row0_col {row0_col} exceeded {cols}");
+        assert!(!row0_caps.is_empty());
+        assert_eq!(row0_caps.len(), row1_caps.len());
+        for (&(c0, top), &(c1, bot)) in row0_caps.iter().zip(&row1_caps) {
+            assert_eq!(c0, c1, "endcap column mismatch");
+            let want_bot = if top == T::VG_PILL2_TL {
+                T::VG_PILL2_BL
+            } else {
+                T::VG_PILL2_BR
+            };
+            assert_eq!(bot, want_bot);
+        }
+
+        // Verify key OSC 66 emission invariants:
+        // - Dragged tab emits CYAN underline color (SGR 58:2::148:226:213)
+        assert!(saw_cyan_ul, "expected CYAN underline color for dragged tab");
+        // - 2-cell VG icons use `w=2:c=2` (full 2-col width at 1.0x scale)
+        assert!(
+            osc66_seqs
+                .iter()
+                .any(|(m, t)| m == "s=2:w=2:c=2:n=1:d=2:v=2" && t == T::ICON_REMOTE.trim()),
+            "expected w=2:c=2 for 2-cell VG icon: {osc66_seqs:?}"
+        );
+        // - Odd 1-col ASCII ("+") uses `w=1:c=1`
+        assert!(
+            osc66_seqs
+                .iter()
+                .any(|(m, t)| m == "s=2:w=1:c=1:n=1:d=2:v=2" && t == "+"),
+            "expected w=1:c=1 for '+' button: {osc66_seqs:?}"
+        );
+        // - Non-ASCII symbols ("↑", "…") are isolated so they never drag ASCII into fallback fonts
+        assert!(
+            osc66_seqs
+                .iter()
+                .any(|(m, t)| m == "s=2:w=1:c=1:n=1:d=2:v=2" && t == "↑"),
+            "expected isolated w=1:c=1 for '↑': {osc66_seqs:?}"
+        );
+        assert!(
+            osc66_seqs.iter().any(|(_, t)| t.contains("Sending file")),
+            "expected contiguous ASCII run for 'Sending file': {osc66_seqs:?}"
+        );
+        // - CJK wide char ("中") uses `w=1` (2 cols)
+        assert!(
+            osc66_seqs
+                .iter()
+                .any(|(m, t)| m == "s=2:w=1:n=1:d=2:v=2" && t == "中"),
+            "expected w=1 for 2-col CJK char: {osc66_seqs:?}"
+        );
+
+        // Long ASCII run (>14 cols) splits cleanly into <=14-col chunks (max w=7).
+        let mut long_raw = String::new();
+        let long_span = vec![T::span_styled(
+            "abcdefghijklmnop",
+            Some(T::TEXT),
+            Some(T::TILE_BG),
+            false,
+        )];
+        encode_bar_spans_osc66(&mut long_raw, &long_span, 20);
+        assert!(long_raw.contains("\x1b]66;s=2:w=7:n=1:d=2:v=2;abcdefghijklmn\x1b\\"));
+        assert!(long_raw.contains("\x1b]66;s=2:w=1:n=1:d=2:v=2;op\x1b\\"));
     }
 }

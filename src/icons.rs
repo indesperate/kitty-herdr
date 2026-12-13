@@ -175,7 +175,7 @@ const VG_ICON_SPECS: &[(u32, &str)] = &[
     // ICON_PROG_MPV (Official 4-Tone MPV)
     (0x100086, "fill=nonzero,#e5e5e5,m 1.4375 0 0 1.4375 4 -1394.27066:M4.05 1020.3622 A27.95 27.95 0 1 0 59.95 1020.3622 A27.95 27.95 0 1 0 4.05 1020.3622 Z|fill=nonzero,#672168,m 1.4375 0 0 1.4375 4 -1394.27066:M6.78 1019.51 A25.95 25.95 0 1 0 58.68 1019.51 A25.95 25.95 0 1 0 6.78 1019.51 Z|fill=nonzero,#420143,m 1.4375 0 0 1.4375 4 -1394.27066:M14.22 1017.8 A20 20 0 1 0 54.22 1017.8 A20 20 0 1 0 14.22 1017.8 Z|fill=nonzero,#dddbdd,m 1.4375 0 0 1.4375 4 -1394.27066:M18.78 1020.48 A12.85 12.85 0 1 0 44.48 1020.48 A12.85 12.85 0 1 0 18.78 1020.48 Z|fill=nonzero,#691f69,m 1.4375 0 0 1.4375 4 -1394.27066:m 28.374,1014.709 0,11.45 9.216,-5.865 z"),
     // ICON_PROG_BTOP (Tri-Color Speed Gauge)
-    (0x100087, "stroke=2.8/round/miter,#4ade80,m 3.83333 0 0 3.83333 4 26.5:M3.5 17.5a9.5 9.5 0 0 1 5.2-11.2|stroke=2.8/round/miter,#fbbf24,m 3.83333 0 0 3.83333 4 26.5:M9.6 5.9a9.5 9.5 0 0 1 4.8 0|stroke=2.8/round/miter,#f87171,m 3.83333 0 0 3.83333 4 26.5:M15.3 6.3a9.5 9.5 0 0 1 5.2 11.2|fill=nonzero,#000000,m 3.83333 0 0 3.83333 4 26.5:M12 16.5 16.8 10.2|stroke=2.2/round/miter,#f4f4f5,m 3.83333 0 0 3.83333 4 26.5:M12 16.5 16.8 10.2|fill=nonzero,#38bdf8,m 3.83333 0 0 3.83333 4 26.5:M9.7 16.5 A2.3 2.3 0 1 0 14.3 16.5 A2.3 2.3 0 1 0 9.7 16.5 Z"),
+    (0x100087, "stroke=2.8/round/miter,#4ade80,m 3.83333 0 0 3.83333 4 26.5:M3.5 17.5a9.5 9.5 0 0 1 5.2-11.2|stroke=2.8/round/miter,#fbbf24,m 3.83333 0 0 3.83333 4 26.5:M9.6 5.9a9.5 9.5 0 0 1 4.8 0|stroke=2.8/round/miter,#f87171,m 3.83333 0 0 3.83333 4 26.5:M15.3 6.3a9.5 9.5 0 0 1 5.2 11.2|stroke=2.2/round/miter,#f4f4f5,m 3.83333 0 0 3.83333 4 26.5:M12 16.5 16.8 10.2|fill=nonzero,#38bdf8,m 3.83333 0 0 3.83333 4 26.5:M9.7 16.5 A2.3 2.3 0 1 0 14.3 16.5 A2.3 2.3 0 1 0 9.7 16.5 Z"),
     // ICON_PROG_MAN (Crimson Bookmark Book)
     (0x100088, "fill=nonzero,#00000033,m 1.4375 0 0 1.4375 4 26.5:m 4.0000004,56.200069 0,1.999971 c 0,1.549978 1.2495821,2.79996 2.80076,2.79996 L 57.20004,61 C 58.750017,61 60,59.750018 60,58.20004 l 0,-1.999971 c 0,1.549977 -1.249983,2.79996 -2.79996,2.79996 l -50.3992796,0 c -1.5503779,0 -2.79996,-1.249983 -2.79996,-2.79996 z|fill=nonzero,#e4e4e4,m 1.4375 0 0 1.4375 4 26.5:M6.8 4 H57.2 A2.8 2.8 0 0 1 60 6.8 V57.2 A2.8 2.8 0 0 1 57.2 60 H6.8 A2.8 2.8 0 0 1 4 57.2 V6.8 A2.8 2.8 0 0 1 6.8 4 Z|fill=nonzero,#0000001a,m 1.4375 0 0 1.4375 4 26.5:m 59.9992,57.19965 0,-50.3992796 c 0,-1.5511779 -1.247983,-2.79996 -2.79996,-2.79996 l -25.19964,0 0,55.9991996 25.19964,0 c 1.551177,0 2.79996,-1.248783 2.79996,-2.79996 z|fill=nonzero,#ffffff33,m 1.4375 0 0 1.4375 4 26.5:M 6.8007812 4 C 5.2496034 4 4 5.2496034 4 6.8007812 L 4 7.8007812 C 4 6.2496035 5.2496034 5 6.8007812 5 L 57.199219 5 C 58.749196 5 60 6.2496034 60 7.8007812 L 60 6.8007812 C 60 5.2496035 58.749196 4 57.199219 4 L 6.8007812 4 z|fill=nonzero,#c2352a,m 1.4375 0 0 1.4375 4 26.5:m 25.599692,2.000439 c -1.599978,0 -1.599978,1.3713804 -1.599978,1.3713804 l 0,22.6276766 3.999943,-1.999972 3.999943,1.999972 0,-22.6276766 c 0,-1.3714004 -1.599997,-1.3714004 -1.599997,-1.3714004 z"),
     // ICON_PROG_CARGO (Material Rust Orange)
@@ -219,7 +219,7 @@ const VG_ICON_SPECS: &[(u32, &str)] = &[
 ];
 
 /// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for all 62 UI & program
-/// icons (`U+10005C..=U+100099`) to `out`.
+/// icons (`U+10005E..=U+10009B`) to `out`.
 pub fn append_vg_icon_registrations(out: &mut String) {
     for &(cp, layers) in VG_ICON_SPECS {
         let _ = write!(
@@ -250,6 +250,11 @@ const RUNTIME_WRAPPERS: &[&str] = &[
 ];
 
 const SHELL_WRAPPERS: &[&str] = &["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
+
+const ALL_SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash", "csh", "tcsh", "ksh", "elvish",
+    "xonsh",
+];
 
 const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["agy", "antigravity"], (ICON_PROG_AGY, BLUE)),
@@ -295,8 +300,31 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["ninja"], (ICON_PROG_NINJA, RED)),
 ];
 
+const SCRIPT_EXTS: &[&str] = &[".exe", ".js", ".mjs", ".cjs", ".ts", ".py", ".sh"];
+
+fn trim_token_punct(tok: &str) -> &str {
+    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ':' | ',' | ';'))
+}
+
+fn looks_like_exec_path(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("/bin/")
+        || lower.contains("/sbin/")
+        || SCRIPT_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_home_dir_path(trimmed: &str) -> bool {
+    trimmed == "~" || (trimmed.starts_with("~/") && !looks_like_exec_path(trimmed))
+}
+
+pub fn is_title_dir_path(trimmed: &str) -> bool {
+    is_home_dir_path(trimmed)
+        || ((trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../"))
+            && !looks_like_exec_path(trimmed))
+}
+
 fn normalize_token(tok: &str) -> String {
-    let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ':' | ',' | ';'));
+    let trimmed = trim_token_punct(tok);
     let base = Path::new(trimmed)
         .file_name()
         .and_then(|s| s.to_str())
@@ -306,7 +334,7 @@ fn normalize_token(tok: &str) -> String {
 }
 
 fn strip_script_ext(name: &str) -> &str {
-    for ext in [".exe", ".js", ".mjs", ".cjs", ".ts", ".py", ".sh"] {
+    for ext in SCRIPT_EXTS {
         if let Some(stem) = name.strip_suffix(ext)
             && !stem.is_empty()
         {
@@ -379,17 +407,7 @@ fn has_ascii_alnum(s: &str) -> bool {
     s.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
-/// Match `app_or_title` against the 41 embedded full-color program icons (covering 43 programs),
-/// unwrapping shell/env/runtime wrappers (`sudo`, `env`, `oscrun`, `kitten ssh`, `node .../pi`,
-/// `sh -c ...`) and skipping leading decorative status symbols (e.g. `"✳ Claude Code"`).
-/// Returns `None` when no known program matches.
-pub fn program_icon_match(app_or_title: &str) -> Option<(&'static str, Color)> {
-    let tokens: Vec<&str> = app_or_title.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    // Advance past leading decorative symbol tokens, env assignments, and command wrappers.
+fn advance_to_primary_token(tokens: &[&str]) -> (usize, bool) {
     let mut idx = 0usize;
     let mut saw_wrapper = false;
     while idx < tokens.len() {
@@ -414,14 +432,28 @@ pub fn program_icon_match(app_or_title: &str) -> Option<(&'static str, Color)> {
         }
         break;
     }
+    (idx, saw_wrapper)
+}
 
+fn resolve_primary_command(app_or_title: &str, reject_title_paths: bool) -> Option<(String, bool)> {
+    let tokens: Vec<&str> = app_or_title.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let (idx, saw_wrapper) = advance_to_primary_token(&tokens);
     let first_tok = *tokens.get(idx)?;
+    let trimmed = trim_token_punct(first_tok);
+    if is_home_dir_path(trimmed) || (reject_title_paths && is_title_dir_path(trimmed)) {
+        return None;
+    }
+
     let first = normalize_token(first_tok);
     if first.is_empty() {
         return None;
     }
 
-    // Unwrap `<shell> -c|-lc <command>` so shell one-liners show the inner program icon.
+    // Unwrap `<shell> -c|-lc <command>` so shell one-liners resolve to the inner command.
     if SHELL_WRAPPERS.contains(&first.as_str())
         && let Some(&flag) = tokens.get(idx + 1)
         && matches!(flag, "-c" | "-lc")
@@ -429,8 +461,8 @@ pub fn program_icon_match(app_or_title: &str) -> Option<(&'static str, Color)> {
     {
         let inner = tokens[idx + 2..].join(" ");
         let inner_clean = inner.trim_matches(|c: char| matches!(c, '"' | '\''));
-        if let Some(found) = program_icon_match(inner_clean) {
-            return Some(found);
+        if let Some((resolved, _)) = resolve_primary_command(inner_clean, false) {
+            return Some((resolved, true));
         }
     }
 
@@ -455,8 +487,8 @@ pub fn program_icon_match(app_or_title: &str) -> Option<(&'static str, Color)> {
                 continue;
             }
             let sub = normalize_token(arg);
-            if let Some(found) = match_prog_name(&sub) {
-                return Some(found);
+            if match_prog_name(&sub).is_some() {
+                return Some((sub, true));
             }
             break;
         }
@@ -465,7 +497,61 @@ pub fn program_icon_match(app_or_title: &str) -> Option<(&'static str, Color)> {
         }
     }
 
-    match_prog_name(&first)
+    Some((first, saw_wrapper))
+}
+
+/// Match `app_or_cmd` against the 41 embedded full-color program icons (covering 43 programs),
+/// unwrapping shell/env/runtime wrappers (`sudo`, `env`, `oscrun`, `kitten ssh`, `node .../pi`,
+/// `sh -c ...`) and skipping leading decorative status symbols (e.g. `"✳ Claude Code"`).
+/// Returns `None` when no known program matches.
+pub fn program_icon_match(app_or_cmd: &str) -> Option<(&'static str, Color)> {
+    let (primary, _) = resolve_primary_command(app_or_cmd, false)?;
+    match_prog_name(&primary)
+}
+
+/// Like [`program_icon_match`], but ignores directory-like path tokens (`~/go`, `/home/u/git`,
+/// `./node`) so shell window titles displaying the current working directory never false-match.
+pub fn program_icon_match_title(title: &str) -> Option<(&'static str, Color)> {
+    let (primary, _) = resolve_primary_command(title, true)?;
+    match_prog_name(&primary)
+}
+
+/// Whether `app_or_cmd` resolves to an interactive shell (rather than a shell `-c` one-liner or
+/// another foreground program).
+pub fn is_shell_program(app_or_cmd: &str) -> bool {
+    resolve_primary_command(app_or_cmd, false)
+        .is_some_and(|(primary, _)| ALL_SHELL_NAMES.contains(&primary.as_str()))
+}
+
+/// Whether `cmd` is a wrapped invocation of `app` (e.g. `oscrun cargo` for `cargo`, or
+/// `node /usr/local/bin/claude --resume` for `claude`), used to avoid repeating redundant wrapper
+/// argv next to clean OSC 7501 app names.
+pub fn is_wrapper_cmd_for(cmd: &str, app: &str) -> bool {
+    let Some((c, wrapped)) = resolve_primary_command(cmd, false) else {
+        return false;
+    };
+    if !wrapped {
+        return false;
+    }
+    let Some((a, _)) = resolve_primary_command(app, false) else {
+        return false;
+    };
+    if c == a {
+        return true;
+    }
+    matches!((match_prog_name(&c), match_prog_name(&a)), (Some((ic, _)), Some((ia, _))) if ic == ia)
+}
+
+/// Extract the leading command word from a live window title (e.g. `"btop"` from
+/// `"btop ~/kitty-herdr"`), skipping decorative symbols and command wrappers.
+pub fn first_command_token(title: &str) -> Option<&str> {
+    let tokens: Vec<&str> = title.split_whitespace().collect();
+    let (idx, _) = advance_to_primary_token(&tokens);
+    let tok = trim_token_punct(tokens.get(idx)?);
+    if tok.is_empty() || is_title_dir_path(tok) {
+        return None;
+    }
+    Some(tok)
 }
 
 /// Resolve the embedded full-color program icon for `app_or_title`, falling back to `ICON_TERM`.
@@ -530,6 +616,7 @@ mod tests {
         assert_eq!(program_icon("pytest -q").0, ICON_PROG_PYTHON);
         assert_eq!(program_icon("rustc --version").0, ICON_PROG_CARGO);
         assert_eq!(program_icon("rustup update").0, ICON_PROG_CARGO);
+        assert_eq!(program_icon("btop").0, ICON_PROG_BTOP);
         assert_eq!(program_icon("htop").0, ICON_PROG_BTOP);
         assert_eq!(program_icon("btm").0, ICON_PROG_BTOP);
         assert_eq!(program_icon("top").0, ICON_PROG_BTOP);
@@ -562,6 +649,31 @@ mod tests {
         assert_eq!(program_icon("ninja -C build").0, ICON_PROG_NINJA);
         assert_eq!(program_icon("uv sync").0, ICON_PROG_UV);
         assert_eq!(program_icon("zig build").0, ICON_PROG_ZIG);
+
+        // Directory paths must never falsely match Go/Git/Node; real bin paths still match.
+        assert_eq!(program_icon_match("~/go"), None);
+        assert_eq!(program_icon_match("~/code/git"), None);
+        assert_eq!(program_icon_match("~/.local/bin/btop").unwrap().0, ICON_PROG_BTOP);
+        assert_eq!(program_icon_match_title("/home/user/go"), None);
+        assert_eq!(program_icon_match_title("./git"), None);
+        assert_eq!(program_icon_match_title("btop ~/go").unwrap().0, ICON_PROG_BTOP);
+        assert_eq!(program_icon_match_title("/usr/bin/btop").unwrap().0, ICON_PROG_BTOP);
+
+        // Shell detection & wrapper detection
+        assert!(is_shell_program("fish"));
+        assert!(is_shell_program("/bin/bash"));
+        assert!(is_shell_program("-zsh"));
+        assert!(is_shell_program("nu"));
+        assert!(!is_shell_program("bash -lc 'lazygit'"));
+        assert!(!is_shell_program("btop"));
+        assert!(!is_shell_program("gitui"));
+        assert!(!is_shell_program(""));
+        assert!(is_wrapper_cmd_for("oscrun cargo", "cargo"));
+        assert!(is_wrapper_cmd_for("node /usr/local/bin/claude --resume", "claude"));
+        assert!(!is_wrapper_cmd_for("Fix auth", "claude"));
+        assert!(!is_wrapper_cmd_for("claude refactor auth", "claude"));
+        assert_eq!(first_command_token("btop ~/kitty-herdr"), Some("btop"));
+        assert_eq!(first_command_token("~/go"), None);
 
         // Zero false substring collisions!
         assert_eq!(program_icon_match("human"), None);

@@ -84,9 +84,19 @@ class WindowRegistry:
     def unmark_detaching(self, tm: Any) -> None:
         self._detaching_tms.discard(tm)
 
-    def note_cwd(self, window_id: int, cwd: str) -> None:
-        if cwd:
-            self._window_cwds[window_id] = cwd
+    def note_cwd(self, window_id: int, cwd: str) -> bool:
+        if not cwd or self._window_cwds.get(window_id) == cwd:
+            return False
+        self._window_cwds[window_id] = cwd
+        return True
+
+    def cached_cwd(self, window: Any) -> str:
+        if window is None:
+            return ""
+        try:
+            return self._window_cwds.get(int(window.id), "")
+        except (AttributeError, TypeError, ValueError):
+            return ""
 
     def forget_window(self, window_id: int) -> None:
         self._window_cwds.pop(window_id, None)

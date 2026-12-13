@@ -106,7 +106,7 @@ def spawn_in_pty(
 
 
 def test_bar(bin_path: str) -> None:
-    proc, fd = spawn_in_pty([bin_path, "bar"], rows=1, cols=100, xpx=1000, ypx=20)
+    proc, fd = spawn_in_pty([bin_path, "bar"], rows=2, cols=100, xpx=1000, ypx=40)
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
         assert acts and acts[0] == {"action": "bar_ready"}, (
@@ -171,33 +171,42 @@ def test_bar(bin_path: str) -> None:
         assert b"Sending file" in rendered, (
             f"expected status_notice pill in bar output: {rendered!r}"
         )
+        assert b"\x1b]66;s=2:" in rendered and b":n=1:d=2:v=2;" in rendered, (
+            f"expected OSC 66 s=2:n=1:d=2:v=2 in 2-row bar output: {rendered!r}"
+        )
+        assert "\U0010009c".encode("utf-8") in rendered, (
+            f"expected 2-row top pill endcap VG_PILL2_TL: {rendered!r}"
+        )
+        assert "\U0010009d".encode("utf-8") in rendered, (
+            f"expected 2-row bottom pill endcap VG_PILL2_BL: {rendered!r}"
+        )
 
-        # Left-click on session pill at col 3 (px = 35, py = 10) -> toggle_hub tree.
-        os.write(fd, b"\x1b[<0;35;10M\x1b[<0;35;10m")
+        # Left-click on bottom half (row 1, py = 30) of session pill at col 3 (px = 35) -> toggle_hub tree.
+        os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")
         # Wheel up anywhere -> cycle_tab -1.
         os.write(fd, b"\x1b[<64;35;10M")
         _, acts = read_osc_actions(fd, wait_count=2)
         assert {"action": "toggle_hub", "view": "tree"} in acts, (
-            f"missing toggle_hub: {acts!r}"
+            f"missing toggle_hub from row-1 click: {acts!r}"
         )
         assert {"action": "cycle_tab", "delta": -1} in acts, (
             f"missing cycle_tab: {acts!r}"
         )
 
-        # Tab bar drag-to-reorder: press tab 7 (col 24, px=245), drag right across tab 8 midpoint (col 40, px=405), release.
-        os.write(fd, b"\x1b[<0;245;10M")
+        # Tab bar drag-to-reorder on row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint (col 40, px=405), release.
+        os.write(fd, b"\x1b[<0;245;30M")
         time.sleep(0.03)
-        os.write(fd, b"\x1b[<32;315;10M\x1b[<32;405;10M\x1b[<0;405;10m")
+        os.write(fd, b"\x1b[<32;315;30M\x1b[<32;405;30M\x1b[<0;405;30m")
         _, acts = read_osc_actions(fd, wait_count=2)
         assert {"action": "focus_tab", "tab_id": 7} in acts, (
-            f"missing focus_tab on drag press: {acts!r}"
+            f"missing focus_tab on row-1 drag press: {acts!r}"
         )
         assert any(
             a.get("action") == "move_tab"
             and a.get("tab_id") == 7
             and int(a.get("to_index", 0)) >= 1
             for a in acts
-        ), f"missing move_tab during drag: {acts!r}"
+        ), f"missing move_tab during row-1 drag: {acts!r}"
 
         # Clear temporary status_notice so full 2-cell orbital spinner, 50% donut, and 3l split map fit cleanly.
         os.write(

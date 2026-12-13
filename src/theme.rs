@@ -33,15 +33,17 @@ pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 pub use crate::icons::{
     ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_CMD, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB,
     ICON_LOCAL, ICON_OFFLINE, ICON_PLUS, ICON_PROGRAMS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D,
-    ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, program_icon,
-    program_icon_match,
+    ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token,
+    is_shell_program, is_title_dir_path, is_wrapper_cmd_for, program_icon, program_icon_match,
+    program_icon_match_title,
 };
 
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
 // - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, split maps, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
-// - U+10009C..=U+1003FF (868 slots): free for future custom icon sets.
+// - U+10009C..=U+10009F (4 slots): seamless 2-row Top Bar rounded glass pill endcaps.
+// - U+1000A0..=U+1003FF (864 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
@@ -118,8 +120,14 @@ pub const VG_DETACHED: char = '\u{10005D}';
 pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
+// 13. Seamless 2-row Top Bar rounded glass pill endcaps (U+10009C..=U+10009F, 1-cell stretch).
+pub const VG_PILL2_TL: char = '\u{10009C}';
+pub const VG_PILL2_BL: char = '\u{10009D}';
+pub const VG_PILL2_TR: char = '\u{10009E}';
+pub const VG_PILL2_BR: char = '\u{10009F}';
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_ICON_LAST_CP;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_PILL2_BR as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -504,6 +512,36 @@ pub fn vg_ui_glyph_registrations() -> String {
     // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color official program brand icons
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
     crate::icons::append_vg_icon_registrations(&mut out);
+
+    // 13. Seamless 2-row Top Bar rounded glass pill endcaps (U+10009C..=U+10009F).
+    push_vg(
+        &mut out,
+        VG_PILL2_TL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V24 H14 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PILL2_BL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L14 0 L14 228 C14 323 41.8 400 76 400 L100 400 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PILL2_TR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 0 L24 0 C58.2 0 86 77 86 172 L86 400 L0 400 Z|clip=1,nonzero:M0 0 L24 0 C58.2 0 86 77 86 172 L86 400 L0 400 Z|fill=nonzero,lin(0 0 86 0 / 0 #cdd6f400 / 1 #cdd6f426):M0 0 H86 V24 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PILL2_BR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 0 L86 0 L86 228 C86 323 58.2 400 24 400 L0 400 Z",
+    );
 
     out
 }

@@ -413,34 +413,130 @@ class BarSplitAndToastTests(unittest.TestCase):
             toggle_hub=Mock(),
             is_shutting_down=lambda: False,
         )
-        bridge.on_snapshot_pane_apps({"t2": "nvim src/main.rs"})
+        windows.cached_cwd.side_effect = lambda w: "/home/u/local" if w is win_plain else ""
+        t3.name = "pinned-ops"
+        bridge.on_snapshot_pane_meta(
+            {"t2": ("nvim src/main.rs", "Fix push", "/srv/remote/repo")}
+        )
         payload = bridge.build_payload_for_tm(tm)
         self.assertEqual(
             [t["app"] for t in payload["tabs"]],
             ["claude", "nvim src/main.rs", ""],
         )
+        self.assertEqual(
+            [t.get("pinned_title", False) for t in payload["tabs"]],
+            [False, False, True],
+        )
+        self.assertEqual(
+            [t.get("osc_title", "") for t in payload["tabs"]],
+            ["", "Fix push", ""],
+        )
+        self.assertEqual(
+            [t.get("cwd", "") for t in payload["tabs"]],
+            ["", "/srv/remote/repo", "/home/u/local"],
+        )
 
-    def test_event_subscriber_forwards_daemon_pane_apps_without_json_parse(self) -> None:
+    def test_bar_payload_prefers_local_cached_cwd_and_remote_hc_cwd(self) -> None:
+        from herdr.bar.bridge import BarBridge
+
+        class FakeTab(list[Any]):
+            def __init__(self, tab_id: int, win: Any) -> None:
+                super().__init__([win])
+                self.id = tab_id
+                self.name = ""
+                self.active_window = win
+                self.windows = SimpleNamespace(active_main_window=win)
+                self.current_layout = SimpleNamespace(name="splits")
+                self.needs_attention = False
+
+        local_win = SimpleNamespace(id=1, title="fish", program_status=None)
+        remote_win = SimpleNamespace(id=2, title="fish", program_status=None)
+        t_local = FakeTab(1, local_win)
+        t_remote = FakeTab(2, remote_win)
+        tm = SimpleNamespace(os_window_id=1, tabs=[t_local, t_remote], active_tab=t_local)
+
+        windows, hub, sessions = Mock(), Mock(), Mock()
+        windows.boss.os_window_map = {1: tm}
+        windows.boss.all_tab_managers = [tm]
+        windows.tm_session_key.return_value = SessionKey(None, "dev")
+        windows.hc_id.side_effect = lambda w: "t1" if w is local_win else "vps/t2"
+        windows.cached_cwd.side_effect = lambda w: (
+            "/home/u/fresh-local" if w is local_win else "/home/u/local-host-cwd"
+        )
+        hub.is_float_window.return_value = False
+        hub.find_float_in_tm.return_value = None
+
+        bridge = BarBridge(
+            windows,
+            hub,
+            sessions,
+            toggle_hub=Mock(),
+            is_shutting_down=lambda: False,
+        )
+        bridge.on_snapshot_pane_meta(
+            {
+                "t1": ("fish", "", "/home/u/stale-hc"),
+                "vps/t2": ("fish", "", "/srv/remote/api"),
+            }
+        )
+        payload = bridge.build_payload_for_tm(tm)
+        self.assertEqual(
+            [t.get("cwd", "") for t in payload["tabs"]],
+            ["/home/u/fresh-local", "/srv/remote/api"],
+        )
+
+    def test_event_subscriber_forwards_daemon_pane_meta_without_json_parse(
+        self,
+    ) -> None:
         from herdr.rpc import HcEventSubscriber
 
+        msg = {
+            "event": "hub_snapshot",
+            "snapshot_json": '{"entries":[]}',
+            "counts": [0, 1, 2, 0],
+            "pane_meta": {
+                "t1": ["codex", "Approve push", "/srv/app"],
+                "t2": ["lazygit", "", "/srv/repo"],
+                "bad": ["too-short"],
+            },
+            "shown": False,
+        }
+
         on_snap = Mock()
-        on_apps = Mock()
+        on_meta = Mock()
         sub = HcEventSubscriber(
             Mock(),
             on_hub_snapshot=on_snap,
-            on_pane_apps=on_apps,
+            on_pane_meta=on_meta,
         )
-        sub.handle_message(
+        sub.handle_message(msg)
+        on_meta.assert_called_once_with(
             {
-                "event": "hub_snapshot",
-                "snapshot_json": '{"entries":[]}',
-                "counts": [0, 1, 2, 0],
-                "pane_apps": {"t1": "codex", "t2": "lazygit", "t3": ""},
-                "shown": False,
+                "t1": ("codex", "Approve push", "/srv/app"),
+                "t2": ("lazygit", "", "/srv/repo"),
             }
         )
-        on_apps.assert_called_once_with({"t1": "codex", "t2": "lazygit"})
         on_snap.assert_called_once_with('{"entries":[]}', (0, 1, 2, 0), False, None, None)
+
+    def test_engine_on_cwd_change_pushes_bar_only_when_cwd_changes(self) -> None:
+        from herdr.engine import HerdrEngine
+
+        engine = HerdrEngine.__new__(HerdrEngine)
+        tm = SimpleNamespace(os_window_id=7)
+        win = SimpleNamespace(id=10, os_window_id=7)
+        engine.hub = Mock()
+        engine.hub.is_float_window.return_value = False
+        engine.windows = Mock()
+        engine.windows.note_cwd.side_effect = [True, False]
+        engine.windows.window_tm.return_value = tm
+        engine._bar_bridge = Mock()
+
+        engine.on_cwd_change(win, {"cwd": "/home/u/proj"})
+        engine.windows.note_cwd.assert_called_once_with(10, "/home/u/proj")
+        engine._bar_bridge.schedule_push.assert_called_once_with(tm)
+
+        engine.on_cwd_change(win, {"cwd": "/home/u/proj"})
+        self.assertEqual(engine._bar_bridge.schedule_push.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -133,7 +133,7 @@ class HerdrEngine:
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
-            on_pane_apps=self._bar_bridge.on_snapshot_pane_apps,
+            on_pane_meta=self._bar_bridge.on_snapshot_pane_meta,
         )
 
     # --- Internal wiring callbacks ---
@@ -268,7 +268,12 @@ class HerdrEngine:
             self._hub_bridge.sync_kitty_state()
 
     def on_cwd_change(self, window: Any, data: dict[str, Any]) -> None:
-        self.windows.note_cwd(int(window.id), str(data.get("cwd") or ""))
+        if (
+            not self.hub.is_float_window(window)
+            and self.windows.note_cwd(int(window.id), str(data.get("cwd") or ""))
+            and (tm := self.windows.window_tm(window)) is not None
+        ):
+            self._bar_bridge.schedule_push(tm)
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
