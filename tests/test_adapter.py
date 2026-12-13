@@ -567,6 +567,130 @@ class BarSplitAndToastTests(unittest.TestCase):
         self.assertEqual(bar_win.effective_border(), 0)
         tab.relayout.assert_called_once()
 
+    def test_engine_on_focus_change_clears_done_on_blur_and_visible_splits(
+        self,
+    ) -> None:
+        from enum import Enum
+
+        from herdr.engine import HerdrEngine
+
+        class FakeState(Enum):
+            working = "working"
+            done = "done"
+            error = "error"
+
+        class FakeProgramStatus:
+            def __init__(self, records: list[Any]) -> None:
+                self.records = list(records)
+
+            def remove(self, predicate: Any) -> bool:
+                kept = [r for r in self.records if not predicate(r)]
+                changed = len(kept) != len(self.records)
+                self.records = kept
+                return changed
+
+        def mk_win(
+            wid: int,
+            states: list[FakeState],
+            *,
+            visible: bool = True,
+            focused: bool = False,
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=wid,
+                os_window_id=7,
+                is_focused=focused,
+                is_visible_in_layout=visible,
+                program_status=FakeProgramStatus(
+                    [SimpleNamespace(state=s) for s in states]
+                ),
+                program_status_changed=Mock(),
+                tabref=lambda: tab,
+            )
+
+        w_active = mk_win(1, [FakeState.done, FakeState.working], visible=True, focused=False)
+        w_sib = mk_win(2, [FakeState.done], visible=True, focused=False)
+        w_hidden = mk_win(3, [FakeState.done], visible=False, focused=False)
+        tab = [w_active, w_sib, w_hidden]
+        tm = SimpleNamespace(os_window_id=7, active_window=w_active)
+
+        engine = HerdrEngine.__new__(HerdrEngine)
+        engine.hub = Mock()
+        engine.hub.is_bar_window.return_value = False
+        engine.hub.is_toast_window.return_value = False
+        engine.hub.is_peek_window.return_value = False
+        engine.hub.is_hub_window.return_value = False
+        engine.hub.is_float_window.return_value = False
+        engine.hub_host = Mock(is_keeping_open=False)
+        engine.hub_host.restore_pinned.return_value = False
+        engine.windows = Mock()
+        engine.windows.window_tm.return_value = tm
+        engine.windows.tm_session_key.return_value = SessionKey(None, "dev")
+        engine.windows.ensure_bound.return_value = (SessionKey(None, "dev"), "t1")
+        hc_ids = {1: "t1", 2: "t2", 3: "t3"}
+        engine.windows.hc_id.side_effect = lambda w: hc_ids.get(w.id)
+        engine.client = Mock()
+        engine._toast = Mock()
+        engine._bar_bridge = Mock()
+
+        # 1. Blur (leaving a tab where `done` arrived while focused) clears `done` on visible
+        #    panes without touching `working` or hidden stacked panes.
+        engine.on_focus_change(w_active, {"focused": False})
+        self.assertEqual(
+            [r.state for r in w_active.program_status.records], [FakeState.working]
+        )
+        self.assertEqual(w_sib.program_status.records, [])
+        self.assertEqual(
+            [r.state for r in w_hidden.program_status.records], [FakeState.done]
+        )
+        w_active.program_status_changed.assert_called_once()
+        w_sib.program_status_changed.assert_called_once()
+        w_hidden.program_status_changed.assert_not_called()
+        self.assertEqual(
+            [c.args[0] for c in engine.client.mark_seen.call_args_list], ["t1", "t2"]
+        )
+        self.assertEqual(
+            [c.args[0] for c in engine._toast.hide_if_addr.call_args_list], ["t1", "t2"]
+        )
+        engine._bar_bridge.schedule_push.assert_called_once_with(tm)
+
+        # Repeating blur with no remaining `done` records is a clean no-op.
+        engine.client.mark_seen.reset_mock()
+        engine._toast.hide_if_addr.reset_mock()
+        engine._bar_bridge.schedule_push.reset_mock()
+        engine.on_focus_change(w_active, {"focused": False})
+        engine.client.mark_seen.assert_not_called()
+        engine._bar_bridge.schedule_push.assert_not_called()
+
+        # 2. Focusing a split tab clears `done` on both active pane and visible split sibling
+        #    (preserving `error` and skipping hidden stacked panes).
+        w_active.is_focused = True
+        w_active.program_status = FakeProgramStatus(
+            [SimpleNamespace(state=FakeState.done), SimpleNamespace(state=FakeState.error)]
+        )
+        w_active.program_status_changed.reset_mock()
+        w_sib.program_status = FakeProgramStatus([SimpleNamespace(state=FakeState.done)])
+        w_sib.program_status_changed.reset_mock()
+
+        engine.on_focus_change(w_active, {"focused": True})
+        self.assertEqual(
+            [r.state for r in w_active.program_status.records], [FakeState.error]
+        )
+        self.assertEqual(w_sib.program_status.records, [])
+        self.assertEqual(
+            [r.state for r in w_hidden.program_status.records], [FakeState.done]
+        )
+        w_active.program_status_changed.assert_called_once()
+        w_sib.program_status_changed.assert_called_once()
+        w_hidden.program_status_changed.assert_not_called()
+        self.assertEqual(
+            [c.args[0] for c in engine.client.mark_seen.call_args_list], ["t1", "t2"]
+        )
+        self.assertEqual(
+            [c.args[0] for c in engine._toast.hide_if_addr.call_args_list], ["t1", "t2"]
+        )
+        engine._bar_bridge.schedule_push.assert_called_once_with(tm)
+
 
 if __name__ == "__main__":
     unittest.main()

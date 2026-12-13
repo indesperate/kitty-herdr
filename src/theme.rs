@@ -118,7 +118,7 @@ pub const VG_DETACHED: char = '\u{10005D}';
 pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
-// 13. Top Bar pill endcap rail (1-row fallback) + attached 2-row tab top caps & bottom hairline rule (U+10009C..=U+1000A3, 1-cell stretch).
+// 13. Top Bar pill endcap rails (1-row fallback) + attached 2-row tab top caps & bottom hairline rule (U+10009C..=U+1000A7, 1-cell stretch).
 pub const VG_BTN_L_RAIL: char = '\u{10009C}';
 pub const VG_TAB_TL: char = '\u{10009D}';
 pub const VG_TAB_TOP: char = '\u{10009E}';
@@ -127,9 +127,13 @@ pub const VG_TAB_TL_CYAN: char = '\u{1000A0}';
 pub const VG_TAB_TOP_CYAN: char = '\u{1000A1}';
 pub const VG_TAB_TR_CYAN: char = '\u{1000A2}';
 pub const VG_TAB_RULE: char = '\u{1000A3}';
+pub const VG_TAB_TL_GREEN: char = '\u{1000A4}';
+pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
+pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
+pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_TAB_RULE as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_BTN_L_DONE as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -189,9 +193,9 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 164-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000A3`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
-/// program brand icons + 8 Top Bar pill-rail & attached 2-row tab cap/rule glyphs), registered
+/// Build APC registration sequences for the full 168-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000A7`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// program brand icons + 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs), registered
 /// once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
@@ -516,7 +520,7 @@ pub fn vg_ui_glyph_registrations() -> String {
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
     crate::icons::append_vg_icon_registrations(&mut out);
 
-    // 13. Top Bar pill-rail (1-row fallback) + attached 2-row browser-style tab top caps & bottom hairline rule (U+10009C..=U+1000A3).
+    // 13. Top Bar pill-rails (1-row fallback) + attached 2-row browser-style tab top caps & bottom hairline rule (U+10009C..=U+1000A7).
     // 1-row fallback rail spans y=72..328 (64% height) cleanly inside VG_BTN_L's rounded corner curve.
     push_vg(
         &mut out,
@@ -577,6 +581,36 @@ pub fn vg_ui_glyph_registrations() -> String {
         STRETCH_VB,
         "stretch",
         "fill=nonzero,fg:M0 382 H100 V400 H0 Z",
+    );
+    // Inactive `done` tab top caps carry a clipped (clip=2) ~2px calm GREEN top accent bar + soft downward wash (zero-width, 0px slide).
+    push_vg(
+        &mut out,
+        VG_TAB_TL_GREEN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TOP_GREEN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TR_GREEN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+    );
+    // 1-row fallback left endcap with calm GREEN vertical rail for inactive `done` tabs.
+    push_vg(
+        &mut out,
+        VG_BTN_L_DONE as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #a6e3a142 / 1 #a6e3a100):M48 84 H100 V316 H48 Z|fill=nonzero,#a6e3a1:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
     );
 
     out
@@ -852,10 +886,11 @@ pub fn render_spans(
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
-/// Render logical 1-row pill spans (`VG_BTN_L`/`VG_BTN_L_RAIL`..`VG_BTN_R`) as a 2-row
+/// Render logical 1-row pill spans (`VG_BTN_L`/`VG_BTN_L_RAIL`/`VG_BTN_L_DONE`..`VG_BTN_R`) as a 2-row
 /// attached browser-style tab strip shared by the Top Bar and the Hub Host Bar (`machines`):
-/// - `y`: bottom 40% rounded top caps (`VG_TAB_TL`/`TOP`/`TR`, or `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN`
-///   for runs opened with `VG_BTN_L_RAIL`), leaving 60% open breathing air above.
+/// - `y`: bottom 40% rounded top caps (`VG_TAB_TL`/`TOP`/`TR`, `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN`
+///   for runs opened with `VG_BTN_L_RAIL`, or `VG_TAB_TL_GREEN`/`TOP_GREEN`/`TR_GREEN` for runs
+///   opened with `VG_BTN_L_DONE`), leaving 60% open breathing air above.
 /// - `y + 1`: full `1.0x` native text & `2x1` icons with flat solid shoulder cells (`" "` on cap `bg`),
 ///   plus a 1px `SURFACE0` bottom hairline divider (`VG_TAB_RULE`) across open gaps when `draw_rule` is true.
 pub fn render_attached_tab_bar(
@@ -866,6 +901,13 @@ pub fn render_attached_tab_bar(
     line_segs: Vec<Span<'static>>,
     draw_rule: bool,
 ) {
+    #[derive(Clone, Copy)]
+    enum TabCapAccent {
+        None,
+        Cyan,
+        Green,
+    }
+
     if width == 0 || y.saturating_add(1) >= buf.area.bottom() || x >= buf.area.right() {
         return;
     }
@@ -873,7 +915,7 @@ pub fn render_attached_tab_bar(
     let mut row0_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
     let mut row1_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
     let mut col = 0usize;
-    let mut in_accent = false;
+    let mut accent = TabCapAccent::None;
 
     for span in line_segs {
         if col >= cols {
@@ -885,13 +927,18 @@ pub fn render_attached_tab_bar(
             (Some(c), None) => Some(c),
             _ => None,
         };
-        if single_char == Some(VG_BTN_L) || single_char == Some(VG_BTN_L_RAIL) {
-            in_accent = single_char == Some(VG_BTN_L_RAIL);
+        if let Some(next_accent) = match single_char {
+            Some(VG_BTN_L) => Some(TabCapAccent::None),
+            Some(VG_BTN_L_RAIL) => Some(TabCapAccent::Cyan),
+            Some(VG_BTN_L_DONE) => Some(TabCapAccent::Green),
+            _ => None,
+        } {
+            accent = next_accent;
             let cap_bg = span.style.fg.unwrap_or(TILE_BG);
-            let cap_ch = if in_accent {
-                VG_TAB_TL_CYAN
-            } else {
-                VG_TAB_TL
+            let cap_ch = match accent {
+                TabCapAccent::None => VG_TAB_TL,
+                TabCapAccent::Cyan => VG_TAB_TL_CYAN,
+                TabCapAccent::Green => VG_TAB_TL_GREEN,
             };
             row0_segs.push(span_fg(cap_ch.to_string(), cap_bg));
             row1_segs.push(span_styled(" ", None, Some(cap_bg), false));
@@ -900,12 +947,12 @@ pub fn render_attached_tab_bar(
         }
         if single_char == Some(VG_BTN_R) {
             let cap_bg = span.style.fg.unwrap_or(TILE_BG);
-            let cap_ch = if in_accent {
-                VG_TAB_TR_CYAN
-            } else {
-                VG_TAB_TR
+            let cap_ch = match accent {
+                TabCapAccent::None => VG_TAB_TR,
+                TabCapAccent::Cyan => VG_TAB_TR_CYAN,
+                TabCapAccent::Green => VG_TAB_TR_GREEN,
             };
-            in_accent = false;
+            accent = TabCapAccent::None;
             row0_segs.push(span_fg(cap_ch.to_string(), cap_bg));
             row1_segs.push(span_styled(" ", None, Some(cap_bg), false));
             col += 1;
@@ -917,10 +964,10 @@ pub fn render_attached_tab_bar(
             continue;
         }
         if let Some(bg) = span.style.bg {
-            let cap_ch = if in_accent {
-                VG_TAB_TOP_CYAN
-            } else {
-                VG_TAB_TOP
+            let cap_ch = match accent {
+                TabCapAccent::None => VG_TAB_TOP,
+                TabCapAccent::Cyan => VG_TAB_TOP_CYAN,
+                TabCapAccent::Green => VG_TAB_TOP_GREEN,
             };
             row0_segs.push(span_fg(cap_ch.to_string().repeat(w), bg));
             row1_segs.push(span);
@@ -1127,6 +1174,11 @@ pub fn pill_left(bg: Color) -> Span<'static> {
 /// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail (matches Hub's `VG_GUTTER_BAR`).
 pub fn pill_left_rail(bg: Color) -> Span<'static> {
     span_fg(VG_BTN_L_RAIL.to_string(), bg)
+}
+
+/// Left outer rounded-rect endcap with calm `GREEN` accent (expanded to `VG_TAB_*_GREEN` top bar in 2-row mode).
+pub fn pill_left_done(bg: Color) -> Span<'static> {
+    span_fg(VG_BTN_L_DONE.to_string(), bg)
 }
 
 /// Right outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
@@ -1851,7 +1903,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 164 registrations (U+100000..=U+1000A3) conform to fmt=vg framing.
+        // Verify all 168 registrations (U+100000..=U+1000A7) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs
             .split("\x1b\\")

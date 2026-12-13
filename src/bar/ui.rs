@@ -61,7 +61,7 @@ fn tab_status_span(
     let txt = match st {
         "working" => T::icon_text(&T::spinner_glyph(frame), &rest),
         "blocked" | "error" => T::icon_text(&T::sonar_glyph(st, frame), &rest),
-        "done" if !tab.active => T::icon_text(T::ICON_CHECK, &rest),
+        // `done` signals via zero-width green top cap + green shortcut digit (never inserts `✓ ` so tabs never slide).
         _ => return (None, None),
     };
     let donut_pct = matches!(st, "working" | "blocked").then_some(pct).flatten();
@@ -444,6 +444,7 @@ fn build_tab_pill(
         _ => T::CYAN,
     };
     let focused_rail = tab.active || dragging;
+    let done_accent = !focused_rail && tab.status == "done";
     let has_status_tint = T::status_accent(&tab.status).is_some();
     let body_bg = if dragging || (tab.active && tab_hovered && !has_status_tint) {
         T::blend(T::CYAN, 0.22)
@@ -454,6 +455,8 @@ fn build_tab_pill(
     };
     let digit_fg = if focused_rail {
         T::CYAN
+    } else if done_accent {
+        T::GREEN
     } else if tab_hovered {
         T::MAUVE
     } else {
@@ -468,6 +471,8 @@ fn build_tab_pill(
     };
     let left_cap = if focused_rail {
         T::pill_left_rail(body_bg)
+    } else if done_accent {
+        T::pill_left_done(body_bg)
     } else {
         T::pill_left(body_bg)
     };
@@ -1147,18 +1152,18 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
-        // Active tab uses refined 14% CYAN glass tint + bold CYAN shortcut digit.
+        // Active tab uses refined 14% CYAN glass tint + bold CYAN shortcut digit (even if status is done).
         let active_bg = T::blend(T::CYAN, 0.14);
         assert_eq!(buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
         assert_eq!(buf[(tab1.x0, 0)].fg, active_bg);
         assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::CYAN);
         assert_eq!(buf[(tab1.x0 + 1, 0)].bg, active_bg);
         assert_eq!(buf[(tab1.x0 + 2, 0)].bg, active_bg);
-        // Inactive tab matches Hub unselected card: clean endcap + unified TILE_BG + unboxed MAUVE digit.
-        assert_eq!(buf[(tab2.x0, 0)].symbol(), T::VG_BTN_L.to_string());
+        // Inactive done tab uses zero-width green accent cap + unified TILE_BG + bold GREEN shortcut digit.
+        assert_eq!(buf[(tab2.x0, 0)].symbol(), T::VG_BTN_L_DONE.to_string());
         assert_eq!(buf[(tab2.x0, 0)].fg, T::TILE_BG);
         assert_eq!(buf[(tab2.x0 + 1, 0)].bg, T::TILE_BG);
-        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::blend(T::MAUVE, 0.72));
+        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::GREEN);
         assert_eq!(buf[(tab2.x0 + 2, 0)].bg, T::TILE_BG);
         assert_eq!(buf[(tab2.x0 + 3, 0)].bg, T::TILE_BG);
 
@@ -1191,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn live_states_pulse_and_done_uses_static_check() {
+    fn live_states_pulse_and_done_uses_zero_width_green_accent() {
         let mk = |status: &str, errors: usize, blocked: usize, working: usize, done: usize| {
             BarState {
                 session: "dev".into(),
@@ -1209,6 +1214,12 @@ mod tests {
                         status: status.into(),
                         ..Default::default()
                     },
+                    BarTab {
+                        tab_id: 3,
+                        title: "fish".into(),
+                        active: false,
+                        ..Default::default()
+                    },
                 ],
                 errors,
                 blocked,
@@ -1219,19 +1230,58 @@ mod tests {
             }
         };
 
-        // Done and idle stay calm (0 FPS); inactive done tab shows ICON_CHECK (not bullet).
+        // Done and idle stay calm (0 FPS); inactive done tab uses zero-width green top bar + green digit
+        // without inserting ICON_CHECK into the body, keeping tab width & hitboxes 100% invariant (0px slide).
         let done_st = mk("done", 0, 0, 0, 1);
+        let idle_st = mk("", 0, 0, 0, 1);
         assert!(!is_animated(&done_st));
+
+        // 1-row fallback: VG_BTN_L_DONE + bold GREEN digit, zero width change vs idle.
         let area = Rect::new(0, 0, 100, 1);
         let mut buf_done = Buffer::empty(area);
         let hits_done = render_bar(&mut buf_done, area, &done_st, BarHover::default(), None, 0);
+        let mut buf_idle = Buffer::empty(area);
+        let hits_idle = render_bar(&mut buf_idle, area, &idle_st, BarHover::default(), None, 0);
+        assert_eq!(hits_done, hits_idle, "done indicator must never shift tab widths or hitboxes");
         let tab2 = hits_done
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
         let tab2_txt: String = (tab2.x0..tab2.x1).map(|x| buf_done[(x, 0)].symbol()).collect();
-        assert!(tab2_txt.contains(T::ICON_CHECK.trim()), "inactive done tab missing check: {tab2_txt:?}");
+        assert_eq!(buf_done[(tab2.x0, 0)].symbol(), T::VG_BTN_L_DONE.to_string());
+        assert_eq!(buf_done[(tab2.x0 + 1, 0)].fg, T::GREEN);
+        assert!(buf_done[(tab2.x0 + 1, 0)].modifier.contains(Modifier::BOLD));
+        assert!(!tab2_txt.contains(T::ICON_CHECK.trim()), "done tab must not insert inline check: {tab2_txt:?}");
         assert!(!tab2_txt.contains('•'));
+
+        // 2-row attached tabs: VG_TAB_TL_GREEN / TOP_GREEN / TR_GREEN on Row 0, green digit on Row 1, 0px slide.
+        let area2 = Rect::new(0, 0, 100, 2);
+        let mut buf_done2 = Buffer::empty(area2);
+        let hits_done2 = render_bar(&mut buf_done2, area2, &done_st, BarHover::default(), None, 0);
+        let mut buf_idle2 = Buffer::empty(area2);
+        let hits_idle2 = render_bar(&mut buf_idle2, area2, &idle_st, BarHover::default(), None, 0);
+        assert_eq!(hits_done2, hits_idle2, "2-row done indicator must never slide neighboring tabs");
+        let close2 = hits_done2
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
+            .unwrap();
+        assert_eq!(buf_done2[(tab2.x0, 0)].symbol(), T::VG_TAB_TL_GREEN.to_string());
+        assert_eq!(buf_done2[(tab2.x0, 0)].fg, T::TILE_BG);
+        assert_eq!(buf_done2[(tab2.x0 + 1, 0)].symbol(), T::VG_TAB_TOP_GREEN.to_string());
+        assert_eq!(buf_done2[(tab2.x0 + 1, 0)].fg, T::TILE_BG);
+        assert_eq!(buf_done2[(close2.x1 - 1, 0)].symbol(), T::VG_TAB_TR_GREEN.to_string());
+        assert_eq!(buf_done2[(close2.x1 - 1, 0)].fg, T::TILE_BG);
+        assert_eq!(buf_done2[(tab2.x0 + 1, 1)].fg, T::GREEN);
+        assert_eq!(buf_done2[(tab2.x0 + 1, 1)].bg, T::TILE_BG);
+        let tab2_row1: String = (tab2.x0..tab2.x1).map(|x| buf_done2[(x, 1)].symbol()).collect();
+        assert!(!tab2_row1.contains(T::ICON_CHECK.trim()));
+        // Idle neighbor tab 3 stays neutral (VG_TAB_TL + MAUVE digit).
+        let tab3 = hits_done2
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 3)
+            .unwrap();
+        assert_eq!(buf_done2[(tab3.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf_done2[(tab3.x0 + 1, 1)].fg, T::blend(T::MAUVE, 0.72));
 
         // Error, blocked, and working all animate and pulse tab body + alerts pill across frames.
         for (st, peak, e, b, w) in [
