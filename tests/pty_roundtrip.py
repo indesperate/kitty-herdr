@@ -171,25 +171,25 @@ def test_bar(bin_path: str) -> None:
         assert b"Sending file" in rendered, (
             f"expected status_notice pill in bar output: {rendered!r}"
         )
-        assert b"\x1b]66;s=2:" in rendered and b":n=1:d=2:v=2;" in rendered, (
-            f"expected OSC 66 s=2:n=1:d=2:v=2 in 2-row bar output: {rendered!r}"
-        )
-        assert "\U0010009c".encode("utf-8") in rendered, (
-            f"expected 2-row top pill endcap VG_PILL2_TL: {rendered!r}"
+        assert b"\x1b]66;" not in rendered, (
+            f"unexpected OSC 66 in pure fmt=vg 2-row attached tab bar: {rendered!r}"
         )
         assert "\U0010009d".encode("utf-8") in rendered, (
-            f"expected 2-row bottom pill endcap VG_PILL2_BL: {rendered!r}"
+            f"expected attached tab top-left cap VG_TAB_TL: {rendered!r}"
         )
         assert "\U001000a0".encode("utf-8") in rendered, (
-            f"expected 2-row focused rail top endcap VG_PILL2_TL_RAIL: {rendered!r}"
+            f"expected focused tab CYAN top-left cap VG_TAB_TL_CYAN: {rendered!r}"
         )
         assert "\U001000a1".encode("utf-8") in rendered, (
-            f"expected 2-row focused rail bottom endcap VG_PILL2_BL_RAIL: {rendered!r}"
+            f"expected focused tab CYAN top bar VG_TAB_TOP_CYAN: {rendered!r}"
+        )
+        assert "\U001000a3".encode("utf-8") in rendered, (
+            f"expected bottom hairline divider VG_TAB_RULE: {rendered!r}"
         )
 
-        # Left-click on bottom half (row 1, py = 30) of session pill at col 3 (px = 35) -> toggle_hub sessions.
+        # Left-click on Row 1 (py = 30) of session pill at col 3 (px = 35) -> toggle_hub sessions.
         os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")
-        # Wheel up anywhere -> cycle_tab -1.
+        # Wheel up on Row 0 cap (py = 10) -> cycle_tab -1.
         os.write(fd, b"\x1b[<64;35;10M")
         _, acts = read_osc_actions(fd, wait_count=2)
         assert {"action": "toggle_hub", "view": "sessions"} in acts, (
@@ -199,7 +199,7 @@ def test_bar(bin_path: str) -> None:
             f"missing cycle_tab: {acts!r}"
         )
 
-        # Tab bar drag-to-reorder on row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint
+        # Tab bar drag-to-reorder on Row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint
         # into Kitty's negative top padding (py = -3), release there, and leave into negative top padding (py = -4).
         os.write(fd, b"\x1b[<0;245;30M")
         time.sleep(0.03)

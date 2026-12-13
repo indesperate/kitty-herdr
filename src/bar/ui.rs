@@ -1,12 +1,7 @@
 use crate::protocol::{BarState, BarTab};
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Modifier, Style},
-    text::Span,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitKind {
@@ -449,10 +444,11 @@ fn build_tab_pill(
         _ => T::CYAN,
     };
     let focused_rail = tab.active || dragging;
-    let body_bg = if dragging
-        || (tab.active && tab_hovered && T::status_accent(&tab.status).is_none())
-    {
-        T::blend(T::CYAN, 0.30)
+    let has_status_tint = T::status_accent(&tab.status).is_some();
+    let body_bg = if dragging || (tab.active && tab_hovered && !has_status_tint) {
+        T::blend(T::CYAN, 0.22)
+    } else if tab.active && !has_status_tint {
+        T::blend(T::CYAN, 0.14)
     } else {
         T::surface_bg(&tab.status, frame, tab.active, true, tab_hovered)
     };
@@ -744,17 +740,20 @@ fn layout_bar(
     let center_avail = avail_end.saturating_sub(avail_start);
 
     let plus_hovered = !is_dragging_any && hover.kind == Some(HitKind::NewTab);
-    let plus_bg = if plus_hovered {
-        T::blend(T::GREEN, 0.22)
+    let plus_segs = if plus_hovered {
+        let plus_bg = T::blend(T::GREEN, 0.22);
+        vec![
+            T::pill_left(plus_bg),
+            T::span_styled("+", Some(T::GREEN), Some(plus_bg), true),
+            T::pill_right(plus_bg),
+        ]
     } else {
-        T::TILE_BG
+        vec![
+            Span::raw(" "),
+            T::span_styled("+", Some(T::OV1), None, false),
+            Span::raw(" "),
+        ]
     };
-    let plus_fg = if plus_hovered { T::GREEN } else { T::OV1 };
-    let plus_segs = vec![
-        T::pill_left(plus_bg),
-        T::span_styled("+", Some(plus_fg), Some(plus_bg), plus_hovered),
-        T::pill_right(plus_bg),
-    ];
     let plus_w = 3usize;
 
     struct CenterItem {
@@ -916,7 +915,14 @@ fn layout_bar(
     (line_segs, hits)
 }
 
-/// Render the 1-row dock bar into a Ratatui `Buffer` (used for 1-row fallback & buffer tests).
+/// Render the Top Bar into a Ratatui `Buffer`.
+///
+/// - In the default 2-row dock (`area.height >= 2`, `padding-v=0`): Row 0 paints attached rounded
+///   top caps (`VG_TAB_TL`/`TOP`/`TR`, or `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN` for the focused
+///   or dragged tab) occupying the bottom 34% of Row 0 (leaving 66% open breathing room above);
+///   Row 1 paints full `1.0x` native text & `2x1` icons with flat shoulder cells and a 1px bottom
+///   hairline divider (`VG_TAB_RULE`) across open gaps.
+/// - In a 1-row fallback (`area.height == 1`): paints compact 1-row rounded pills (`VG_BTN_L`/`VG_BTN_L_RAIL`/`VG_BTN_R`).
 pub fn render_bar(
     buf: &mut Buffer,
     area: Rect,
@@ -925,251 +931,101 @@ pub fn render_bar(
     dragging_tab_id: Option<i64>,
     frame: usize,
 ) -> Vec<BarHit> {
-    if area.height == 0 {
+    if area.height == 0 || area.width == 0 {
         return Vec::new();
     }
-    let (line_segs, hits) = layout_bar(area.width as usize, state, hover, dragging_tab_id, frame);
-    T::render_spans(buf, area.x, area.y, area.width, line_segs, None);
-    hits
-}
-
-/// Render the 2-row dock bar directly into `out` using Kitty's Text Sizing Protocol
-/// (`OSC 66` `s=2:n=1:d=2:v=2`, effective `1.0x` scale vertically centered across 2 rows)
-/// and seamless 2-row rounded pill endcaps (`VG_PILL2_TL/BL/TR/BR`).
-pub fn render_bar_osc66(
-    out: &mut String,
-    cols: u16,
-    state: &BarState,
-    hover: BarHover,
-    dragging_tab_id: Option<i64>,
-    frame: usize,
-) -> Vec<BarHit> {
-    let (line_segs, hits) = layout_bar(cols as usize, state, hover, dragging_tab_id, frame);
-    encode_bar_spans_osc66(out, &line_segs, cols as usize);
-    hits
-}
-
-fn write_sgr_style(out: &mut String, style: Style) {
-    use std::fmt::Write as _;
-    out.push_str("\x1b[0");
-    if style.add_modifier.contains(Modifier::BOLD) {
-        out.push_str(";1");
-    }
-    if style.add_modifier.contains(Modifier::UNDERLINED) {
-        out.push_str(";4");
-    }
-    if let Some(Color::Rgb(r, g, b)) = style.fg {
-        let _ = write!(out, ";38;2;{r};{g};{b}");
-    }
-    if let Some(Color::Rgb(r, g, b)) = style.bg {
-        let _ = write!(out, ";48;2;{r};{g};{b}");
-    }
-    out.push('m');
-    if let Some(Color::Rgb(r, g, b)) = style.underline_color {
-        let _ = write!(out, "\x1b[58:2::{r}:{g}:{b}m");
-    }
-}
-
-fn emit_osc66_text(out: &mut String, text: &str, cols_used: usize) {
-    use std::fmt::Write as _;
-    if text.is_empty() || cols_used == 0 {
-        return;
-    }
-    let w = cols_used.div_ceil(2);
-    if cols_used.is_multiple_of(2) {
-        let _ = write!(out, "\x1b]66;s=2:w={w}:n=1:d=2:v=2;{text}\x1b\\");
-    } else {
-        let _ = write!(
-            out,
-            "\x1b]66;s=2:w={w}:c={cols_used}:n=1:d=2:v=2;{text}\x1b\\"
-        );
-    }
-}
-
-/// Encode logical 1-row styled spans as a 2-row Kitty `OSC 66` (`s=2:n=1:d=2:v=2`) frame.
-/// Every 1-col character advances 1 col, every 2-col `fmt=vg`/PUA/wide glyph advances 2 cols,
-/// and 1-col pill endcaps (`VG_BTN_L`/`VG_BTN_R`) emit seamless 2-row rounded endcaps
-/// (`VG_PILL2_TL/BL`, `VG_PILL2_TR/BR`) matching the full 2-row pill background height.
-pub fn encode_bar_spans_osc66(out: &mut String, spans: &[Span<'_>], cols: usize) {
-    use std::fmt::Write as _;
-    const MAX_ASCII_CHUNK: usize = 14; // s=2, max w=7 -> 14 grid cols
-
-    out.clear();
-    out.push_str("\x1b[0m\x1b[H\x1b[2J");
-    if cols == 0 {
-        return;
+    let cols = area.width as usize;
+    let (line_segs, hits) = layout_bar(cols, state, hover, dragging_tab_id, frame);
+    if area.height == 1 {
+        T::render_spans(buf, area.x, area.y, area.width, line_segs, None);
+        return hits;
     }
 
+    let mut row0_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
+    let mut row1_segs: Vec<Span<'static>> = Vec::with_capacity(line_segs.len() + 2);
     let mut col = 0usize;
-    let mut cur_style = Style::default();
-    let mut row1_caps: Vec<(usize, char, Style)> = Vec::new();
-    let mut ascii_buf = String::with_capacity(MAX_ASCII_CHUNK);
+    let mut in_accent = false;
 
-    let ensure_style = |out: &mut String, cur: &mut Style, style: Style| {
-        if style != *cur {
-            write_sgr_style(out, style);
-            *cur = style;
-        }
-    };
-
-    let flush_ascii = |out: &mut String,
-                       cur: &mut Style,
-                       buf: &mut String,
-                       style: Style,
-                       col: &mut usize| {
-        if buf.is_empty() {
-            return;
-        }
-        let n = buf.len();
-        let transparent_gap = style.bg.is_none()
-            && !style.add_modifier.contains(Modifier::UNDERLINED)
-            && buf.bytes().all(|b| b == b' ');
-        if transparent_gap {
-            if *col + n < cols {
-                let _ = write!(out, "\x1b[{n}C");
-            }
-        } else {
-            ensure_style(out, cur, style);
-            emit_osc66_text(out, buf, n);
-        }
-        *col += n;
-        buf.clear();
-    };
-
-    for span in spans {
+    for span in line_segs {
         if col >= cols {
             break;
         }
-        let style = span.style;
-        let is_plain_bg =
-            style.bg.is_none() && !style.add_modifier.contains(Modifier::UNDERLINED);
-        let mut chars = span.content.chars().peekable();
-
-        while let Some(ch) = chars.next() {
-            if col + ascii_buf.len() >= cols {
-                break;
-            }
-            if ch == T::VG_BTN_L || ch == T::VG_BTN_L_RAIL || ch == T::VG_BTN_R {
-                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-                if col >= cols {
-                    break;
-                }
-                let (top_ch, bot_ch) = match ch {
-                    T::VG_BTN_L_RAIL => (T::VG_PILL2_TL_RAIL, T::VG_PILL2_BL_RAIL),
-                    T::VG_BTN_L => (T::VG_PILL2_TL, T::VG_PILL2_BL),
-                    _ => (T::VG_PILL2_TR, T::VG_PILL2_BR),
-                };
-                ensure_style(out, &mut cur_style, style);
-                out.push(top_ch);
-                row1_caps.push((col, bot_ch, style));
-                col += 1;
-                continue;
-            }
-            if T::is_vg_wide_icon(ch) {
-                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-                if chars.peek() == Some(&' ') {
-                    if col + 2 > cols {
-                        break;
-                    }
-                    chars.next();
-                    ensure_style(out, &mut cur_style, style);
-                    let _ = write!(out, "\x1b]66;s=2:w=2:c=2:n=1:d=2:v=2;{ch}\x1b\\");
-                    col += 2;
-                } else {
-                    if col >= cols {
-                        break;
-                    }
-                    ensure_style(out, &mut cur_style, style);
-                    let _ = write!(out, "\x1b]66;s=2:w=1:c=1:n=1:d=2:v=2;{ch}\x1b\\");
-                    col += 1;
-                }
-                continue;
-            }
-            if T::is_pua(ch) {
-                flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-                if chars.peek() == Some(&' ') {
-                    if col + 2 > cols {
-                        break;
-                    }
-                    chars.next();
-                    ensure_style(out, &mut cur_style, style);
-                    let _ = write!(out, "\x1b]66;s=2:w=1:n=1:d=2:v=2;{ch} \x1b\\");
-                    col += 2;
-                } else {
-                    if col >= cols {
-                        break;
-                    }
-                    ensure_style(out, &mut cur_style, style);
-                    let _ = write!(out, "\x1b]66;s=2:w=1:c=1:n=1:d=2:v=2;{ch}\x1b\\");
-                    col += 1;
-                }
-                continue;
-            }
-            if ch.is_control() {
-                continue;
-            }
-            let has_combining = chars
-                .peek()
-                .is_some_and(|&next| !next.is_control() && T::char_width(next) == 0);
-            if matches!(ch, ' '..='~') && !has_combining {
-                if is_plain_bg && !ascii_buf.is_empty() {
-                    let prev_sp = ascii_buf.as_bytes()[0] == b' ';
-                    let cur_sp = ch == ' ';
-                    if prev_sp != cur_sp {
-                        flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-                    }
-                }
-                ascii_buf.push(ch);
-                let limit = if is_plain_bg && ascii_buf.as_bytes()[0] == b' ' {
-                    cols - col
-                } else {
-                    MAX_ASCII_CHUNK.min(cols - col)
-                };
-                if ascii_buf.len() >= limit {
-                    flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-                }
-                continue;
-            }
-
-            // Non-ASCII character (or ASCII with combining mark): emit isolated OSC 66 cell
-            // so Kitty picks per-glyph box/fallback fonts without affecting neighboring ASCII.
-            flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
-            let cw = T::char_width(ch);
-            if cw == 0 {
-                continue;
-            }
-            if col + cw > cols {
-                break;
-            }
-            let mut cluster = String::new();
-            cluster.push(ch);
-            while let Some(&next) = chars.peek() {
-                if next.is_control() || T::char_width(next) != 0 {
-                    break;
-                }
-                cluster.push(next);
-                chars.next();
-            }
-            ensure_style(out, &mut cur_style, style);
-            emit_osc66_text(out, &cluster, cw);
-            col += cw;
+        let text = span.content.as_ref();
+        let mut chars = text.chars();
+        let single_char = match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        };
+        if single_char == Some(T::VG_BTN_L) || single_char == Some(T::VG_BTN_L_RAIL) {
+            in_accent = single_char == Some(T::VG_BTN_L_RAIL);
+            let cap_bg = span.style.fg.unwrap_or(T::TILE_BG);
+            let cap_ch = if in_accent {
+                T::VG_TAB_TL_CYAN
+            } else {
+                T::VG_TAB_TL
+            };
+            row0_segs.push(T::span_fg(cap_ch.to_string(), cap_bg));
+            row1_segs.push(T::span_styled(" ", None, Some(cap_bg), false));
+            col += 1;
+            continue;
         }
-        flush_ascii(out, &mut cur_style, &mut ascii_buf, style, &mut col);
+        if single_char == Some(T::VG_BTN_R) {
+            let cap_bg = span.style.fg.unwrap_or(T::TILE_BG);
+            let cap_ch = if in_accent {
+                T::VG_TAB_TR_CYAN
+            } else {
+                T::VG_TAB_TR
+            };
+            in_accent = false;
+            row0_segs.push(T::span_fg(cap_ch.to_string(), cap_bg));
+            row1_segs.push(T::span_styled(" ", None, Some(cap_bg), false));
+            col += 1;
+            continue;
+        }
+
+        let w = T::display_width(text).min(cols.saturating_sub(col));
+        if w == 0 {
+            continue;
+        }
+        if let Some(bg) = span.style.bg {
+            let cap_ch = if in_accent {
+                T::VG_TAB_TOP_CYAN
+            } else {
+                T::VG_TAB_TOP
+            };
+            row0_segs.push(T::span_fg(cap_ch.to_string().repeat(w), bg));
+            row1_segs.push(span);
+        } else {
+            row0_segs.push(Span::raw(" ".repeat(w)));
+            if text.chars().all(|c| c == ' ') {
+                row1_segs.push(T::span_fg(
+                    T::VG_TAB_RULE.to_string().repeat(w),
+                    T::SURFACE0,
+                ));
+            } else {
+                row1_segs.push(span);
+            }
+        }
+        col += w;
     }
 
-    for (cap_col, bot_ch, style) in row1_caps {
-        let _ = write!(out, "\x1b[2;{}H", cap_col + 1);
-        ensure_style(out, &mut cur_style, style);
-        out.push(bot_ch);
+    if col < cols {
+        let rem = cols - col;
+        row1_segs.push(T::span_fg(
+            T::VG_TAB_RULE.to_string().repeat(rem),
+            T::SURFACE0,
+        ));
     }
-    if cur_style != Style::default() {
-        out.push_str("\x1b[0m");
-    }
+
+    T::render_spans(buf, area.x, area.y, area.width, row0_segs, None);
+    T::render_spans(buf, area.x, area.y + 1, area.width, row1_segs, None);
+    hits
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
 
     fn sample_bar_state() -> BarState {
         BarState {
@@ -1276,8 +1132,8 @@ mod tests {
             .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
             .unwrap();
 
-        // Unified Hub-card drag style: flush CYAN rail endcap + elevated cyan surface + CYAN digit & underline.
-        let drag_bg = T::blend(T::CYAN, 0.30);
+        // Unified drag style: flush CYAN rail endcap + elevated 22% CYAN glass surface + CYAN digit & underline.
+        let drag_bg = T::blend(T::CYAN, 0.22);
         assert_eq!(drag_buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
         assert_eq!(drag_buf[(tab1.x0, 0)].fg, drag_bg);
         let cap_cell = &drag_buf[(tab1.x0 + 1, 0)];
@@ -1372,8 +1228,8 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
-        // Active tab matches Hub selected card: flush CYAN rail endcap + blend(CYAN, 0.24) surface + CYAN digit.
-        let active_bg = T::blend(T::CYAN, 0.24);
+        // Active tab uses refined 14% CYAN glass tint + bold CYAN shortcut digit.
+        let active_bg = T::blend(T::CYAN, 0.14);
         assert_eq!(buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
         assert_eq!(buf[(tab1.x0, 0)].fg, active_bg);
         assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::CYAN);
@@ -1708,195 +1564,115 @@ mod tests {
     }
 
     #[test]
-    fn osc66_2row_preserves_exact_column_math_icons_endcaps_and_styles() {
+    fn two_row_attached_tabs_render_caps_cyan_accent_rule_and_invariant_hits() {
         let mut st = sample_bar_state();
         st.status_notice = "↑ Sending file…".into();
         st.tabs[0].title = "中文title".into();
         let cols = 120u16;
 
-        let mut buf = Buffer::empty(Rect::new(0, 0, cols, 1));
-        let hits_buf = render_bar(&mut buf, Rect::new(0, 0, cols, 1), &st, BarHover::default(), Some(1), 6);
+        let area1 = Rect::new(0, 0, cols, 1);
+        let mut buf1 = Buffer::empty(area1);
+        let hits1 = render_bar(&mut buf1, area1, &st, BarHover::default(), Some(1), 6);
 
-        let mut raw = String::new();
-        let hits_osc = render_bar_osc66(&mut raw, cols, &st, BarHover::default(), Some(1), 6);
+        let area2 = Rect::new(0, 0, cols, 2);
+        let mut buf2 = Buffer::empty(area2);
+        let hits2 = render_bar(&mut buf2, area2, &st, BarHover::default(), Some(1), 6);
 
-        // Hit regions and column math are 100% identical between 1-row and 2-row renderers.
-        assert_eq!(hits_osc, hits_buf);
-        assert!(raw.starts_with("\x1b[0m\x1b[H\x1b[2J"));
+        // Hit regions and column math are 100% identical between 1-row and 2-row attached renderers.
+        assert_eq!(hits2, hits1);
 
-        // Walk the emitted wire stream and verify exact row-0 column accounting & row-1 endcap pairing.
-        let mut row0_col = 0usize;
-        let mut in_row1 = false;
-        let mut row0_caps: Vec<(usize, char)> = Vec::new();
-        let mut row1_caps: Vec<(usize, char)> = Vec::new();
-        let mut cur_row1_col = 0usize;
-        let mut osc66_seqs: Vec<(String, String)> = Vec::new();
-        let mut saw_cyan_ul = false;
+        // Leading gap col 0: Row 0 is open air, Row 1 carries the 1px SURFACE0 bottom hairline rule.
+        assert_eq!(buf2[(0, 0)].symbol(), " ");
+        assert_eq!(buf2[(0, 0)].bg, Color::Reset);
+        assert_eq!(buf2[(0, 1)].symbol(), T::VG_TAB_RULE.to_string());
+        assert_eq!(buf2[(0, 1)].fg, T::SURFACE0);
+        assert_eq!(buf2[(0, 1)].bg, Color::Reset);
 
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == 0x1b && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b']' => {
-                        let start = i + 2;
-                        let end = raw[start..].find("\x1b\\").expect("unterminated OSC") + start;
-                        let body = &raw[start..end];
-                        let rest = body.strip_prefix("66;").expect("expected OSC 66");
-                        let (meta, text) = rest.split_once(';').expect("OSC 66 metadata;text");
-                        osc66_seqs.push((meta.to_owned(), text.to_owned()));
-                        assert!(!in_row1, "OSC 66 should only be emitted on row 0");
-                        let mut w = 0usize;
-                        let mut c = 0usize;
-                        let mut s = 0usize;
-                        let mut n = 0usize;
-                        let mut d = 0usize;
-                        let mut v = 0usize;
-                        for kv in meta.split(':') {
-                            let (k, val) = kv.split_once('=').unwrap();
-                            let num: usize = val.parse().unwrap();
-                            match k {
-                                "s" => s = num,
-                                "w" => w = num,
-                                "c" => c = num,
-                                "n" => n = num,
-                                "d" => d = num,
-                                "v" => v = num,
-                                other => panic!("unexpected OSC 66 key {other}"),
-                            }
-                        }
-                        assert_eq!((s, n, d, v), (2, 1, 2, 2), "must stay 1.0x centered: {meta}");
-                        assert!((1..=7).contains(&w), "w out of 1..=7 range: {meta}");
-                        let adv = if c > 0 { c } else { s * w };
-                        assert!(adv <= s * w, "c exceeds s*w: {meta}");
-                        row0_col += adv;
-                        i = end + 2;
-                        continue;
-                    }
-                    b'[' => {
-                        let start = i + 2;
-                        let rel_end = raw[start..]
-                            .find(|ch: char| ch.is_ascii_alphabetic())
-                            .expect("unterminated CSI");
-                        let end = start + rel_end;
-                        let cmd = bytes[end] as char;
-                        let params = &raw[start..end];
-                        match cmd {
-                            'C' => {
-                                let step: usize = params.parse().unwrap_or(1);
-                                assert!(!in_row1);
-                                row0_col += step;
-                            }
-                            'H' => {
-                                if let Some((r, c)) = params.split_once(';') {
-                                    let row_1: usize = r.parse().unwrap();
-                                    let col_1: usize = c.parse().unwrap();
-                                    assert_eq!(row_1, 2, "explicit CUP only used for row 1 endcaps");
-                                    in_row1 = true;
-                                    cur_row1_col = col_1 - 1;
-                                }
-                            }
-                            'm' => {
-                                if params == "58:2::148:226:213" {
-                                    saw_cyan_ul = true;
-                                }
-                            }
-                            'J' => {}
-                            other => panic!("unexpected CSI {params}{other}"),
-                        }
-                        i = end + 1;
-                        continue;
-                    }
-                    _ => panic!("unexpected ESC sequence at {i}"),
-                }
-            }
-            let ch = raw[i..].chars().next().unwrap();
-            if in_row1 {
-                assert!(
-                    ch == T::VG_PILL2_BL || ch == T::VG_PILL2_BL_RAIL || ch == T::VG_PILL2_BR,
-                    "unexpected row-1 char: {ch:?}"
-                );
-                row1_caps.push((cur_row1_col, ch));
-                cur_row1_col += 1;
-            } else {
-                assert!(
-                    ch == T::VG_PILL2_TL || ch == T::VG_PILL2_TL_RAIL || ch == T::VG_PILL2_TR,
-                    "unexpected raw row-0 char: {ch:?}"
-                );
-                row0_caps.push((row0_col, ch));
-                row0_col += 1;
-            }
-            i += ch.len_utf8();
-        }
+        // Two-tone remote session pill (`vps` cap_bg + `dev` body_bg) splits cleanly across Row 0 and Row 1.
+        let sess = hits2.iter().find(|h| h.kind == HitKind::Session).unwrap();
+        let cap_bg = T::blend(T::MAUVE, 0.30);
+        let body_bg = T::blend(T::MAUVE, 0.14);
+        assert_eq!(buf2[(sess.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf2[(sess.x0, 0)].fg, cap_bg);
+        assert_eq!(buf2[(sess.x0, 1)].symbol(), " ");
+        assert_eq!(buf2[(sess.x0, 1)].bg, cap_bg);
+        assert_eq!(buf2[(sess.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
+        assert_eq!(buf2[(sess.x0 + 1, 0)].fg, cap_bg);
+        assert_eq!(buf2[(sess.x1 - 1, 0)].symbol(), T::VG_TAB_TR.to_string());
+        assert_eq!(buf2[(sess.x1 - 1, 0)].fg, body_bg);
+        assert_eq!(buf2[(sess.x1 - 1, 1)].symbol(), " ");
+        assert_eq!(buf2[(sess.x1 - 1, 1)].bg, body_bg);
 
-        // Row 0 never exceeds cols, and every row-0 pill endcap has an exact matching row-1 bottom half.
-        assert!(row0_col <= cols as usize, "row0_col {row0_col} exceeded {cols}");
-        assert!(!row0_caps.is_empty());
-        assert_eq!(row0_caps.len(), row1_caps.len());
-        assert!(
-            row0_caps.iter().any(|&(_, c)| c == T::VG_PILL2_TL_RAIL),
-            "expected focused tab to emit VG_PILL2_TL_RAIL"
-        );
-        assert!(
-            row0_caps.iter().any(|&(_, c)| c == T::VG_PILL2_TL),
-            "expected non-focused pills to emit VG_PILL2_TL"
-        );
-        for (&(c0, top), &(c1, bot)) in row0_caps.iter().zip(&row1_caps) {
-            assert_eq!(c0, c1, "endcap column mismatch");
-            let want_bot = match top {
-                T::VG_PILL2_TL_RAIL => T::VG_PILL2_BL_RAIL,
-                T::VG_PILL2_TL => T::VG_PILL2_BL,
-                _ => T::VG_PILL2_BR,
-            };
-            assert_eq!(bot, want_bot);
-        }
+        // Focused/dragged tab 1 gets CYAN top accent caps across Row 0 and full 1.0x text + underline on Row 1.
+        let tab1 = hits2
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+            .unwrap();
+        let close1 = hits2
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
+            .unwrap();
+        let drag_bg = T::blend(T::CYAN, 0.22);
+        assert_eq!(buf2[(tab1.x0, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+        assert_eq!(buf2[(tab1.x0, 0)].fg, drag_bg);
+        assert_eq!(buf2[(tab1.x0 + 1, 0)].symbol(), T::VG_TAB_TOP_CYAN.to_string());
+        assert_eq!(buf2[(tab1.x0 + 1, 0)].fg, drag_bg);
+        assert_eq!(buf2[(close1.x1 - 1, 0)].symbol(), T::VG_TAB_TR_CYAN.to_string());
+        assert_eq!(buf2[(close1.x1 - 1, 0)].fg, drag_bg);
+        assert_eq!(buf2[(tab1.x0, 1)].symbol(), " ");
+        assert_eq!(buf2[(tab1.x0, 1)].bg, drag_bg);
+        assert_eq!(buf2[(tab1.x0 + 1, 1)].fg, T::CYAN);
+        assert!(buf2[(tab1.x0 + 1, 1)].modifier.contains(Modifier::UNDERLINED));
+        let row1_str: String = (0..cols).map(|x| buf2[(x, 1)].symbol()).collect();
+        assert!(row1_str.contains("中 文 title"), "CJK title missing on Row 1: {row1_str:?}");
+        assert!(row1_str.contains("↑ Sending file…"), "notice missing on Row 1: {row1_str:?}");
 
-        // Verify key OSC 66 emission invariants:
-        // - Dragged tab emits CYAN underline color (SGR 58:2::148:226:213)
-        assert!(saw_cyan_ul, "expected CYAN underline color for dragged tab");
-        // - 2-cell VG icons use `w=2:c=2` (full 2-col width at 1.0x scale)
-        assert!(
-            osc66_seqs
-                .iter()
-                .any(|(m, t)| m == "s=2:w=2:c=2:n=1:d=2:v=2" && t == T::ICON_REMOTE.trim()),
-            "expected w=2:c=2 for 2-cell VG icon: {osc66_seqs:?}"
-        );
-        // - Odd 1-col ASCII ("+") uses `w=1:c=1`
-        assert!(
-            osc66_seqs
-                .iter()
-                .any(|(m, t)| m == "s=2:w=1:c=1:n=1:d=2:v=2" && t == "+"),
-            "expected w=1:c=1 for '+' button: {osc66_seqs:?}"
-        );
-        // - Non-ASCII symbols ("↑", "…") are isolated so they never drag ASCII into fallback fonts
-        assert!(
-            osc66_seqs
-                .iter()
-                .any(|(m, t)| m == "s=2:w=1:c=1:n=1:d=2:v=2" && t == "↑"),
-            "expected isolated w=1:c=1 for '↑': {osc66_seqs:?}"
-        );
-        assert!(
-            osc66_seqs.iter().any(|(_, t)| t.contains("Sending file")),
-            "expected contiguous ASCII run for 'Sending file': {osc66_seqs:?}"
-        );
-        // - CJK wide char ("中") uses `w=1` (2 cols)
-        assert!(
-            osc66_seqs
-                .iter()
-                .any(|(m, t)| m == "s=2:w=1:n=1:d=2:v=2" && t == "中"),
-            "expected w=1 for 2-col CJK char: {osc66_seqs:?}"
-        );
+        // Inactive tab 2 uses standard glass-rim caps (no CYAN top rail) and unified TILE_BG.
+        let tab2 = hits2
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+            .unwrap();
+        let close2 = hits2
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
+            .unwrap();
+        assert_eq!(buf2[(tab2.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf2[(tab2.x0, 0)].fg, T::TILE_BG);
+        assert_eq!(buf2[(tab2.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
+        assert_eq!(buf2[(close2.x1 - 1, 0)].symbol(), T::VG_TAB_TR.to_string());
+        assert_eq!(buf2[(tab2.x0, 1)].bg, T::TILE_BG);
 
-        // Long ASCII run (>14 cols) splits cleanly into <=14-col chunks (max w=7).
-        let mut long_raw = String::new();
-        let long_span = vec![T::span_styled(
-            "abcdefghijklmnop",
-            Some(T::TEXT),
-            Some(T::TILE_BG),
-            false,
-        )];
-        encode_bar_spans_osc66(&mut long_raw, &long_span, 20);
-        assert!(long_raw.contains("\x1b]66;s=2:w=7:n=1:d=2:v=2;abcdefghijklmn\x1b\\"));
-        assert!(long_raw.contains("\x1b]66;s=2:w=1:n=1:d=2:v=2;op\x1b\\"));
+        // Unhovered '+' sits cleanly on the bar (blank Row 0, VG_TAB_RULE flanks on Row 1);
+        // hovering '+' elevates it to a green attached tab without shifting any hitboxes.
+        let plus = hits2.iter().find(|h| h.kind == HitKind::NewTab).unwrap();
+        assert_eq!(plus.x1 - plus.x0, 3);
+        assert_eq!(buf2[(plus.x0, 0)].symbol(), " ");
+        assert_eq!(buf2[(plus.x0 + 1, 0)].symbol(), " ");
+        assert_eq!(buf2[(plus.x0, 1)].symbol(), T::VG_TAB_RULE.to_string());
+        assert_eq!(buf2[(plus.x0 + 1, 1)].symbol(), "+");
+        assert_eq!(buf2[(plus.x0 + 1, 1)].bg, Color::Reset);
+        assert_eq!(buf2[(plus.x0 + 2, 1)].symbol(), T::VG_TAB_RULE.to_string());
+
+        let mut buf_hov = Buffer::empty(area2);
+        let hits_hov = render_bar(
+            &mut buf_hov,
+            area2,
+            &st,
+            BarHover {
+                kind: Some(HitKind::NewTab),
+                tab_id: 0,
+            },
+            None,
+            6,
+        );
+        assert_eq!(hits_hov, hits2);
+        let plus_bg = T::blend(T::GREEN, 0.22);
+        assert_eq!(buf_hov[(plus.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf_hov[(plus.x0, 0)].fg, plus_bg);
+        assert_eq!(buf_hov[(plus.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
+        assert_eq!(buf_hov[(plus.x0 + 2, 0)].symbol(), T::VG_TAB_TR.to_string());
+        assert_eq!(buf_hov[(plus.x0 + 1, 1)].symbol(), "+");
+        assert_eq!(buf_hov[(plus.x0 + 1, 1)].fg, T::GREEN);
+        assert_eq!(buf_hov[(plus.x0 + 1, 1)].bg, plus_bg);
     }
 }

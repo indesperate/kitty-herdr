@@ -118,17 +118,18 @@ pub const VG_DETACHED: char = '\u{10005D}';
 pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
-// 13. Seamless 2-row Top Bar rounded glass pill endcaps & focused CYAN left rail (U+10009C..=U+1000A2, 1-cell stretch).
-pub const VG_PILL2_TL: char = '\u{10009C}';
-pub const VG_PILL2_BL: char = '\u{10009D}';
-pub const VG_PILL2_TR: char = '\u{10009E}';
-pub const VG_PILL2_BR: char = '\u{10009F}';
-pub const VG_PILL2_TL_RAIL: char = '\u{1000A0}';
-pub const VG_PILL2_BL_RAIL: char = '\u{1000A1}';
-pub const VG_BTN_L_RAIL: char = '\u{1000A2}';
+// 13. Top Bar pill endcap rail (1-row fallback) + attached 2-row tab top caps & bottom hairline rule (U+10009C..=U+1000A3, 1-cell stretch).
+pub const VG_BTN_L_RAIL: char = '\u{10009C}';
+pub const VG_TAB_TL: char = '\u{10009D}';
+pub const VG_TAB_TOP: char = '\u{10009E}';
+pub const VG_TAB_TR: char = '\u{10009F}';
+pub const VG_TAB_TL_CYAN: char = '\u{1000A0}';
+pub const VG_TAB_TOP_CYAN: char = '\u{1000A1}';
+pub const VG_TAB_TR_CYAN: char = '\u{1000A2}';
+pub const VG_TAB_RULE: char = '\u{1000A3}';
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_BTN_L_RAIL as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_TAB_RULE as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -188,10 +189,10 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 163-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000A2`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
-/// program brand icons + 7 Top Bar 2-row pill & focused CYAN-rail endcaps), registered once per
-/// terminal session with `reply=0`.
+/// Build APC registration sequences for the full 164-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000A3`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// program brand icons + 8 Top Bar pill-rail & attached 2-row tab cap/rule glyphs), registered
+/// once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
 
@@ -515,55 +516,67 @@ pub fn vg_ui_glyph_registrations() -> String {
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
     crate::icons::append_vg_icon_registrations(&mut out);
 
-    // 13. Seamless 2-row Top Bar rounded glass pill endcaps (U+10009C..=U+10009F).
-    push_vg(
-        &mut out,
-        VG_PILL2_TL as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V24 H14 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_PILL2_BL as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L14 0 L14 228 C14 323 41.8 400 76 400 L100 400 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_PILL2_TR as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 0 L24 0 C58.2 0 86 77 86 172 L86 400 L0 400 Z|clip=1,nonzero:M0 0 L24 0 C58.2 0 86 77 86 172 L86 400 L0 400 Z|fill=nonzero,lin(0 0 86 0 / 0 #cdd6f400 / 1 #cdd6f426):M0 0 H86 V24 H0 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_PILL2_BR as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 0 L86 0 L86 228 C86 323 58.2 400 24 400 L0 400 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_PILL2_TL_RAIL as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 77 14 172 L14 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V24 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 216 H100 V400 H48 Z|fill=nonzero,#94e2d5:M28 232 C28 214 38 200 50 200 C62 200 72 214 72 232 L72 400 L28 400 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_PILL2_BL_RAIL as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L14 0 L14 228 C14 323 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 0 H100 V184 H48 Z|fill=nonzero,#94e2d5:M28 0 L72 0 L72 168 C72 186 62 200 50 200 C38 200 28 186 28 168 Z",
-    );
+    // 13. Top Bar pill-rail (1-row fallback) + attached 2-row browser-style tab top caps & bottom hairline rule (U+10009C..=U+1000A3).
+    // 1-row fallback rail spans y=72..328 (64% height) cleanly inside VG_BTN_L's rounded corner curve.
     push_vg(
         &mut out,
         VG_BTN_L_RAIL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 80 H100 V320 H48 Z|fill=nonzero,#94e2d5:M28 96 C28 78 38 64 50 64 C62 64 72 78 72 96 L72 304 C72 322 62 336 50 336 C38 336 28 322 28 304 Z",
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=1,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 84 H100 V316 H48 Z|fill=nonzero,#94e2d5:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
+    );
+    // Attached 2-row tab top caps occupy bottom 34% of Row 0 (y=264..400, circular rx=64/ry=128)
+    // leaving 66% open breathing air above tabs with padding-v=0 and full 1.0x text on Row 1.
+    push_vg(
+        &mut out,
+        VG_TAB_TL as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|clip=1,nonzero:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 392 C0 321.3 28.7 264 64 264 L100 264",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TOP as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 264 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 264 H100 V280 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TR as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|clip=1,nonzero:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 264 L36 264 C71.3 264 100 321.3 100 392",
+    );
+    // Focused/dragged tab top caps carry a clipped ~2px glowing CYAN top accent bar + soft downward wash.
+    push_vg(
+        &mut out,
+        VG_TAB_TL_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|clip=1,nonzero:M0 400 L0 392 C0 321.3 28.7 264 64 264 L100 264 L100 400 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TOP_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 264 H100 V400 H0 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_TAB_TR_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|clip=1,nonzero:M0 264 L36 264 C71.3 264 100 321.3 100 392 L100 400 L0 400 Z|fill=nonzero,lin(0 264 0 388 / 0 #94e2d53a / 1 #94e2d500):M0 264 H100 V388 H0 Z|fill=nonzero,#94e2d5:M0 264 H100 V298 H0 Z",
+    );
+    // 1px bottom hairline divider for open Top Bar gaps on Row 1 (y=382..400).
+    push_vg(
+        &mut out,
+        VG_TAB_RULE as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 382 H100 V400 H0 Z",
     );
 
     out
@@ -1020,7 +1033,6 @@ pub fn pill_left(bg: Color) -> Span<'static> {
 }
 
 /// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail (matches Hub's `VG_GUTTER_BAR`).
-/// In 2-row `OSC 66` mode, `encode_bar_spans_osc66` expands this to `VG_PILL2_TL_RAIL` + `VG_PILL2_BL_RAIL`.
 pub fn pill_left_rail(bg: Color) -> Span<'static> {
     span_fg(VG_BTN_L_RAIL.to_string(), bg)
 }
@@ -1747,7 +1759,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 163 registrations (U+100000..=U+1000A2) conform to fmt=vg framing.
+        // Verify all 164 registrations (U+100000..=U+1000A3) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs
             .split("\x1b\\")

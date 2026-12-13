@@ -1,6 +1,6 @@
 pub mod ui;
 
-use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar, render_bar_osc66};
+use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar};
 use crate::protocol::{
     BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_SESSIONS,
 };
@@ -326,44 +326,25 @@ pub fn run() -> io::Result<()> {
     let mut ctrl = BarController::new();
     let mut frame: usize = 0;
     let mut next_anim: Option<Instant> = None;
-    let mut osc66_buf = String::with_capacity(2048);
-    let mut prev_osc66 = false;
 
     host.emit_action(&BarAction::BarReady)?;
 
     loop {
         if ctrl.dirty {
             let dragging = ctrl.dragging_tab_id();
-            ctrl.bar_rows = host.geom.rows.clamp(1, 2);
-            if host.geom.rows >= 2 {
-                ctrl.hits = render_bar_osc66(
-                    &mut osc66_buf,
-                    host.geom.cols,
+            host.draw_frame(|f| {
+                let area = f.area();
+                ctrl.bar_rows = area.height.clamp(1, 2);
+                ctrl.hits = render_bar(
+                    f.buffer_mut(),
+                    area,
                     &ctrl.state,
                     ctrl.hover,
                     dragging,
                     frame,
                 );
-                host.write_raw_frame(osc66_buf.as_bytes())?;
-                prev_osc66 = true;
-            } else {
-                if prev_osc66 {
-                    host.terminal.clear()?;
-                    prev_osc66 = false;
-                }
-                host.draw_frame(|f| {
-                    let area = f.area();
-                    ctrl.hits = render_bar(
-                        f.buffer_mut(),
-                        area,
-                        &ctrl.state,
-                        ctrl.hover,
-                        dragging,
-                        frame,
-                    );
-                    None
-                })?;
-            }
+                None
+            })?;
             if is_animated(&ctrl.state) {
                 if next_anim.is_none() {
                     next_anim = Some(Instant::now() + ANIM_INTERVAL);
@@ -510,7 +491,7 @@ mod tests {
     }
 
     fn render_into_ctrl(ctrl: &mut BarController) {
-        let area = Rect::new(0, 0, 120, 1);
+        let area = Rect::new(0, 0, 120, 2);
         let mut buf = Buffer::empty(area);
         ctrl.hits = render_bar(
             &mut buf,
@@ -1021,8 +1002,8 @@ mod tests {
 
         let (x2_0, _) = tab_pill_range(&ctrl.hits, 2).unwrap();
 
-        // Hover and click on row 1 (bottom half of 2-row pill) hit tab 2 just like row 0.
-        ctrl.handle_event(TermEvent::MouseMove { x: x2_0 + 1, y: 1 }, t0);
+        // Hover on row 0 (top cap) and click on row 1 (text row) both hit tab 2.
+        ctrl.handle_event(TermEvent::MouseMove { x: x2_0 + 1, y: 0 }, t0);
         assert_eq!(ctrl.hover.kind, Some(HitKind::Tab));
         assert_eq!(ctrl.hover.tab_id, 2);
         assert!(ctrl.pointer_hand);

@@ -172,7 +172,7 @@ class HubWindowManager:
                 f"--dock-spec={_BAR_DOCK_SPEC}",
                 "--keep-focus",
                 "--spacing=padding-h=0",
-                "--spacing=padding-v=5",
+                "--spacing=padding-v=0",
                 "--spacing=margin=0",
                 f"--var={USER_VAR_HC_BAR}=1",
                 f"--cwd={HOME}",

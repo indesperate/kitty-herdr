@@ -705,13 +705,6 @@ impl TuiHost {
         out.flush()
     }
 
-    pub fn write_raw_frame(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let backend = self.terminal.backend_mut();
-        backend.write_all(b"\x1b[?2026h")?;
-        backend.write_all(bytes)?;
-        backend.write_all(b"\x1b[?2026l")?;
-        backend.flush()
-    }
 
     pub fn draw_frame<F>(&mut self, f: F) -> io::Result<()>
     where
