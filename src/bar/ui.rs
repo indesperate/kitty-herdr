@@ -294,12 +294,20 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
 
 type TabSuffix = (std::borrow::Cow<'static, str>, Color);
 
+struct FittedTabBody {
+    prog: Option<(&'static str, Color)>,
+    status: Option<Span<'static>>,
+    title: String,
+    suffixes: Vec<TabSuffix>,
+}
+
 fn fit_tab_body(
     title: &str,
+    prog_icon: Option<(&'static str, Color)>,
     status_span: Option<Span<'static>>,
     suffixes: &[TabSuffix],
     budget: usize,
-) -> (Option<Span<'static>>, String, Vec<TabSuffix>) {
+) -> FittedTabBody {
     let min_title = usize::from(!title.is_empty());
     let mut remaining = budget;
 
@@ -312,17 +320,42 @@ fn fit_tab_body(
         }
     }
 
+    let mut kept_prog = None;
+    if let Some((icon, col)) = prog_icon {
+        let has_after = !title.is_empty() || kept_status.is_some();
+        let sep = if has_after {
+            T::display_width(T::icon_gap(icon))
+        } else {
+            0
+        };
+        let need = T::display_width(icon) + sep;
+        if remaining >= need + min_title {
+            kept_prog = Some((icon, col));
+            remaining -= need;
+        }
+    }
+
     let mut kept_suffixes: Vec<TabSuffix> = Vec::new();
     for (icon, col) in suffixes {
         let need = T::display_width(icon.as_ref())
-            + usize::from(!title.is_empty() || kept_status.is_some() || !kept_suffixes.is_empty());
+            + usize::from(
+                !title.is_empty()
+                    || kept_status.is_some()
+                    || kept_prog.is_some()
+                    || !kept_suffixes.is_empty(),
+            );
         if remaining >= need + min_title {
             kept_suffixes.push((icon.clone(), *col));
             remaining -= need;
         }
     }
 
-    (kept_status, T::truncate(title, remaining), kept_suffixes)
+    FittedTabBody {
+        prog: kept_prog,
+        status: kept_status,
+        title: T::truncate(title, remaining),
+        suffixes: kept_suffixes,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,6 +442,9 @@ fn build_tab_pill(
     } else {
         cleaned
     };
+    let prog_icon = T::program_icon_match(&tab.app)
+        .or_else(|| T::program_icon_match(&title))
+        .or_else(|| (!tab.app.is_empty()).then_some((T::ICON_TERM, T::OV1)));
     let (status_span, donut_pct) = tab_status_span(tab, frame, body_bg, title_bold, ul);
     let mut suffixes: Vec<TabSuffix> = Vec::new();
     if let Some(pct) = donut_pct {
@@ -439,8 +475,12 @@ fn build_tab_pill(
     let has_close_slot = closable && budget >= cap_w + 6;
     let tail_w = if has_close_slot { 3 } else { 1 };
     let body_budget = budget.saturating_sub(cap_w + 1 + tail_w);
-    let (kept_st, kept_title, kept_sufs) =
-        fit_tab_body(&title, status_span, &suffixes, body_budget);
+    let FittedTabBody {
+        prog: kept_prog,
+        status: kept_st,
+        title: kept_title,
+        suffixes: kept_sufs,
+    } = fit_tab_body(&title, prog_icon, status_span, &suffixes, body_budget);
 
     let mut segs = vec![
         T::pill_left(cap_bg),
@@ -448,6 +488,16 @@ fn build_tab_pill(
         T::span_full(" ", Some(title_fg), Some(body_bg), false, ul),
     ];
     let mut need_sep = false;
+    if let Some((pi, pc)) = kept_prog {
+        let has_after = kept_st.is_some() || !kept_title.is_empty();
+        let txt = if has_after {
+            format!("{pi}{}", T::icon_gap(pi))
+        } else {
+            pi.to_owned()
+        };
+        segs.push(T::span_full(txt, Some(pc), Some(body_bg), false, ul));
+        need_sep = !has_after;
+    }
     if let Some(st) = kept_st {
         segs.push(st);
         need_sep = true;
@@ -1000,7 +1050,7 @@ mod tests {
         assert!(!line.contains("local"), "bar line was: {line:?}");
         assert!(!line.contains('●'), "bar line was: {line:?}");
         assert!(line.contains("dev"), "session name missing: {line:?}");
-        assert!(line.contains('\u{f00c}'), "done check icon missing: {line:?}");
+        assert!(line.contains(T::ICON_CHECK.trim()), "done check icon missing: {line:?}");
         assert!(line.contains('4'), "unseen done count missing: {line:?}");
 
         let sess = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
@@ -1092,7 +1142,7 @@ mod tests {
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
         let tab2_txt: String = (tab2.x0..tab2.x1).map(|x| buf_done[(x, 0)].symbol()).collect();
-        assert!(tab2_txt.contains('\u{f00c}'), "inactive done tab missing check: {tab2_txt:?}");
+        assert!(tab2_txt.contains(T::ICON_CHECK.trim()), "inactive done tab missing check: {tab2_txt:?}");
         assert!(!tab2_txt.contains('•'));
 
         // Error, blocked, and working all animate and pulse tab body + alerts pill across frames.
@@ -1196,16 +1246,18 @@ mod tests {
             (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
         };
 
-        // Tab 1: orbital spinner + count "2", radial 50% donut (replaces "50%"), and 3l split map.
+        // Tab 1: claude icon + orbital spinner + count "2", radial 50% donut, and 3l split map.
         let t1 = tab_text(1);
+        assert!(t1.contains(crate::icons::ICON_PROG_CLAUDE.trim()), "t1 missing claude icon: {t1:?}");
         assert!(t1.contains(T::spinner_char(6)), "t1 missing orbital spinner: {t1:?}");
         assert!(t1.contains(" 2 "), "t1 lost count prefix: {t1:?}");
         assert!(!t1.contains("50%"), "t1 should replace 50% with donut: {t1:?}");
         assert!(t1.contains(T::donut_char(50)), "t1 missing 50% donut: {t1:?}");
         assert!(t1.contains(T::VG_SPLIT_3L), "t1 missing 3l split map: {t1:?}");
 
-        // Tab 2: blocked sonar beacon + 2h split map.
+        // Tab 2: codex icon + blocked sonar beacon + 2h split map.
         let t2 = tab_text(2);
+        assert!(t2.contains(crate::icons::ICON_PROG_CODEX.trim()), "t2 missing codex icon: {t2:?}");
         assert!(t2.contains(T::sonar_char("blocked", 6)), "t2 missing sonar: {t2:?}");
         assert!(t2.contains(T::VG_SPLIT_2H), "t2 missing 2h split map: {t2:?}");
 
@@ -1218,5 +1270,58 @@ mod tests {
         // Tab 4: single pane has no split-map glyph.
         let t4 = tab_text(4);
         assert!(!t4.chars().any(|c| (T::VG_SPLIT_2H..=T::VG_SPLIT_MULTI).contains(&c)));
+    }
+
+    #[test]
+    fn renders_foreground_program_icons_for_non_osc_tabs() {
+        let state = BarState {
+            session: "dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "~/code/app".into(),
+                    app: "nvim src/main.rs".into(),
+                    active: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "repo".into(),
+                    app: "lazygit".into(),
+                    active: false,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 3,
+                    title: "monitor".into(),
+                    app: "htop".into(),
+                    active: false,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 4,
+                    title: "misc".into(),
+                    app: "custom-cli".into(),
+                    active: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 140, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+        let tab_text = |id: i64| -> String {
+            let h = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
+        };
+
+        assert!(tab_text(1).contains(crate::icons::ICON_PROG_NVIM.trim()));
+        assert!(tab_text(2).contains(crate::icons::ICON_PROG_GIT.trim()));
+        assert!(tab_text(3).contains(crate::icons::ICON_PROG_BTOP.trim()));
+        assert!(tab_text(4).contains(T::ICON_TERM.trim()));
     }
 }

@@ -5,7 +5,6 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::borrow::Cow;
-use std::path::Path;
 use unicode_width::UnicodeWidthChar;
 
 // Catppuccin Mocha Glass Minimal palette.
@@ -31,38 +30,24 @@ pub const CYAN: Color = Color::Rgb(0x94, 0xe2, 0xd5);
 pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
 pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
-// Every PUA Nerd Font icon (codepoint >= 0xE000) carries a trailing ASCII space so
-// Kitty allocates 2 cells and never clips the right half of the glyph.
-pub const ICON_SESSIONS: &str = "\u{f0e8} ";
-pub const ICON_PROGRAMS: &str = "\u{f06a9} ";
-pub const ICON_BELL: &str = "\u{f009e} ";
-pub const ICON_LOCAL: &str = "\u{f0322} ";
-pub const ICON_REMOTE: &str = "\u{f048b} ";
-pub const ICON_OFFLINE: &str = "\u{f0319} ";
-pub const ICON_TAB: &str = "\u{f04e9} ";
-pub const ICON_FOLDER: &str = "\u{f0256} ";
-pub const ICON_WARN: &str = "\u{f071} ";
-pub const ICON_ERR: &str = "\u{ea87} ";
-pub const ICON_CHECK: &str = "\u{f00c} ";
-pub const ICON_TERM: &str = "\u{e795} ";
-pub const ICON_CMD: &str = "\u{f120} ";
-pub const ICON_PLUS: &str = "\u{f457} ";
-pub const ICON_EDIT: &str = "\u{f044} ";
-pub const ICON_TRASH: &str = "\u{f1f8} ";
-pub const ICON_SPLIT_R: &str = "\u{eb56} ";
-pub const ICON_SPLIT_D: &str = "\u{eb57} ";
-pub const ICON_CLOSE: &str = "\u{f00d} ";
-pub const ICON_HUB: &str = "\u{f0c9} ";
-pub const ICON_ZOOM: &str = "\u{f004c} ";
+pub use crate::icons::{
+    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_CMD, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB,
+    ICON_LOCAL, ICON_OFFLINE, ICON_PLUS, ICON_PROGRAMS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D,
+    ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, program_icon,
+    program_icon_match,
+};
 
-// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+10005D, 94 slots).
-// U+10005E..=U+1003FF (930 slots) stays free for future custom icon sets.
+// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
+// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, split maps, rails & attach/detach.
+// - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
+// - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
+// - U+10009C..=U+1003FF (868 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
 //   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
-// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, attach/detach) use
-//   `vb=0,0,100,145;fit=contain` (0.690 aspect ratio -> `desired_cells = 2` for every monospace
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, attach/detach, Lucide & brand icons)
+//   use `vb=0,0,100,145;fit=contain` (0.690 aspect ratio -> `desired_cells = 2` for every monospace
 //   font with aspect 1.46..2.89), carried with a trailing ASCII space (matching Nerd Font 2-cell
 //   icons) so they render at full font cap-height instead of half-size dots.
 
@@ -134,7 +119,7 @@ pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = 0x10005D;
+pub const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_ICON_LAST_CP;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -194,10 +179,11 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 94-slot `fmt=vg` UI glyph atlas
-/// (`U+100000..=U+10005D`), registered once per terminal session with `reply=0`.
+/// Build APC registration sequences for the full 156-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+10009B`: 94 base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// program brand icons), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
-    let mut out = String::with_capacity(94 * 220);
+    let mut out = String::with_capacity(96 * 1024);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
     const STRETCH_VB: &str = "0,0,100,400";
@@ -515,26 +501,12 @@ pub fn vg_ui_glyph_registrations() -> String {
     );
     push_vg(&mut out, VG_DETACHED as u32, ICON_VB, "contain", &det_layers);
 
+    // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color official program brand icons
+    //     (U+10005E..=U+10009B, defined in src/icons.rs).
+    crate::icons::append_vg_icon_registrations(&mut out);
+
     out
 }
-
-const CMD_WRAPPERS: &[&str] = &[
-    "env", "sudo", "doas", "time", "nice", "nohup", "exec", "command",
-];
-
-const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
-    (&["claude"], ("\u{ec82} ", PEACH)),
-    (&["codex"], ("\u{ec81} ", TEXT)),
-    (&["gemini"], ("\u{f0ae2} ", BLUE)),
-    (&["pi", "omp"], ("π ", MAUVE)),
-    (&["opencode"], ("\u{eac4} ", CYAN)),
-    (&["nvim"], ("\u{e6ae} ", GREEN)),
-    (&["vim", "vi"], ("\u{e62b} ", GREEN)),
-    (&["fish"], ("\u{f023a} ", CYAN)),
-    (&["bash", "sh"], ("\u{ebca} ", GREEN)),
-    (&["zsh"], ("\u{f0b21} ", GREEN)),
-    (&["git", "lazygit", "jj"], ("\u{e702} ", YELLOW)),
-];
 
 #[derive(Debug, Clone, Copy)]
 pub struct ActionBtn {
@@ -618,7 +590,7 @@ pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
         VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D
-    )
+    ) || crate::icons::is_vg_icon_cp(c)
 }
 
 /// 2-cell cap-height vector icon + color for attached (`open`) vs. detached state.
@@ -691,7 +663,11 @@ fn safe_rstrip(text: &str) -> &str {
     let mut end = text.len();
     while end > 0 && text.as_bytes()[end - 1] == b' ' {
         let before = &text[..end - 1];
-        if before.chars().next_back().is_some_and(is_pua) {
+        if before
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_pua(c) || is_vg_wide_icon(c))
+        {
             break;
         }
         end -= 1;
@@ -721,11 +697,11 @@ pub fn truncate(text: &str, max_cols: usize) -> String {
         used += w;
         cut_byte = byte_idx + ch.len_utf8();
     }
-    // Never leave a trailing PUA codepoint without its space.
+    // Never leave a trailing 2-cell PUA or wide fmt=vg icon without its space.
     while cut_byte > 0 {
         let prefix = &safe[..cut_byte];
         if let Some(last) = prefix.chars().next_back()
-            && is_pua(last)
+            && (is_pua(last) || is_vg_wide_icon(last))
         {
             cut_byte -= last.len_utf8();
             continue;
@@ -1188,40 +1164,6 @@ pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
     }
 }
 
-pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
-    let mut prog = Cow::Borrowed("");
-    for tok in app_or_title.split_whitespace() {
-        let trimmed = Path::new(tok)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tok)
-            .trim_start_matches('-');
-        let base: Cow<'_, str> = if trimmed.chars().any(char::is_uppercase) {
-            Cow::Owned(trimmed.to_lowercase())
-        } else {
-            Cow::Borrowed(trimmed)
-        };
-        if !CMD_WRAPPERS.contains(&base.as_ref()) && !base.contains('=') {
-            prog = base;
-            break;
-        }
-    }
-    if prog.is_empty() {
-        return (ICON_TERM, OV1);
-    }
-    for (names, spec) in PROG_MATCHES {
-        if names.contains(&prog.as_ref()) {
-            return *spec;
-        }
-    }
-    for (names, spec) in PROG_MATCHES {
-        if names.iter().any(|n| n.len() > 2 && prog.contains(n)) {
-            return *spec;
-        }
-    }
-    (ICON_TERM, OV1)
-}
-
 /// Return the alert tint color for states that warrant a tinted card background.
 pub fn status_accent(state: &str) -> Option<Color> {
     matches!(state, "blocked" | "error").then(|| state_color(state))
@@ -1601,8 +1543,10 @@ mod tests {
         assert_eq!(truncate("\u{f0e8} hello", 2), "…");
         assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
         assert_eq!(truncate("\u{f0e8} hello", 5), "\u{f0e8} he…");
+        assert_eq!(truncate(&format!("{ICON_FOLDER}hello"), 2), "…");
+        assert_eq!(truncate(&format!("{ICON_FOLDER}hello"), 3), format!("{ICON_FOLDER}…"));
         assert_eq!(chip_spans("●", "t6x", GREEN)[1].content.as_ref(), "● ");
-        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(), "\u{f0256} ");
+        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(), ICON_FOLDER);
     }
 
     #[test]
@@ -1749,7 +1693,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 92 registrations (U+100000..=U+10005B) conform to fmt=vg framing.
+        // Verify all 156 registrations (U+100000..=U+10009B) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs
             .split("\x1b\\")

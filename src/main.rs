@@ -3,6 +3,7 @@
 mod bar;
 mod daemon;
 mod hub;
+mod icons;
 mod install;
 mod launch_pane;
 mod protocol;

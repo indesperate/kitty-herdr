@@ -169,6 +169,7 @@ pub struct BarWindowGroup {
 pub struct BarTab {
     pub tab_id: i64,
     pub title: String,
+    pub app: String,
     pub active: bool,
     pub status: String,
     pub status_text: String,
@@ -491,7 +492,7 @@ pub fn addr_machine(address: &str) -> Option<&str> {
     }
 }
 
-pub const SHELL_BIN_NAMES: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "ash"];
+pub const SHELL_BIN_NAMES: [&str; 8] = ["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
 pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
 
 pub fn collapse_ws(raw: &str) -> String {

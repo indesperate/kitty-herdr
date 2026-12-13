@@ -225,6 +225,7 @@ def test_bar(bin_path: str) -> None:
                         {
                             "tab_id": 8,
                             "title": "shell",
+                            "app": "fish",
                             "active": False,
                             "status": "",
                             "status_text": "",
@@ -245,12 +246,20 @@ def test_bar(bin_path: str) -> None:
         )
         vg_split_3l = "\U0010004A".encode()
         vg_donut_50 = "\U00100030".encode()
+        vg_prog_nvim = "\U00100078".encode()
+        vg_prog_fish = "\U0010007A".encode()
         full_bar = read_until_bytes(fd, vg_split_3l, timeout=1.5)
         assert vg_split_3l in full_bar, (
             f"expected 3l split-layout map in bar output: {full_bar!r}"
         )
         assert vg_donut_50 in full_bar, (
             f"expected 50% radial progress donut in bar output: {full_bar!r}"
+        )
+        assert vg_prog_nvim in full_bar, (
+            f"expected Neovim full-color icon in bar output: {full_bar!r}"
+        )
+        assert vg_prog_fish in full_bar, (
+            f"expected Fish full-color icon in bar output: {full_bar!r}"
         )
 
         # Clean exit on Ctrl+C.
@@ -470,6 +479,9 @@ def test_toast(bin_path: str) -> None:
         )
         assert vg_toast_full in rendered, (
             f"toast hairline countdown bar missing: {rendered!r}"
+        )
+        assert "\U00100074".encode() in rendered, (
+            f"toast Claude full-color icon missing: {rendered!r}"
         )
         assert b"claude" in rendered, f"toast app missing: {rendered!r}"
         assert b"vps:dev" in rendered, f"toast session missing: {rendered!r}"

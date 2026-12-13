@@ -133,6 +133,7 @@ class HerdrEngine:
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
+            on_pane_apps=self._bar_bridge.on_snapshot_pane_apps,
         )
 
     # --- Internal wiring callbacks ---

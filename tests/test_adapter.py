@@ -370,6 +370,78 @@ class BarSplitAndToastTests(unittest.TestCase):
             sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":3500', sent_done)
 
+    def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_apps(self) -> None:
+        from herdr.bar.bridge import BarBridge
+
+        class FakeTab(list[Any]):
+            def __init__(self, tab_id: int, title: str, wins: list[Any]) -> None:
+                super().__init__(wins)
+                self.id = tab_id
+                self.name = ""
+                self.active_window = wins[0] if wins else None
+                self.windows = SimpleNamespace(active_main_window=self.active_window)
+                self.current_layout = SimpleNamespace(name="splits")
+                self.needs_attention = False
+                if wins and not getattr(wins[0], "title", ""):
+                    wins[0].title = title
+
+        osc_ps = Mock()
+        osc_ps.most_urgent.return_value = SimpleNamespace(
+            state="working", app="claude", progress=None
+        )
+        osc_ps.rank.return_value = 3
+        win_osc = SimpleNamespace(id=1, title="fix bug", program_status=osc_ps)
+        win_hc = SimpleNamespace(id=2, title="main.rs", program_status=None)
+        win_plain = SimpleNamespace(id=3, title="nvim foo.rs", program_status=None)
+        t1 = FakeTab(11, "fix bug", [win_osc])
+        t2 = FakeTab(12, "main.rs", [win_hc])
+        t3 = FakeTab(13, "nvim foo.rs", [win_plain])
+        tm = SimpleNamespace(os_window_id=1, tabs=[t1, t2, t3], active_tab=t1)
+
+        windows, hub, sessions = Mock(), Mock(), Mock()
+        windows.boss.os_window_map = {1: tm}
+        windows.boss.all_tab_managers = [tm]
+        windows.tm_session_key.return_value = SessionKey(None, "dev")
+        windows.hc_id.side_effect = lambda w: "t2" if w is win_hc else None
+        hub.is_float_window.return_value = False
+        hub.find_float_in_tm.return_value = None
+
+        bridge = BarBridge(
+            windows,
+            hub,
+            sessions,
+            toggle_hub=Mock(),
+            is_shutting_down=lambda: False,
+        )
+        bridge.on_snapshot_pane_apps({"t2": "nvim src/main.rs"})
+        payload = bridge.build_payload_for_tm(tm)
+        self.assertEqual(
+            [t["app"] for t in payload["tabs"]],
+            ["claude", "nvim src/main.rs", ""],
+        )
+
+    def test_event_subscriber_forwards_daemon_pane_apps_without_json_parse(self) -> None:
+        from herdr.rpc import HcEventSubscriber
+
+        on_snap = Mock()
+        on_apps = Mock()
+        sub = HcEventSubscriber(
+            Mock(),
+            on_hub_snapshot=on_snap,
+            on_pane_apps=on_apps,
+        )
+        sub.handle_message(
+            {
+                "event": "hub_snapshot",
+                "snapshot_json": '{"entries":[]}',
+                "counts": [0, 1, 2, 0],
+                "pane_apps": {"t1": "codex", "t2": "lazygit", "t3": ""},
+                "shown": False,
+            }
+        )
+        on_apps.assert_called_once_with({"t1": "codex", "t2": "lazygit"})
+        on_snap.assert_called_once_with('{"entries":[]}', (0, 1, 2, 0), False, None, None)
+
 
 if __name__ == "__main__":
     unittest.main()

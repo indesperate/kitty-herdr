@@ -666,6 +666,36 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
     [errors, blocked, working, done]
 }
 
+/// Extract per-pane foreground app/command hints keyed by `hc_id` so Boss Top Bar
+/// never has to parse `snapshot_json` or scan `/proc`.
+pub fn snapshot_pane_apps(snapshot: &StatusSnapshot) -> HashMap<String, String> {
+    let mut apps = HashMap::new();
+    for panes in snapshot.session_panes.values() {
+        for pane in panes {
+            if pane.hc_id.is_empty() {
+                continue;
+            }
+            let hint = if !pane.app.is_empty() {
+                pane.app.as_str()
+            } else if !pane.title.is_empty() && pane.title != pane.hc_id {
+                pane.title.as_str()
+            } else {
+                ""
+            };
+            if !hint.is_empty() {
+                apps.insert(pane.hc_id.clone(), hint.to_owned());
+            }
+        }
+    }
+    for entry in &snapshot.entries {
+        if !entry.hc_id.is_empty() && !entry.app.is_empty() {
+            apps.entry(entry.hc_id.clone())
+                .or_insert_with(|| entry.app.clone());
+        }
+    }
+    apps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +796,52 @@ mod tests {
         assert!(!panes_by_hc["t_seen_done"].unseen);
         assert!(!panes_by_hc["t_seen"].unseen);
         assert!(!panes_by_hc["t_working"].unseen);
+    }
+
+    #[test]
+    fn snapshot_pane_apps_extracts_osc_app_and_fg_cmd_without_raw_addr() {
+        let listing = json!({
+            "machines": [],
+            "terminals": [
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "labels": {"kitty_session": "dev"},
+                    "status": {"state": "working", "app": "codex"},
+                    "foreground": {"argv": ["fish"]}
+                },
+                {
+                    "address": "t2",
+                    "state": "live",
+                    "labels": {"kitty_session": "dev"},
+                    "foreground": {"argv": ["/usr/bin/nvim", "src/main.rs"]}
+                },
+                {
+                    "address": "t3",
+                    "state": "live",
+                    "labels": {"kitty_session": "dev"}
+                },
+                {
+                    "address": "t4",
+                    "state": "live",
+                    "status": {"state": "done", "app": "opencode"}
+                }
+            ]
+        });
+        let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
+        let snap = build_status_snapshot(
+            &open,
+            &HashMap::new(),
+            Some(&listing),
+            HashMap::new(),
+            String::new(),
+            None,
+            None,
+        );
+        let apps = snapshot_pane_apps(&snap);
+        assert_eq!(apps.get("t1").map(String::as_str), Some("codex"));
+        assert_eq!(apps.get("t2").map(String::as_str), Some("nvim src/main.rs"));
+        assert!(!apps.contains_key("t3"));
+        assert_eq!(apps.get("t4").map(String::as_str), Some("opencode"));
     }
 }

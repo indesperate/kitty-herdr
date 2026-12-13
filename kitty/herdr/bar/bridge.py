@@ -87,17 +87,22 @@ def _tab_status_info(
     return "", ""
 
 
-def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
-    if name := str(getattr(tab, "name", "") or "").strip():
-        return name
+def _tab_active_window(tab: Any, is_float: Callable[[Any], bool]) -> Any | None:
     windows = getattr(tab, "windows", None)
     active_win = (
         getattr(windows, "active_main_window", None) if windows is not None else None
     ) or getattr(tab, "active_window", None)
-    if (
-        active_win is not None
-        and not is_float(active_win)
-        and (title := str(getattr(active_win, "title", "") or "").strip())
+    if active_win is not None and not is_float(active_win):
+        return active_win
+    return None
+
+
+def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
+    if name := str(getattr(tab, "name", "") or "").strip():
+        return name
+    active_win = _tab_active_window(tab, is_float)
+    if active_win is not None and (
+        title := str(getattr(active_win, "title", "") or "").strip()
     ):
         return title
     for win in tab:
@@ -105,6 +110,61 @@ def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
             continue
         if title := str(getattr(win, "title", "") or "").strip():
             return title
+    return ""
+
+
+def _win_osc_app(win: Any) -> str:
+    ps = getattr(win, "program_status", None)
+    if ps is None:
+        return ""
+    rec = ps.most_urgent()
+    return str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
+
+
+def _win_app_hint(
+    win: Any,
+    hc_id_fn: Callable[[Any], str | None],
+    hc_pane_apps: dict[str, str],
+) -> str:
+    if app := _win_osc_app(win):
+        return app
+    hc_id = None
+    with suppress(*RECOVERABLE_ERRORS):
+        hc_id = hc_id_fn(win)
+    if hc_id and (hc_app := hc_pane_apps.get(hc_id, "")):
+        return hc_app
+    return ""
+
+
+def _tab_app_info(
+    tab: Any,
+    is_float: Callable[[Any], bool],
+    hc_id_fn: Callable[[Any], str | None],
+    hc_pane_apps: dict[str, str],
+) -> str:
+    active_win = _tab_active_window(tab, is_float)
+    if active_win is not None and (
+        hint := _win_app_hint(active_win, hc_id_fn, hc_pane_apps)
+    ):
+        return hint
+    osc_items: list[tuple[str, Any]] = []
+    for win in tab:
+        if is_float(win):
+            continue
+        ps = getattr(win, "program_status", None)
+        if ps is None:
+            continue
+        rec = ps.most_urgent()
+        app = str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
+        if app:
+            osc_items.append((app, ps.rank(rec)))
+    if osc_items:
+        return max(osc_items, key=lambda item: item[1])[0]
+    for win in tab:
+        if is_float(win) or win is active_win:
+            continue
+        if hint := _win_app_hint(win, hc_id_fn, hc_pane_apps):
+            return hint
     return ""
 
 
@@ -182,6 +242,7 @@ class BarBridge:
         self._ready_wids: set[int] = set()
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._hc_pane_apps: dict[str, str] = {}
         self._status_notices: dict[int, str] = {}
         self._cooldown_timer: int | None = None
         self._trailing_os_wids: set[int] = set()
@@ -218,6 +279,12 @@ class BarBridge:
         if changed and self._ready_wids and not self._is_shutting_down():
             self.push_all()
 
+    def on_snapshot_pane_apps(self, pane_apps: dict[str, str]) -> None:
+        changed = pane_apps != self._hc_pane_apps
+        self._hc_pane_apps = pane_apps
+        if changed and self._ready_wids and not self._is_shutting_down():
+            self.push_all()
+
     def _write_to_bar(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
         if not ok:
@@ -242,6 +309,9 @@ class BarBridge:
             entry: dict[str, Any] = {
                 "tab_id": int(tab.id),
                 "title": _tab_display_title(tab, is_float),
+                "app": _tab_app_info(
+                    tab, is_float, self._windows.hc_id, self._hc_pane_apps
+                ),
                 "active": tab is active_tab,
                 "status": status,
                 "status_text": status_text,
