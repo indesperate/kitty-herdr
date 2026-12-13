@@ -20,7 +20,6 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
-pub const INBOX_BG: Color = Color::Rgb(0x14, 0x14, 0x20);
 pub const TILE_ACTIVE_BG: Color = Color::Rgb(0x22, 0x22, 0x34);
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
@@ -56,16 +55,16 @@ pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
 
-// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+10005B, 92 slots).
-// U+10005C..=U+1003FF (932 slots) stays free for future custom icon sets.
+// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+10005D, 94 slots).
+// U+10005E..=U+1003FF (930 slots) stays free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
 //   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
-// - Circular & icon-like glyphs (spinner, sonar, donut, split-map) use `vb=0,0,100,145;fit=contain`
-//   (0.690 aspect ratio -> `desired_cells = 2` for every monospace font with aspect 1.46..2.89),
-//   carried with a trailing ASCII space (matching Nerd Font 2-cell icons) so they render at full
-//   font cap-height instead of half-size dots.
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, attach/detach) use
+//   `vb=0,0,100,145;fit=contain` (0.690 aspect ratio -> `desired_cells = 2` for every monospace
+//   font with aspect 1.46..2.89), carried with a trailing ASCII space (matching Nerd Font 2-cell
+//   icons) so they render at full font cap-height instead of half-size dots.
 
 // 1. Glass-rim + drop-shadow rounded card caps & pill endcaps (U+100000..=U+100007).
 pub const VG_CAP_TL: char = '\u{100000}';
@@ -128,8 +127,14 @@ pub const VG_RAIL_TOP: char = '\u{100059}';
 pub const VG_RAIL_MID: char = '\u{10005A}';
 pub const VG_RAIL_BOT: char = '\u{10005B}';
 
+// 11. Attached / Detached chain-link icons (U+10005C..=U+10005D, 2-cell cap-height icons).
+pub const VG_ATTACHED: char = '\u{10005C}';
+pub const VG_DETACHED: char = '\u{10005D}';
+pub const ICON_ATTACHED: &str = "\u{10005C} ";
+pub const ICON_DETACHED: &str = "\u{10005D} ";
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = 0x10005B;
+pub const VG_LAST_REGISTERED_CP: u32 = 0x10005D;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -168,10 +173,31 @@ fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
     )
 }
 
-/// Build APC registration sequences for the full 92-slot `fmt=vg` UI glyph atlas
-/// (`U+100000..=U+10005B`), registered once per terminal session with `reply=0`.
+fn rot_m45(x: f64, y: f64) -> (f64, f64) {
+    let dx = x - 50.0;
+    let dy = y - 72.5;
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    (50.0 + (dx + dy) * k, 72.5 + (dy - dx) * k)
+}
+
+fn svg_link_u(x_open: f64, x_arc: f64, r: f64, sweep: u8) -> String {
+    let (x0, y0) = rot_m45(x_open, 72.5 - r);
+    let (x1, y1) = rot_m45(x_arc, 72.5 - r);
+    let (x2, y2) = rot_m45(x_arc, 72.5 + r);
+    let (x3, y3) = rot_m45(x_open, 72.5 + r);
+    format!("M{x0:.1} {y0:.1} L{x1:.1} {y1:.1} A{r:.1} {r:.1} 0 0 {sweep} {x2:.1} {y2:.1} L{x3:.1} {y3:.1}")
+}
+
+fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    let (ax, ay) = rot_m45(x0, y0);
+    let (bx, by) = rot_m45(x1, y1);
+    format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
+}
+
+/// Build APC registration sequences for the full 94-slot `fmt=vg` UI glyph atlas
+/// (`U+100000..=U+10005D`), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
-    let mut out = String::with_capacity(92 * 220);
+    let mut out = String::with_capacity(94 * 220);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
     const STRETCH_VB: &str = "0,0,100,400";
@@ -471,6 +497,24 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 0 H100 V384 H38 Z|fill=nonzero,fg:M18 0 L62 0 L62 368 C62 386 52 400 40 400 C28 400 18 386 18 368 Z",
     );
 
+    // 11. Attached (chain link) / Detached (split link) 2-cell cap-height icons (U+10005C..=U+10005D).
+    let att_layers = format!(
+        "stroke=10.5/round/round,fg:{}|stroke=10.5/round/round,fg:{}|stroke=11/round/round,fg:{}",
+        svg_link_u(40.0, 26.0, 18.5, 0),
+        svg_link_u(60.0, 74.0, 18.5, 1),
+        svg_rot_line(34.0, 72.5, 66.0, 72.5),
+    );
+    push_vg(&mut out, VG_ATTACHED as u32, ICON_VB, "contain", &att_layers);
+
+    let det_layers = format!(
+        "stroke=10/round/round,fg@0.82:{}|stroke=10/round/round,fg@0.82:{}|stroke=7.5/round/round,fg@0.45:{}|stroke=7.5/round/round,fg@0.45:{}",
+        svg_link_u(36.0, 23.0, 18.5, 0),
+        svg_link_u(64.0, 77.0, 18.5, 1),
+        svg_rot_line(46.0, 36.0, 54.0, 48.0),
+        svg_rot_line(46.0, 97.0, 54.0, 109.0),
+    );
+    push_vg(&mut out, VG_DETACHED as u32, ICON_VB, "contain", &det_layers);
+
     out
 }
 
@@ -571,7 +615,19 @@ pub fn is_glyph_protocol_cp(c: char) -> bool {
 /// Whether a Glyph Protocol codepoint is a 2-cell cap-height icon (`vb=0,0,100,145;fit=contain`,
 /// carrying a trailing ASCII space just like Nerd Font PUA icons).
 pub fn is_vg_wide_icon(c: char) -> bool {
-    matches!(c as u32, VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F)
+    matches!(
+        c as u32,
+        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D
+    )
+}
+
+/// 2-cell cap-height vector icon + color for attached (`open`) vs. detached state.
+pub fn attach_icon(is_open: bool) -> (&'static str, Color) {
+    if is_open {
+        (ICON_ATTACHED, GREEN)
+    } else {
+        (ICON_DETACHED, OV1)
+    }
 }
 
 pub fn is_pua(c: char) -> bool {
@@ -1179,15 +1235,13 @@ pub fn status_card_bg(state: &str, frame: usize) -> Color {
     })
 }
 
-/// Card/row background over a given resting neutral surface (`TILE_BG` for Sessions/Panes,
-/// `INBOX_BG` for recessed Inbox feed cards).
-pub fn surface_bg_with_base(
+/// Card/row background for Hub Sessions, Inbox, and Pane tiles (`TILE_BG` resting surface).
+pub fn surface_bg(
     state: &str,
     frame: usize,
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
-    calm_bg: Color,
 ) -> Color {
     if let Some(col) = status_accent(state) {
         let w = pulse_state(state, frame).unwrap_or(0.0);
@@ -1198,9 +1252,9 @@ pub fn surface_bg_with_base(
                 0.12 + 0.09 * w
             }
         } else if is_hov {
-            0.16 + 0.09 * w
+            0.15 + 0.08 * w
         } else {
-            0.08 + 0.09 * w
+            0.07 + 0.07 * w
         };
         return blend(col, alpha);
     }
@@ -1217,110 +1271,37 @@ pub fn surface_bg_with_base(
     if state == "working"
         && let Some(w) = pulse_state("working", frame)
     {
-        return mix_rgb(calm_bg, blend(BLUE, 0.14), w * 0.45);
+        return mix_rgb(TILE_BG, blend(BLUE, 0.14), w * 0.45);
     }
-    calm_bg
+    TILE_BG
 }
 
-/// Card/row background for Hub Sessions and Pane tiles (`TILE_BG` resting surface).
-pub fn surface_bg(
-    state: &str,
-    frame: usize,
-    is_sel: bool,
-    col_focused: bool,
-    is_hov: bool,
-) -> Color {
-    surface_bg_with_base(state, frame, is_sel, col_focused, is_hov, TILE_BG)
+/// Exclusive flush col-0 cursor rail color and bold flag for Hub cards & tiles (Sessions, Inbox, Panes).
+/// Only the selected card renders a col-0 rail (`CYAN` when focused, `OV1` when unfocused),
+/// keeping cursor selection unambiguous next to pulsing warning/error cards.
+pub fn card_rail_color(is_sel: bool, section_focused: bool) -> Option<(Color, bool)> {
+    is_sel.then_some((if section_focused { CYAN } else { OV1 }, true))
 }
 
-pub fn box_gutter(
+/// Unified 3-cell col-0 selection rail + unboxed shortcut-digit gutter for all Hub cards & tiles:
+/// - Col 0: exclusive selection rail (`CYAN` focused / `OV1` unfocused) on selected cards; blank on unselected cards.
+/// - Col 1..2: permanently visible unboxed shortcut digit `1..9` (`CYAN`/`TEXT` when selected, `MAUVE` when unselected).
+pub fn card_gutter(
     digit: Option<usize>,
-    is_sel: bool,
-    is_hov: bool,
-    col_focused: bool,
-    bg: Color,
-    seam: Option<Color>,
-    accent: Option<Color>,
-) -> Vec<Span<'static>> {
-    if is_sel {
-        let bar = match accent {
-            Some(col) if col_focused => col,
-            Some(col) => blend(col, 0.58),
-            None if col_focused => CYAN,
-            None => OV1,
-        };
-        return vec![span_full(
-            format!(" {VG_GUTTER_BAR} "),
-            Some(bar),
-            Some(bg),
-            true,
-            seam,
-        )];
-    }
-    let Some(d) = digit else {
-        return vec![span_full("   ", None, Some(bg), false, seam)];
-    };
-    if is_hov {
-        return vec![span_full(
-            format!(" {d} "),
-            Some(PEACH),
-            Some(blend(PEACH, 0.28)),
-            true,
-            seam,
-        )];
-    }
-    let fg = blend(PEACH, if col_focused { 0.62 } else { 0.34 });
-    let box_bg = blend(PEACH, if col_focused { 0.11 } else { 0.05 });
-    vec![span_full(
-        format!(" {d} "),
-        Some(fg),
-        Some(box_bg),
-        true,
-        seam,
-    )]
-}
-
-/// Compact 3-cell feed gutter for Hub Inbox cards:
-/// - Selected: single glowing col-0 `VG_GUTTER_BAR` + 2 spaces (never a double bar).
-/// - Unselected active (`blocked` / `error` / `working`): pulsing col-0 `VG_GUTTER_BAR` rail + unboxed `MAUVE` digit + space.
-/// - Unselected calm (`done` / `idle`): space + unboxed `MAUVE` digit + space.
-#[allow(clippy::too_many_arguments)]
-pub fn inbox_gutter(
-    digit: Option<usize>,
-    state: &str,
-    frame: usize,
     is_sel: bool,
     is_hov: bool,
     section_focused: bool,
     bg: Color,
     seam: Option<Color>,
+    rail_ch: char,
 ) -> Vec<Span<'static>> {
-    let accent = status_accent(state);
-    if is_sel {
-        let bar = match accent {
-            Some(col) if section_focused => col,
-            Some(col) => blend(col, 0.58),
-            None if section_focused => CYAN,
-            None => OV1,
-        };
-        return vec![
-            span_full(VG_GUTTER_BAR.to_string(), Some(bar), Some(bg), true, seam),
-            span_full("  ", None, Some(bg), false, seam),
-        ];
-    }
-
     let mut out = Vec::with_capacity(2);
-    if is_pulsing_state(state) {
-        let rc = if is_hov {
-            state_color(state)
-        } else {
-            pulse_color(state, frame)
-        };
+    if let Some((rc, bold)) = card_rail_color(is_sel, section_focused) {
         out.push(span_full(
-            VG_GUTTER_BAR.to_string(),
+            rail_ch.to_string(),
             Some(rc),
             Some(bg),
-            is_hov,
+            bold,
             seam,
         ));
     } else {
@@ -1328,7 +1309,9 @@ pub fn inbox_gutter(
     }
     match digit {
         Some(d) => {
-            let fg = if is_hov {
+            let fg = if is_sel {
+                if section_focused { CYAN } else { TEXT }
+            } else if is_hov {
                 MAUVE
             } else {
                 blend(MAUVE, if section_focused { 0.72 } else { 0.44 })
@@ -1918,32 +1901,40 @@ mod tests {
         assert_eq!(buf[(1, 2)].symbol(), char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string());
         assert_eq!(buf[(7, 2)].symbol(), VG_FRAME_BR.to_string());
 
-        // Selected box_gutter uses VG_GUTTER_BAR.
-        let gut = box_gutter(Some(1), true, false, true, TILE_BG, None, None);
-        assert_eq!(gut[0].content.as_ref(), format!(" {VG_GUTTER_BAR} "));
+        // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.
+        let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, None, VG_GUTTER_BAR);
+        assert_eq!(spans_width(&sel_foc), 3);
+        assert_eq!(sel_foc[0].content.as_ref(), VG_GUTTER_BAR.to_string());
+        assert_eq!(sel_foc[0].style.fg, Some(CYAN));
+        assert_eq!(sel_foc[1].content.as_ref(), "1 ");
+        assert_eq!(sel_foc[1].style.fg, Some(CYAN));
 
-        // Recessed INBOX_BG and 3-cell inbox_gutter invariants (at most one VG_GUTTER_BAR, unboxed digit).
-        assert_eq!(
-            surface_bg_with_base("done", 0, false, false, false, INBOX_BG),
-            INBOX_BG
-        );
-        let in_sel = inbox_gutter(Some(1), "blocked", 0, true, false, true, INBOX_BG, None);
-        assert_eq!(spans_width(&in_sel), 3);
-        assert_eq!(in_sel[0].content.as_ref(), VG_GUTTER_BAR.to_string());
-        assert_eq!(in_sel[0].style.fg, Some(YELLOW));
-        assert_eq!(in_sel[1].content.as_ref(), "  ");
+        let sel_unfoc = card_gutter(Some(1), true, false, false, TILE_BG, None, VG_RAIL_MID);
+        assert_eq!(spans_width(&sel_unfoc), 3);
+        assert_eq!(sel_unfoc[0].content.as_ref(), VG_RAIL_MID.to_string());
+        assert_eq!(sel_unfoc[0].style.fg, Some(OV1));
+        assert_eq!(sel_unfoc[1].content.as_ref(), "1 ");
+        assert_eq!(sel_unfoc[1].style.fg, Some(TEXT));
 
-        let in_alert = inbox_gutter(Some(1), "blocked", 21, false, false, false, INBOX_BG, None);
-        assert_eq!(spans_width(&in_alert), 3);
-        assert_eq!(in_alert[0].content.as_ref(), VG_GUTTER_BAR.to_string());
-        assert_eq!(in_alert[1].content.as_ref(), "1 ");
-        assert_eq!(in_alert[1].style.bg, Some(INBOX_BG));
+        let unsel_unfoc = card_gutter(Some(1), false, false, false, TILE_BG, None, VG_GUTTER_BAR);
+        assert_eq!(spans_width(&unsel_unfoc), 3);
+        assert_eq!(unsel_unfoc[0].content.as_ref(), " ");
+        assert_eq!(unsel_unfoc[1].content.as_ref(), "1 ");
+        assert_eq!(unsel_unfoc[1].style.bg, Some(TILE_BG));
+        assert_eq!(unsel_unfoc[1].style.fg, Some(blend(MAUVE, 0.44)));
 
-        let in_calm = inbox_gutter(Some(2), "done", 0, false, false, true, INBOX_BG, None);
-        assert_eq!(spans_width(&in_calm), 3);
-        assert_eq!(in_calm[0].content.as_ref(), " ");
-        assert_eq!(in_calm[1].content.as_ref(), "2 ");
-        assert_eq!(in_calm[1].style.bg, Some(INBOX_BG));
-        assert_eq!(in_calm[1].style.fg, Some(blend(MAUVE, 0.72)));
+        let unsel_foc = card_gutter(Some(2), false, false, true, TILE_BG, None, VG_GUTTER_BAR);
+        assert_eq!(spans_width(&unsel_foc), 3);
+        assert_eq!(unsel_foc[0].content.as_ref(), " ");
+        assert_eq!(unsel_foc[1].content.as_ref(), "2 ");
+        assert_eq!(unsel_foc[1].style.bg, Some(TILE_BG));
+        assert_eq!(unsel_foc[1].style.fg, Some(blend(MAUVE, 0.72)));
+
+        // Attached/detached 2-cell cap-height chain-link / split-link icons.
+        assert_eq!(attach_icon(true), (ICON_ATTACHED, GREEN));
+        assert_eq!(attach_icon(false), (ICON_DETACHED, OV1));
+        assert!(is_vg_wide_icon(VG_ATTACHED) && is_vg_wide_icon(VG_DETACHED));
+        assert_eq!(icon_gap(ICON_ATTACHED), " ");
+        assert_eq!(icon_gap(ICON_DETACHED), " ");
     }
 }

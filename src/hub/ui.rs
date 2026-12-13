@@ -685,16 +685,15 @@ fn render_left_pane(
                     .filter(|(_, cnt)| *cnt > 0)
                     .map(|(st, _)| st.as_str()),
             );
-            let accent = T::status_accent(sess_st);
             let bg = T::surface_bg(sess_st, ctrl.anim_frame, is_sel, left_active, is_hov);
-            let gutter = T::box_gutter(
+            let mut prefix = T::card_gutter(
                 r.digit,
                 is_sel,
                 is_hov,
                 left_active && in_tree,
                 bg,
                 seam,
-                accent,
+                T::VG_GUTTER_BAR,
             );
             let has_unseen = session_has_unseen(&e.session, primary_osc);
             let mut badge = summary_icon_span(sess_st, bg, ctrl.anim_frame, seam)
@@ -717,12 +716,10 @@ fn render_left_pane(
             let has_delete =
                 append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg, seam);
             let (_, short) = split_session_display(&e.session);
-            let mut prefix = vec![T::span_full(" ", None, Some(bg), false, seam)];
-            prefix.extend(gutter);
-            prefix.push(T::span_full(" ", None, Some(bg), false, seam));
+            let (att_icon, att_col) = T::attach_icon(is_open);
             prefix.push(T::span_full(
-                if is_open { "● " } else { "○ " },
-                Some(if is_open { T::GREEN } else { T::SURFACE2 }),
+                format!("{att_icon}{}", T::icon_gap(att_icon)),
+                Some(att_col),
                 Some(bg),
                 false,
                 seam,
@@ -745,23 +742,15 @@ fn render_left_pane(
             );
             (drawn, has_delete)
         } else {
-            let bg = T::surface_bg_with_base(
-                &e.state,
-                ctrl.anim_frame,
-                is_sel,
-                left_active,
-                is_hov,
-                T::INBOX_BG,
-            );
-            let gutter = T::inbox_gutter(
+            let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
+            let gutter = T::card_gutter(
                 r.digit,
-                &e.state,
-                ctrl.anim_frame,
                 is_sel,
                 is_hov,
                 left_active && !in_tree,
                 bg,
                 seam,
+                T::VG_GUTTER_BAR,
             );
             let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
             let unseen = is_unseen_attention(e);
@@ -1099,11 +1088,7 @@ fn build_inspector_header(
     let mut left: Vec<Span<'static>> = Vec::new();
     let hc_max = (width / 2).saturating_sub(8).max(4);
     if !hc_id.is_empty() && width >= 14 {
-        let (st_icon, st_col) = if is_open {
-            ("● ", T::GREEN)
-        } else {
-            ("○ ", T::OV1)
-        };
+        let (st_icon, st_col) = T::attach_icon(is_open);
         left.push(Span::raw(" "));
         left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
     }
@@ -2624,7 +2609,7 @@ mod tests {
             .find(|l| l.contains("t2") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            header_line.contains('●')
+            header_line.contains(T::VG_ATTACHED)
                 && right_text.contains("BLOCKED")
                 && right_text.contains("Allow cargo test?")
                 && right_text.contains("Do you want to proceed?")
@@ -2691,7 +2676,7 @@ mod tests {
             T::VG_CAP_TL.to_string()
         );
 
-        // Blocked tile (`t2`) has a yellow-tinted glass background and single gutter bar that pulses.
+        // Blocked tile (`t2`) has a yellow-tinted glass background and single flush col-0 rail that pulses.
         let t2_tile = layout
             .hit_map
             .tiles
@@ -2708,11 +2693,12 @@ mod tests {
             buf_live[(t2_tile.rect.x, t2_tile.rect.y)].symbol(),
             T::VG_CAP_TL.to_string()
         );
-        assert_eq!(buf_live[(t2_tile.rect.x, cy)].symbol(), " ");
-        let bar_cell = &buf_live[(t2_tile.rect.x + 2, cy)];
+        let bar_cell = &buf_live[(t2_tile.rect.x, cy)];
         assert_eq!(bar_cell.symbol(), T::VG_GUTTER_BAR.to_string());
-        assert_eq!(bar_cell.fg, T::blend(T::YELLOW, 0.58));
+        assert_eq!(bar_cell.fg, T::OV1);
         assert_eq!(bar_cell.bg, T::surface_bg("blocked", 0, true, false, false));
+        assert_eq!(buf_live[(t2_tile.rect.x + 1, cy)].symbol(), "2");
+        assert_eq!(buf_live[(t2_tile.rect.x + 1, cy)].fg, T::TEXT);
 
         ctrl.anim_frame = 15;
         let mut buf_pulse = Buffer::empty(area);
@@ -2723,7 +2709,7 @@ mod tests {
             "error session card bg should pulse"
         );
         assert_ne!(
-            buf_pulse[(t2_tile.rect.x + 2, cy)].bg,
+            buf_pulse[(t2_tile.rect.x, cy)].bg,
             bar_cell.bg,
             "blocked pane tile bg should pulse"
         );
@@ -2769,8 +2755,8 @@ mod tests {
             .find(|l| l.contains("t1") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            t1_hdr.contains('●') && right_text3.contains("git status"),
-            "expected plain tile 1 to show `● t1` header and live ANSI output:\n{right_text3}"
+            t1_hdr.contains(T::VG_ATTACHED) && right_text3.contains("git status"),
+            "expected plain tile 1 to show attached `t1` header and live ANSI output:\n{right_text3}"
         );
 
         // Narrower 3-column window (100 cols) still renders live Peek cleanly.
@@ -2780,7 +2766,7 @@ mod tests {
         let n_text = buf_text(&buf_n, narrow);
         assert!(n_text.contains("git status"), "narrow 3-col layout missing preview:\n{n_text}");
 
-        // Detached pane (`window_id: None`) renders `○ t1` header and detached peek hint.
+        // Detached pane (`window_id: None`) renders VG_DETACHED `t1` header and detached peek hint.
         ctrl.snapshot
             .session_panes
             .get_mut("dev")
@@ -2795,10 +2781,10 @@ mod tests {
             .find(|l| l.contains("t1") && l.contains("app"))
             .unwrap_or("");
         assert!(
-            det_hdr.contains('○')
-                && !det_hdr.contains('●')
+            det_hdr.contains(T::VG_DETACHED)
+                && !det_hdr.contains(T::VG_ATTACHED)
                 && right_text4.contains("detached · press p to peek"),
-            "expected detached tile 1 to show `○ t1` and detached peek hint:\n{right_text4}"
+            "expected detached tile 1 to show detached `t1` and detached peek hint:\n{right_text4}"
         );
     }
 
@@ -2920,9 +2906,18 @@ mod tests {
         let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
         let tile = &layout.hit_map.tiles[0];
         let cy = tile.rect.y + if tile.rect.height >= 3 { (tile.rect.height - 1) / 2 } else { 0 };
-        assert_eq!(buf[(tile.rect.x, cy)].symbol(), " ");
-        assert_eq!(buf[(tile.rect.x + 2, cy)].symbol(), T::VG_GUTTER_BAR.to_string());
-        assert_eq!(buf[(tile.rect.x + 2, cy)].fg, T::CYAN);
+        let expected_rail = if tile.rect.height >= 3 {
+            T::rail_char(
+                (cy - tile.rect.y).saturating_sub(1) as usize,
+                (tile.rect.height - 2) as usize,
+            )
+        } else {
+            T::rail_char((cy - tile.rect.y) as usize, tile.rect.height as usize)
+        };
+        assert_eq!(buf[(tile.rect.x, cy)].symbol(), expected_rail.to_string());
+        assert_eq!(buf[(tile.rect.x, cy)].fg, T::CYAN);
+        assert_eq!(buf[(tile.rect.x + 1, cy)].symbol(), "1");
+        assert_eq!(buf[(tile.rect.x + 1, cy)].fg, T::CYAN);
 
         let tile_row: String = (tile.rect.x..tile.rect.right())
             .map(|x| buf[(x, cy)].symbol())
@@ -3056,43 +3051,61 @@ mod tests {
         assert_eq!(buf_sess[(0, 0)].fg, T::CYAN);
         assert_eq!(buf_sess[(0, inbox_top_y)].fg, T::BORDER);
 
-        // Unselected session card uses TILE_BG; calm unselected Inbox card uses recessed INBOX_BG and 3-row caps.
-        let sess2_mid_y = layout.hit_map.body_y0 + 4;
-        assert_eq!(buf_sess[(layout.hit_map.left_x0 + 6, sess2_mid_y)].bg, T::TILE_BG);
-
+        // Both Sessions and Inbox share uniform TILE_BG, exclusive CYAN selection rail, and visible shortcut digits.
         let card_x0 = layout.hit_map.left_x0 + 1;
+        let sess1_mid_y = layout.hit_map.body_y0 + 1;
+        assert_eq!(buf_sess[(card_x0, sess1_mid_y)].symbol(), T::VG_GUTTER_BAR.to_string());
+        assert_eq!(buf_sess[(card_x0, sess1_mid_y)].fg, T::CYAN);
+        assert_eq!(buf_sess[(card_x0 + 1, sess1_mid_y)].symbol(), "1");
+        assert_eq!(buf_sess[(card_x0 + 1, sess1_mid_y)].fg, T::CYAN);
+        assert_eq!(buf_sess[(card_x0 + 3, sess1_mid_y)].symbol(), T::VG_ATTACHED.to_string());
+        assert_eq!(buf_sess[(card_x0 + 3, sess1_mid_y)].fg, T::GREEN);
+
+        let sess2_mid_y = layout.hit_map.body_y0 + 4;
+        assert_eq!(buf_sess[(card_x0, sess2_mid_y)].symbol(), " ");
+        assert_eq!(buf_sess[(card_x0 + 1, sess2_mid_y)].symbol(), "2");
+        assert_eq!(buf_sess[(card_x0 + 1, sess2_mid_y)].bg, T::TILE_BG);
+        assert_eq!(buf_sess[(card_x0 + 1, sess2_mid_y)].fg, T::blend(T::MAUVE, 0.72));
+        assert_eq!(buf_sess[(card_x0 + 3, sess2_mid_y)].symbol(), T::VG_DETACHED.to_string());
+        assert_eq!(buf_sess[(card_x0 + 3, sess2_mid_y)].fg, T::OV1);
+
         let inbox1_top = inbox_top_y + 1;
         let inbox1_mid = inbox1_top + 1;
         let inbox1_bot = inbox1_top + 2;
         assert_eq!(buf_sess[(card_x0, inbox1_top)].symbol(), T::VG_CAP_TL.to_string());
         assert_eq!(buf_sess[(card_x0, inbox1_bot)].symbol(), T::VG_CAP_BL.to_string());
-        // Unselected blocked Inbox card has a single col-0 VG_GUTTER_BAR + unboxed digit '1'.
-        assert_eq!(buf_sess[(card_x0, inbox1_mid)].symbol(), T::VG_GUTTER_BAR.to_string());
+        // Unselected blocked Inbox card has NO col-0 rail (rail marks selection only) + muted MAUVE digit '1'.
+        assert_eq!(buf_sess[(card_x0, inbox1_mid)].symbol(), " ");
         assert_eq!(buf_sess[(card_x0 + 1, inbox1_mid)].symbol(), "1");
+        assert_eq!(buf_sess[(card_x0 + 1, inbox1_mid)].fg, T::blend(T::MAUVE, 0.44));
         let row1_bars = (card_x0..left_right_x)
             .filter(|&x| buf_sess[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
             .count();
-        assert_eq!(row1_bars, 1);
+        assert_eq!(row1_bars, 0);
 
         let inbox2_top = inbox1_top + 3;
         let inbox2_mid = inbox2_top + 1;
         let inbox2_bot = inbox2_top + 2;
         assert_eq!(buf_sess[(card_x0, inbox2_top)].symbol(), T::VG_CAP_TL.to_string());
         assert_eq!(buf_sess[(card_x0, inbox2_bot)].symbol(), T::VG_CAP_BL.to_string());
-        // Calm unselected done Inbox card sits on recessed INBOX_BG with unboxed MAUVE digit '2' and no rail.
+        // Calm unselected done Inbox card shares TILE_BG with unboxed MAUVE digit '2' and no rail.
         assert_eq!(buf_sess[(card_x0, inbox2_mid)].symbol(), " ");
         assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].symbol(), "2");
-        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].bg, T::INBOX_BG);
+        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].bg, T::TILE_BG);
         assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].fg, T::blend(T::MAUVE, 0.44));
 
-        // Switch focus to Inbox -> sessions_box dims to BORDER, inbox_box glows CYAN, selected card keeps 1 rail.
+        // Switch focus to Inbox -> sessions_box dims to BORDER, inbox_box glows CYAN, selected blocked card gets CYAN rail + CYAN digit.
         assert!(ctrl.focus_section(HUB_VIEW_INBOX));
         let mut buf_inbox = Buffer::empty(area);
         let _ = render_frame_at(&mut buf_inbox, area, &ctrl, now_ms, Instant::now());
         assert_eq!(buf_inbox[(0, 0)].fg, T::BORDER);
         assert_eq!(buf_inbox[(0, inbox_top_y)].fg, T::CYAN);
+        assert_eq!(buf_inbox[(card_x0, sess1_mid_y)].symbol(), " ");
+        assert_eq!(buf_inbox[(card_x0 + 1, sess2_mid_y)].fg, T::blend(T::MAUVE, 0.44));
         assert_eq!(buf_inbox[(card_x0, inbox1_mid)].symbol(), T::VG_GUTTER_BAR.to_string());
-        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].symbol(), " ");
+        assert_eq!(buf_inbox[(card_x0, inbox1_mid)].fg, T::CYAN);
+        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].symbol(), "1");
+        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].fg, T::CYAN);
         let sel_row_bars = (card_x0..left_right_x)
             .filter(|&x| buf_inbox[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
             .count();

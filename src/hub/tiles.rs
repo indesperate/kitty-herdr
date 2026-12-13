@@ -251,13 +251,13 @@ fn draw_tile(
     let hi = is_focused || is_hovered;
     let is_sel = is_focused || is_current;
     let is_alert = is_active_state(&tile.entry.state);
-    let accent = T::status_accent(&tile.entry.state);
     let bg = T::surface_bg(&tile.entry.state, frame, is_sel, detail_focus, is_hovered);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
     let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
     let show_close = can_delete && (is_hovered || delete_hovered);
     let include_close_slot = reserve_close || show_close;
+    let rail = T::card_rail_color(is_sel, detail_focus);
 
     for local_y in 0..th {
         let sy = r.y + local_y;
@@ -290,25 +290,24 @@ fn draw_tile(
         } else {
             T::rail_char(local_y as usize, th as usize)
         };
-        let edge = match accent {
-            Some(col) if !is_sel => T::span_styled(
-                rail_ch.to_string(),
-                Some(if is_hovered {
-                    col
-                } else {
-                    T::pulse_color(&tile.entry.state, frame)
-                }),
-                Some(bg),
-                is_hovered,
-            ),
-            _ => T::span_styled(" ", None, Some(bg), false),
-        };
         if local_y != content_y {
+            let edge = match rail {
+                Some((rc, bold)) => T::span_styled(rail_ch.to_string(), Some(rc), Some(bg), bold),
+                None => T::span_styled(" ", None, Some(bg), false),
+            };
             T::render_spans(buf, r.x, sy, r.width, vec![edge], Some(bg), None);
             continue;
         }
 
-        let num = T::box_gutter(tile.digit, is_sel, is_hovered, detail_focus, bg, None, accent);
+        let mut left = T::card_gutter(
+            tile.digit,
+            is_sel,
+            is_hovered,
+            detail_focus,
+            bg,
+            None,
+            rail_ch,
+        );
         let prog_src = if !tile.entry.app.is_empty() {
             tile.entry.app.as_str()
         } else {
@@ -379,9 +378,6 @@ fn draw_tile(
             });
         }
 
-        let mut left = vec![edge];
-        left.extend(num);
-        left.push(T::span_styled(" ", None, Some(bg), false));
         left.push(T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
