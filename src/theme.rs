@@ -55,15 +55,16 @@ pub const ICON_CLOSE: &str = "\u{f00d} ";
 pub const ICON_HUB: &str = "\u{f0c9} ";
 pub const ICON_ZOOM: &str = "\u{f004c} ";
 
-// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+100058, 89 slots).
-// U+100059..=U+1003FF (935 slots) stays free for future custom icon sets.
+// Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B (U+100000..=U+10005B, 92 slots).
+// U+10005C..=U+1003FF (932 slots) stays free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
 //   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
-// - Circular & icon-like glyphs (spinner, sonar, donut, split-map) use `vb=0,0,100,240;fit=contain`
-//   (0.417 aspect ratio <= normal monospace cell aspect) so they render as true uniform circles/squares
-//   while ALWAYS occupying exactly 1 cell even when followed by an ASCII space.
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map) use `vb=0,0,100,145;fit=contain`
+//   (0.690 aspect ratio -> `desired_cells = 2` for every monospace font with aspect 1.46..2.89),
+//   carried with a trailing ASCII space (matching Nerd Font 2-cell icons) so they render at full
+//   font cap-height instead of half-size dots.
 
 // 1. Glass-rim + drop-shadow rounded card caps & pill endcaps (U+100000..=U+100007).
 pub const VG_CAP_TL: char = '\u{100000}';
@@ -93,7 +94,7 @@ pub const VG_SPINNER_COUNT: usize = 16;
 pub const VG_SONAR_BASE: u32 = 0x100020;
 pub const VG_SONAR_COUNT: usize = 8;
 
-// 5. 17-step 1-cell Radial Progress Donut 0%..100% (U+100028..=U+100038).
+// 5. 17-step Radial Progress Donut 0%..100% (U+100028..=U+100038).
 pub const VG_DONUT_BASE: u32 = 0x100028;
 pub const VG_DONUT_STEPS: usize = 16; // 0..=16 inclusive = 17 glyphs
 
@@ -121,8 +122,13 @@ pub const VG_SPLIT_MULTI: char = '\u{10004F}';
 // 9. Hairline Floating Toast bottom-border countdown segments 0/8..=8/8 (U+100050..=U+100058).
 pub const VG_TOAST_BAR_BASE: u32 = 0x100050; // 9 glyphs (U+100050..=U+100058)
 
+// 10. Seamless multi-row glowing vertical rail segments for Peek & tall tiles (U+100059..=U+10005B).
+pub const VG_RAIL_TOP: char = '\u{100059}';
+pub const VG_RAIL_MID: char = '\u{10005A}';
+pub const VG_RAIL_BOT: char = '\u{10005B}';
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = 0x100058;
+pub const VG_LAST_REGISTERED_CP: u32 = 0x10005B;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -161,14 +167,14 @@ fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
     )
 }
 
-/// Build APC registration sequences for the full 89-slot `fmt=vg` UI glyph atlas
-/// (`U+100000..=U+100058`), registered once per terminal session with `reply=0`.
+/// Build APC registration sequences for the full 92-slot `fmt=vg` UI glyph atlas
+/// (`U+100000..=U+10005B`), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
-    let mut out = String::with_capacity(89 * 220);
+    let mut out = String::with_capacity(92 * 220);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
     const STRETCH_VB: &str = "0,0,100,400";
-    const CONTAIN_VB: &str = "0,0,100,240";
+    const ICON_VB: &str = "0,0,100,145";
 
     push_vg(
         &mut out,
@@ -286,44 +292,44 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
     );
 
-    // 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F).
-    let track = svg_circle(50.0, 120.0, 38.0);
+    // 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F, 2-cell cap-height icon).
+    let track = svg_circle(50.0, 72.5, 40.0);
     for i in 0..VG_SPINNER_COUNT {
         let head_end = (i as f64) * (360.0 / VG_SPINNER_COUNT as f64);
-        let tail = svg_arc_cw(50.0, 120.0, 38.0, head_end - 135.0, 80.0);
-        let head = svg_arc_cw(50.0, 120.0, 38.0, head_end - 65.0, 65.0);
+        let tail = svg_arc_cw(50.0, 72.5, 40.0, head_end - 140.0, 90.0);
+        let head = svg_arc_cw(50.0, 72.5, 40.0, head_end - 68.0, 68.0);
         let layers = format!(
-            "stroke=10,fg@0.16:{track}|stroke=10.5,fg@0.38:{tail}|stroke=11.5,fg:{head}"
+            "stroke=10.5,fg@0.22:{track}|stroke=11.5,fg@0.50:{tail}|stroke=13,fg:{head}"
         );
-        push_vg(&mut out, VG_SPINNER_BASE + i as u32, CONTAIN_VB, "contain", &layers);
+        push_vg(&mut out, VG_SPINNER_BASE + i as u32, ICON_VB, "contain", &layers);
     }
 
-    // 4. 8-frame Sonar Radar Beacon (U+100020..=U+100027).
-    let core = format!("{} Z", svg_circle(50.0, 120.0, 15.0));
-    let halo = format!("{} Z", svg_circle(50.0, 120.0, 24.0));
+    // 4. 8-frame Sonar Radar Beacon (U+100020..=U+100027, 2-cell cap-height icon).
+    let core = format!("{} Z", svg_circle(50.0, 72.5, 17.0));
+    let halo = format!("{} Z", svg_circle(50.0, 72.5, 27.0));
     for i in 0..VG_SONAR_COUNT {
         let t = i as f64 / VG_SONAR_COUNT as f64;
-        let rr = 20.0 + 23.0 * t;
-        let alpha = (1.0 - t) * 0.78;
-        let ring = svg_circle(50.0, 120.0, rr);
+        let rr = 22.0 + 23.0 * t;
+        let alpha = (1.0 - t) * 0.85;
+        let ring = svg_circle(50.0, 72.5, rr);
         let layers = format!(
-            "stroke=7,fg@{alpha:.2}:{ring}|fill=nonzero,fg@0.24:{halo}|fill=nonzero,fg:{core}"
+            "stroke=8.5,fg@{alpha:.2}:{ring}|fill=nonzero,fg@0.28:{halo}|fill=nonzero,fg:{core}"
         );
-        push_vg(&mut out, VG_SONAR_BASE + i as u32, CONTAIN_VB, "contain", &layers);
+        push_vg(&mut out, VG_SONAR_BASE + i as u32, ICON_VB, "contain", &layers);
     }
 
-    // 5. 17-step Radial Progress Donut (U+100028..=U+100038).
+    // 5. 17-step Radial Progress Donut (U+100028..=U+100038, 2-cell cap-height icon).
     for step in 0..=VG_DONUT_STEPS {
         let layers = if step == 0 {
-            format!("stroke=10,fg@0.20:{track}")
+            format!("stroke=11,fg@0.24:{track}")
         } else if step == VG_DONUT_STEPS {
-            format!("stroke=10,fg@0.20:{track}|stroke=11,fg:{track}")
+            format!("stroke=11,fg@0.24:{track}|stroke=12.5,fg:{track}")
         } else {
             let sweep = (step as f64 / VG_DONUT_STEPS as f64) * 360.0;
-            let arc = svg_arc_cw(50.0, 120.0, 38.0, 0.0, sweep);
-            format!("stroke=10,fg@0.20:{track}|stroke=11,fg:{arc}")
+            let arc = svg_arc_cw(50.0, 72.5, 40.0, 0.0, sweep);
+            format!("stroke=11,fg@0.24:{track}|stroke=12.5,fg:{arc}")
         };
-        push_vg(&mut out, VG_DONUT_BASE + step as u32, CONTAIN_VB, "contain", &layers);
+        push_vg(&mut out, VG_DONUT_BASE + step as u32, ICON_VB, "contain", &layers);
     }
 
     // 6. Curved sub-agent tree mid-branch (U+100039).
@@ -361,70 +367,70 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,fg:M0 120 H100 V280 H0 Z|fill=nonzero,lin(0 0 100 0 / 0 #ffffff00 / 0.5 #ffffff70 / 1 #ffffff00):M0 120 H100 V280 H0 Z",
     );
 
-    // 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F).
-    // Box x: 8..92 (w=84), y: 78..162 (h=84), gap=8, corner radius=8.
+    // 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F, 2-cell cap-height icon).
+    // Box x: 2..98 (w=96), y: 24.5..120.5 (h=96), gap=8, corner radius=9.
     type SplitRect = (&'static str, f64, f64, f64, f64);
     let split_specs: [(char, &[SplitRect]); 8] = [
-        (VG_SPLIT_2H, &[("fg", 8.0, 78.0, 38.0, 84.0), ("fg@0.38", 54.0, 78.0, 38.0, 84.0)]),
-        (VG_SPLIT_2V, &[("fg", 8.0, 78.0, 84.0, 38.0), ("fg@0.38", 8.0, 124.0, 84.0, 38.0)]),
+        (VG_SPLIT_2H, &[("fg", 2.0, 24.5, 44.0, 96.0), ("fg@0.42", 54.0, 24.5, 44.0, 96.0)]),
+        (VG_SPLIT_2V, &[("fg", 2.0, 24.5, 96.0, 44.0), ("fg@0.42", 2.0, 76.5, 96.0, 44.0)]),
         (
             VG_SPLIT_3L,
             &[
-                ("fg", 8.0, 78.0, 38.0, 84.0),
-                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+                ("fg", 2.0, 24.5, 44.0, 96.0),
+                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
             ],
         ),
         (
             VG_SPLIT_3R,
             &[
-                ("fg@0.38", 8.0, 78.0, 38.0, 38.0),
-                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
-                ("fg", 54.0, 78.0, 38.0, 84.0),
+                ("fg@0.42", 2.0, 24.5, 44.0, 44.0),
+                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
+                ("fg", 54.0, 24.5, 44.0, 96.0),
             ],
         ),
         (
             VG_SPLIT_3T,
             &[
-                ("fg", 8.0, 78.0, 84.0, 38.0),
-                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+                ("fg", 2.0, 24.5, 96.0, 44.0),
+                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
             ],
         ),
         (
             VG_SPLIT_3B,
             &[
-                ("fg@0.38", 8.0, 78.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
-                ("fg", 8.0, 124.0, 84.0, 38.0),
+                ("fg@0.42", 2.0, 24.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
+                ("fg", 2.0, 76.5, 96.0, 44.0),
             ],
         ),
         (
             VG_SPLIT_4G,
             &[
-                ("fg", 8.0, 78.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 78.0, 38.0, 38.0),
-                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+                ("fg", 2.0, 24.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
+                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
             ],
         ),
         (
             VG_SPLIT_MULTI,
             &[
-                ("fg", 8.0, 78.0, 24.0, 38.0),
-                ("fg@0.38", 38.0, 78.0, 24.0, 38.0),
-                ("fg@0.38", 68.0, 78.0, 24.0, 38.0),
-                ("fg@0.38", 8.0, 124.0, 38.0, 38.0),
-                ("fg@0.38", 54.0, 124.0, 38.0, 38.0),
+                ("fg", 2.0, 24.5, 28.0, 44.0),
+                ("fg@0.42", 36.0, 24.5, 28.0, 44.0),
+                ("fg@0.42", 70.0, 24.5, 28.0, 44.0),
+                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
+                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
             ],
         ),
     ];
     for (ch, rects) in split_specs {
         let layers: Vec<String> = rects
             .iter()
-            .map(|&(col, x, y, w, h)| format!("fill=nonzero,{col}:{}", svg_rrect(x, y, w, h, 8.0)))
+            .map(|&(col, x, y, w, h)| format!("fill=nonzero,{col}:{}", svg_rrect(x, y, w, h, 9.0)))
             .collect();
-        push_vg(&mut out, ch as u32, CONTAIN_VB, "contain", &layers.join("|"));
+        push_vg(&mut out, ch as u32, ICON_VB, "contain", &layers.join("|"));
     }
 
     // 9. Hairline Floating Toast bottom-border countdown segments (U+100050..=U+100058).
@@ -440,6 +446,29 @@ pub fn vg_ui_glyph_registrations() -> String {
         };
         push_vg(&mut out, VG_TOAST_BAR_BASE + e, STRETCH_VB, "stretch", &layers);
     }
+
+    // 10. Seamless multi-row glowing vertical rail segments (U+100059..=U+10005B).
+    push_vg(
+        &mut out,
+        VG_RAIL_TOP as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 16 H100 V400 H38 Z|fill=nonzero,fg:M18 32 C18 14 28 0 40 0 C52 0 62 14 62 32 L62 400 L18 400 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_RAIL_MID as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 0 H100 V400 H38 Z|fill=nonzero,fg:M18 0 H62 V400 H18 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_RAIL_BOT as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 0 H100 V384 H38 Z|fill=nonzero,fg:M18 0 L62 0 L62 368 C62 386 52 400 40 400 C28 400 18 386 18 368 Z",
+    );
 
     out
 }
@@ -536,6 +565,12 @@ pub fn span_full(
 
 pub fn is_glyph_protocol_cp(c: char) -> bool {
     matches!(c as u32, 0x100000..=0x1003FF)
+}
+
+/// Whether a Glyph Protocol codepoint is a 2-cell cap-height icon (`vb=0,0,100,145;fit=contain`,
+/// carrying a trailing ASCII space just like Nerd Font PUA icons).
+pub fn is_vg_wide_icon(c: char) -> bool {
+    matches!(c as u32, VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F)
 }
 
 pub fn is_pua(c: char) -> bool {
@@ -689,7 +724,7 @@ pub fn render_spans(
         }
         while cut > 0 {
             if let Some(last) = s[..cut].chars().next_back()
-                && is_pua(last)
+                && (is_pua(last) || is_vg_wide_icon(last))
             {
                 cut -= last.len_utf8();
                 continue;
@@ -945,11 +980,16 @@ pub fn sonar_glyph(state: &str, frame: usize) -> String {
     format!("{} ", sonar_char(state, frame))
 }
 
-/// 17-step 1-cell Radial Progress Donut glyph (`0..=100` mapped to `U+100028..=U+100038`).
+/// 17-step Radial Progress Donut glyph (`0..=100` mapped to `U+100028..=U+100038`).
 pub fn donut_char(progress: i64) -> char {
     let pct = progress.clamp(0, 100) as f64;
     let step = ((pct / 100.0) * VG_DONUT_STEPS as f64).round() as usize;
     char::from_u32(VG_DONUT_BASE + step.min(VG_DONUT_STEPS) as u32).unwrap_or('○')
+}
+
+/// 2-cell Radial Progress Donut with trailing ASCII space for Kitty `desired_cells = 2` rendering.
+pub fn donut_glyph(progress: i64) -> String {
+    format!("{} ", donut_char(progress))
 }
 
 /// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (`None` for single-pane tabs).
@@ -964,6 +1004,26 @@ pub fn split_map_char(kind: &str) -> Option<char> {
         "4g" => Some(VG_SPLIT_4G),
         "multi" => Some(VG_SPLIT_MULTI),
         _ => None,
+    }
+}
+
+/// 2-cell Top Bar Tab Split-Layout Map with trailing ASCII space for Kitty `desired_cells = 2` rendering.
+pub fn split_map_glyph(kind: &str) -> Option<String> {
+    split_map_char(kind).map(|c| format!("{c} "))
+}
+
+/// Seamless vertical glowing rail glyph for a `total`-row stack at 0-based `idx`.
+/// Uses rounded `VG_GUTTER_BAR` for 1-row cards, and `VG_RAIL_TOP` / `VG_RAIL_MID` / `VG_RAIL_BOT`
+/// for multi-row cards (Peek & tall tiles) so adjacent rows join with zero horizontal notches.
+pub fn rail_char(idx: usize, total: usize) -> char {
+    if total <= 1 {
+        VG_GUTTER_BAR
+    } else if idx == 0 {
+        VG_RAIL_TOP
+    } else if idx + 1 >= total {
+        VG_RAIL_BOT
+    } else {
+        VG_RAIL_MID
     }
 }
 
@@ -1206,9 +1266,13 @@ pub fn box_gutter(
     )]
 }
 
-/// Extra separating space after a 2-cell Nerd Font PUA icon.
+/// Extra separating space after a 2-cell Nerd Font PUA or wide `fmt=vg` icon.
 pub fn icon_gap(icon: &str) -> &'static str {
-    if icon.chars().next().is_some_and(is_pua) {
+    if icon
+        .chars()
+        .next()
+        .is_some_and(|c| is_pua(c) || is_vg_wide_icon(c))
+    {
         " "
     } else {
         ""
@@ -1626,7 +1690,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 89 registrations (U+100000..=U+100058) conform to fmt=vg framing.
+        // Verify all 92 registrations (U+100000..=U+10005B) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs
             .split("\x1b\\")
@@ -1647,16 +1711,14 @@ mod tests {
             assert_eq!(parts[0], format!("cp={expected_cp:x}"));
             assert_eq!(parts[1], "fmt=vg");
             assert_eq!(parts[2], "reply=0");
-            assert!(
-                parts[3] == "vb=0,0,100,400" || parts[3] == "vb=0,0,100,240",
-                "unexpected vb for U+{expected_cp:X}: {}",
-                parts[3]
-            );
-            assert!(
-                parts[4] == "fit=stretch" || parts[4] == "fit=contain",
-                "unexpected fit for U+{expected_cp:X}: {}",
-                parts[4]
-            );
+            let expected_ch = char::from_u32(expected_cp).unwrap();
+            let (want_vb, want_fit) = if is_vg_wide_icon(expected_ch) {
+                ("vb=0,0,100,145", "fit=contain")
+            } else {
+                ("vb=0,0,100,400", "fit=stretch")
+            };
+            assert_eq!(parts[3], want_vb, "unexpected vb for U+{expected_cp:X}");
+            assert_eq!(parts[4], want_fit, "unexpected fit for U+{expected_cp:X}");
             let payload = parts[5];
             assert!(!payload.is_empty());
             assert!(
@@ -1701,6 +1763,13 @@ mod tests {
         assert_eq!(state_glyph("error", 10).0, format!("{} ", sonar_char("error", 10)));
         assert_eq!(state_glyph("done", 10).0, ICON_CHECK);
 
+        // Wide fmt=vg icons carry a trailing space and get 1 extra visual gap before text.
+        assert_eq!(icon_gap(&spinner_glyph(0)), " ");
+        assert_eq!(icon_gap(&sonar_glyph("blocked", 0)), " ");
+        assert_eq!(icon_gap(&donut_glyph(50)), " ");
+        assert_eq!(icon_gap(split_map_glyph("3l").unwrap().as_str()), " ");
+        assert_eq!(icon_gap(&VG_GUTTER_BAR.to_string()), "");
+
         // 17-step radial donut clamps 0..=100 into U+100028..=U+100038.
         assert_eq!(donut_char(-10) as u32, VG_DONUT_BASE);
         assert_eq!(donut_char(0) as u32, VG_DONUT_BASE);
@@ -1719,6 +1788,12 @@ mod tests {
         assert_eq!(split_map_char("3b"), Some(VG_SPLIT_3B));
         assert_eq!(split_map_char("4g"), Some(VG_SPLIT_4G));
         assert_eq!(split_map_char("multi"), Some(VG_SPLIT_MULTI));
+
+        // Seamless vertical rail picks VG_GUTTER_BAR for 1 row and TOP/MID/BOT for multi-row.
+        assert_eq!(rail_char(0, 1), VG_GUTTER_BAR);
+        assert_eq!(rail_char(0, 3), VG_RAIL_TOP);
+        assert_eq!(rail_char(1, 3), VG_RAIL_MID);
+        assert_eq!(rail_char(2, 3), VG_RAIL_BOT);
 
         // Sub-cell capsule progress bar: empty, half, full, and shimmer sweep.
         let p0 = progress_bar_spans(0, 6, BLUE, TILE_BG, 0, true);

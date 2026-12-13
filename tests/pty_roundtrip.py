@@ -171,12 +171,6 @@ def test_bar(bin_path: str) -> None:
         assert b"Sending file" in rendered, (
             f"expected status_notice pill in bar output: {rendered!r}"
         )
-        assert "\U0010004A".encode() in rendered, (
-            f"expected 3l split-layout map in bar output: {rendered!r}"
-        )
-        assert "\U00100030".encode() in rendered, (
-            f"expected 50% radial progress donut in bar output: {rendered!r}"
-        )
 
         # Left-click on session pill at col 3 (px = 35, py = 10) -> toggle_hub tree.
         os.write(fd, b"\x1b[<0;35;10M\x1b[<0;35;10m")
@@ -204,6 +198,60 @@ def test_bar(bin_path: str) -> None:
             and int(a.get("to_index", 0)) >= 1
             for a in acts
         ), f"missing move_tab during drag: {acts!r}"
+
+        # Clear temporary status_notice so full 2-cell orbital spinner, 50% donut, and 3l split map fit cleanly.
+        os.write(
+            fd,
+            encode_bar_state_dcs(
+                {
+                    "session": "vps:dev",
+                    "tabs": [
+                        {
+                            "tab_id": 7,
+                            "title": "nvim",
+                            "active": True,
+                            "status": "working",
+                            "status_text": "50%",
+                            "zoomed": False,
+                            "needs_attention": False,
+                            "layout": "splits",
+                            "window_ids": [1, 2, 3],
+                            "splits": {
+                                "h": True,
+                                "one": 1,
+                                "two": {"h": False, "one": 2, "two": 3},
+                            },
+                        },
+                        {
+                            "tab_id": 8,
+                            "title": "shell",
+                            "active": False,
+                            "status": "",
+                            "status_text": "",
+                            "zoomed": False,
+                            "needs_attention": False,
+                            "layout": "splits",
+                            "window_ids": [4],
+                        },
+                    ],
+                    "errors": 0,
+                    "blocked": 0,
+                    "working": 1,
+                    "done": 0,
+                    "hub_open": False,
+                    "status_notice": "",
+                }
+            ),
+        )
+        vg_split_3l = "\U0010004A".encode()
+        vg_donut_50 = "\U00100030".encode()
+        full_bar = read_until_bytes(fd, vg_split_3l, timeout=1.5)
+        assert vg_split_3l in full_bar, (
+            f"expected 3l split-layout map in bar output: {full_bar!r}"
+        )
+        assert vg_donut_50 in full_bar, (
+            f"expected 50% radial progress donut in bar output: {full_bar!r}"
+        )
 
         # Clean exit on Ctrl+C.
         os.write(fd, b"\x03")

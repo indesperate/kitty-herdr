@@ -285,9 +285,14 @@ fn draw_tile(
             );
             continue;
         }
+        let rail_ch = if th >= 3 {
+            T::rail_char(local_y.saturating_sub(1) as usize, (th - 2) as usize)
+        } else {
+            T::rail_char(local_y as usize, th as usize)
+        };
         let edge = match accent {
             Some(col) if !is_sel => T::span_styled(
-                T::VG_GUTTER_BAR.to_string(),
+                rail_ch.to_string(),
                 Some(if is_hovered {
                     col
                 } else {
@@ -325,29 +330,27 @@ fn draw_tile(
                 .entry
                 .progress
                 .filter(|_| matches!(tile.entry.state.as_str(), "working" | "blocked"))
-                .map(T::donut_char);
+                .map(T::donut_glyph);
             let badge_txt = if show_word {
-                let mut parts = String::new();
-                if let Some(d) = donut {
-                    parts.push(d);
-                    parts.push(' ');
-                }
-                parts.push_str(&tile.entry.state);
-                if unseen_dot {
-                    parts.push_str(" ● ");
+                let tail_word = if unseen_dot {
+                    format!("{} ● ", tile.entry.state)
                 } else {
-                    parts.push(' ');
-                }
-                format!(" {}", T::icon_text(&glyph, &parts))
-            } else if let Some(d) = donut
-                && tw >= 20
-            {
-                let suffix = if unseen_dot {
-                    format!("{d} ● ")
-                } else {
-                    format!("{d} ")
+                    format!("{} ", tile.entry.state)
                 };
-                format!(" {}", T::icon_text(&glyph, &suffix))
+                let body = match donut {
+                    Some(d) => T::icon_text(&d, &tail_word),
+                    None => tail_word,
+                };
+                format!(" {}", T::icon_text(&glyph, &body))
+            } else if let Some(d) = donut
+                && tw >= 22
+            {
+                let body = if unseen_dot {
+                    T::icon_text(&d, "● ")
+                } else {
+                    d
+                };
+                format!(" {}", T::icon_text(&glyph, &body))
             } else if unseen_dot && tw >= 20 {
                 format!(" {}", T::icon_text(&glyph, "● "))
             } else {

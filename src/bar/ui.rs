@@ -59,22 +59,8 @@ fn tab_status_span(
     let st = tab.status.as_str();
     let (rest, pct) = parse_status_text_progress(&tab.status_text);
     let txt = match st {
-        "working" => {
-            let ch = T::spinner_char(frame);
-            if rest.is_empty() {
-                ch.to_string()
-            } else {
-                format!("{ch} {rest}")
-            }
-        }
-        "blocked" | "error" => {
-            let ch = T::sonar_char(st, frame);
-            if rest.is_empty() {
-                ch.to_string()
-            } else {
-                format!("{ch} {rest}")
-            }
-        }
+        "working" => T::icon_text(&T::spinner_glyph(frame), &rest),
+        "blocked" | "error" => T::icon_text(&T::sonar_glyph(st, frame), &rest),
         "done" if !tab.active => T::icon_text(T::ICON_CHECK, &rest),
         _ => return (None, None),
     };
@@ -316,22 +302,22 @@ fn fit_tab_body(
 ) -> (Option<Span<'static>>, String, Vec<TabSuffix>) {
     let min_title = usize::from(!title.is_empty());
     let mut remaining = budget;
-    let mut kept_suffixes: Vec<TabSuffix> = Vec::new();
-
-    for (icon, col) in suffixes {
-        let need = T::display_width(icon.as_ref())
-            + usize::from(!title.is_empty() || status_span.is_some() || !kept_suffixes.is_empty());
-        if remaining >= need + min_title {
-            kept_suffixes.push((icon.clone(), *col));
-            remaining -= need;
-        }
-    }
 
     let mut kept_status = None;
     if let Some(st) = status_span {
         let need = T::display_width(st.content.as_ref()) + usize::from(!title.is_empty());
         if remaining >= need + min_title {
             kept_status = Some(st);
+            remaining -= need;
+        }
+    }
+
+    let mut kept_suffixes: Vec<TabSuffix> = Vec::new();
+    for (icon, col) in suffixes {
+        let need = T::display_width(icon.as_ref())
+            + usize::from(!title.is_empty() || kept_status.is_some() || !kept_suffixes.is_empty());
+        if remaining >= need + min_title {
+            kept_suffixes.push((icon.clone(), *col));
             remaining -= need;
         }
     }
@@ -424,10 +410,10 @@ fn build_tab_pill(
         cleaned
     };
     let (status_span, donut_pct) = tab_status_span(tab, frame, body_bg, title_bold, ul);
-    let mut suffixes: Vec<(std::borrow::Cow<'static, str>, Color)> = Vec::new();
+    let mut suffixes: Vec<TabSuffix> = Vec::new();
     if let Some(pct) = donut_pct {
         suffixes.push((
-            std::borrow::Cow::Owned(T::donut_char(pct).to_string()),
+            std::borrow::Cow::Owned(T::donut_glyph(pct)),
             T::pulse_color(&tab.status, frame),
         ));
     }
@@ -436,7 +422,7 @@ fn build_tab_pill(
             std::borrow::Cow::Borrowed(T::ICON_ZOOM),
             if tab.active { T::MAUVE } else { T::OV1 },
         ));
-    } else if let Some(split_ch) = T::split_map_char(tab.split_kind()) {
+    } else if let Some(split_g) = T::split_map_glyph(tab.split_kind()) {
         let split_col = if tab.active {
             accent
         } else if matches!(tab.status.as_str(), "error" | "blocked") {
@@ -444,7 +430,7 @@ fn build_tab_pill(
         } else {
             T::OV1
         };
-        suffixes.push((std::borrow::Cow::Owned(split_ch.to_string()), split_col));
+        suffixes.push((std::borrow::Cow::Owned(split_g), split_col));
     }
     if tab.needs_attention && !tab.active && tab.status != "done" {
         suffixes.push((std::borrow::Cow::Borrowed("•"), T::YELLOW));

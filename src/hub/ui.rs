@@ -278,6 +278,13 @@ fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
         return;
     };
     if let Some(trimmed) = last.content.strip_suffix(' ') {
+        if trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| T::is_pua(c) || T::is_vg_wide_icon(c))
+        {
+            return;
+        }
         if trimmed.is_empty() {
             spans.pop();
         } else {
@@ -693,12 +700,12 @@ fn render_left_pane(
             };
             if let Some(p) = e.progress
                 && matches!(e.state.as_str(), "working" | "blocked")
-                && rem >= want_label + 2 + T::spans_width(&badge)
+                && rem >= want_label + 3 + T::spans_width(&badge)
             {
                 badge.insert(
                     0,
                     T::span_full(
-                        format!("{} ", T::donut_char(p)),
+                        format!("{} ", T::donut_glyph(p)),
                         Some(dot_col),
                         Some(bg),
                         false,
@@ -1300,7 +1307,7 @@ fn build_inspector(
             };
             let pct_v = match sub.progress {
                 Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => {
-                    format!(" {} {p}%", T::donut_char(p))
+                    format!(" {}", T::icon_text(&T::donut_glyph(p), &format!("{p}%")))
                 }
                 _ => String::new(),
             };
@@ -1413,7 +1420,12 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
         );
         sy += 1;
     }
-    for sl in iv.lines.into_iter().take(max_card_lines) {
+    let visible: Vec<_> = iv.lines.into_iter().take(max_card_lines).collect();
+    let total = visible.len();
+    for (idx, mut sl) in visible.into_iter().enumerate() {
+        if let Some(rail) = sl.get_mut(1) {
+            rail.content = std::borrow::Cow::Owned(T::rail_char(idx, total).to_string());
+        }
         T::render_spans(
             buf,
             area.x,
@@ -2852,6 +2864,13 @@ mod tests {
         assert!(
             peek_txt.contains(T::donut_char(50)),
             "Peek working sub-agent should render 50% radial donut:\n{peek_txt}"
+        );
+        assert!(
+            peek_txt.contains(T::VG_RAIL_TOP)
+                && peek_txt.contains(T::VG_RAIL_MID)
+                && peek_txt.contains(T::VG_RAIL_BOT)
+                && !peek_txt.contains(T::VG_GUTTER_BAR),
+            "Multi-row Peek rail should use seamless VG_RAIL_TOP/MID/BOT instead of notched VG_GUTTER_BAR:\n{peek_txt}"
         );
 
         // Locate "WORKING" in Peek and verify both card bg and status label bg are neutral TILE_BG.
