@@ -106,10 +106,8 @@ pub(super) fn resolve_inspected_pane<'a>(
             osc: view.osc_by_hc.get(hc_id).copied(),
         }
     };
-    if !ctrl.hover.tile.is_empty()
-        && let Some(tile) = tiles
-            .iter()
-            .find(|t| t.key == ctrl.hover.tile && t.is_visible())
+    if !ctrl.peek_tile_key.is_empty()
+        && let Some(tile) = tiles.iter().find(|t| t.key == ctrl.peek_tile_key)
     {
         return Some(inspect(tile));
     }
@@ -349,6 +347,12 @@ fn push_peek_tail(
             has_below: scroll < max_scroll,
         };
     }
+    if is_open {
+        // Keep open pane cards at full height while waiting for live preview lines.
+        while out.len() < max_lines {
+            out.push(prefix());
+        }
+    }
     PeekScrollMeta {
         page_step: 1,
         ..Default::default()
@@ -410,6 +414,11 @@ fn build_inspector(
     let is_open = inspected_wid.is_some();
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
     let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
+    let peek_scroll = if inspected_wid == ctrl.inspected_window_id() {
+        ctrl.peek_scroll
+    } else {
+        0
+    };
     let prog_owned = resolve_inspector_prog(inspected);
     let prog_ref = prog_owned
         .as_ref()
@@ -433,7 +442,7 @@ fn build_inspector(
             preview_lines,
             is_open,
             max_lines,
-            ctrl.peek_scroll,
+            peek_scroll,
             content_w,
             PeekStyle {
                 bar_col: T::SURFACE2,
@@ -690,7 +699,7 @@ fn build_inspector(
         preview_lines,
         is_open,
         max_lines,
-        ctrl.peek_scroll,
+        peek_scroll,
         content_w,
         PeekStyle {
             bar_col,

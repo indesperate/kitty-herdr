@@ -58,9 +58,10 @@ pub struct HubController {
     pub panes_scroll: u16,
     pub peek_scroll: usize,
     pub hover: Hover,
+    pub peek_tile_key: String,
     pub hit_map: HitMap,
     pending_tile_key: String,
-    pub preview: Option<PreviewMessage>,
+    preview_cache: HashMap<i64, Vec<String>>,
     inspected_window_id: Option<i64>,
 
     pub mode: Mode,
@@ -95,9 +96,10 @@ impl HubController {
             panes_scroll: 0,
             peek_scroll: 0,
             hover: Hover::default(),
+            peek_tile_key: String::new(),
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
-            preview: None,
+            preview_cache: HashMap::new(),
             inspected_window_id: None,
             mode: Mode::Normal,
             toast: None,
@@ -114,31 +116,44 @@ impl HubController {
         std::mem::take(&mut self.outgoing)
     }
 
+    pub fn inspected_window_id(&self) -> Option<i64> {
+        self.inspected_window_id
+    }
+
     pub fn preview_lines(&self, window_id: i64) -> Option<&[String]> {
-        self.preview
-            .as_ref()
-            .filter(|p| p.window_id == window_id)
-            .map(|p| p.lines.as_slice())
+        self.preview_cache.get(&window_id).map(Vec::as_slice)
+    }
+
+    fn prune_preview_cache(&mut self) {
+        self.preview_cache.retain(|&wid, _| {
+            self.snapshot
+                .entries
+                .iter()
+                .any(|e| e.window_id == Some(wid))
+                || self
+                    .snapshot
+                    .session_panes
+                    .values()
+                    .flatten()
+                    .any(|p| p.window_id == Some(wid))
+        });
     }
 
     pub fn apply_preview(&mut self, msg: PreviewMessage) -> bool {
         if self.hiding || self.inspected_window_id != Some(msg.window_id) {
             return false;
         }
-        if self.preview.as_ref() == Some(&msg) {
+        if self.preview_cache.get(&msg.window_id) == Some(&msg.lines) {
             return false;
         }
         if self.peek_scroll > 0
             && self.hit_map.peek_bottom_anchored
-            && let Some(old) = self
-                .preview
-                .as_ref()
-                .filter(|p| p.window_id == msg.window_id)
-            && old.lines.len() > self.peek_scroll
+            && let Some(old_lines) = self.preview_cache.get(&msg.window_id)
+            && old_lines.len() > self.peek_scroll
         {
-            let anchor_idx = old.lines.len() - 1 - self.peek_scroll;
-            let anchor = &old.lines[anchor_idx];
-            let prev = anchor_idx.checked_sub(1).map(|i| old.lines[i].as_str());
+            let anchor_idx = old_lines.len() - 1 - self.peek_scroll;
+            let anchor = &old_lines[anchor_idx];
+            let prev = anchor_idx.checked_sub(1).map(|i| old_lines[i].as_str());
             let mut best: Option<usize> = None;
             if let Some(prev_line) = prev {
                 for i in 1..msg.lines.len() {
@@ -163,7 +178,7 @@ impl HubController {
                 self.peek_scroll = msg.lines.len().saturating_sub(1 + new_idx);
             }
         }
-        self.preview = Some(msg);
+        self.preview_cache.insert(msg.window_id, msg.lines);
         true
     }
 
@@ -284,6 +299,15 @@ impl HubController {
 
     pub fn commit_render(&mut self, layout: FrameLayout) -> Option<(u16, u16)> {
         self.hit_map = layout.hit_map;
+        if !self.peek_tile_key.is_empty()
+            && !self
+                .hit_map
+                .tiles
+                .iter()
+                .any(|t| t.key == self.peek_tile_key)
+        {
+            self.peek_tile_key.clear();
+        }
         self.sessions_scroll = layout.sessions_scroll;
         self.inbox_scroll = layout.inbox_scroll;
         self.panes_scroll = layout.panes_scroll;
@@ -292,13 +316,6 @@ impl HubController {
         if !self.hiding && self.inspected_window_id != layout.inspected_window_id {
             self.inspected_window_id = layout.inspected_window_id;
             self.peek_scroll = 0;
-            if self
-                .preview
-                .as_ref()
-                .is_some_and(|p| Some(p.window_id) != layout.inspected_window_id)
-            {
-                self.preview = None;
-            }
             self.emit_action(HubAction::Inspect {
                 window_id: layout.inspected_window_id,
             });
@@ -326,7 +343,8 @@ impl HubController {
 
     pub fn begin_hide(&mut self) {
         self.hiding = true;
-        self.preview = None;
+        self.preview_cache.clear();
+        self.peek_tile_key.clear();
         if self.inspected_window_id.take().is_some() {
             self.emit_action(HubAction::Inspect { window_id: None });
         }
@@ -400,6 +418,7 @@ impl HubController {
         self.panes_scroll = 0;
         self.peek_scroll = 0;
         self.pending_tile_key.clear();
+        self.peek_tile_key.clear();
     }
 
     pub fn select_machine(&mut self, machine_key: &str) -> bool {
@@ -436,13 +455,15 @@ impl HubController {
 
     pub fn select_row_key(&mut self, key: &str) -> bool {
         let row_changed = self.selected_key != key;
-        let changed = row_changed || self.focus_col != FocusCol::Left;
+        let changed =
+            row_changed || self.focus_col != FocusCol::Left || !self.peek_tile_key.is_empty();
         self.selected_key = key.to_owned();
         self.focus_col = FocusCol::Left;
         self.tile_selected = false;
         self.reveal_selection = true;
         self.detail_sel_idx = 0;
         self.nav_x = 0.0;
+        self.peek_tile_key.clear();
         if row_changed {
             self.panes_scroll = 0;
             self.peek_scroll = 0;
@@ -458,22 +479,24 @@ impl HubController {
         let Some(tile) = self.hit_map.tiles.get(idx) else {
             return false;
         };
+        let rect = tile.layout_rect;
+        let clear_hover = self.hover.tile != tile.key;
+        let was_peeked = self.peek_tile_key == tile.key;
         let tile_changed = self.detail_sel_idx != idx || !self.tile_selected;
         self.focus_col = FocusCol::Panes;
         self.tile_selected = true;
         self.reveal_selection = true;
         self.detail_sel_idx = idx;
         self.pending_tile_key.clear();
-        if self.hover.tile != tile.key {
-            // A stationary mouse must not override a new keyboard selection in Peek.
-            self.hover = Hover::default();
+        self.peek_tile_key.clear();
+        if clear_hover {
+            self.clear_hover();
         }
-        if tile_changed {
+        if tile_changed && !was_peeked {
             self.peek_scroll = 0;
         }
         if update_nav_x {
-            let r = tile.layout_rect;
-            self.nav_x = (r.x as f64 + r.right() as f64) / 2.0;
+            self.nav_x = (rect.x as f64 + rect.right() as f64) / 2.0;
         }
         true
     }
@@ -482,11 +505,12 @@ impl HubController {
         let norm = normalize_hub_view(target_pane);
         let mut rows = self.rows.iter().filter(|r| r.pane == norm);
         let Some(first) = rows.next() else {
-            if self.focus_col == FocusCol::Left {
+            if self.focus_col == FocusCol::Left && self.peek_tile_key.is_empty() {
                 return false;
             }
             self.focus_col = FocusCol::Left;
             self.tile_selected = false;
+            self.peek_tile_key.clear();
             self.clear_hover();
             return true;
         };
@@ -615,6 +639,7 @@ impl HubController {
             self.clear_toast();
         }
         self.pending.rebase(&mut self.snapshot);
+        self.prune_preview_cache();
         if !self.snapshot.error.is_empty() && (shown || self.snapshot.error != prev_err) {
             let err = self.snapshot.error.clone();
             self.set_toast(err, true);
@@ -878,13 +903,13 @@ impl HubController {
 
         match key {
             "↵" => {
-                if let Some(t) = tile {
-                    self.activate_pane(&t.entry, &t.session);
-                } else if self.focus_col == FocusCol::Peek
+                if self.focus_col == FocusCol::Peek
                     && let Some(entry) = self.hit_map.inspected_entry.clone()
                 {
                     let sess = self.hit_map.inspected_session.clone();
                     self.activate_pane(&entry, &sess);
+                } else if let Some(t) = tile {
+                    self.activate_pane(&t.entry, &t.session);
                 } else if row.is_session() {
                     self.run_action(
                         HubAction::Open {
@@ -898,12 +923,12 @@ impl HubController {
                 false
             }
             "p" => {
-                if let Some(t) = tile {
-                    self.peek_terminal(t.entry.hc_id)
-                } else if self.focus_col == FocusCol::Peek
+                if self.focus_col == FocusCol::Peek
                     && let Some(entry) = self.hit_map.inspected_entry.clone()
                 {
                     self.peek_terminal(entry.hc_id)
+                } else if let Some(t) = tile {
+                    self.peek_terminal(t.entry.hc_id)
                 } else if row.pane == HUB_VIEW_INBOX {
                     self.peek_terminal(row.entry.hc_id)
                 } else {
@@ -1070,7 +1095,7 @@ impl HubController {
             FocusCol::Peek => match ch {
                 'h' => {
                     if !self.hit_map.tiles.is_empty() {
-                        if !self.tile_selected {
+                        if !self.tile_selected || !self.peek_tile_key.is_empty() {
                             let entry = self.hit_map.inspected_entry.as_ref();
                             return self.select_tile(self.preferred_tile(entry), true);
                         }
@@ -1080,6 +1105,7 @@ impl HubController {
                     }
                     self.focus_col = FocusCol::Left;
                     self.tile_selected = false;
+                    self.peek_tile_key.clear();
                     self.clear_hover();
                     true
                 }
@@ -1097,6 +1123,7 @@ impl HubController {
                     }
                     self.focus_col = FocusCol::Left;
                     self.tile_selected = false;
+                    self.peek_tile_key.clear();
                     self.clear_hover();
                     true
                 }
@@ -1339,11 +1366,58 @@ impl HubController {
             return false;
         }
         match self.hit_map.column_at(Position::new(cx, cy)) {
-            Some(FocusCol::Left) => self.step_left_pane_scroll(self.left_pane_at_y(cy), up),
-            Some(FocusCol::Panes) => self.step_panes_scroll(up),
+            Some(FocusCol::Left) => {
+                if self.step_left_pane_scroll(self.left_pane_at_y(cy), up) {
+                    self.clear_hover();
+                    return true;
+                }
+                false
+            }
+            Some(FocusCol::Panes) => {
+                if self.step_panes_scroll(up) {
+                    self.clear_hover();
+                    return true;
+                }
+                false
+            }
             Some(FocusCol::Peek) => self.step_peek_scroll(up, 3),
             None => false,
         }
+    }
+
+    fn update_hover_peek(&mut self) -> bool {
+        if !matches!(self.mode, Mode::Normal) || self.hover.tile.is_empty() {
+            return false;
+        }
+        // Keep hover-to-peek sticky once entered so crossing separators or
+        // moving below the last tile never snaps Peek back.
+        let next_key = if self
+            .current_tile()
+            .is_some_and(|t| t.key == self.hover.tile)
+        {
+            ""
+        } else {
+            self.hover.tile.as_str()
+        };
+        if self.peek_tile_key == next_key {
+            return false;
+        }
+        let same_inspected = self
+            .hit_map
+            .tiles
+            .iter()
+            .find(|t| t.key == self.hover.tile)
+            .is_some_and(|tile| {
+                self.hit_map
+                    .inspected_entry
+                    .as_ref()
+                    .is_some_and(|e| e.hc_id == tile.entry.hc_id)
+            });
+        if !same_inspected {
+            self.peek_scroll = 0;
+        }
+        self.peek_tile_key = next_key.to_owned();
+        true
     }
 
     pub fn handle_mouse_move(&mut self, cx: u16, cy: u16) -> bool {
@@ -1351,11 +1425,10 @@ impl HubController {
             return false;
         }
         let hover = self.hit_map.hover_at(Position::new(cx, cy));
-        if self.hover == hover {
-            return false;
-        }
+        let hover_changed = self.hover != hover;
         self.hover = hover;
-        true
+        let peek_changed = self.update_hover_peek();
+        hover_changed || peek_changed
     }
 
     pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
@@ -1679,6 +1752,155 @@ mod tests {
     }
 
     #[test]
+    fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
+        use crate::theme as T;
+
+        let mut msg = sample_snapshot(true, Some("sessions"));
+        msg.snapshot
+            .session_panes
+            .get_mut("dev")
+            .unwrap()
+            .push(StatusEntry {
+                key: "pane:t3".into(),
+                section: "pane".into(),
+                state: "live".into(),
+                app: "fish".into(),
+                title: "fish".into(),
+                session: "dev".into(),
+                cwd: "/tmp/proj".into(),
+                window_id: Some(12),
+                hc_id: "t3".into(),
+                ..Default::default()
+            });
+        msg.snapshot.session_tabs.insert(
+            "dev".into(),
+            vec![
+                TabInfo {
+                    panes: vec!["t1".into()],
+                    active_hc_id: "t1".into(),
+                    splits: None,
+                },
+                TabInfo {
+                    panes: vec!["t2".into()],
+                    active_hc_id: "t2".into(),
+                    splits: None,
+                },
+                TabInfo {
+                    panes: vec!["t3".into()],
+                    active_hc_id: "t3".into(),
+                    splits: None,
+                },
+            ],
+        );
+
+        let area = Rect::new(0, 0, 136, 28);
+        let render = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let layout = render_frame(&mut buf, area, ctrl);
+            ctrl.commit_render(layout);
+            buf
+        };
+
+        let mut ctrl = HubController::new("sessions");
+        ctrl.apply_snapshot(msg);
+        render(&mut ctrl);
+
+        // Select the middle tile (`t2`, wid 11) and populate its preview.
+        let mid_rect = ctrl.hit_map.tiles[1].rect;
+        let last_rect = ctrl.hit_map.tiles[2].rect;
+        assert!(ctrl.handle_click(mid_rect.x + 1, mid_rect.y + 1, false));
+        render(&mut ctrl);
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert_eq!(ctrl.inspected_window_id, Some(11));
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 11,
+            lines: vec!["mid-pane-live".into()],
+        }));
+        render(&mut ctrl);
+        ctrl.take_actions();
+
+        // Hover over the last tile (`t3`, wid 12): Peek switches to `t3`, middle tile keeps
+        // exclusive CYAN rail, and `t3` shows calm OV1 rail + SURFACE0 (not a second CYAN rail).
+        assert!(ctrl.handle_mouse_move(last_rect.x + 1, last_rect.y + 1));
+        let buf_hov = render(&mut ctrl);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert_eq!(ctrl.inspected_window_id, Some(12));
+        assert_eq!(
+            buf_hov[(mid_rect.x, mid_rect.y + 1)].symbol(),
+            T::VG_GUTTER_BAR.to_string()
+        );
+        assert_eq!(buf_hov[(mid_rect.x, mid_rect.y + 1)].fg, T::CYAN);
+        assert_eq!(
+            buf_hov[(mid_rect.x + 1, mid_rect.y + 1)].bg,
+            T::blend(T::CYAN, 0.24)
+        );
+        assert_eq!(
+            buf_hov[(last_rect.x, last_rect.y + 1)].symbol(),
+            T::VG_GUTTER_BAR.to_string()
+        );
+        assert_eq!(buf_hov[(last_rect.x, last_rect.y + 1)].fg, T::OV1);
+        assert_eq!(buf_hov[(last_rect.x + 1, last_rect.y + 1)].bg, T::SURFACE0);
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 12,
+            lines: (0..60).map(|i| format!("last-line-{i:02}")).collect(),
+        }));
+        render(&mut ctrl);
+        ctrl.take_actions();
+
+        // Move mouse down below the last tile (empty space), onto a separator, and outside Hub:
+        // Peek stays on `t3` with zero jump-back, zero Inspect actions, and identical tile surface.
+        assert!(ctrl.handle_mouse_move(last_rect.x + 1, last_rect.bottom() + 2));
+        let buf_down = render(&mut ctrl);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert_eq!(ctrl.inspected_window_id, Some(12));
+        assert!(ctrl.take_actions().is_empty());
+        assert_eq!(buf_down[(last_rect.x, last_rect.y + 1)].fg, T::OV1);
+        assert_eq!(buf_down[(last_rect.x + 1, last_rect.y + 1)].bg, T::SURFACE0);
+
+        // Moving onto the 1-row separator above `t3` or leaving Hub keeps Peek on `t3`.
+        let _ = ctrl.handle_mouse_move(last_rect.x + 1, last_rect.y.saturating_sub(1));
+        ctrl.clear_hover();
+        render(&mut ctrl);
+        assert_eq!(ctrl.inspected_window_id, Some(12));
+        assert!(ctrl.take_actions().is_empty());
+
+        // Moving into Peek, scrolling, clicking Peek, and pressing `p` all act on `t3`.
+        let peek = ctrl.hit_map.peek;
+        assert!(ctrl.handle_mouse_wheel(peek.x + 2, peek.y + 2, true));
+        assert_eq!(ctrl.peek_scroll, 3);
+        assert!(ctrl.handle_click(peek.x + 2, peek.y + 2, false));
+        render(&mut ctrl);
+        assert_eq!(ctrl.focus_col, FocusCol::Peek);
+        assert_eq!(ctrl.inspected_window_id, Some(12));
+        assert_eq!(ctrl.peek_scroll, 3);
+        ctrl.take_actions();
+        assert!(!ctrl.handle_char('p'));
+        assert_eq!(
+            ctrl.take_actions().last().unwrap().action,
+            HubAction::Peek { hc_id: "t3".into() }
+        );
+
+        // Pressing `h` from Peek lands on `t3` without jumping back to `t2`.
+        assert!(ctrl.handle_char('h'));
+        render(&mut ctrl);
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 2);
+        assert_eq!(ctrl.inspected_window_id, Some(12));
+        assert!(ctrl.peek_tile_key.is_empty());
+
+        // Hover back over `t2`, then press `k` (keyboard navigation overrides sticky hover-peek).
+        assert!(ctrl.handle_mouse_move(mid_rect.x + 1, mid_rect.y + 1));
+        render(&mut ctrl);
+        assert_eq!(ctrl.inspected_window_id, Some(11));
+        assert!(ctrl.handle_char('k'));
+        render(&mut ctrl);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert!(ctrl.peek_tile_key.is_empty());
+        assert_eq!(ctrl.inspected_window_id, Some(11));
+    }
+
+    #[test]
     fn keyboard_selection_replaces_a_stationary_tile_hover() {
         let mut ctrl = HubController::new("sessions");
         ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
@@ -1691,6 +1913,83 @@ mod tests {
         render_and_commit(&mut ctrl, 136, 28);
         assert_eq!(ctrl.current_tile().unwrap().entry.window_id, Some(10));
         assert_eq!(ctrl.inspected_window_id, Some(10));
+    }
+
+    #[test]
+    fn preview_cache_avoids_loading_flash_and_open_peek_keeps_full_height() {
+        use crate::theme as T;
+
+        let area = Rect::new(0, 0, 128, 22);
+        let render = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let layout = render_frame(&mut buf, area, ctrl);
+            ctrl.commit_render(layout);
+            buf
+        };
+        let peek_text = |buf: &Buffer, peek: Rect| -> String {
+            let mut out = String::new();
+            for y in peek.top()..peek.bottom() {
+                for x in peek.left()..peek.right() {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let mut ctrl = HubController::new("sessions");
+        ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
+        render(&mut ctrl);
+        assert!(ctrl.handle_char('l')); // tile 0 (wid 10)
+        render(&mut ctrl);
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 10,
+            lines: vec!["pane-one-live".into()],
+        }));
+        let buf_t1 = render(&mut ctrl);
+
+        // Switch to uncached open tile 1 (wid 11): card keeps full height (bottom cap at same row).
+        assert!(ctrl.handle_char('l'));
+        let buf_t2_loading = render(&mut ctrl);
+        let peek = ctrl.hit_map.peek;
+        let bot_y = peek.bottom() - 1;
+        assert_eq!(
+            buf_t1[(peek.x + 1, bot_y)].symbol(),
+            T::VG_CAP_BL.to_string()
+        );
+        assert_eq!(
+            buf_t2_loading[(peek.x + 1, bot_y)].symbol(),
+            T::VG_CAP_BL.to_string(),
+            "uncached open pane must keep full card height instead of collapsing"
+        );
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 11,
+            lines: vec!["pane-two-live".into()],
+        }));
+        let buf_t2_live = render(&mut ctrl);
+        assert!(peek_text(&buf_t2_live, peek).contains("pane-two-live"));
+
+        // Switch back to tile 0 (wid 10): cached preview renders immediately on frame 0 without loading flash.
+        assert!(ctrl.handle_char('h'));
+        let buf_t1_back = render(&mut ctrl);
+        let txt_back = peek_text(&buf_t1_back, peek);
+        assert!(txt_back.contains("pane-one-live"));
+        assert!(!txt_back.contains("loading preview"));
+
+        // Closing window 11 in a snapshot prunes its cached preview; hiding clears all cached previews.
+        let mut pruned = sample_snapshot(false, None);
+        pruned
+            .snapshot
+            .session_panes
+            .get_mut("dev")
+            .unwrap()
+            .retain(|p| p.window_id != Some(11));
+        ctrl.apply_snapshot(pruned);
+        assert!(ctrl.preview_lines(11).is_none());
+        assert!(ctrl.preview_lines(10).is_some());
+
+        ctrl.begin_hide();
+        assert!(ctrl.preview_lines(10).is_none());
     }
 
     #[test]

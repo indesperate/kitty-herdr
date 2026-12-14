@@ -232,16 +232,18 @@ fn draw_tile(
     let tw = r.width as usize;
     let th = r.height;
     let emph = is_current || tile.is_active;
-    let hi = is_focused || is_hovered;
     let is_sel = is_focused || is_current;
+    let is_hov = is_hovered && !is_sel;
+    let hi = is_focused || is_hov;
     let is_alert = T::is_program_status(&tile.entry.state);
-    let bg = T::surface_bg(&tile.entry.state, frame, is_sel, detail_focus, is_hovered);
+    let bg = T::surface_bg(&tile.entry.state, frame, is_sel, is_focused, is_hov);
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
     let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
     let show_close = can_delete && (is_hovered || delete_hovered);
     let include_close_slot = reserve_close || show_close;
-    let rail = T::card_rail_color(is_sel, detail_focus);
+    let rail = T::card_rail_color(is_sel, is_focused);
+    let gutter_focused = if is_sel { is_focused } else { detail_focus };
 
     for local_y in 0..th {
         let sy = r.y + local_y;
@@ -267,7 +269,7 @@ fn draw_tile(
             continue;
         }
 
-        let mut left = T::card_gutter(tile.digit, is_sel, is_hovered, detail_focus, bg, rail_ch);
+        let mut left = T::card_gutter(tile.digit, is_sel, is_hov, gutter_focused, bg, rail_ch);
         let (icon, icon_col) = if !tile.entry.app.is_empty() {
             T::program_icon(&tile.entry.app)
         } else {
