@@ -3,8 +3,8 @@ use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, ConfirmState, DELETE_MIN_W, DELETE_RESERVE_W, DeleteHit,
     DeleteTarget, FocusCol, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
     PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
-    find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
-    sub_agents_for, tabs_and_panes_for_row,
+    find_session_entry, frame_colors, highest_status, host_visual, sub_agents_for,
+    tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{
@@ -12,6 +12,7 @@ use crate::hub::tiles::{
 };
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
+    primary_inbox_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
@@ -23,6 +24,7 @@ pub struct FrameLayout {
     pub sessions_scroll: usize,
     pub inbox_scroll: usize,
     pub panes_scroll: u16,
+    pub peek_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
     pub inspected_window_id: Option<i64>,
 }
@@ -387,7 +389,6 @@ fn render_host_bar(
     ctrl: &HubController,
     hit_map: &mut HitMap,
 ) {
-    hit_map.host_bar_y = Some(y);
     hit_map.host_bar_h = host_bar_h;
     let total_w = cols as usize;
     if total_w < 8 || machines.is_empty() {
@@ -629,12 +630,14 @@ fn render_left_pane(
     let (s_card_h, s_vis) = card_layout(s_cap, use_caps);
     let (p_card_h, p_vis) = card_layout(p_cap, use_caps);
 
-    let sel_s = sess_pairs
-        .iter()
-        .position(|(_, r)| r.key == ctrl.selected_key);
-    let sel_p = prog_pairs
-        .iter()
-        .position(|(_, r)| r.key == ctrl.selected_key);
+    let sel_s = ctrl
+        .reveal_selection
+        .then(|| sess_pairs.iter().position(|(_, r)| r.key == ctrl.selected_key))
+        .flatten();
+    let sel_p = ctrl
+        .reveal_selection
+        .then(|| prog_pairs.iter().position(|(_, r)| r.key == ctrl.selected_key))
+        .flatten();
     let s_scr = clamp_scroll(sel_s, ctrl.sessions_scroll, sess_pairs.len(), s_vis);
     let i_scr = clamp_scroll(sel_p, ctrl.inbox_scroll, prog_pairs.len(), p_vis);
     hit_map.sessions_max_scroll = sess_pairs.len().saturating_sub(s_vis);
@@ -764,7 +767,6 @@ fn render_left_pane(
                          cur_y: &mut u16,
                          row_idx: usize,
                          r: &LeftRow,
-                         digit: Option<usize>,
                          card_h: usize,
                          hit_map: &mut HitMap| {
         let e = &r.entry;
@@ -789,7 +791,7 @@ fn render_left_pane(
             );
             let bg = T::surface_bg(sess_st, ctrl.anim_frame, is_sel, left_active, is_hov);
             let mut prefix = T::card_gutter(
-                digit,
+                r.digit,
                 is_sel,
                 is_hov,
                 left_active && in_sessions,
@@ -842,7 +844,7 @@ fn render_left_pane(
         } else {
             let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
             let gutter = T::card_gutter(
-                digit,
+                r.digit,
                 is_sel,
                 is_hov,
                 left_active && !in_sessions,
@@ -983,22 +985,11 @@ fn render_left_pane(
     } else {
         let mut cur_y = 0u16;
         let end = (s_scr + s_vis).min(sess_pairs.len());
-        for (vis_idx, &(row_idx, r)) in sess_pairs[s_scr..end].iter().enumerate() {
+        for &(row_idx, r) in &sess_pairs[s_scr..end] {
             if sess_area.y + cur_y >= sess_area.bottom() {
                 break;
             }
-            let digit = (vis_idx < 9).then_some(vis_idx + 1);
-            draw_row_card(
-                buf,
-                sess_area,
-                &mut cur_y,
-                row_idx,
-                r,
-                digit,
-                s_card_h,
-                hit_map,
-            );
-            hit_map.sessions_visible.push(r.key.clone());
+            draw_row_card(buf, sess_area, &mut cur_y, row_idx, r, s_card_h, hit_map);
         }
     }
 
@@ -1021,22 +1012,11 @@ fn render_left_pane(
     } else {
         let mut cur_y = 0u16;
         let end = (i_scr + p_vis).min(prog_pairs.len());
-        for (vis_idx, &(row_idx, r)) in prog_pairs[i_scr..end].iter().enumerate() {
+        for &(row_idx, r) in &prog_pairs[i_scr..end] {
             if inbox_area.y + cur_y >= inbox_area.bottom() {
                 break;
             }
-            let digit = (vis_idx < 9).then_some(vis_idx + 1);
-            draw_row_card(
-                buf,
-                inbox_area,
-                &mut cur_y,
-                row_idx,
-                r,
-                digit,
-                p_card_h,
-                hit_map,
-            );
-            hit_map.inbox_visible.push(r.key.clone());
+            draw_row_card(buf, inbox_area, &mut cur_y, row_idx, r, p_card_h, hit_map);
         }
     }
 
@@ -1091,6 +1071,7 @@ struct InspectorView {
     header_spans: Vec<Span<'static>>,
     card_bg: Color,
     lines: Vec<Vec<Span<'static>>>,
+    meta: PeekScrollMeta,
 }
 
 fn primary_osc_for_hc<'a>(
@@ -1145,8 +1126,11 @@ fn resolve_inspected_pane<'a>(
         });
     }
 
-    // 2. Keyboard-focused tile in Panes drives the Inspector live.
-    if ctrl.focus_col == FocusCol::Panes && !tile_ids.is_empty() {
+    // 2. Keyboard-focused tile in Panes (or Peek entered from a selected tile) drives the Inspector live.
+    if (ctrl.focus_col == FocusCol::Panes
+        || (ctrl.focus_col == FocusCol::Peek && ctrl.tile_selected))
+        && !tile_ids.is_empty()
+    {
         let idx = ctrl.detail_sel_idx.min(tile_ids.len() - 1);
         let hc = &tile_ids[idx];
         return Some(InspectedPane {
@@ -1263,17 +1247,28 @@ fn build_inspector_header(
     left
 }
 
+#[derive(Default, Clone, Copy)]
+struct PeekScrollMeta {
+    peek_scroll: usize,
+    max_scroll: usize,
+    page_step: usize,
+    bottom_anchored: bool,
+    has_above: bool,
+    has_below: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_peek_tail(
     out: &mut Vec<Vec<Span<'static>>>,
     preview_lines: Option<&[String]>,
     is_open: bool,
     max_lines: usize,
+    requested_scroll: usize,
     content_w: usize,
     bar_col: Color,
     card_bg: Color,
     is_alert: bool,
-) {
+) -> PeekScrollMeta {
     let prefix = || {
         vec![
             Span::raw(" "),
@@ -1298,18 +1293,35 @@ fn push_peek_tail(
         }
         let rows = avail.saturating_sub(usize::from(need_sep));
         if rows == 0 {
-            return;
+            return PeekScrollMeta {
+                page_step: 1,
+                bottom_anchored: true,
+                ..Default::default()
+            };
         }
-        let skip = lines.len().saturating_sub(rows);
-        for raw in &lines[skip..] {
+        let max_scroll = lines.len().saturating_sub(rows);
+        let scroll = requested_scroll.min(max_scroll);
+        let end = lines.len() - scroll;
+        let start = end.saturating_sub(rows);
+        for raw in &lines[start..end] {
             let mut segs = prefix();
             segs.extend(parse_ansi_line(raw, content_w, card_bg));
             out.push(segs);
         }
-        for _ in (lines.len() - skip)..rows {
+        for _ in (end - start)..rows {
             out.push(prefix());
         }
-    } else if out.is_empty() && preview_lines.is_some() {
+        return PeekScrollMeta {
+            peek_scroll: scroll,
+            max_scroll,
+            page_step: (rows / 2).max(1),
+            bottom_anchored: true,
+            has_above: start > 0,
+            has_below: scroll > 0,
+        };
+    }
+
+    if out.is_empty() && preview_lines.is_some() {
         let mut row = prefix();
         row.push(T::span_styled("(empty)", Some(T::OV1), Some(card_bg), false));
         out.push(row);
@@ -1322,7 +1334,7 @@ fn push_peek_tail(
             false,
         ));
         out.push(row);
-    } else if !is_open && out.len() < max_lines {
+    } else if !is_open {
         let mut hint = prefix();
         hint.push(T::span_styled(
             "detached · press ",
@@ -1333,6 +1345,24 @@ fn push_peek_tail(
         hint.push(T::span_styled("p", Some(T::CYAN), Some(card_bg), true));
         hint.push(T::span_styled(" to peek", Some(T::OV1), Some(card_bg), false));
         out.push(hint);
+    }
+
+    if out.len() > max_lines {
+        let max_scroll = out.len() - max_lines;
+        let scroll = requested_scroll.min(max_scroll);
+        *out = out.drain(..).skip(scroll).take(max_lines).collect();
+        return PeekScrollMeta {
+            peek_scroll: scroll,
+            max_scroll,
+            page_step: (max_lines / 2).max(1),
+            bottom_anchored: false,
+            has_above: scroll > 0,
+            has_below: scroll < max_scroll,
+        };
+    }
+    PeekScrollMeta {
+        page_step: 1,
+        ..Default::default()
     }
 }
 
@@ -1382,11 +1412,12 @@ fn build_inspector(
             is_remote,
         );
         let mut out = Vec::new();
-        push_peek_tail(
+        let meta = push_peek_tail(
             &mut out,
             preview_lines,
             is_open,
             max_lines,
+            ctrl.peek_scroll,
             content_w,
             T::SURFACE2,
             T::TILE_BG,
@@ -1396,6 +1427,7 @@ fn build_inspector(
             header_spans,
             card_bg: T::TILE_BG,
             lines: out,
+            meta,
         });
     };
 
@@ -1549,7 +1581,7 @@ fn build_inspector(
 
     let subs = sub_agents_for(e, &ctrl.snapshot);
     if !subs.is_empty() {
-        let sub_cap = if has_live_preview { 2 } else { 4 };
+        let sub_cap = if has_live_preview { 2 } else { subs.len() };
         let shown = &subs[..subs.len().min(sub_cap)];
         for (i, sub) in shown.iter().enumerate() {
             let (sg, sgc) = T::state_glyph(&sub.state, ctrl.anim_frame);
@@ -1622,11 +1654,12 @@ fn build_inspector(
         }
     }
 
-    push_peek_tail(
+    let meta = push_peek_tail(
         &mut out,
         preview_lines,
         is_open,
         max_lines,
+        ctrl.peek_scroll,
         content_w,
         bar_col,
         card_bg,
@@ -1637,6 +1670,7 @@ fn build_inspector(
         header_spans,
         card_bg,
         lines: out,
+        meta,
     })
 }
 
@@ -1713,14 +1747,16 @@ fn render_right_details(
     buf: &mut Buffer,
     panes_box: Rect,
     panes_area: Rect,
+    peek_box: Rect,
     peek_area: Rect,
+    peek_status: Vec<Span<'static>>,
     fc: crate::hub::model::FrameColors,
     row: Option<&LeftRow>,
     ctrl: &HubController,
     primary_osc: &[&StatusEntry],
     now_ms: u64,
     hit_map: &mut HitMap,
-) -> (Option<i64>, u16) {
+) -> (Option<i64>, u16, usize) {
     let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
     let draw_panes_frame = |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>| {
         T::draw_glass_frame(
@@ -1732,9 +1768,29 @@ fn render_right_details(
             None,
         );
     };
+    let peek_col = if fc.f_peek { T::CYAN } else { T::SUB1 };
+    let draw_peek_frame =
+        |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>, status: Vec<Span<'static>>| {
+            let mut right = scroll_hint;
+            if !status.is_empty() {
+                if !right.is_empty() {
+                    right.push(Span::raw(" "));
+                }
+                right.extend(status);
+            }
+            T::draw_glass_frame(
+                buf,
+                peek_box,
+                fc.peek,
+                vec![T::span_styled(T::ICON_TERM, Some(peek_col), None, fc.f_peek)],
+                right,
+                None,
+            );
+        };
 
     let Some(row) = row else {
         draw_panes_frame(buf, Vec::new());
+        draw_peek_frame(buf, Vec::new(), peek_status);
         let msg = vec![
             T::span_fg("Press ", T::OV0),
             T::span_styled("a", Some(T::TEXT), None, true),
@@ -1753,7 +1809,7 @@ fn render_right_details(
             line,
             None,
         );
-        return (None, 0);
+        return (None, 0, 0);
     };
 
     let e = &row.entry;
@@ -1781,6 +1837,10 @@ fn render_right_details(
             .and_then(|p| p.window_id)
             .or_else(|| ins.osc.and_then(|o| o.window_id))
     });
+    hit_map.inspected_entry = inspected
+        .as_ref()
+        .and_then(|ins| ins.pane.or(ins.osc).cloned());
+    hit_map.inspected_session = e.session.clone();
 
     let detail_focus = ctrl.focus_col == FocusCol::Panes;
     let hover_delete_tile = match ctrl.hover_delete.as_ref() {
@@ -1804,6 +1864,7 @@ fn render_right_details(
         panes_by_hc: &panes_by_hc,
         session: &e.session,
         detail_focus,
+        reveal_focus: detail_focus && ctrl.reveal_selection,
         focus_idx: ctrl.detail_sel_idx,
         scroll_y: ctrl.panes_scroll,
         hover_key: &ctrl.hover_detail,
@@ -1827,7 +1888,12 @@ fn render_right_details(
             target: DeleteTarget::Tile(dh.key),
         });
     }
-    let max_lines = (peek_area.height as usize).saturating_sub(3).max(1);
+    let draw_header = peek_area.height >= 2;
+    let use_caps = draw_header && peek_area.height >= 4 && peek_area.width.saturating_sub(2) > 0;
+    let chrome_rows = usize::from(draw_header) + if use_caps { 2 } else { 0 };
+    let max_lines = (peek_area.height as usize).saturating_sub(chrome_rows).max(1);
+    let mut peek_scroll = 0usize;
+    let mut peek_hint = Vec::new();
     if let Some(iv) = inspected.as_ref().and_then(|ins| {
         build_inspector(
             ins,
@@ -1840,9 +1906,17 @@ fn render_right_details(
             fallback_cwd,
         )
     }) {
+        peek_scroll = iv.meta.peek_scroll;
+        hit_map.peek_max_scroll = iv.meta.max_scroll;
+        hit_map.peek_page_step = iv.meta.page_step;
+        hit_map.peek_bottom_anchored = iv.meta.bottom_anchored;
+        peek_hint = scroll_indicator_spans(iv.meta.has_above, iv.meta.has_below, fc.f_peek);
+        draw_peek_frame(buf, peek_hint, peek_status);
         draw_inspector_block(buf, peek_area, iv);
+    } else {
+        draw_peek_frame(buf, peek_hint, peek_status);
     }
-    (inspected_wid, scroll_y)
+    (inspected_wid, scroll_y, peek_scroll)
 }
 
 /// Dim rendered backdrop behind floating modals while preserving `Color::Reset` Kitty transparency.
@@ -2285,6 +2359,7 @@ pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> Frame
         sessions_scroll: 0,
         inbox_scroll: 0,
         panes_scroll: 0,
+        peek_scroll: 0,
         cursor_xy: None,
         inspected_window_id: None,
     }
@@ -2323,7 +2398,7 @@ fn render_frame_at(
     let box_h = bar_y.saturating_sub(box_y0).max(3);
     let body_y0 = box_y0 + 1;
     let body_h = box_h.saturating_sub(2).max(1);
-    let primary_osc = primary_inbox_entries(&ctrl.snapshot);
+    let primary_osc = primary_inbox_entries(&ctrl.snapshot.entries);
     let counts = counts_from_primary(&primary_osc);
 
     // Independent rounded glass boxes (stacked Sessions/Inbox on left + Panes + Peek) with a 1-col gap.
@@ -2346,6 +2421,8 @@ fn render_frame_at(
     hit_map.left_x1 = left_x0 + left_w;
     hit_map.panes_x0 = panes_x0;
     hit_map.panes_x1 = panes_x0 + panes_w;
+    hit_map.peek_x0 = peek_x0;
+    hit_map.peek_x1 = peek_x0 + peek_w;
     hit_map.body_y0 = body_y0;
     hit_map.body_y1 = body_y0 + body_h;
 
@@ -2361,15 +2438,6 @@ fn render_frame_at(
         global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame, None)
     };
 
-    T::draw_glass_frame(
-        buf,
-        peek_box,
-        T::BORDER,
-        vec![T::span_styled(T::ICON_TERM, Some(T::SUB1), None, false)],
-        peek_status,
-        None,
-    );
-
     let (s_scr, i_scr) = render_left_pane(
         buf,
         left_box,
@@ -2380,11 +2448,13 @@ fn render_frame_at(
         &mut hit_map,
     );
     let cur = ctrl.current_row();
-    let (inspected_window_id, panes_scroll) = render_right_details(
+    let (inspected_window_id, panes_scroll, peek_scroll) = render_right_details(
         buf,
         panes_box,
         Rect::new(panes_x0, body_y0, panes_w, body_h),
+        peek_box,
         peek_inner,
+        peek_status,
         fc,
         cur,
         ctrl,
@@ -2414,6 +2484,7 @@ fn render_frame_at(
         sessions_scroll: s_scr,
         inbox_scroll: i_scr,
         panes_scroll,
+        peek_scroll,
         cursor_xy,
         inspected_window_id,
     }
@@ -2764,19 +2835,13 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
         assert_eq!(layout.inspected_window_id, Some(2));
-        ctrl.commit_render(
-            layout.hit_map.clone(),
-            layout.sessions_scroll,
-            layout.inbox_scroll,
-            layout.panes_scroll,
-            layout.inspected_window_id,
-        );
+        ctrl.commit_render(layout);
 
         // 3-column Sessions | Panes | Peek proportions (single-host hides top host bar -> body_y0 = 1).
-        assert_eq!(layout.hit_map.host_bar_y, None);
-        assert_eq!(layout.hit_map.body_y0, 1);
-        let left_w = layout.hit_map.left_x1 - layout.hit_map.left_x0;
-        let panes_w = layout.hit_map.panes_x1 - layout.hit_map.panes_x0;
+        assert!(ctrl.hit_map.host_pills.is_empty());
+        assert_eq!(ctrl.hit_map.body_y0, 1);
+        let left_w = ctrl.hit_map.left_x1 - ctrl.hit_map.left_x0;
+        let panes_w = ctrl.hit_map.panes_x1 - ctrl.hit_map.panes_x0;
         assert!(
             (24..=28).contains(&left_w) && (40..=54).contains(&panes_w),
             "expected spacious 3-column Sessions | Panes | Peek at 136w, got left={left_w} panes={panes_w}"
@@ -2917,13 +2982,7 @@ mod tests {
         let mut buf2 = Buffer::empty(area);
         let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l2.inspected_window_id, Some(3));
-        ctrl.commit_render(
-            l2.hit_map,
-            l2.sessions_scroll,
-            l2.inbox_scroll,
-            l2.panes_scroll,
-            l2.inspected_window_id,
-        );
+        ctrl.commit_render(l2);
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 3,
             lines: vec!["\x1b[1;31merror[E0308]\x1b[0m: mismatched types".into()],
@@ -2944,13 +3003,7 @@ mod tests {
         let mut buf3 = Buffer::empty(area);
         let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l3.inspected_window_id, Some(1));
-        ctrl.commit_render(
-            l3.hit_map,
-            l3.sessions_scroll,
-            l3.inbox_scroll,
-            l3.panes_scroll,
-            l3.inspected_window_id,
-        );
+        ctrl.commit_render(l3);
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 1,
             lines: vec!["\x1b[32m~/app\x1b[0m ❯ git status".into()],
@@ -3753,13 +3806,7 @@ mod tests {
         assert_eq!(buf_inbox_top[(0, div1)].fg, T::BORDER);
 
         // 2. Pressing Tab or j moves focus into bottom Sessions WITHOUT swapping boxes or changing split height.
-        ctrl.commit_render(
-            l1.hit_map,
-            l1.sessions_scroll,
-            l1.inbox_scroll,
-            l1.panes_scroll,
-            l1.inspected_window_id,
-        );
+        ctrl.commit_render(l1);
         assert!(ctrl.handle_char('j'));
         assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
         assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
@@ -3793,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_relative_digits_and_scroll_indicators_across_sessions_inbox_and_panes() {
+    fn item_bound_digits_and_scroll_indicators_across_sessions_inbox_and_panes() {
         let now_ms = 2_000_000_000u64;
         let mut entries = Vec::new();
         for i in 1..=12 {
@@ -3865,21 +3912,15 @@ mod tests {
         let render = |ctrl: &mut HubController| -> Buffer {
             let mut buf = Buffer::empty(area);
             let l = render_frame_at(&mut buf, area, ctrl, now_ms, Instant::now());
-            ctrl.commit_render(
-                l.hit_map,
-                l.sessions_scroll,
-                l.inbox_scroll,
-                l.panes_scroll,
-                l.inspected_window_id,
-            );
+            ctrl.commit_render(l);
             buf
         };
 
         // 1. Top Sessions gets priority (4 visible 3-row cards), Bottom Inbox gets 2 visible 3-row cards,
         //    Panes keeps 3-row cards and shows ↓ scroll indicators on all 3 overflowing frames.
         let buf0 = render(&mut ctrl);
-        assert_eq!(ctrl.hit_map.sessions_visible.len(), 4);
-        assert_eq!(ctrl.hit_map.inbox_visible.len(), 2);
+        assert_eq!(ctrl.hit_map.sessions_max_scroll, 8);
+        assert_eq!(ctrl.hit_map.inbox_max_scroll, 10);
         let div_y = ctrl.hit_map.left_div_y.unwrap();
         let top_row: String = (0..area.width).map(|x| buf0[(x, 0)].symbol()).collect();
         let bot_row: String = (0..ctrl.hit_map.left_x1)
@@ -3888,43 +3929,47 @@ mod tests {
         assert!(top_row.contains('↓'), "expected ↓ indicator on top boxes: {top_row:?}");
         assert!(bot_row.contains('↓'), "expected ↓ indicator on bottom box: {bot_row:?}");
 
-        // Pressing '9' when only 4 Sessions are visible is ignored (only shown items have numbers).
-        assert!(!ctrl.handle_char('9'));
-        assert_eq!(ctrl.selected_key, "session:s01");
+        // Pressing '9' jumps straight to hidden item #9 (`s09`) and scrolls it into view!
+        assert!(ctrl.handle_char('9'));
+        assert_eq!(ctrl.selected_key, "session:s09");
+        let buf_9 = render(&mut ctrl);
+        let top_txt = buf_text(&buf_9, Rect::new(0, 0, ctrl.hit_map.left_x1, div_y));
+        assert!(top_txt.contains("s09") && !top_txt.contains("s01"));
 
-        // 2. Scroll Sessions past item 10 -> shown items are s09..=s12 and get viewport digits 1..=4!
-        for _ in 0..11 {
+        // 2. Scroll Sessions to item 12 -> shown items are s09..=s12; s09 keeps item digit '9'
+        //    while items 10..=12 show blank gutter, and pressing '1' jumps back to s01!
+        for _ in 0..3 {
             assert!(ctrl.handle_char('j'));
         }
         assert_eq!(ctrl.selected_key, "session:s12");
         let buf_s = render(&mut ctrl);
-        assert_eq!(
-            ctrl.hit_map.sessions_visible,
-            vec!["session:s09", "session:s10", "session:s11", "session:s12"]
-        );
-        // First visible card (s09) displays digit '1' even though it is global item #9!
+        assert_eq!(ctrl.sessions_scroll, 8);
         let card_x0 = ctrl.hit_map.left_x0 + 1;
         let first_mid_y = ctrl.hit_map.body_y0 + 1;
-        assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "1");
-        // Pressing '1' selects s09 (first visible session), not s01!
+        let second_mid_y = first_mid_y + 3;
+        assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "9");
+        assert_eq!(buf_s[(card_x0 + 1, second_mid_y)].symbol(), " ");
         assert!(ctrl.handle_char('1'));
-        assert_eq!(ctrl.selected_key, "session:s09");
+        assert_eq!(ctrl.selected_key, "session:s01");
 
-        // 3. Switch to Inbox (2 visible cards) and scroll to item 12 -> visible items a11, a12 get digits 1, 2!
+        // 3. Switch to Inbox (2 visible cards): pressing '3' jumps straight to hidden a03,
+        //    and scrolling to a12 leaves items 11..=12 without digits while '1' jumps back to a01.
         assert!(ctrl.focus_section(HUB_VIEW_INBOX));
-        for _ in 0..11 {
+        assert!(ctrl.handle_char('3'));
+        assert_eq!(ctrl.selected_key, "osc:a03:");
+        for _ in 0..9 {
             assert!(ctrl.handle_char('j'));
         }
         assert_eq!(ctrl.selected_key, "osc:a12:");
         let buf_i = render(&mut ctrl);
-        assert_eq!(ctrl.hit_map.inbox_visible, vec!["osc:a11:", "osc:a12:"]);
+        assert_eq!(ctrl.inbox_scroll, 10);
         let inbox1_mid = div_y + 2;
-        assert_eq!(buf_i[(card_x0 + 1, inbox1_mid)].symbol(), "1");
+        assert_eq!(buf_i[(card_x0 + 1, inbox1_mid)].symbol(), " ");
         assert!(ctrl.handle_char('1'));
-        assert_eq!(ctrl.selected_key, "osc:a11:");
-        assert!(!ctrl.handle_char('3'), "only 2 inbox items visible");
+        assert_eq!(ctrl.selected_key, "osc:a01:");
 
-        // 4. Select s01 and scroll Panes via mouse wheel (even while Left is focused!), then enter Panes and use viewport digits.
+        // 4. Select s01 and scroll Panes via mouse wheel (even while Left is focused!);
+        //    item-bound digits stay fixed to tiles 1..=9 (idx 0..9), tile 10 has None, and '9' jumps to idx 8.
         assert!(ctrl.select_row_key("session:s01"));
         render(&mut ctrl);
         let panes_cx = ctrl.hit_map.panes_x0 + 2;
@@ -3941,14 +3986,275 @@ mod tests {
             .map(|(i, t)| (i, t.digit))
             .collect();
         assert!(vis_tiles.len() >= 4);
-        assert_eq!(vis_tiles[0].0, 1, "wheel scrolled past first tab");
-        assert_eq!(vis_tiles[0].1, Some(1), "first visible tile renumbered to 1");
-        assert_eq!(vis_tiles[1].1, Some(2));
-        // Entering Panes lands on the first visible tile (idx 1), and pressing '2' selects visible tile #2 (idx 2)!
+        assert_eq!(vis_tiles[0], (1, Some(2)), "scrolled first visible tile keeps item digit 2");
+        assert_eq!(vis_tiles[1], (2, Some(3)));
+        assert_eq!(ctrl.hit_map.tiles[8].digit, Some(9));
+        assert_eq!(ctrl.hit_map.tiles[9].digit, None);
+        // Entering Panes lands on the first visible tile (idx 1), and pressing '9' jumps to hidden tile #9 (idx 8)!
         assert!(ctrl.handle_char('l'));
         assert_eq!(ctrl.focus_col, FocusCol::Panes);
         assert_eq!(ctrl.detail_sel_idx, 1);
-        assert!(ctrl.handle_char('2'));
-        assert_eq!(ctrl.detail_sel_idx, 2);
+        assert!(ctrl.handle_char('9'));
+        assert_eq!(ctrl.detail_sel_idx, 8);
+    }
+
+    #[test]
+    fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
+        use crate::protocol::{HubAction, PreviewMessage};
+
+        let now_ms = 2_000_000_000u64;
+        // Part A: Non-full Hub (2 sessions, 1 inbox item, 2 tiles in 1 tab, 3 preview lines).
+        // Mouse wheel anywhere must be a pure no-op and NEVER move focus or selection.
+        let mut small_panes = HashMap::new();
+        small_panes.insert(
+            "dev".into(),
+            vec![
+                StatusEntry {
+                    key: "pane:t1".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: "shell".into(),
+                    session: "dev".into(),
+                    window_id: Some(11),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:t2".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: "logs".into(),
+                    session: "dev".into(),
+                    window_id: Some(12),
+                    hc_id: "t2".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        let mut small_tabs = HashMap::new();
+        small_tabs.insert(
+            "dev".into(),
+            vec![TabInfo {
+                panes: vec!["t1".into(), "t2".into()],
+                active_hc_id: "t1".into(),
+                splits: None,
+            }],
+        );
+        let small_snap = StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "session:dev".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    session: "dev".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:ops".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "ops".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t1:".into(),
+                    section: "osc".into(),
+                    state: "working".into(),
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    session: "dev".into(),
+                    window_id: Some(11),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+            ],
+            session_panes: small_panes,
+            session_tabs: small_tabs,
+            machines: Vec::new(),
+            error: String::new(),
+            current_session: "dev".into(),
+        };
+
+        let area = Rect::new(0, 0, 128, 22);
+        let render = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let l = render_frame_at(&mut buf, area, ctrl, now_ms, Instant::now());
+            ctrl.commit_render(l);
+            buf
+        };
+
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: small_snap,
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+        render(&mut ctrl);
+
+        let left_cx = ctrl.hit_map.left_x0 + 2;
+        let sess_cy = ctrl.hit_map.body_y0 + 1;
+        let inbox_cy = ctrl.hit_map.left_div_y.unwrap() + 1;
+        let panes_cx = ctrl.hit_map.panes_x0 + 2;
+        let panes_cy = ctrl.hit_map.body_y0 + 1;
+        let peek_cx = ctrl.hit_map.peek_x0 + 2;
+        let peek_cy = ctrl.hit_map.body_y0 + 2;
+
+        // Wheel over focused Sessions (not full) must NOT move selection to `ops` or switch to Inbox!
+        assert!(!ctrl.handle_mouse_wheel(left_cx, sess_cy, false));
+        assert_eq!(ctrl.selected_key, "session:dev");
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(!ctrl.handle_mouse_wheel(left_cx, inbox_cy, false));
+        assert!(!ctrl.handle_mouse_wheel(panes_cx, panes_cy, false));
+
+        // Focus Panes (tile 0 -> `t1`), wheel over focused Panes (not full) must NOT change tile!
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 0);
+        assert!(!ctrl.handle_mouse_wheel(panes_cx, panes_cy, false));
+        assert_eq!(ctrl.detail_sel_idx, 0);
+
+        // Step right across tiles (`t1` -> `t2`), then press `l` again to focus the 3rd Peek column!
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Peek);
+        let buf_peek_focus = render(&mut ctrl);
+        // Selected tile `t2` (wid 12) stays inspected when moving from Panes -> Peek, and Peek frame glows CYAN!
+        assert_eq!(ctrl.hit_map.inspected_entry.as_ref().unwrap().hc_id, "t2");
+        let peek_frame_x = ctrl.hit_map.peek_x0 - 1;
+        assert_eq!(buf_peek_focus[(peek_frame_x, 0)].fg, T::CYAN);
+        assert_eq!(buf_peek_focus[(ctrl.hit_map.panes_x0 - 1, 0)].fg, T::BORDER);
+        assert_eq!(buf_peek_focus[(0, 0)].fg, T::BORDER);
+
+        // Short 3-line preview fits completely -> wheel and j/k are no-ops.
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 12,
+            lines: vec!["only-1".into(), "only-2".into(), "only-3".into()],
+        }));
+        render(&mut ctrl);
+        assert_eq!(ctrl.hit_map.peek_max_scroll, 0);
+        assert!(!ctrl.handle_mouse_wheel(peek_cx, peek_cy, true));
+        assert!(!ctrl.handle_char('k'));
+
+        // Feed a 60-line preview into `t2` -> Peek starts at bottom (`line-59` visible, `↑` indicator shown).
+        let lines_60: Vec<String> = (0..60).map(|i| format!("log-line-{i:02}")).collect();
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 12,
+            lines: lines_60,
+        }));
+        let buf_bot = render(&mut ctrl);
+        assert!(ctrl.hit_map.peek_max_scroll > 20);
+        let peek_rect = Rect::new(
+            peek_frame_x,
+            0,
+            ctrl.hit_map.peek_x1 - peek_frame_x + 1,
+            area.height - 1,
+        );
+        let txt_bot = buf_text(&buf_bot, peek_rect);
+        assert!(txt_bot.contains("log-line-59"), "expected latest line at bottom:\n{txt_bot}");
+        assert!(!txt_bot.contains("log-line-00"));
+        let peek_top_border: String = (peek_frame_x..peek_rect.right())
+            .map(|x| buf_bot[(x, 0)].symbol())
+            .collect();
+        assert!(peek_top_border.contains('↑') && !peek_top_border.contains('↓'));
+
+        // Scroll up in Peek via `k` and mouse wheel -> shows both `↑↓`, reveals older lines,
+        // and keeps reading position anchored when new lines stream in at the bottom!
+        assert!(ctrl.handle_char('k'));
+        assert!(ctrl.handle_mouse_wheel(peek_cx, peek_cy, true));
+        assert_eq!(ctrl.peek_scroll, 4);
+        let buf_mid = render(&mut ctrl);
+        let txt_mid = buf_text(&buf_mid, peek_rect);
+        assert!(txt_mid.contains("log-line-55"));
+        assert!(!txt_mid.contains("log-line-59"));
+        let mid_border: String = (peek_frame_x..peek_rect.right())
+            .map(|x| buf_mid[(x, 0)].symbol())
+            .collect();
+        assert!(mid_border.contains("↑↓"), "expected ↑↓ mid-scroll: {mid_border:?}");
+
+        // Streaming 5 new lines at bottom preserves the user's scrolled reading anchor (`log-line-55`)!
+        let lines_65: Vec<String> = (0..65).map(|i| format!("log-line-{i:02}")).collect();
+        assert!(ctrl.apply_preview(PreviewMessage {
+            window_id: 12,
+            lines: lines_65,
+        }));
+        assert_eq!(ctrl.peek_scroll, 9);
+        let buf_anchored = render(&mut ctrl);
+        let txt_anchored = buf_text(&buf_anchored, peek_rect);
+        assert!(txt_anchored.contains("log-line-55"));
+        assert!(!txt_anchored.contains("log-line-56"));
+
+        // `g` jumps to oldest line (`log-line-00`), `G` jumps back to live bottom (`log-line-64`).
+        assert!(ctrl.handle_char('g'));
+        let txt_top = buf_text(&render(&mut ctrl), peek_rect);
+        assert!(txt_top.contains("log-line-00"));
+        assert!(ctrl.handle_char('G'));
+        assert_eq!(ctrl.peek_scroll, 0);
+        let txt_end = buf_text(&render(&mut ctrl), peek_rect);
+        assert!(txt_end.contains("log-line-64"));
+
+        // `p` in FocusCol::Peek peeks the inspected terminal (`t2`), and `h` steps back to `Panes` on `t2`.
+        ctrl.take_actions();
+        assert!(!ctrl.handle_char('p'));
+        assert_eq!(
+            ctrl.take_actions().last().unwrap().action,
+            HubAction::Peek { hc_id: "t2".into() }
+        );
+        assert!(ctrl.handle_char('h'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+
+        // Left-clicking inside Peek box directly from Left focuses Peek without losing inspection.
+        assert!(ctrl.select_row_key("session:dev"));
+        render(&mut ctrl);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+        assert!(ctrl.handle_click(peek_cx, peek_cy, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Peek);
+
+        // Part B: When Focused Sessions IS full (10 sessions), mouse wheel scrolls viewport WITHOUT changing selected_key!
+        let mut full_entries = Vec::new();
+        for i in 1..=10 {
+            full_entries.push(StatusEntry {
+                key: format!("session:s{i:02}"),
+                section: "session".into(),
+                state: "open".into(),
+                session: format!("s{i:02}"),
+                ..Default::default()
+            });
+        }
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: StatusSnapshot {
+                entries: full_entries,
+                current_session: "s01".into(),
+                ..Default::default()
+            },
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+        render(&mut ctrl);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+        assert_eq!(ctrl.selected_key, "session:s01");
+        assert!(ctrl.handle_mouse_wheel(left_cx, sess_cy, false));
+        assert!(ctrl.handle_mouse_wheel(left_cx, sess_cy, false));
+        let buf_wheeled = render(&mut ctrl);
+        assert_eq!(ctrl.sessions_scroll, 2);
+        assert_eq!(
+            ctrl.selected_key, "session:s01",
+            "mouse wheel on focused Sessions must scroll viewport without changing selected_key"
+        );
+        let first_card_txt = buf_text(
+            &buf_wheeled,
+            Rect::new(
+                ctrl.hit_map.left_x0,
+                ctrl.hit_map.body_y0,
+                ctrl.hit_map.left_x1 - ctrl.hit_map.left_x0,
+                3,
+            ),
+        );
+        assert!(
+            first_card_txt.contains('3') && first_card_txt.contains("s03"),
+            "expected scrolled top card to show item-bound digit 3 + s03: {first_card_txt:?}"
+        );
     }
 }

@@ -137,6 +137,42 @@ class PreviewTests(unittest.TestCase):
             ["\x1b[1;31mline2\x1b[0m"],
         )
 
+    def test_capture_window_preview_slices_bounded_historybuf_and_skips_alt_screen(self) -> None:
+        from herdr.hub_bridge import capture_window_preview
+
+        accessed: list[int] = []
+
+        def fake_line(idx: int) -> Any:
+            accessed.append(idx)
+            # Index 0 is newest scrolled-off line ("h499"), index 499 is oldest ("h0").
+            return SimpleNamespace(as_ansi=lambda: f"h{499 - idx}")
+
+        hb = SimpleNamespace(count=500, line=fake_line)
+        screen = SimpleNamespace(
+            historybuf=hb,
+            is_using_alternate_linebuf=lambda: False,
+        )
+        win = SimpleNamespace(
+            screen=screen,
+            as_text=Mock(return_value="s0\ns1\n   \n"),
+        )
+        lines = capture_window_preview(win, max_lines=6)
+        self.assertEqual(lines, ["h496", "h497", "h498", "h499", "s0", "s1"])
+        # Must only touch the 4 newest history lines (3, 2, 1, 0), never scanning all 500 lines.
+        self.assertEqual(accessed, [3, 2, 1, 0])
+
+        # Alternate screen (e.g. nvim / btop) must not prepend main-screen scrollback.
+        accessed.clear()
+        alt_win = SimpleNamespace(
+            screen=SimpleNamespace(
+                historybuf=hb,
+                is_using_alternate_linebuf=lambda: True,
+            ),
+            as_text=Mock(return_value="alt0\nalt1\n"),
+        )
+        self.assertEqual(capture_window_preview(alt_win, max_lines=6), ["alt0", "alt1"])
+        self.assertEqual(accessed, [])
+
     def test_hub_bridge_streams_deduplicated_preview_and_cancels_timer_on_hide(self) -> None:
         from herdr.common import encode_hub_preview_dcs
         from herdr.hub_bridge import HubBridge

@@ -1,7 +1,7 @@
 use crate::hub::tiles::Tile;
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
-    addr_machine,
+    addr_machine, primary_inbox_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
@@ -19,6 +19,7 @@ pub const DELETE_RESERVE_W: usize = 22;
 pub enum FocusCol {
     Left,
     Panes,
+    Peek,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub struct LeftRow {
     pub key: String,
     pub pane: &'static str, // HUB_VIEW_SESSIONS | HUB_VIEW_INBOX
     pub entry: StatusEntry,
+    pub digit: Option<usize>,
 }
 
 impl LeftRow {
@@ -87,21 +89,25 @@ pub struct DeleteHit {
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     pub host_pills: Vec<(u16, u16, u16, String)>,
-    pub host_bar_y: Option<u16>,
     pub host_bar_h: u16,
     pub left_rows: HashMap<u16, usize>,
-    pub sessions_visible: Vec<String>,
-    pub inbox_visible: Vec<String>,
     pub sessions_max_scroll: usize,
     pub inbox_max_scroll: usize,
     pub tiles: Vec<Tile>,
     pub panes_snap_ys: Vec<u16>,
+    pub peek_max_scroll: usize,
+    pub peek_page_step: usize,
+    pub peek_bottom_anchored: bool,
+    pub inspected_entry: Option<StatusEntry>,
+    pub inspected_session: String,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
     pub delete_hits: Vec<DeleteHit>,
     pub left_x0: u16,
     pub left_x1: u16,
     pub panes_x0: u16,
     pub panes_x1: u16,
+    pub peek_x0: u16,
+    pub peek_x1: u16,
     pub body_y0: u16,
     pub body_y1: u16,
     pub left_div_y: Option<u16>,
@@ -110,11 +116,6 @@ pub struct HitMap {
 }
 
 impl HitMap {
-    pub fn in_host_bar(&self, cy: u16) -> bool {
-        self.host_bar_y
-            .is_some_and(|y0| cy >= y0 && cy < y0.saturating_add(self.host_bar_h.max(1)))
-    }
-
     pub fn hit_host_pill(&self, cx: u16, cy: u16) -> Option<&str> {
         let h = self.host_bar_h.max(1);
         self.host_pills
@@ -148,9 +149,11 @@ pub struct FrameColors {
     pub sessions: Color,
     pub inbox: Color,
     pub panes: Color,
+    pub peek: Color,
     pub f_sessions: bool,
     pub f_inbox: bool,
     pub f_panes: bool,
+    pub f_peek: bool,
 }
 
 pub fn frame_colors(active_col: FocusCol, focused_pane: &str, in_normal: bool) -> FrameColors {
@@ -158,14 +161,17 @@ pub fn frame_colors(active_col: FocusCol, focused_pane: &str, in_normal: bool) -
     let f_sessions = f_left && focused_pane == HUB_VIEW_SESSIONS;
     let f_inbox = f_left && focused_pane == HUB_VIEW_INBOX;
     let f_panes = in_normal && active_col == FocusCol::Panes;
+    let f_peek = in_normal && active_col == FocusCol::Peek;
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
         sessions: if f_sessions { fc } else { bc },
         inbox: if f_inbox { fc } else { bc },
         panes: if f_panes { fc } else { bc },
+        peek: if f_peek { fc } else { bc },
         f_sessions,
         f_inbox,
         f_panes,
+        f_peek,
     }
 }
 
@@ -195,10 +201,6 @@ fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
         "done" => Some((1, "done")),
         _ => None,
     }
-}
-
-pub fn primary_inbox_entries(snapshot: &StatusSnapshot) -> Vec<&StatusEntry> {
-    crate::protocol::primary_inbox_entries(&snapshot.entries)
 }
 
 pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
@@ -246,7 +248,7 @@ pub fn entry_machine(entry: &StatusEntry) -> &str {
 
 pub fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
     let mut by_machine: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in primary_inbox_entries(snapshot) {
+    for e in primary_inbox_entries(&snapshot.entries) {
         by_machine
             .entry(entry_machine(e))
             .or_default()
@@ -321,19 +323,23 @@ pub fn build_left_rows(
         .entries
         .iter()
         .filter(|e| e.section == "session" && entry_machine(e) == machine)
-        .map(|e| LeftRow {
+        .enumerate()
+        .map(|(i, e)| LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_SESSIONS,
             entry: e.clone(),
+            digit: (i < 9).then_some(i + 1),
         })
         .collect();
-    let progs: Vec<LeftRow> = primary_inbox_entries(snapshot)
+    let progs: Vec<LeftRow> = primary_inbox_entries(&snapshot.entries)
         .into_iter()
         .filter(|e| entry_machine(e) == machine)
-        .map(|e| LeftRow {
+        .enumerate()
+        .map(|(i, e)| LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_INBOX,
             entry: e.clone(),
+            digit: (i < 9).then_some(i + 1),
         })
         .collect();
     if top_pane == HUB_VIEW_INBOX {
@@ -536,6 +542,24 @@ pub fn actions_for(
         out.push(del);
         out.push(peek);
         return out;
+    }
+
+    if focus_col == FocusCol::Peek {
+        let has_pane = (!row.is_session() && !row.entry.hc_id.is_empty())
+            || (row.is_session()
+                && snapshot
+                    .session_panes
+                    .get(&row.entry.session)
+                    .is_some_and(|p| !p.is_empty()));
+        if has_pane {
+            return vec![ActionBtn {
+                key: "p",
+                icon: T::ICON_TERM,
+                label: "peek",
+                color: T::CYAN,
+                primary: true,
+            }];
+        }
     }
 
     if row.is_session() {

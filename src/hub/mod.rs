@@ -33,14 +33,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                     f.buffer_mut().reset();
                     layout = render_into(f.buffer_mut(), area, &ctrl);
                 }
-                ctrl.commit_render(
-                    layout.hit_map,
-                    layout.sessions_scroll,
-                    layout.inbox_scroll,
-                    layout.panes_scroll,
-                    layout.inspected_window_id,
-                );
-                layout.cursor_xy
+                ctrl.commit_render(layout)
             })?;
             dirty = false;
         }

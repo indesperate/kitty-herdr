@@ -491,6 +491,7 @@ pub struct TileRenderParams<'a> {
     pub panes_by_hc: &'a HashMap<String, StatusEntry>,
     pub session: &'a str,
     pub detail_focus: bool,
+    pub reveal_focus: bool,
     pub focus_idx: usize,
     pub scroll_y: u16,
     pub hover_key: &'a str,
@@ -572,7 +573,7 @@ fn visible_tile_flags(
 
 /// Plans full-height tab split tiles into a scrollable vertical strip for `area`,
 /// keeping 3-row rounded cards without shrinking to 1 line when full and assigning
-/// viewport-relative shortcut digits `1..=9` exclusively to visible tiles.
+/// stable item-bound shortcut digits `1..=9` to the first 9 tiles.
 pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPanes {
     if area.width < MIN_TILE_W || area.height == 0 || params.tabs.is_empty() {
         return PlannedPanes::default();
@@ -672,7 +673,7 @@ pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPane
         .find(|&s| s <= params.scroll_y.min(max_scroll))
         .unwrap_or(0);
 
-    if params.detail_focus {
+    if params.reveal_focus {
         let fi = params.focus_idx.min(raw_tiles.len() - 1);
         let tab = planned_tabs
             .iter()
@@ -708,7 +709,6 @@ pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPane
 
     let mut tiles: Vec<Tile> = Vec::with_capacity(raw_tiles.len());
     let mut tab_has_visible: Vec<bool> = vec![false; planned_tabs.len()];
-    let mut vis_seq = 0usize;
     let mut has_above = false;
     let mut has_below = false;
     let view_top = scroll;
@@ -718,10 +718,8 @@ pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPane
         for ti in tab.tile_range.clone() {
             let (ref pane, layout_rect, is_active) = raw_tiles[ti];
             let screen_rect = tile_visible_screen_rect(tab, layout_rect, area, scroll);
-            let digit = if screen_rect.is_some() {
+            if screen_rect.is_some() {
                 tab_has_visible[tab_idx] = true;
-                vis_seq += 1;
-                (vis_seq <= 9).then_some(vis_seq)
             } else {
                 if layout_rect.y < view_top {
                     has_above = true;
@@ -729,13 +727,12 @@ pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPane
                 if layout_rect.bottom() > view_bot {
                     has_below = true;
                 }
-                None
-            };
+            }
             tiles.push(Tile {
                 key: pane.key.clone(),
                 entry: pane.clone(),
                 session: params.session.to_owned(),
-                digit,
+                digit: (ti < 9).then_some(ti + 1),
                 rect: screen_rect.unwrap_or_default(),
                 layout_rect,
                 is_active,
@@ -1001,10 +998,10 @@ mod tests {
     }
 
     #[test]
-    fn panes_scroll_keeps_full_3row_cards_and_viewport_digits() {
+    fn panes_scroll_keeps_full_3row_cards_and_item_digits() {
         let mut panes_by_hc = HashMap::new();
         let mut tabs = Vec::new();
-        for i in 1..=8 {
+        for i in 1..=10 {
             let id = format!("t{i}");
             panes_by_hc.insert(
                 id.clone(),
@@ -1032,6 +1029,7 @@ mod tests {
             panes_by_hc: &panes_by_hc,
             session: "dev",
             detail_focus,
+            reveal_focus: detail_focus,
             focus_idx,
             scroll_y,
             hover_key: "",
@@ -1041,7 +1039,7 @@ mod tests {
         };
 
         // 1. At scroll 0: tabs 1..=4 render at full 3-row height (never shrunk to 1 line),
-        //    with digits 1..=4; tabs 5..=8 are off-screen with digit None.
+        //    with stable item-bound digits 1..=9 on tiles 0..9 and None on tile 10.
         let p0 = mk_params(0, 0, true);
         let plan0 = plan_tabs_tiles(area, &p0);
         assert!(!plan0.has_above && plan0.has_below);
@@ -1049,7 +1047,7 @@ mod tests {
         assert_eq!(plan0.separators, vec![3, 7, 11]);
         let mut buf0 = Buffer::empty(area);
         draw_planned_tiles(&mut buf0, area, &plan0, &p0);
-        assert_eq!(plan0.tiles.len(), 8);
+        assert_eq!(plan0.tiles.len(), 10);
         for i in 0..4 {
             assert_eq!(plan0.tiles[i].rect.height, 3, "tile {i} must stay 3 rows");
             assert_eq!(plan0.tiles[i].digit, Some(i + 1));
@@ -1058,9 +1056,9 @@ mod tests {
                 T::VG_CAP_TL.to_string()
             );
         }
-        for tile in &plan0.tiles[4..8] {
+        for (i, tile) in plan0.tiles.iter().enumerate().skip(4) {
             assert_eq!(tile.rect.height, 0);
-            assert_eq!(tile.digit, None);
+            assert_eq!(tile.digit, (i < 9).then_some(i + 1));
         }
 
         // 2. spatial_move navigates from visible tile 3 down into off-screen tile 4.
@@ -1068,31 +1066,30 @@ mod tests {
             (plan0.tiles[3].layout_rect.x + plan0.tiles[3].layout_rect.right()) as f64 / 2.0;
         assert_eq!(spatial_move(&plan0.tiles, 3, Dir::Down, nav_x), Some(4));
 
-        // 3. Focusing tile 4 (tab 5) scrolls cleanly to show tabs 2..=5 with viewport digits 1..=4.
+        // 3. Focusing tile 4 (tab 5) scrolls cleanly to show tabs 2..=5 keeping item digits 2..=5.
         let p1 = mk_params(4, plan0.scroll_y, true);
         let plan1 = plan_tabs_tiles(area, &p1);
         assert!(plan1.has_above && plan1.has_below);
         assert_eq!(plan1.scroll_y, 4);
         let mut buf1 = Buffer::empty(area);
         draw_planned_tiles(&mut buf1, area, &plan1, &p1);
-        assert_eq!(plan1.tiles[0].digit, None);
+        assert_eq!(plan1.tiles[0].digit, Some(1));
         assert_eq!(plan1.tiles[0].rect.height, 0);
-        for (vis_idx, ti) in (1..=4).enumerate() {
-            assert_eq!(plan1.tiles[ti].rect.height, 3);
-            assert_eq!(plan1.tiles[ti].digit, Some(vis_idx + 1));
+        for (ti, tile) in plan1.tiles.iter().enumerate().take(5).skip(1) {
+            assert_eq!(tile.rect.height, 3);
+            assert_eq!(tile.digit, Some(ti + 1));
         }
-        assert_eq!(plan1.tiles[5].digit, None);
 
-        // 4. Focusing last tile (tab 8) scrolls to bottom showing tabs 5..=8 with digits 1..=4.
-        let p2 = mk_params(7, plan1.scroll_y, true);
+        // 4. Focusing last tile (tab 10) scrolls to bottom showing tabs 7..=10 (digits 7, 8, 9, None).
+        let p2 = mk_params(9, plan1.scroll_y, true);
         let plan2 = plan_tabs_tiles(area, &p2);
         assert!(plan2.has_above && !plan2.has_below);
-        assert_eq!(plan2.scroll_y, 16);
+        assert_eq!(plan2.scroll_y, 24);
         let mut buf2 = Buffer::empty(area);
         draw_planned_tiles(&mut buf2, area, &plan2, &p2);
-        for (vis_idx, ti) in (4..8).enumerate() {
-            assert_eq!(plan2.tiles[ti].rect.height, 3);
-            assert_eq!(plan2.tiles[ti].digit, Some(vis_idx + 1));
+        for (ti, tile) in plan2.tiles.iter().enumerate().skip(6) {
+            assert_eq!(tile.rect.height, 3);
+            assert_eq!(tile.digit, (ti < 9).then_some(ti + 1));
         }
     }
 
@@ -1146,6 +1143,7 @@ mod tests {
             panes_by_hc: &panes_by_hc,
             session: "dev",
             detail_focus: true,
+            reveal_focus: true,
             focus_idx: 0,
             scroll_y: 0,
             hover_key: "",
@@ -1155,13 +1153,13 @@ mod tests {
         };
         let plan0 = plan_tabs_tiles(area, &params0);
         assert_eq!(plan0.snap_ys, vec![0, 11], "deduplicated snaps skip redundant mid stop");
+        assert!(plan0.tiles[0].is_visible() && plan0.tiles[1].is_visible() && plan0.tiles[2].is_visible());
+        assert!(!plan0.tiles[3].is_visible() && !plan0.tiles[4].is_visible());
         assert_eq!(plan0.tiles[0].digit, Some(1));
-        assert_eq!(plan0.tiles[1].digit, Some(2));
-        assert_eq!(plan0.tiles[2].digit, Some(3));
-        assert_eq!(plan0.tiles[3].digit, None);
-        assert_eq!(plan0.tiles[4].digit, None);
+        assert_eq!(plan0.tiles[3].digit, Some(4));
+        assert_eq!(plan0.tiles[4].digit, Some(5));
 
-        // Focusing c1 (idx 3) scrolls cleanly to y=11 so BOTH c1 and c2 render at height 3.
+        // Focusing c1 (idx 3) scrolls cleanly to y=11 so BOTH c1 and c2 render at height 3 with digits 4, 5.
         let params1 = TileRenderParams {
             focus_idx: 3,
             ..params0
@@ -1170,8 +1168,8 @@ mod tests {
         assert_eq!(plan1.scroll_y, 11);
         assert_eq!(plan1.tiles[3].rect.height, 3);
         assert_eq!(plan1.tiles[4].rect.height, 3);
-        assert_eq!(plan1.tiles[3].digit, Some(1));
-        assert_eq!(plan1.tiles[4].digit, Some(2));
+        assert_eq!(plan1.tiles[3].digit, Some(4));
+        assert_eq!(plan1.tiles[4].digit, Some(5));
 
         // Part B: Single tall tab with 6 vertically stacked panes (18 rows) in a 10-row viewport.
         let mut tall_panes = HashMap::new();
@@ -1210,6 +1208,7 @@ mod tests {
             panes_by_hc: &tall_panes,
             session: "dev",
             detail_focus: true,
+            reveal_focus: true,
             focus_idx: 5,
             scroll_y: 0,
             hover_key: "",
@@ -1218,9 +1217,11 @@ mod tests {
             frame: 0,
         };
         let plan_tall = plan_tabs_tiles(area, &p_tall);
+        assert!(!plan_tall.tiles[2].is_visible());
+        assert!(plan_tall.tiles[3].is_visible() && plan_tall.tiles[4].is_visible() && plan_tall.tiles[5].is_visible());
         assert_eq!(plan_tall.tiles[5].rect.height, 3);
-        assert_eq!(plan_tall.tiles[5].digit, Some(3));
-        assert_eq!(plan_tall.tiles[3].digit, Some(1));
-        assert_eq!(plan_tall.tiles[4].digit, Some(2));
+        assert_eq!(plan_tall.tiles[3].digit, Some(4));
+        assert_eq!(plan_tall.tiles[4].digit, Some(5));
+        assert_eq!(plan_tall.tiles[5].digit, Some(6));
     }
 }

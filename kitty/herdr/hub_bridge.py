@@ -27,12 +27,41 @@ if TYPE_CHECKING:
     from .sessions import SessionManager
     from .windows import WindowRegistry
 
-_PREVIEW_MAX_LINES = 40
+_PREVIEW_MAX_LINES = 200
 _PREVIEW_LINE_MAX_CHARS = 2048
 _PREVIEW_REFRESH_SECS = 0.25
 _ANSI_STRIP_RE = re.compile(
     r"\x1b(?:\[[0-9:;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|.)"
 )
+
+
+def _capture_history_tail(win: Any, max_hist: int) -> list[str]:
+    if max_hist <= 0:
+        return []
+    screen = getattr(win, "screen", None)
+    if screen is None:
+        return []
+    try:
+        is_alt = getattr(screen, "is_using_alternate_linebuf", None)
+        if callable(is_alt) and is_alt() is True:
+            return []
+        hb = getattr(screen, "historybuf", None)
+        count = getattr(hb, "count", None)
+        if not isinstance(count, int) or count <= 0:
+            return []
+        line_fn = getattr(hb, "line", None)
+        if not callable(line_fn):
+            return []
+        take = min(count, max_hist)
+        out: list[str] = []
+        # Kitty's HistoryBuf grows upwards: index 0 is the most recently scrolled-off line.
+        for idx in range(take - 1, -1, -1):
+            ansi = line_fn(idx).as_ansi()
+            if isinstance(ansi, str):
+                out.append(ansi.rstrip("\r\n"))
+        return out
+    except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+        return []
 
 
 def capture_window_preview(
@@ -44,11 +73,16 @@ def capture_window_preview(
         raw = str(win.as_text(as_ansi=True, add_history=False) or "")
     except (AttributeError, RuntimeError, TypeError):
         return []
-    if not raw:
-        return []
-    lines = [line.rstrip("\r") for line in raw.splitlines()]
-    while lines and not _ANSI_STRIP_RE.sub("", lines[-1]).strip():
-        lines.pop()
+    screen_lines = [line.rstrip("\r") for line in raw.splitlines()] if raw else []
+    while screen_lines and not _ANSI_STRIP_RE.sub("", screen_lines[-1]).strip():
+        screen_lines.pop()
+    if len(screen_lines) >= max_lines:
+        return [line[:_PREVIEW_LINE_MAX_CHARS] for line in screen_lines[-max_lines:]]
+    hist_lines = _capture_history_tail(win, max_lines - len(screen_lines))
+    lines = hist_lines + screen_lines
+    if not screen_lines:
+        while lines and not _ANSI_STRIP_RE.sub("", lines[-1]).strip():
+            lines.pop()
     if len(lines) > max_lines:
         lines = lines[-max_lines:]
     return [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
