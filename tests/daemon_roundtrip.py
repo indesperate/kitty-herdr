@@ -1207,6 +1207,54 @@ def main() -> None:
                 "unseen_count": 0,
             }
 
+            # Remote mark_seen must stay anchored to the remote terminal's clock domain
+            # (`1700005000000`, not local wall clock) so a subsequent working -> blocked
+            # rerun on a lagging remote host re-fires Attention and restores the Hub unseen dot.
+            vps_seen = next(
+                lbls["herdr.seen"]
+                for a, lbls in srv.labeled
+                if a == "vps/t1" and "herdr.seen" in lbls
+            )
+            assert vps_seen == "1700005000000", (
+                f"expected remote herdr.seen anchored to remote status_ms, got {vps_seen!r}"
+            )
+            srv.push_status_event(
+                "vps/t1",
+                {"state": "working", "app": "opencode", "title": "Fix bug"},
+                status_ms=1700006000000,
+            )
+            srv.push_status_event(
+                "vps/t1",
+                {
+                    "state": "blocked",
+                    "kind": "permission",
+                    "app": "opencode",
+                    "title": "Fix bug",
+                    "msg": "Run cargo test?",
+                },
+                status_ms=1700007000000,
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(attentions) < 6:
+                fake_boss.pump_main_loop(0.05)
+            assert len(attentions) == 6, (
+                f"expected remote rerun to fire Attention, got {attentions!r}"
+            )
+            assert attentions[5]["addr"] == "vps/t1"
+            assert attentions[5]["state"] == "blocked"
+            assert attentions[5]["app"] == "opencode"
+            assert attentions[5]["unseen_count"] == 1
+
+            snap_res3 = _pull_hub_snapshot(
+                ["dev"],
+                {"t1": {"window_id": 5, "tab_title": "code", "window_title": "nvim", "session": "dev"}},
+            )
+            osc_vps_after = next(
+                e for e in json.loads(snap_res3["snapshot_json"])["entries"] if e["hc_id"] == "vps/t1"
+            )
+            assert osc_vps_after["state"] == "blocked"
+            assert osc_vps_after["unseen"] is True
+
             # 6. Remote file & screenshot upload (`put_files`) + dir refusal + unlink_after
             ok_file = td / "my shot's.png"
             ok_file.write_bytes(b"\x89PNGfake-image-data")

@@ -38,6 +38,41 @@ pub fn is_attention_state(state: &str) -> bool {
     matches!(state, "done" | "blocked" | "error")
 }
 
+/// Returns `true` when `prev` already had at least one keyed attention record in
+/// `records` and `data` introduces another keyed record ID entering an attention
+/// state (e.g. a second OpenCode session blocking while the first is already blocked).
+/// Requiring `prev` to already hold >= 1 keyed attention record avoids double-firing
+/// on OpenCode's single-session root-then-child OSC 7501 emission pair.
+fn has_additional_attention_record(prev: &Value, data: &Value) -> bool {
+    let Some(prev_recs) = prev.get("records").and_then(Value::as_object) else {
+        return false;
+    };
+    let prev_had_attn = prev_recs.values().any(|rec| {
+        rec.get("state")
+            .and_then(Value::as_str)
+            .is_some_and(is_attention_state)
+    });
+    if !prev_had_attn {
+        return false;
+    }
+    let Some(new_recs) = data.get("records").and_then(Value::as_object) else {
+        return false;
+    };
+    new_recs.iter().any(|(rid, rec)| {
+        let Some(new_st) = rec.get("state").and_then(Value::as_str) else {
+            return false;
+        };
+        if !is_attention_state(new_st) {
+            return false;
+        }
+        let prev_st = prev_recs
+            .get(rid)
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str);
+        prev_st != Some(new_st)
+    })
+}
+
 /// OSC 7501 states that persist past process exit / shell prompt until seen by the user
 /// (matching Kitty's `kitty/program_status.py:UNSEEN_STATES`).
 fn is_unseen_outcome_state(state: &str) -> bool {
@@ -151,6 +186,7 @@ pub struct EventTracker {
     machines_loaded: bool,
     seen_watermarks: HashMap<String, u64>,
     status_since_ms: HashMap<String, u64>,
+    last_wire_status_ms: HashMap<String, u64>,
     session_by_addr: HashMap<String, String>,
     last_attention: HashMap<String, (String, u64)>,
     retained_on_reset: HashSet<String>,
@@ -482,6 +518,7 @@ impl EventTracker {
             }
         }
         self.set_status_since(addr, 0);
+        self.set_wire_status_ms(addr, 0);
         self.last_attention.remove(addr);
         true
     }
@@ -501,7 +538,15 @@ impl EventTracker {
             self.clear_retained_status(addr);
             return None;
         }
-        let bumped = now_ms.max(since_ms);
+        // Remote terminals stamp `status_ms` using the remote host's clock. Writing
+        // the local wall clock into `herdr.seen` puts the watermark ahead of a lagging
+        // remote host and suppresses subsequent attention states (Hub unseen dot &
+        // Toast). Keep remote watermarks anchored to `since_ms` (already > `wm`).
+        let bumped = if addr_machine(addr).is_some() {
+            since_ms
+        } else {
+            now_ms.max(since_ms)
+        };
         self.seen_watermarks.insert(addr.to_owned(), bumped);
         if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
             let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
@@ -541,9 +586,18 @@ impl EventTracker {
         }
     }
 
+    fn set_wire_status_ms(&mut self, addr: &str, ms: u64) {
+        if ms > 0 {
+            self.last_wire_status_ms.insert(addr.to_owned(), ms);
+        } else {
+            self.last_wire_status_ms.remove(addr);
+        }
+    }
+
     fn forget_addr(&mut self, addr: &str, include_recent: bool) {
         self.terminals.remove(addr);
         self.status_since_ms.remove(addr);
+        self.last_wire_status_ms.remove(addr);
         self.seen_watermarks.remove(addr);
         self.session_by_addr.remove(addr);
         self.last_attention.remove(addr);
@@ -755,12 +809,19 @@ impl EventTracker {
 
         let new_word = term_effective_state(&stored);
         let rec_ms = stored.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
+        if !preserved_retained {
+            self.set_wire_status_ms(addr, rec_ms);
+        }
         let next_ms = if preserved_retained {
             prev_ms
         } else if new_word.is_empty() {
             0
         } else if rec_ms > 0 {
-            rec_ms
+            if new_word == prev_word && prev_ms > wm && rec_ms <= wm {
+                prev_ms
+            } else {
+                rec_ms
+            }
         } else if new_word == prev_word && prev_ms > 0 {
             prev_ms
         } else {
@@ -826,6 +887,7 @@ impl EventTracker {
         tracked.extend(self.retained_on_reset.iter().cloned());
         tracked.extend(self.lost_at.keys().cloned());
         tracked.extend(self.status_since_ms.keys().cloned());
+        tracked.extend(self.last_wire_status_ms.keys().cloned());
         tracked.extend(self.seen_watermarks.keys().cloned());
         for stale in tracked {
             if !present_addrs.contains(&stale) {
@@ -1039,13 +1101,19 @@ impl EventTracker {
                     let prev_sig = self.terminals.get(addr).and_then(effective_status_sig);
                     let prev_word = prev_sig.as_ref().map_or("", |s| s.state.as_str());
                     let prev_ms = self.status_since_ms.get(addr).copied().unwrap_or(0);
+                    let prev_wire_ms = self.last_wire_status_ms.get(addr).copied().unwrap_or(0);
                     let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
+                    let is_remote = addr_machine(addr).is_some();
                     let is_live = self
                         .terminals
                         .get(addr)
                         .and_then(|t| t.get("state"))
                         .and_then(Value::as_str)
                         == Some("live");
+                    let has_new_child_attn = self
+                        .terminals
+                        .get(addr)
+                        .is_some_and(|prev| has_additional_attention_record(prev, data));
                     let new_sig = effective_status_sig(data);
                     let new_word = new_sig.as_ref().map_or("", |s| s.state.as_str());
                     let data_ms = data.get("status_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -1082,26 +1150,52 @@ impl EventTracker {
                         }
                     } else {
                         self.retained_on_reset.remove(addr);
+                        // Advance strictly past `floor` without leaping a remote pane into the
+                        // local wall-clock domain when remote `status_ms` is present (so remote
+                        // `herdr.seen` self-heals instead of chasing a faster local clock).
+                        let advance_past = |floor: u64| -> u64 {
+                            let min_next = floor.saturating_add(1);
+                            if is_remote && data_ms > 0 {
+                                data_ms.max(min_next)
+                            } else {
+                                now_ms.max(min_next)
+                            }
+                        };
+                        let fresh_wire_ms =
+                            data_ms > 0 && (prev_ms == 0 || data_ms != prev_wire_ms);
+                        let wire_advanced = prev_wire_ms > 0 && data_ms > prev_wire_ms;
                         // herdr-core only bumps status_ms when the root state word changes; keyed
-                        // record transitions and same-state re-reports arrive with null or stale ms.
+                        // record transitions, same-state re-reports, and lagging remote hosts can
+                        // arrive with null, stale, or `<= wm` timestamps.
                         let next_ms = if new_word.is_empty() {
                             0
                         } else if new_word != prev_word {
-                            if data_ms > 0 && (prev_ms == 0 || data_ms != prev_ms) {
+                            if fresh_wire_ms && data_ms > wm {
                                 data_ms
                             } else {
-                                now_ms
+                                advance_past(wm)
                             }
-                        } else if data_ms > prev_ms {
+                        } else if data_ms > prev_ms && data_ms > wm {
                             data_ms
                         } else if prev_ms == 0 {
-                            if data_ms > 0 { data_ms } else { now_ms }
-                        } else if prev_ms <= wm && new_sig != prev_sig && now_ms > wm {
-                            now_ms
+                            if data_ms > wm {
+                                data_ms
+                            } else {
+                                advance_past(wm)
+                            }
+                        } else if prev_ms <= wm && (new_sig != prev_sig || wire_advanced) {
+                            advance_past(wm)
+                        } else if has_new_child_attn {
+                            advance_past(prev_ms.max(wm))
                         } else {
                             prev_ms
                         };
                         self.set_status_since(addr, next_ms);
+                        if data_ms > 0 {
+                            self.set_wire_status_ms(addr, data_ms);
+                        } else if new_word.is_empty() {
+                            self.set_wire_status_ms(addr, 0);
+                        }
 
                         if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut)
                         {
@@ -2196,5 +2290,415 @@ mod tests {
         );
         assert_eq!(tr.pick_next_attention(None), None);
         assert!(tr.terminal("t1").and_then(|t| t.get("records")).is_none());
+    }
+
+    #[test]
+    fn remote_pane_mark_seen_and_rerun_survives_lagging_remote_clock() {
+        use crate::daemon::snapshot::build_status_snapshot;
+
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        // Remote host clock (~1_000_000) lags local host clock (~1_300_000) by 5 minutes.
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 1,
+                "terminals": [{
+                    "address": "vps/t1",
+                    "state": "live",
+                    "pid": 42,
+                    "labels": {"kitty_session": "dev"}
+                }]
+            }
+        });
+        tr.handle_message_at(&sub, false, now, 1_300_000);
+
+        // Shot 1: OpenCode working -> blocked (root + child record pair).
+        tr.handle_message_at(
+            &ev_msg(
+                2,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "working", "app": "opencode", "title": "Fix bug"},
+                    "records": {"ses_1": {"state": "working", "app": "opencode", "title": "Fix bug"}},
+                    "status_ms": 1_000_001
+                }),
+            ),
+            false,
+            now,
+            1_300_001,
+        );
+        let shot1_root = tr.handle_message_at(
+            &ev_msg(
+                3,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "Fix bug", "msg": "Run cargo test"},
+                    "records": {"ses_1": {"state": "working", "app": "opencode", "title": "Fix bug"}},
+                    "status_ms": 1_000_005
+                }),
+            ),
+            false,
+            now,
+            1_300_005,
+        );
+        assert!(shot1_root.iter().any(|a| matches!(
+            a,
+            EventAction::Attention(ev) if ev.addr == "vps/t1" && ev.state == "blocked"
+        )));
+        // Child mirror arriving immediately after root must NOT double-fire.
+        let shot1_child = tr.handle_message_at(
+            &ev_msg(
+                4,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "Fix bug", "msg": "Run cargo test"},
+                    "records": {"ses_1": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "Fix bug", "msg": "Run cargo test"}},
+                    "status_ms": 1_000_005
+                }),
+            ),
+            false,
+            now,
+            1_300_006,
+        );
+        assert!(
+            !shot1_child
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_)))
+        );
+        assert_eq!(tr.unseen_attention_count(), 1);
+
+        // User switches to the remote pane: watermark must stay in remote clock domain (1_000_005),
+        // NOT jump to local wall clock (1_305_000).
+        assert_eq!(tr.mark_seen_at("vps/t1", 1_305_000), Some(1_000_005));
+        assert_eq!(tr.unseen_attention_count(), 0);
+        assert_eq!(
+            tr.terminal("vps/t1").unwrap()["labels"]["herdr.seen"],
+            "1000005"
+        );
+
+        // User approves & reruns on the remote pane: working -> blocked at remote clock 1_000_015
+        // (still far behind local clock 1_305_015!).
+        tr.handle_message_at(
+            &ev_msg(
+                5,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "working", "app": "opencode", "title": "Fix bug"},
+                    "records": {"ses_1": {"state": "working", "app": "opencode", "title": "Fix bug"}},
+                    "status_ms": 1_000_010
+                }),
+            ),
+            false,
+            now,
+            1_305_010,
+        );
+        let shot2 = tr.handle_message_at(
+            &ev_msg(
+                6,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "Fix bug", "msg": "Run cargo test"},
+                    "records": {"ses_1": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "Fix bug", "msg": "Run cargo test"}},
+                    "status_ms": 1_000_015
+                }),
+            ),
+            false,
+            now,
+            1_305_015,
+        );
+        assert!(shot2.iter().any(|a| matches!(
+            a,
+            EventAction::Attention(ev) if ev.addr == "vps/t1" && ev.state == "blocked" && ev.unseen_count == 1
+        )));
+        assert_eq!(tr.unseen_attention_count(), 1);
+
+        // Hub snapshot must also mark the remote pane unseen (dot visible).
+        let listing = tr.live_listing();
+        let snap = build_status_snapshot(
+            &HashSet::new(),
+            &HashMap::new(),
+            Some(&listing),
+            HashMap::new(),
+            String::new(),
+            Some(tr.status_since_map()),
+            Some(tr.seen_watermarks()),
+        );
+        let entry = snap
+            .entries
+            .iter()
+            .find(|e| e.section == "osc" && e.hc_id == "vps/t1")
+            .expect("remote osc entry");
+        assert_eq!(entry.state, "blocked");
+        assert!(entry.unseen, "Hub snapshot must show unseen dot on remote rerun");
+    }
+
+    #[test]
+    fn remote_pane_with_poisoned_future_seen_watermark_recovers_on_rerun_and_resync() {
+        use crate::daemon::snapshot::build_status_snapshot;
+
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        // Seed remote terminal whose `herdr.seen` was previously poisoned by a faster local clock
+        // (1_305_000) while the remote host clock is at 1_000_000.
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 10,
+                "terminals": [{
+                    "address": "vps/t1",
+                    "state": "live",
+                    "pid": 42,
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "Old prompt"},
+                    "status_ms": 1_000_000,
+                    "labels": {"kitty_session": "dev", "herdr.seen": "1305000"}
+                }]
+            }
+        });
+        tr.handle_message_at(&sub, false, now, 1_306_000);
+        assert_eq!(tr.unseen_attention_count(), 0);
+
+        // Live rerun: working -> blocked with remote status_ms still behind poisoned watermark.
+        tr.handle_message_at(
+            &ev_msg(
+                11,
+                "status",
+                "vps/t1",
+                json!({"status": {"state": "working", "app": "opencode"}, "status_ms": 1_000_010}),
+            ),
+            false,
+            now,
+            1_306_010,
+        );
+        let rerun = tr.handle_message_at(
+            &ev_msg(
+                12,
+                "status",
+                "vps/t1",
+                json!({"status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "New prompt"}, "status_ms": 1_000_015}),
+            ),
+            false,
+            now,
+            1_306_015,
+        );
+        assert!(rerun.iter().any(|a| matches!(
+            a,
+            EventAction::Attention(ev) if ev.addr == "vps/t1" && ev.msg == "New prompt"
+        )));
+        assert_eq!(tr.status_since_map().get("vps/t1"), Some(&1_305_001));
+        assert_eq!(tr.unseen_attention_count(), 1);
+
+        // A missed resync carrying the lagging wire status_ms must preserve the bumped unseen state.
+        let missed = json!({
+            "jsonrpc": "2.0",
+            "method": "missed",
+            "params": {
+                "seq": 15,
+                "terminals": [{
+                    "address": "vps/t1",
+                    "state": "live",
+                    "pid": 42,
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "New prompt"},
+                    "status_ms": 1_000_015,
+                    "labels": {"kitty_session": "dev", "herdr.seen": "1305000"}
+                }]
+            }
+        });
+        tr.handle_message_at(&missed, false, now, 1_306_020);
+        assert_eq!(tr.unseen_attention_count(), 1);
+
+        let listing = tr.live_listing();
+        let snap = build_status_snapshot(
+            &HashSet::new(),
+            &HashMap::new(),
+            Some(&listing),
+            HashMap::new(),
+            String::new(),
+            Some(tr.status_since_map()),
+            Some(tr.seen_watermarks()),
+        );
+        let entry = snap
+            .entries
+            .iter()
+            .find(|e| e.section == "osc" && e.hc_id == "vps/t1")
+            .expect("remote osc entry");
+        assert!(entry.unseen);
+
+        // Mark seen, then verify reverse skew (remote clock ahead of local now_ms) on same-state
+        // `blocked -> blocked` prompt change still advances past watermark and fires Attention.
+        assert_eq!(tr.mark_seen_at("vps/t1", 1_306_030), Some(1_305_001));
+        assert_eq!(tr.unseen_attention_count(), 0);
+        let same_state_skew = tr.handle_message_at(
+            &ev_msg(
+                16,
+                "status",
+                "vps/t1",
+                json!({"status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "Second queued prompt"}, "status_ms": 1_000_015}),
+            ),
+            false,
+            now,
+            1_200_000, // local now_ms behind watermark 1_305_001
+        );
+        assert!(same_state_skew.iter().any(|a| matches!(
+            a,
+            EventAction::Attention(ev) if ev.addr == "vps/t1" && ev.msg == "Second queued prompt"
+        )));
+        assert_eq!(tr.status_since_map().get("vps/t1"), Some(&1_305_002));
+        assert_eq!(tr.unseen_attention_count(), 1);
+    }
+
+    #[test]
+    fn opencode_second_blocked_session_fires_attention_without_double_firing_single_session() {
+        let mut tr = EventTracker::default();
+        let now = Instant::now();
+        let sub = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "seq": 1,
+                "terminals": [{
+                    "address": "vps/t1",
+                    "state": "live",
+                    "pid": 42,
+                    "labels": {"kitty_session": "dev"}
+                }]
+            }
+        });
+        tr.handle_message_at(&sub, false, now, 10_000);
+
+        // Session 1 blocks: root report then child report.
+        let root1 = tr.handle_message_at(
+            &ev_msg(
+                2,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S1", "msg": "Allow ls"},
+                    "records": {
+                        "ses_1": {"state": "working", "app": "opencode", "title": "S1"},
+                        "ses_2": {"state": "working", "app": "opencode", "title": "S2"}
+                    },
+                    "status_ms": 10_100
+                }),
+            ),
+            false,
+            now,
+            10_100,
+        );
+        assert_eq!(
+            root1
+                .iter()
+                .filter(|a| matches!(a, EventAction::Attention(_)))
+                .count(),
+            1
+        );
+        let child1 = tr.handle_message_at(
+            &ev_msg(
+                3,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S1", "msg": "Allow ls"},
+                    "records": {
+                        "ses_1": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S1", "msg": "Allow ls"},
+                        "ses_2": {"state": "working", "app": "opencode", "title": "S2"}
+                    },
+                    "status_ms": 10_100
+                }),
+            ),
+            false,
+            now,
+            10_101,
+        );
+        assert_eq!(
+            child1
+                .iter()
+                .filter(|a| matches!(a, EventAction::Attention(_)))
+                .count(),
+            0,
+            "single-session child report matching root must not double-fire"
+        );
+
+        // Session 2 also blocks while Session 1 is still blocked (root word stays `blocked`,
+        // so herdr-core keeps `status_ms` unchanged at 10_100).
+        let root2 = tr.handle_message_at(
+            &ev_msg(
+                4,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "2 sessions need input"},
+                    "records": {
+                        "ses_1": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S1", "msg": "Allow ls"},
+                        "ses_2": {"state": "working", "app": "opencode", "title": "S2"}
+                    },
+                    "status_ms": 10_100
+                }),
+            ),
+            false,
+            now,
+            10_200,
+        );
+        assert_eq!(
+            root2
+                .iter()
+                .filter(|a| matches!(a, EventAction::Attention(_)))
+                .count(),
+            0
+        );
+        let child2 = tr.handle_message_at(
+            &ev_msg(
+                5,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "msg": "2 sessions need input"},
+                    "records": {
+                        "ses_1": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S1", "msg": "Allow ls"},
+                        "ses_2": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S2", "msg": "Allow rm"}
+                    },
+                    "status_ms": 10_100
+                }),
+            ),
+            false,
+            now,
+            10_201,
+        );
+        assert!(child2.iter().any(|a| matches!(
+            a,
+            EventAction::Attention(ev) if ev.addr == "vps/t1" && ev.msg == "2 sessions need input"
+        )));
+
+        // Clearing Session 1 (leaving Session 2 blocked) must NOT spuriously re-fire Attention.
+        let cleared1 = tr.handle_message_at(
+            &ev_msg(
+                6,
+                "status",
+                "vps/t1",
+                json!({
+                    "status": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S2", "msg": "Allow rm"},
+                    "records": {
+                        "ses_2": {"state": "blocked", "kind": "permission", "app": "opencode", "title": "S2", "msg": "Allow rm"}
+                    },
+                    "status_ms": 10_100
+                }),
+            ),
+            false,
+            now,
+            10_300,
+        );
+        assert!(
+            !cleared1
+                .iter()
+                .any(|a| matches!(a, EventAction::Attention(_))),
+            "removing a blocked session while another stays blocked must not re-fire"
+        );
     }
 }
