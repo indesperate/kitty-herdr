@@ -362,6 +362,7 @@ fn resolve_tab_icon_and_title(
     tab: &BarTab,
     index: usize,
     is_remote: bool,
+    max_title_w: usize,
 ) -> ((&'static str, Color), String) {
     let raw_title = crate::protocol::collapse_ws(&tab.title);
     let raw_app = crate::protocol::collapse_ws(&tab.app);
@@ -402,7 +403,7 @@ fn resolve_tab_icon_and_title(
     } else if !raw_app.is_empty() && !T::is_shell_program(&raw_app) {
         raw_app
     } else if !raw_cwd.is_empty() {
-        let short = T::short_cwd(&raw_cwd, 28, is_remote);
+        let short = T::short_cwd(&raw_cwd, max_title_w, is_remote);
         if !short.is_empty() {
             short
         } else if !raw_title.is_empty() {
@@ -418,7 +419,7 @@ fn resolve_tab_icon_and_title(
         format!("tab {index}")
     };
 
-    (prog_icon, title)
+    (prog_icon, T::truncate(&title, max_title_w))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,6 +427,7 @@ fn build_tab_pill(
     tab: &BarTab,
     index: usize,
     budget: usize,
+    max_title_w: usize,
     closable: bool,
     tab_hovered: bool,
     close_hovered: bool,
@@ -498,7 +500,7 @@ fn build_tab_pill(
         );
     }
 
-    let (prog_icon, title) = resolve_tab_icon_and_title(tab, index, is_remote);
+    let (prog_icon, title) = resolve_tab_icon_and_title(tab, index, is_remote, max_title_w);
     let prog_icon = Some(prog_icon);
     let (status_span, donut_pct) = tab_status_span(tab, frame, body_bg, title_bold, ul);
     let mut suffixes: Vec<TabSuffix> = Vec::new();
@@ -614,9 +616,11 @@ fn build_tab_pill(
     (segs, total_w, close_offset)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn allocate_tab_widths(
     tabs: &[BarTab],
     avail: usize,
+    max_title_w: usize,
     closable: bool,
     gap_w: usize,
     is_remote: bool,
@@ -637,6 +641,7 @@ fn allocate_tab_widths(
                 t,
                 i + 1,
                 unconstrained,
+                max_title_w,
                 closable,
                 false,
                 false,
@@ -783,7 +788,11 @@ fn layout_bar(
     };
 
     if !tabs.is_empty() && tabs_avail >= tabs.len() {
-        let tab_widths = allocate_tab_widths(tabs, tabs_avail, closable, gap_w, is_remote, frame);
+        // Target <= 1/6 of screen width for standard tabs (9 cols chrome + title, <= 28 cols on
+        // ultrawide) so long titles chop cleanly without stripping icons/status/split badges.
+        let max_title_w = (cols / 6).saturating_sub(9).clamp(6, 19);
+        let tab_widths =
+            allocate_tab_widths(tabs, tabs_avail, max_title_w, closable, gap_w, is_remote, frame);
         for (i, (tab, tw)) in tabs.iter().zip(tab_widths).enumerate() {
             let is_dragging = dragging_tab_id == Some(tab.tab_id);
             let close_hov = !is_dragging_any
@@ -795,6 +804,7 @@ fn layout_bar(
                 tab,
                 i + 1,
                 tw,
+                max_title_w,
                 closable,
                 tab_hov,
                 close_hov,
@@ -1646,5 +1656,167 @@ mod tests {
         assert_eq!(buf_hov[(plus.x0 + 1, 1)].symbol(), "+");
         assert_eq!(buf_hov[(plus.x0 + 1, 1)].fg, T::GREEN);
         assert_eq!(buf_hov[(plus.x0 + 1, 1)].bg, plus_bg);
+    }
+
+    #[test]
+    fn long_tab_titles_cap_each_tab_to_at_most_one_sixth_of_screen() {
+        let long_ascii = "Investigating tab width budgeting across ultrawide displays and very long Claude Code OSC titles";
+        let long_cjk = "超长中文标签标题测试用于验证单个标签永远不会超过终端屏幕宽度的六分之一并且优雅截断";
+
+        // 1. Single tab with an extremely long ASCII or CJK title never exceeds cols/6 (or 28 cols).
+        for title in [long_ascii, long_cjk] {
+            for cols in [80u16, 120, 168, 240] {
+                let state = BarState {
+                    session: "dev".into(),
+                    tabs: vec![BarTab {
+                        tab_id: 1,
+                        title: title.into(),
+                        osc_title: title.into(),
+                        app: "claude".into(),
+                        active: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let area = Rect::new(0, 0, cols, 2);
+                let mut buf = Buffer::empty(area);
+                let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+                let tab1 = hits
+                    .iter()
+                    .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+                    .unwrap();
+                let tab_w = (tab1.x1 - tab1.x0) as usize;
+                let max_expected = ((cols as usize) / 6).min(28);
+                assert!(
+                    tab_w <= max_expected,
+                    "single tab width {tab_w} exceeded cap {max_expected} at cols={cols}"
+                );
+                let txt: String = (tab1.x0..tab1.x1).map(|x| buf[(x, 1)].symbol()).collect();
+                assert!(
+                    txt.contains('…'),
+                    "truncated single tab should end with ellipsis: {txt:?}"
+                );
+            }
+        }
+
+        // 2. Multi-tab bar: active long tab caps at cols/6 and shares remaining space with other tabs.
+        let cols = 120u16;
+        let state = BarState {
+            session: "dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: long_ascii.into(),
+                    osc_title: long_ascii.into(),
+                    app: "claude".into(),
+                    active: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: long_cjk.into(),
+                    osc_title: long_cjk.into(),
+                    app: "codex".into(),
+                    active: false,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 3,
+                    title: "fish".into(),
+                    app: "fish".into(),
+                    active: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, cols, 2);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+        let span_w = |id: i64| -> usize {
+            let t = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            let c = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Close && h.tab_id == id)
+                .unwrap();
+            (c.x1 - t.x0) as usize
+        };
+        let w1 = span_w(1);
+        let w2 = span_w(2);
+        let w3 = span_w(3);
+        let sixth = (cols as usize) / 6;
+        assert!(
+            w1 <= sixth,
+            "active tab width {w1} must not exceed 1/6 screen ({sixth})"
+        );
+        assert!(
+            w2 <= sixth,
+            "inactive long tab width {w2} must not exceed 1/6 screen ({sixth})"
+        );
+        assert!(
+            w2 > w3,
+            "inactive long tab ({w2}) should still receive useful width vs short tab ({w3})"
+        );
+        for id in [1i64, 2] {
+            let t = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            let c = hits
+                .iter()
+                .find(|h| h.kind == HitKind::Close && h.tab_id == id)
+                .unwrap();
+            let txt: String = (t.x0..c.x1).map(|x| buf[(x, 1)].symbol()).collect();
+            assert!(
+                txt.contains('…'),
+                "tab {id} should truncate with ellipsis: {txt:?}"
+            );
+            assert!(
+                txt.contains('×'),
+                "tab {id} should preserve close button: {txt:?}"
+            );
+        }
+
+        // 3. Long idle-shell CWD fish-shortens ancestors to keep the leaf directory visible within 1/6.
+        let cwd_state = BarState {
+            session: "vps:dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "fish".into(),
+                    app: "fish".into(),
+                    cwd: "/home/alice/workspace/indesperate/kitty-herdr".into(),
+                    active: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "logs".into(),
+                    active: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let area_cwd = Rect::new(0, 0, 168, 2);
+        let mut buf_cwd = Buffer::empty(area_cwd);
+        let hits_cwd = render_bar(&mut buf_cwd, area_cwd, &cwd_state, BarHover::default(), None, 0);
+        let t1 = hits_cwd
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+            .unwrap();
+        let c1 = hits_cwd
+            .iter()
+            .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
+            .unwrap();
+        assert!((c1.x1 - t1.x0) as usize <= 168 / 6);
+        let cwd_txt: String = (t1.x0..c1.x1).map(|x| buf_cwd[(x, 1)].symbol()).collect();
+        assert!(
+            cwd_txt.contains("kitty-herdr"),
+            "shortened CWD should preserve leaf directory name: {cwd_txt:?}"
+        );
     }
 }
