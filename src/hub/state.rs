@@ -530,6 +530,17 @@ impl HubController {
         self.hover_detail.clear();
         self.hover_btn = "";
         self.rows = build_left_rows(&self.snapshot, &self.active_machine, self.top_pane);
+        if self.rows.is_empty() {
+            self.selected_key.clear();
+            let pane_switched = self.focused_pane != HUB_VIEW_SESSIONS;
+            if pane_switched {
+                self.focused_pane = HUB_VIEW_SESSIONS;
+                self.emit_action(HubAction::SetView {
+                    view: HUB_VIEW_SESSIONS,
+                });
+            }
+            return changed || pane_switched;
+        }
         self.selected_key = self
             .default_row(self.focused_pane)
             .map(|r| r.key.clone())
@@ -688,6 +699,12 @@ impl HubController {
             self.panes_scroll = 0;
             if self.focus_col == FocusCol::Panes {
                 self.focus_col = FocusCol::Left;
+            }
+            if self.focused_pane != HUB_VIEW_SESSIONS {
+                self.focused_pane = HUB_VIEW_SESSIONS;
+                self.emit_action(HubAction::SetView {
+                    view: HUB_VIEW_SESSIONS,
+                });
             }
             return;
         }
@@ -2389,5 +2406,40 @@ mod tests {
         let bar_empty_x = ctrl.hit_map.panes_x1.saturating_sub(4);
         assert!(!ctrl.handle_click(bar_empty_x, bar_y, false));
         assert_eq!(ctrl.focus_col, FocusCol::Left);
+    }
+
+    #[test]
+    fn empty_host_focuses_sessions_and_skips_empty_inbox_and_panes() {
+        let mut snap = sample_snapshot(true, Some("inbox"));
+        snap.snapshot
+            .machines
+            .push(("empty".into(), "connected".into()));
+
+        let mut ctrl = HubController::new("inbox");
+        assert!(ctrl.apply_snapshot(snap));
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+        render_and_commit(&mut ctrl, 120, 24);
+
+        // Switching to a remote machine with 0 sessions and 0 inbox items focuses Sessions
+        // (`a  new session`) instead of leaving focus on empty Inbox.
+        assert!(ctrl.select_machine("empty"));
+        assert_eq!(ctrl.active_machine, "empty");
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+        assert!(ctrl.selected_key.is_empty());
+        render_and_commit(&mut ctrl, 120, 24);
+
+        // Empty Inbox and empty Panes remain unfocusable; `a` creates a session on `empty`.
+        assert!(!ctrl.toggle_section());
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(!ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+        assert!(ctrl.handle_char('a'));
+        assert_eq!(ctrl.mode, Mode::Prompt);
+        assert_eq!(
+            ctrl.prompt.as_ref().and_then(|p| p.machine.as_deref()),
+            Some("empty")
+        );
     }
 }

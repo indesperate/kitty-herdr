@@ -514,8 +514,10 @@ fn scroll_indicator_spans(
 }
 
 /// Split vertical inner height `avail` between the top (primary) and bottom (secondary) left boxes:
-/// - When everything fits, Bottom hugs its content (growing bottom-to-top) and Top absorbs spare height
-///   so the primary focused box never looks cramped.
+/// - When Top is empty and Bottom has items (or holds focus when both are empty, e.g. `ctrl+.`
+///   with an all-clear Inbox), Top hugs 1 compact slot and Bottom gets the remaining height.
+/// - Otherwise, when everything fits, Bottom hugs its content (growing bottom-to-top) and Top
+///   absorbs spare height so the primary focused box never looks cramped.
 /// - On overflow, Top gets priority while Bottom keeps at least 2 cards (6 rows when `avail >= 12`),
 ///   or grows further upward if Top does not need all remaining height (snapped to 3-row cards).
 fn split_left_heights(
@@ -523,11 +525,16 @@ fn split_left_heights(
     top_count: usize,
     bot_count: usize,
     use_caps: bool,
+    top_empty_yields: bool,
 ) -> (usize, usize) {
     if avail <= 1 {
         return (avail, 0);
     }
     let unit = if use_caps { 3 } else { 1 };
+    if top_count == 0 && (bot_count > 0 || top_empty_yields) {
+        let top_cap = unit.min(avail.saturating_sub(unit)).max(1);
+        return (top_cap, avail.saturating_sub(top_cap));
+    }
     let top_want = top_count.max(1) * unit;
     let bot_want = bot_count.max(1) * unit;
     if top_want + bot_want <= avail {
@@ -540,11 +547,7 @@ fn split_left_heights(
     } else {
         1
     };
-    let top_reserve = if top_count == 0 {
-        top_want
-    } else {
-        top_want.max(floor)
-    };
+    let top_reserve = top_want.max(floor);
     let bot_room = avail.saturating_sub(top_reserve);
     let raw_bot = bot_want.min(bot_room.max(floor));
     let bot_cap = if use_caps {
@@ -604,16 +607,17 @@ fn render_left_pane(
     } else {
         (sess_pairs.len(), prog_pairs.len())
     };
+    let top_empty_yields = ctrl.focused_pane != ctrl.top_pane;
 
     let (use_caps, top_cap, bot_cap) = if stacked {
         let avail = (left_box.height as usize) - 4;
         let use_caps = avail >= 6;
-        let (tc, bc) = split_left_heights(avail, top_count, bot_count, use_caps);
+        let (tc, bc) = split_left_heights(avail, top_count, bot_count, use_caps, top_empty_yields);
         (use_caps, tc, bc)
     } else {
         let body_h = left_box.height.saturating_sub(2) as usize;
         let avail = body_h.saturating_sub(1).max(1);
-        let (tc, bc) = split_left_heights(avail, top_count, bot_count, false);
+        let (tc, bc) = split_left_heights(avail, top_count, bot_count, false, top_empty_yields);
         (false, tc, bc)
     };
 
@@ -3581,28 +3585,109 @@ mod tests {
     fn left_split_grows_bottom_up_and_caps_bottom_at_two_cards_on_overflow() {
         // Spacious height avail=20 (3-row cards, floor=6 = 2 cards):
         // 1. Few items: Bottom hugs content (grows bottom-to-top), Top gets all spare height.
-        assert_eq!(split_left_heights(20, 1, 1, true), (17, 3));
-        assert_eq!(split_left_heights(20, 1, 2, true), (14, 6));
-        assert_eq!(split_left_heights(20, 1, 3, true), (11, 9));
-        assert_eq!(split_left_heights(20, 1, 4, true), (8, 12));
+        assert_eq!(split_left_heights(20, 1, 1, true, false), (17, 3));
+        assert_eq!(split_left_heights(20, 1, 2, true, false), (14, 6));
+        assert_eq!(split_left_heights(20, 1, 3, true, false), (11, 9));
+        assert_eq!(split_left_heights(20, 1, 4, true, false), (8, 12));
 
         // 2. Bottom overflows while Top has 1 item: Top keeps >= 2-card floor (8), Bottom gets 4 cards (12).
-        assert_eq!(split_left_heights(20, 1, 10, true), (8, 12));
-        //    Bottom overflows while Top is completely empty (0 items): Top drops to 5, Bottom gets 5 cards (15).
-        assert_eq!(split_left_heights(20, 0, 10, true), (5, 15));
+        assert_eq!(split_left_heights(20, 1, 10, true, false), (8, 12));
+        //    Empty Top yields to 1 compact slot (3) whenever Bottom has items (few or many)
+        //    or holds focus when both boxes are empty (`ctrl+.` on an empty host).
+        assert_eq!(split_left_heights(20, 0, 1, true, true), (3, 17));
+        assert_eq!(split_left_heights(20, 0, 2, true, true), (3, 17));
+        assert_eq!(split_left_heights(20, 0, 10, true, true), (3, 17));
+        assert_eq!(split_left_heights(20, 0, 0, true, true), (3, 17));
+        assert_eq!(split_left_heights(20, 0, 0, true, false), (17, 3));
 
         // 3. Both overflow: Top gets priority (14 = 4 cards), Bottom floored at 2 cards (6).
-        assert_eq!(split_left_heights(20, 10, 10, true), (14, 6));
-        assert_eq!(split_left_heights(20, 4, 10, true), (14, 6));
+        assert_eq!(split_left_heights(20, 10, 10, true, false), (14, 6));
+        assert_eq!(split_left_heights(20, 4, 10, true, false), (14, 6));
 
         // 4. Top overflows while Bottom has 1 item or is empty: Bottom takes only 3 rows, Top gets 17 (5 cards).
-        assert_eq!(split_left_heights(20, 10, 1, true), (17, 3));
-        assert_eq!(split_left_heights(20, 10, 0, true), (17, 3));
+        assert_eq!(split_left_heights(20, 10, 1, true, false), (17, 3));
+        assert_eq!(split_left_heights(20, 10, 0, true, false), (17, 3));
 
         // 5. Tight heights still preserve 3-row cards without shrinking to 1 line.
-        assert_eq!(split_left_heights(12, 10, 10, true), (6, 6));
-        assert_eq!(split_left_heights(9, 10, 10, true), (6, 3));
-        assert_eq!(split_left_heights(6, 10, 10, true), (3, 3));
+        assert_eq!(split_left_heights(12, 10, 10, true, false), (6, 6));
+        assert_eq!(split_left_heights(9, 10, 10, true, false), (6, 3));
+        assert_eq!(split_left_heights(6, 10, 10, true, false), (3, 3));
+        assert_eq!(split_left_heights(6, 0, 2, true, true), (3, 3));
+        assert_eq!(split_left_heights(5, 0, 2, false, true), (1, 4));
+    }
+
+    #[test]
+    fn ctrl_dot_with_empty_inbox_keeps_top_compact_and_focuses_sessions() {
+        let now_ms = 2_000_000_000u64;
+        let area = Rect::new(0, 0, 120, 24);
+
+        // 1. Empty Inbox + 2 Sessions: `ctrl+.` keeps Inbox compact on top (`✓ all clear`, 5 rows
+        //    total) and gives spare height + CYAN focus to Sessions below.
+        let snap_sessions = StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "session:alpha".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    title: "alpha".into(),
+                    session: "alpha".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:beta".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    title: "beta".into(),
+                    session: "beta".into(),
+                    ..Default::default()
+                },
+            ],
+            session_panes: HashMap::new(),
+            session_tabs: HashMap::new(),
+            machines: Vec::new(),
+            error: String::new(),
+            current_session: "alpha".into(),
+        };
+        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snap_sessions,
+            shown: true,
+            view: Some(HUB_VIEW_INBOX.into()),
+        });
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.selected_key, "session:alpha");
+
+        let mut buf = Buffer::empty(area);
+        let l1 = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        let div1 = l1.hit_map.left_div_y.expect("stacked left boxes");
+        // Compact empty top Inbox = 3 inner rows + 2 border rows = 5 rows -> bottom Sessions starts at y=5!
+        assert_eq!(div1, 5);
+        assert_eq!(buf[(0, 0)].fg, T::BORDER, "empty top Inbox must stay unfocused");
+        assert_eq!(buf[(0, div1)].fg, T::CYAN, "bottom Sessions must carry CYAN focus");
+        let top_txt = buf_text(&buf, Rect::new(0, 0, l1.hit_map.left_x1, div1));
+        assert!(top_txt.contains("all clear"), "expected all clear in compact top box: {top_txt:?}");
+
+        // 2. Completely empty host (0 Sessions, 0 Inbox): `ctrl+.` still keeps Inbox compact on top
+        //    and focuses bottom Sessions (`a  new session`) with CYAN border.
+        let snap_empty = StatusSnapshot::default();
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snap_empty,
+            shown: true,
+            view: Some(HUB_VIEW_INBOX.into()),
+        });
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl.selected_key.is_empty());
+
+        let mut buf_empty = Buffer::empty(area);
+        let l2 = render_frame_at(&mut buf_empty, area, &ctrl, now_ms, Instant::now());
+        let div2 = l2.hit_map.left_div_y.expect("stacked left boxes");
+        assert_eq!(div2, 5);
+        assert_eq!(buf_empty[(0, 0)].fg, T::BORDER);
+        assert_eq!(buf_empty[(0, div2)].fg, T::CYAN);
+        let bot_txt = buf_text(&buf_empty, Rect::new(0, div2, l2.hit_map.left_x1, 5));
+        assert!(bot_txt.contains("new session"), "expected new session hint in focused bottom box: {bot_txt:?}");
     }
 
     #[test]

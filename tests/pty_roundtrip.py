@@ -382,12 +382,15 @@ def test_hub(bin_path: str) -> None:
         # Press 'a', type 'new-sx', press raw Backspace (0x7f), press Enter -> emits `create` for 'new-s'.
         os.write(fd, b"anew-sx\x7f\x1b[13u")
         _, acts = read_osc_actions(fd, wait_count=1)
+        non_inspect = [
+            a for a in acts if a != {"action": "inspect", "window_id": None}
+        ]
         assert (
-            len(acts) == 1
-            and acts[0]["action"] == "create"
-            and acts[0]["session"] == "new-s"
+            len(non_inspect) == 1
+            and non_inspect[0]["action"] == "create"
+            and non_inspect[0]["session"] == "new-s"
         ), f"bad create: {acts!r}"
-        req_id = acts[0]["id"]
+        req_id = non_inspect[0]["id"]
 
         # Reply from Boss, then send Hidden + fresh shown snapshot on inbox view.
         os.write(fd, encode_hub_reply_dcs(req_id))
