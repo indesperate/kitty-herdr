@@ -18,9 +18,12 @@ import termios
 import time
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+REPO = TESTS_DIR.parent
+sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(REPO / "kitty"))
 
+from _bin import find_test_binary
 from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
@@ -30,7 +33,6 @@ from herdr.common import (
     encode_hub_snapshot_dcs,
     encode_toast_dcs,
 )
-from herdr.hub.manager import find_ui_binary
 
 OSC_RE = re.compile(rb"\x1b\]1337;SetUserVar=hc_act=([A-Za-z0-9+/=]+)\x07")
 
@@ -537,7 +539,7 @@ def test_toast(bin_path: str) -> None:
 
 
 def main() -> None:
-    bin_path = find_ui_binary()
+    bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
     test_bar(bin_path)
     print("  bar PTY roundtrip (clicks + status_notice + tab drag): OK")

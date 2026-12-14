@@ -23,9 +23,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-BIN = REPO_ROOT / "target" / "release" / "kitty-herdr"
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
+BIN = REPO_ROOT / "target" / "debug" / "kitty-herdr"
+sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "kitty"))
+
+from _bin import find_test_binary
 
 from herdr.common import SessionKey, encode_hub_snapshot_dcs
 from herdr.drop import parse_uri_list_paths, quote_paste_paths
@@ -881,7 +885,9 @@ def _test_first_launch_boot_sequences(sock: Path) -> None:
 
 
 def main() -> None:
-    assert BIN.is_file(), f"Build release binary first: {BIN}"
+    global BIN
+    BIN = find_test_binary(REPO_ROOT)
+    print(f"Testing daemon binary: {BIN}")
     with tempfile.TemporaryDirectory(prefix="kitty-herdr-daemon-e2e.") as td_str:
         td = Path(td_str)
         sock = td / "hc.sock"

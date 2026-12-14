@@ -728,5 +728,48 @@ class BarSplitAndToastTests(unittest.TestCase):
         engine._bar_bridge.schedule_push.assert_called_once_with(tm)
 
 
+class TestBinaryLocatorTests(unittest.TestCase):
+    def test_find_test_binary_prefers_override_then_newest_target_build(self) -> None:
+        import os
+        import tempfile
+
+        tests_dir = Path(__file__).resolve().parent
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        from _bin import find_test_binary
+
+        with tempfile.TemporaryDirectory() as td_str:
+            root = Path(td_str)
+            # 1. Empty target/ fails loudly instead of falling back to ~/.local/bin or PATH.
+            with self.assertRaises(FileNotFoundError):
+                find_test_binary(root, env={})
+
+            dbg = root / "target" / "debug" / "kitty-herdr"
+            rel = root / "target" / "release" / "kitty-herdr"
+            dbg.parent.mkdir(parents=True)
+            rel.parent.mkdir(parents=True)
+            dbg.write_text("#!/bin/sh\n", encoding="utf-8")
+            rel.write_text("#!/bin/sh\n", encoding="utf-8")
+            dbg.chmod(0o755)
+            rel.chmod(0o755)
+
+            # 2. Picks whichever of target/{debug,release}/kitty-herdr has newer mtime.
+            os.utime(dbg, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(rel, ns=(2_000_000_000, 2_000_000_000))
+            self.assertEqual(find_test_binary(root, env={}), rel)
+
+            os.utime(dbg, ns=(3_000_000_000, 3_000_000_000))
+            self.assertEqual(find_test_binary(root, env={}), dbg)
+
+            # 3. Explicit KITTY_HERDR_BIN override wins; invalid override fails loudly.
+            self.assertEqual(
+                find_test_binary(root, env={"KITTY_HERDR_BIN": str(rel)}), rel
+            )
+            with self.assertRaises(FileNotFoundError):
+                find_test_binary(
+                    root, env={"KITTY_HERDR_BIN": str(root / "missing")}
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

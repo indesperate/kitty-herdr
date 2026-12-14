@@ -74,8 +74,8 @@ ln -sfn "$PWD/kitty/launch_wrapper.py" ~/.config/kitty/launch_wrapper.py
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo build
 python3 -m unittest discover -s tests
-KITTY_HERDR_BIN="$PWD/target/release/kitty-herdr" python3 tests/pty_roundtrip.py
+python3 tests/pty_roundtrip.py
 python3 tests/daemon_roundtrip.py
 ```
