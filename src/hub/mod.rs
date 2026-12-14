@@ -37,6 +37,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                     layout.hit_map,
                     layout.sessions_scroll,
                     layout.inbox_scroll,
+                    layout.panes_scroll,
                     layout.inspected_window_id,
                 );
                 layout.cursor_xy

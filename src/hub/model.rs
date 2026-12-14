@@ -47,7 +47,6 @@ pub struct LeftRow {
     pub key: String,
     pub pane: &'static str, // HUB_VIEW_SESSIONS | HUB_VIEW_INBOX
     pub entry: StatusEntry,
-    pub digit: Option<usize>,
 }
 
 impl LeftRow {
@@ -91,7 +90,12 @@ pub struct HitMap {
     pub host_bar_y: Option<u16>,
     pub host_bar_h: u16,
     pub left_rows: HashMap<u16, usize>,
+    pub sessions_visible: Vec<String>,
+    pub inbox_visible: Vec<String>,
+    pub sessions_max_scroll: usize,
+    pub inbox_max_scroll: usize,
     pub tiles: Vec<Tile>,
+    pub panes_snap_ys: Vec<u16>,
     pub buttons: Vec<(u16, u16, u16, &'static str)>,
     pub delete_hits: Vec<DeleteHit>,
     pub left_x0: u16,
@@ -100,7 +104,7 @@ pub struct HitMap {
     pub panes_x1: u16,
     pub body_y0: u16,
     pub body_y1: u16,
-    pub inbox_div_y: Option<u16>,
+    pub left_div_y: Option<u16>,
     pub modal_rect: Option<Rect>,
     pub toast_rect: Option<Rect>,
 }
@@ -299,32 +303,45 @@ pub fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
     out
 }
 
-pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow> {
+pub fn other_left_pane(pane: &str) -> &'static str {
+    if pane == HUB_VIEW_INBOX {
+        HUB_VIEW_SESSIONS
+    } else {
+        HUB_VIEW_INBOX
+    }
+}
+
+pub fn build_left_rows(
+    snapshot: &StatusSnapshot,
+    machine: &str,
+    top_pane: &str,
+) -> Vec<LeftRow> {
     let mut rows = Vec::new();
-    let sess: Vec<&StatusEntry> = snapshot
+    let sess: Vec<LeftRow> = snapshot
         .entries
         .iter()
         .filter(|e| e.section == "session" && entry_machine(e) == machine)
-        .collect();
-    for (i, e) in sess.into_iter().enumerate() {
-        rows.push(LeftRow {
+        .map(|e| LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_SESSIONS,
             entry: e.clone(),
-            digit: if i < 9 { Some(i + 1) } else { None },
-        });
-    }
-    let progs: Vec<&StatusEntry> = primary_inbox_entries(snapshot)
+        })
+        .collect();
+    let progs: Vec<LeftRow> = primary_inbox_entries(snapshot)
         .into_iter()
         .filter(|e| entry_machine(e) == machine)
-        .collect();
-    for (i, e) in progs.into_iter().enumerate() {
-        rows.push(LeftRow {
+        .map(|e| LeftRow {
             key: e.key.clone(),
             pane: HUB_VIEW_INBOX,
             entry: e.clone(),
-            digit: if i < 9 { Some(i + 1) } else { None },
-        });
+        })
+        .collect();
+    if top_pane == HUB_VIEW_INBOX {
+        rows.extend(progs);
+        rows.extend(sess);
+    } else {
+        rows.extend(sess);
+        rows.extend(progs);
     }
     rows
 }

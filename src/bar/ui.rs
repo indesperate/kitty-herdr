@@ -692,7 +692,7 @@ fn allocate_tab_widths(
 
 /// Build the logical 1-row bar spans and interactive hit regions for `cols`.
 /// All pill builders, width budgeting, truncation, centering, and column math live here
-/// and are shared identically by both 1-row (`Buffer`) and 2-row (`OSC 66`) renderers.
+/// and are shared identically by both 1-row (`Buffer`) and 2-row attached-tab (`T::render_attached_tab_bar`) renderers.
 fn layout_bar(
     cols: usize,
     state: &BarState,
@@ -971,9 +971,8 @@ mod tests {
                     active: true,
                     status: "working".into(),
                     status_text: "50%".into(),
-                    zoomed: true,
                     needs_attention: false,
-                    layout: "splits".into(),
+                    layout: "stack".into(),
                     window_ids: vec![1, 2, 3],
                     ..Default::default()
                 },
@@ -1361,7 +1360,6 @@ mod tests {
                     title: "zoomed".into(),
                     active: false,
                     status: "error".into(),
-                    zoomed: true,
                     layout: "stack".into(),
                     window_ids: vec![6, 7, 8, 9],
                     ..Default::default()

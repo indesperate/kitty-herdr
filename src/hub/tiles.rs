@@ -13,7 +13,14 @@ pub struct Tile {
     pub session: String,
     pub digit: Option<usize>,
     pub rect: Rect,
+    pub layout_rect: Rect,
     pub is_active: bool,
+}
+
+impl Tile {
+    pub fn is_visible(&self) -> bool {
+        self.rect.width > 0 && self.rect.height > 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,14 +132,6 @@ fn height_units(node: &SplitNode) -> u16 {
             let (u1, u2) = (height_units(one), height_units(two));
             if *h { u1.max(u2) } else { u1 + u2 }
         }
-    }
-}
-
-fn block_height(units: u16, unit_h: u16) -> u16 {
-    if unit_h == 2 {
-        units.saturating_mul(3).saturating_sub(1)
-    } else {
-        units.saturating_mul(unit_h)
     }
 }
 
@@ -473,7 +472,7 @@ fn collect_ordered_leaves(node: &SplitNode, out: &mut Vec<String>) {
     }
 }
 
-/// Return pane `hc_id`s in the exact sequential tile order used by `render_tabs_tiles`.
+/// Return pane `hc_id`s in the exact sequential tile order used by `plan_tabs_tiles`.
 pub fn ordered_tile_hc_ids(
     tabs: &[TabInfo],
     panes_by_hc: &HashMap<String, StatusEntry>,
@@ -493,6 +492,7 @@ pub struct TileRenderParams<'a> {
     pub session: &'a str,
     pub detail_focus: bool,
     pub focus_idx: usize,
+    pub scroll_y: u16,
     pub hover_key: &'a str,
     pub hover_delete_key: Option<&'a str>,
     pub highlight_hc_id: &'a str,
@@ -507,19 +507,75 @@ pub struct TileDeleteHit {
 }
 
 #[derive(Default)]
-pub struct TileRenderOutput {
+pub struct PlannedPanes {
     pub tiles: Vec<Tile>,
-    pub delete_hits: Vec<TileDeleteHit>,
+    pub separators: Vec<u16>,
+    pub scroll_y: u16,
+    pub snap_ys: Vec<u16>,
+    pub has_above: bool,
+    pub has_below: bool,
 }
 
-/// Renders tab split tiles into `area`.
-pub fn render_tabs_tiles(
-    buf: &mut Buffer,
+struct PlannedTab {
+    start_y: u16,
+    end_y: u16,
+    sep_above_y: Option<u16>,
+    tile_range: std::ops::Range<usize>,
+}
+
+fn tile_visible_screen_rect(
+    tab: &PlannedTab,
+    lr: Rect,
     area: Rect,
-    params: &TileRenderParams<'_>,
-) -> TileRenderOutput {
+    scroll: u16,
+) -> Option<Rect> {
+    let view_top = scroll;
+    let view_bot = scroll.saturating_add(area.height);
+    let tab_h = tab.end_y.saturating_sub(tab.start_y);
+    if lr.height <= area.height {
+        let (y0, y1) = if tab_h <= area.height {
+            (tab.start_y, tab.end_y)
+        } else {
+            (lr.y, lr.bottom())
+        };
+        return (y0 >= view_top && y1 <= view_bot)
+            .then(|| Rect::new(lr.x, area.y + (lr.y - view_top), lr.width, lr.height));
+    }
+    if lr.bottom() > view_top && lr.y < view_bot {
+        let vis_y0 = lr.y.max(view_top);
+        let vis_y1 = lr.bottom().min(view_bot);
+        Some(Rect::new(
+            lr.x,
+            area.y + (vis_y0 - view_top),
+            lr.width,
+            vis_y1 - vis_y0,
+        ))
+    } else {
+        None
+    }
+}
+
+fn visible_tile_flags(
+    planned_tabs: &[PlannedTab],
+    raw_tiles: &[(StatusEntry, Rect, bool)],
+    area: Rect,
+    scroll: u16,
+) -> Vec<bool> {
+    let mut flags = vec![false; raw_tiles.len()];
+    for tab in planned_tabs {
+        for ti in tab.tile_range.clone() {
+            flags[ti] = tile_visible_screen_rect(tab, raw_tiles[ti].1, area, scroll).is_some();
+        }
+    }
+    flags
+}
+
+/// Plans full-height tab split tiles into a scrollable vertical strip for `area`,
+/// keeping 3-row rounded cards without shrinking to 1 line when full and assigning
+/// viewport-relative shortcut digits `1..=9` exclusively to visible tiles.
+pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPanes {
     if area.width < MIN_TILE_W || area.height == 0 || params.tabs.is_empty() {
-        return TileRenderOutput::default();
+        return PlannedPanes::default();
     }
     let prepared: Vec<(&TabInfo, SplitNode, u16)> = params
         .tabs
@@ -531,110 +587,235 @@ pub fn render_tabs_tiles(
         })
         .collect();
     if prepared.is_empty() {
-        return TileRenderOutput::default();
+        return PlannedPanes::default();
     }
 
-    let sep_rows = (prepared.len() as u16).saturating_sub(1);
-    let mut unit_h = 1u16;
-    for cand in [3u16, 2, 1] {
-        let need: u16 = prepared
-            .iter()
-            .map(|(_, _, u)| block_height(*u, cand))
-            .sum::<u16>()
-            + sep_rows;
-        if need <= area.height {
-            unit_h = cand;
-            break;
-        }
-    }
-    let use_caps = unit_h == 3;
+    let use_caps = area.height >= 3;
+    let unit_h: u16 = if use_caps { 3 } else { 1 };
 
-    let mut tiles: Vec<Tile> = Vec::new();
-    let mut delete_hits: Vec<TileDeleteHit> = Vec::new();
-    let mut seq = 0usize;
-    let mut cur_y = 0u16;
-    let total_tabs = prepared.len();
+    let mut planned_tabs: Vec<PlannedTab> = Vec::with_capacity(prepared.len());
+    let mut raw_tiles: Vec<(StatusEntry, Rect, bool)> = Vec::new();
+    let mut cand_snaps: Vec<u16> = Vec::new();
+    let mut cur_y: u16 = 0;
 
     for (idx, (tab, tree, units)) in prepared.into_iter().enumerate() {
-        if cur_y >= area.height {
-            break;
-        }
-        if idx > 0 {
-            if cur_y + 2 > area.height {
-                break;
-            }
-            T::render_spans(
-                buf,
-                area.x,
-                area.y + cur_y,
-                area.width,
-                vec![T::span_fg("─".repeat(area.width as usize), T::SURFACE0)],
-                None,
-            );
-            cur_y += 1;
-        }
-
-        let want_h = block_height(units, unit_h);
-        let remaining_tabs = (total_tabs - idx - 1) as u16;
-        let max_h = area
-            .height
-            .saturating_sub(cur_y + remaining_tabs * 2)
-            .max(1);
-        let block_h = want_h.min(max_h).max(1);
-
+        let sep_above_y = if idx > 0 {
+            let sy = cur_y;
+            cur_y = cur_y.saturating_add(1);
+            Some(sy)
+        } else {
+            None
+        };
+        let tab_start = cur_y;
+        let block_h = units.saturating_mul(unit_h).max(1);
         let mut rects: Vec<(String, Rect)> = Vec::new();
         layout_tree(
             &tree,
-            Rect::new(area.x, area.y + cur_y, area.width, block_h),
+            Rect::new(area.x, tab_start, area.width, block_h),
             &mut rects,
             use_caps,
         );
-
-        for (hc_id, rect) in rects {
+        let start_ti = raw_tiles.len();
+        for (hc_id, layout_rect) in rects {
             let Some(pane) = params.panes_by_hc.get(&hc_id) else {
                 continue;
             };
-            let ti = seq;
-            seq += 1;
-            let tile = Tile {
+            raw_tiles.push((pane.clone(), layout_rect, hc_id == tab.active_hc_id));
+        }
+        let end_ti = raw_tiles.len();
+        if end_ti == start_ti {
+            continue;
+        }
+        cand_snaps.push(tab_start);
+        if block_h > area.height {
+            for (_, lr, _) in &raw_tiles[start_ti..end_ti] {
+                cand_snaps.push(lr.y);
+            }
+        }
+        cur_y = cur_y.saturating_add(block_h);
+        planned_tabs.push(PlannedTab {
+            start_y: tab_start,
+            end_y: cur_y,
+            sep_above_y,
+            tile_range: start_ti..end_ti,
+        });
+    }
+
+    if raw_tiles.is_empty() {
+        return PlannedPanes::default();
+    }
+
+    cand_snaps.sort_unstable();
+    cand_snaps.dedup();
+
+    // Keep only snap stops that reveal at least one tile not already visible at the previous stop.
+    let mut valid_snaps: Vec<u16> = Vec::new();
+    let mut prev_flags: Vec<bool> = Vec::new();
+    for s in cand_snaps {
+        let flags = visible_tile_flags(&planned_tabs, &raw_tiles, area, s);
+        if valid_snaps.is_empty()
+            || flags.iter().zip(prev_flags.iter()).any(|(&now, &was)| now && !was)
+        {
+            valid_snaps.push(s);
+            prev_flags = flags;
+        }
+    }
+    if valid_snaps.is_empty() {
+        valid_snaps.push(0);
+    }
+    let max_scroll = *valid_snaps.last().unwrap_or(&0);
+
+    let mut scroll = valid_snaps
+        .iter()
+        .copied()
+        .rev()
+        .find(|&s| s <= params.scroll_y.min(max_scroll))
+        .unwrap_or(0);
+
+    if params.detail_focus {
+        let fi = params.focus_idx.min(raw_tiles.len() - 1);
+        let tab = planned_tabs
+            .iter()
+            .find(|t| t.tile_range.contains(&fi))
+            .unwrap();
+        let lr = raw_tiles[fi].1;
+        let is_vis = |s: u16| tile_visible_screen_rect(tab, lr, area, s).is_some();
+        if !is_vis(scroll) {
+            let target_y = if tab.end_y.saturating_sub(tab.start_y) <= area.height {
+                tab.start_y
+            } else {
+                lr.y
+            };
+            if target_y < scroll {
+                // Scrolling up: prefer the largest valid snap <= target_y where the tile is visible.
+                if let Some(s) = valid_snaps
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&s| s <= target_y && is_vis(s))
+                    .or_else(|| valid_snaps.iter().copied().find(|&s| is_vis(s)))
+                {
+                    scroll = s;
+                }
+            } else {
+                // Scrolling down: prefer the smallest valid snap where the tile is visible.
+                if let Some(s) = valid_snaps.iter().copied().find(|&s| is_vis(s)) {
+                    scroll = s;
+                }
+            }
+        }
+    }
+
+    let mut tiles: Vec<Tile> = Vec::with_capacity(raw_tiles.len());
+    let mut tab_has_visible: Vec<bool> = vec![false; planned_tabs.len()];
+    let mut vis_seq = 0usize;
+    let mut has_above = false;
+    let mut has_below = false;
+    let view_top = scroll;
+    let view_bot = scroll.saturating_add(area.height);
+
+    for (tab_idx, tab) in planned_tabs.iter().enumerate() {
+        for ti in tab.tile_range.clone() {
+            let (ref pane, layout_rect, is_active) = raw_tiles[ti];
+            let screen_rect = tile_visible_screen_rect(tab, layout_rect, area, scroll);
+            let digit = if screen_rect.is_some() {
+                tab_has_visible[tab_idx] = true;
+                vis_seq += 1;
+                (vis_seq <= 9).then_some(vis_seq)
+            } else {
+                if layout_rect.y < view_top {
+                    has_above = true;
+                }
+                if layout_rect.bottom() > view_bot {
+                    has_below = true;
+                }
+                None
+            };
+            tiles.push(Tile {
                 key: pane.key.clone(),
                 entry: pane.clone(),
                 session: params.session.to_owned(),
-                digit: if seq <= 9 { Some(seq) } else { None },
-                rect,
-                is_active: hc_id == tab.active_hc_id,
-            };
-            let is_focused = params.detail_focus && ti == params.focus_idx;
-            let is_hovered = tile.key == params.hover_key;
-            let delete_hovered = params.hover_delete_key == Some(tile.key.as_str());
-            let is_current =
-                !params.highlight_hc_id.is_empty() && tile.entry.hc_id == params.highlight_hc_id;
-            if let Some((y, x0, x1)) = draw_tile(
-                buf,
-                &tile,
-                params.detail_focus,
-                is_focused,
-                is_hovered,
-                delete_hovered,
-                is_current,
-                params.frame,
-            ) {
-                delete_hits.push(TileDeleteHit {
-                    y,
-                    x0,
-                    x1,
-                    key: tile.key.clone(),
-                });
-            }
-            tiles.push(tile);
+                digit,
+                rect: screen_rect.unwrap_or_default(),
+                layout_rect,
+                is_active,
+            });
         }
-        cur_y += block_h;
     }
 
-    TileRenderOutput {
-        tiles,
-        delete_hits,
+    let first_vis_tab = tab_has_visible.iter().position(|&v| v);
+    let last_vis_tab = tab_has_visible.iter().rposition(|&v| v);
+    let mut separators: Vec<u16> = Vec::new();
+    if let (Some(first), Some(last)) = (first_vis_tab, last_vis_tab) {
+        for (tab_idx, tab) in planned_tabs.iter().enumerate() {
+            if tab_idx > first
+                && tab_idx <= last
+                && let Some(sy) = tab.sep_above_y
+                && sy >= view_top
+                && sy < view_bot
+            {
+                separators.push(area.y + (sy - view_top));
+            }
+        }
     }
+
+    PlannedPanes {
+        tiles,
+        separators,
+        scroll_y: scroll,
+        snap_ys: valid_snaps,
+        has_above,
+        has_below,
+    }
+}
+
+/// Renders a pre-planned `PlannedPanes` layout into `buf` and returns interactive delete hitboxes.
+pub fn draw_planned_tiles(
+    buf: &mut Buffer,
+    area: Rect,
+    plan: &PlannedPanes,
+    params: &TileRenderParams<'_>,
+) -> Vec<TileDeleteHit> {
+    for &sep_y in &plan.separators {
+        T::render_spans(
+            buf,
+            area.x,
+            sep_y,
+            area.width,
+            vec![T::span_fg("─".repeat(area.width as usize), T::SURFACE0)],
+            None,
+        );
+    }
+
+    let mut delete_hits: Vec<TileDeleteHit> = Vec::new();
+    for (ti, tile) in plan.tiles.iter().enumerate() {
+        if !tile.is_visible() {
+            continue;
+        }
+        let is_focused = params.detail_focus && ti == params.focus_idx;
+        let is_hovered = tile.key == params.hover_key;
+        let delete_hovered = params.hover_delete_key == Some(tile.key.as_str());
+        let is_current =
+            !params.highlight_hc_id.is_empty() && tile.entry.hc_id == params.highlight_hc_id;
+        if let Some((y, x0, x1)) = draw_tile(
+            buf,
+            tile,
+            params.detail_focus,
+            is_focused,
+            is_hovered,
+            delete_hovered,
+            is_current,
+            params.frame,
+        ) {
+            delete_hits.push(TileDeleteHit {
+                y,
+                x0,
+                x1,
+                key: tile.key.clone(),
+            });
+        }
+    }
+    delete_hits
 }
 
 fn interval_gap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
@@ -649,11 +830,12 @@ fn interval_gap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
 
 pub fn spatial_move(tiles: &[Tile], cur_idx: usize, dir: Dir, nav_x: f64) -> Option<usize> {
     let cur = tiles.get(cur_idx)?;
+    let cur_r = cur.layout_rect;
     let (cx0, cy0, cx1, cy1) = (
-        cur.rect.x as f64,
-        cur.rect.y as f64,
-        cur.rect.right() as f64,
-        cur.rect.bottom() as f64,
+        cur_r.x as f64,
+        cur_r.y as f64,
+        cur_r.right() as f64,
+        cur_r.bottom() as f64,
     );
     let cy = (cy0 + cy1) / 2.0;
 
@@ -662,11 +844,12 @@ pub fn spatial_move(tiles: &[Tile], cur_idx: usize, dir: Dir, nav_x: f64) -> Opt
         if idx == cur_idx {
             continue;
         }
+        let tr = t.layout_rect;
         let (tx0, ty0, tx1, ty1) = (
-            t.rect.x as f64,
-            t.rect.y as f64,
-            t.rect.right() as f64,
-            t.rect.bottom() as f64,
+            tr.x as f64,
+            tr.y as f64,
+            tr.right() as f64,
+            tr.bottom() as f64,
         );
         let rcx = (tx0 + tx1) / 2.0;
         let rcy = (ty0 + ty1) / 2.0;
@@ -724,6 +907,7 @@ mod tests {
             session: String::new(),
             digit: None,
             rect: Rect::new(x, y, w, h),
+            layout_rect: Rect::new(x, y, w, h),
             is_active: false,
         };
         let tiles = vec![
@@ -814,5 +998,229 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_pane_tile_label(&id_only, true, 24), "t7");
+    }
+
+    #[test]
+    fn panes_scroll_keeps_full_3row_cards_and_viewport_digits() {
+        let mut panes_by_hc = HashMap::new();
+        let mut tabs = Vec::new();
+        for i in 1..=8 {
+            let id = format!("t{i}");
+            panes_by_hc.insert(
+                id.clone(),
+                StatusEntry {
+                    key: format!("pane:{id}"),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: format!("tab-{i}"),
+                    session: "dev".into(),
+                    hc_id: id.clone(),
+                    ..Default::default()
+                },
+            );
+            tabs.push(TabInfo {
+                panes: vec![id.clone()],
+                active_hc_id: id,
+                splits: None,
+            });
+        }
+
+        // Height = 15 fits exactly 4 full 3-row tabs + 3 1-row separators (4*3 + 3 = 15).
+        let area = Rect::new(0, 0, 32, 15);
+        let mk_params = |focus_idx: usize, scroll_y: u16, detail_focus: bool| TileRenderParams {
+            tabs: &tabs,
+            panes_by_hc: &panes_by_hc,
+            session: "dev",
+            detail_focus,
+            focus_idx,
+            scroll_y,
+            hover_key: "",
+            hover_delete_key: None,
+            highlight_hc_id: "",
+            frame: 0,
+        };
+
+        // 1. At scroll 0: tabs 1..=4 render at full 3-row height (never shrunk to 1 line),
+        //    with digits 1..=4; tabs 5..=8 are off-screen with digit None.
+        let p0 = mk_params(0, 0, true);
+        let plan0 = plan_tabs_tiles(area, &p0);
+        assert!(!plan0.has_above && plan0.has_below);
+        assert_eq!(plan0.scroll_y, 0);
+        assert_eq!(plan0.separators, vec![3, 7, 11]);
+        let mut buf0 = Buffer::empty(area);
+        draw_planned_tiles(&mut buf0, area, &plan0, &p0);
+        assert_eq!(plan0.tiles.len(), 8);
+        for i in 0..4 {
+            assert_eq!(plan0.tiles[i].rect.height, 3, "tile {i} must stay 3 rows");
+            assert_eq!(plan0.tiles[i].digit, Some(i + 1));
+            assert_eq!(
+                buf0[(plan0.tiles[i].rect.x, plan0.tiles[i].rect.y)].symbol(),
+                T::VG_CAP_TL.to_string()
+            );
+        }
+        for tile in &plan0.tiles[4..8] {
+            assert_eq!(tile.rect.height, 0);
+            assert_eq!(tile.digit, None);
+        }
+
+        // 2. spatial_move navigates from visible tile 3 down into off-screen tile 4.
+        let nav_x =
+            (plan0.tiles[3].layout_rect.x + plan0.tiles[3].layout_rect.right()) as f64 / 2.0;
+        assert_eq!(spatial_move(&plan0.tiles, 3, Dir::Down, nav_x), Some(4));
+
+        // 3. Focusing tile 4 (tab 5) scrolls cleanly to show tabs 2..=5 with viewport digits 1..=4.
+        let p1 = mk_params(4, plan0.scroll_y, true);
+        let plan1 = plan_tabs_tiles(area, &p1);
+        assert!(plan1.has_above && plan1.has_below);
+        assert_eq!(plan1.scroll_y, 4);
+        let mut buf1 = Buffer::empty(area);
+        draw_planned_tiles(&mut buf1, area, &plan1, &p1);
+        assert_eq!(plan1.tiles[0].digit, None);
+        assert_eq!(plan1.tiles[0].rect.height, 0);
+        for (vis_idx, ti) in (1..=4).enumerate() {
+            assert_eq!(plan1.tiles[ti].rect.height, 3);
+            assert_eq!(plan1.tiles[ti].digit, Some(vis_idx + 1));
+        }
+        assert_eq!(plan1.tiles[5].digit, None);
+
+        // 4. Focusing last tile (tab 8) scrolls to bottom showing tabs 5..=8 with digits 1..=4.
+        let p2 = mk_params(7, plan1.scroll_y, true);
+        let plan2 = plan_tabs_tiles(area, &p2);
+        assert!(plan2.has_above && !plan2.has_below);
+        assert_eq!(plan2.scroll_y, 16);
+        let mut buf2 = Buffer::empty(area);
+        draw_planned_tiles(&mut buf2, area, &plan2, &p2);
+        for (vis_idx, ti) in (4..8).enumerate() {
+            assert_eq!(plan2.tiles[ti].rect.height, 3);
+            assert_eq!(plan2.tiles[ti].digit, Some(vis_idx + 1));
+        }
+    }
+
+    #[test]
+    fn panes_scroll_handles_mixed_height_tabs_and_tall_single_tab() {
+        // Part A: Mixed 1-unit and 2-unit tabs (heights 3, 6, 6 with 1-row separators) in 10-row viewport.
+        let mut panes_by_hc = HashMap::new();
+        for id in ["a", "b1", "b2", "c1", "c2"] {
+            panes_by_hc.insert(
+                id.to_owned(),
+                StatusEntry {
+                    key: format!("pane:{id}"),
+                    section: "pane".into(),
+                    title: id.into(),
+                    session: "dev".into(),
+                    hc_id: id.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let vsplit = |x: &str, y: &str| {
+            Some(SplitNode::Branch {
+                h: false,
+                bias: 0.5,
+                one: Box::new(SplitNode::Leaf(x.into())),
+                two: Box::new(SplitNode::Leaf(y.into())),
+            })
+        };
+        let tabs = vec![
+            TabInfo {
+                panes: vec!["a".into()],
+                active_hc_id: "a".into(),
+                splits: None,
+            },
+            TabInfo {
+                panes: vec!["b1".into(), "b2".into()],
+                active_hc_id: "b1".into(),
+                splits: vsplit("b1", "b2"),
+            },
+            TabInfo {
+                panes: vec!["c1".into(), "c2".into()],
+                active_hc_id: "c1".into(),
+                splits: vsplit("c1", "c2"),
+            },
+        ];
+
+        let area = Rect::new(0, 0, 30, 10);
+        // At scroll 0: Tab 0 (0..3) + Sep (3) + Tab 1 (4..10) fit cleanly; Tab 2 (11..17) hidden.
+        let params0 = TileRenderParams {
+            tabs: &tabs,
+            panes_by_hc: &panes_by_hc,
+            session: "dev",
+            detail_focus: true,
+            focus_idx: 0,
+            scroll_y: 0,
+            hover_key: "",
+            hover_delete_key: None,
+            highlight_hc_id: "",
+            frame: 0,
+        };
+        let plan0 = plan_tabs_tiles(area, &params0);
+        assert_eq!(plan0.snap_ys, vec![0, 11], "deduplicated snaps skip redundant mid stop");
+        assert_eq!(plan0.tiles[0].digit, Some(1));
+        assert_eq!(plan0.tiles[1].digit, Some(2));
+        assert_eq!(plan0.tiles[2].digit, Some(3));
+        assert_eq!(plan0.tiles[3].digit, None);
+        assert_eq!(plan0.tiles[4].digit, None);
+
+        // Focusing c1 (idx 3) scrolls cleanly to y=11 so BOTH c1 and c2 render at height 3.
+        let params1 = TileRenderParams {
+            focus_idx: 3,
+            ..params0
+        };
+        let plan1 = plan_tabs_tiles(area, &params1);
+        assert_eq!(plan1.scroll_y, 11);
+        assert_eq!(plan1.tiles[3].rect.height, 3);
+        assert_eq!(plan1.tiles[4].rect.height, 3);
+        assert_eq!(plan1.tiles[3].digit, Some(1));
+        assert_eq!(plan1.tiles[4].digit, Some(2));
+
+        // Part B: Single tall tab with 6 vertically stacked panes (18 rows) in a 10-row viewport.
+        let mut tall_panes = HashMap::new();
+        let mut ids = Vec::new();
+        for i in 1..=6 {
+            let id = format!("v{i}");
+            tall_panes.insert(
+                id.clone(),
+                StatusEntry {
+                    key: format!("pane:{id}"),
+                    section: "pane".into(),
+                    title: id.clone(),
+                    session: "dev".into(),
+                    hc_id: id.clone(),
+                    ..Default::default()
+                },
+            );
+            ids.push(id);
+        }
+        let mut tree = SplitNode::Leaf(ids[5].clone());
+        for id in ids[..5].iter().rev() {
+            tree = SplitNode::Branch {
+                h: false,
+                bias: 0.5,
+                one: Box::new(SplitNode::Leaf(id.clone())),
+                two: Box::new(tree),
+            };
+        }
+        let tall_tabs = vec![TabInfo {
+            panes: ids,
+            active_hc_id: "v1".into(),
+            splits: Some(tree),
+        }];
+        let p_tall = TileRenderParams {
+            tabs: &tall_tabs,
+            panes_by_hc: &tall_panes,
+            session: "dev",
+            detail_focus: true,
+            focus_idx: 5,
+            scroll_y: 0,
+            hover_key: "",
+            hover_delete_key: None,
+            highlight_hc_id: "",
+            frame: 0,
+        };
+        let plan_tall = plan_tabs_tiles(area, &p_tall);
+        assert_eq!(plan_tall.tiles[5].rect.height, 3);
+        assert_eq!(plan_tall.tiles[5].digit, Some(3));
+        assert_eq!(plan_tall.tiles[3].digit, Some(1));
+        assert_eq!(plan_tall.tiles[4].digit, Some(2));
     }
 }

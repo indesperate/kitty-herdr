@@ -337,7 +337,6 @@ class BarBridge:
                 "active": tab is active_tab,
                 "status": status,
                 "status_text": status_text,
-                "zoomed": layout_name == "stack",
                 "needs_attention": bool(getattr(tab, "needs_attention", False)),
                 "layout": layout_name,
                 "window_ids": main_wids,

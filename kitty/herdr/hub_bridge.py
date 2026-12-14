@@ -526,9 +526,6 @@ class HubBridge:
             if self._start_async_hub_mutation(hub_wid, req_id, payload):
                 return
             self.handle_hub_action({**payload, "hub_window_id": hub_wid})
-        except RECOVERABLE_ERRORS as exc:
-            self._fail_async_hub_action(hub_wid, req_id, action, exc)
-            return
         except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
             self._fail_async_hub_action(hub_wid, req_id, action, exc)
             return

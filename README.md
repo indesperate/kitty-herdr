@@ -5,8 +5,8 @@ Kitty terminal integration and native Rust Hub / Dock Bar / Toast TUI for [`herd
 ## Architecture
 
 - **Native Rust binary (`src/`, `kitty-herdr`)** — single compiled binary built on `ratatui`, `crossterm`, `vte`, and `tui-input`, embedding the full Kitty config (`kitty.conf`, `conf.d/*.conf`) and Boss adapter so one install keeps everything in lockstep.
-  - `kitty-herdr bar` — 2-row `os-window-dock` session, tab, and status bar (Kitty `OSC 66` vertically centered text & `2×1` icons).
-  - `kitty-herdr hub [--view inbox|sessions]` — floating 3-column Hub overlay of independent rounded glass boxes (row-0 Host Bar, stacked Sessions + Inbox, split-pane tiles, live ANSI Peek, and centered floating prompt/confirm modals) with native Kitty `--type=overlay` Peek (`p` attaches directly over the Hub).
+  - `kitty-herdr bar` — 2-row `os-window-dock` session, tab, and status bar (browser-style attached tabs via custom `fmt=vg` vector caps, orbital spinners, donut progress rings, and split-map glyphs).
+  - `kitty-herdr hub [--view inbox|sessions]` — floating 3-column Hub overlay of independent rounded glass boxes (row-0 Host Bar, entry-ordered stacked Sessions + Inbox, scrollable split-pane tiles, live ANSI Peek, and centered floating prompt/confirm modals) with native Kitty `--type=overlay` Peek (`p` attaches directly over the Hub).
   - `kitty-herdr toast` — bottom-right floating attention toast card (`blocked` / `error` / `done`) that never steals focus, auto-hides, and supports click-to-jump / right-click-to-dismiss at 0% idle CPU.
   - `kitty-herdr launch-pane` — creates a remote terminal in the child PTY over a one-shot connection, then execs `hc attach` without blocking Kitty’s GUI thread.
   - `kitty-herdr daemon` — Boss sidecar owning the long-lived framed `herdr-core` Unix socket (Tokio event loop, credit flow control, reconnect/auto-start), event tracking, `kitty-sessions` CAS document store, detached snapshot cache, attention routing (`next_attention`), and `StatusSnapshot` builder (sharing wire types directly with `hub`, `bar`, and `toast`).

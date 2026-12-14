@@ -1,12 +1,15 @@
 use crate::hub::ansi::parse_ansi_line;
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, ConfirmState, DELETE_MIN_W, DELETE_RESERVE_W, DeleteHit,
-    DeleteTarget, FocusCol, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode, PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
+    DeleteTarget, FocusCol, HUB_MIN_ROWS, HitMap, LeftRow, MACHINE_LOCAL, MachineItem, Mode,
+    PromptKind, PromptState, actions_for, build_machine_items, counts_from_primary,
     find_session_entry, frame_colors, highest_status, host_visual, primary_inbox_entries,
     sub_agents_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
-use crate::hub::tiles::{TileRenderParams, ordered_tile_hc_ids, render_tabs_tiles};
+use crate::hub::tiles::{
+    TileRenderParams, draw_planned_tiles, ordered_tile_hc_ids, plan_tabs_tiles,
+};
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, collapse_ws, now_epoch_ms,
 };
@@ -19,6 +22,7 @@ pub struct FrameLayout {
     pub hit_map: HitMap,
     pub sessions_scroll: usize,
     pub inbox_scroll: usize,
+    pub panes_scroll: u16,
     pub cursor_xy: Option<(u16, u16)>,
     pub inspected_window_id: Option<i64>,
 }
@@ -495,6 +499,62 @@ fn render_host_bar(
     }
 }
 
+fn scroll_indicator_spans(
+    has_above: bool,
+    has_below: bool,
+    focused: bool,
+) -> Vec<Span<'static>> {
+    let txt = match (has_above, has_below) {
+        (true, true) => "↑↓",
+        (true, false) => "↑",
+        (false, true) => "↓",
+        (false, false) => return Vec::new(),
+    };
+    vec![T::span_fg(txt, if focused { T::SUB0 } else { T::OV1 })]
+}
+
+/// Split vertical inner height `avail` between the top (primary) and bottom (secondary) left boxes:
+/// - When everything fits, Bottom hugs its content (growing bottom-to-top) and Top absorbs spare height
+///   so the primary focused box never looks cramped.
+/// - On overflow, Top gets priority while Bottom keeps at least 2 cards (6 rows when `avail >= 12`),
+///   or grows further upward if Top does not need all remaining height (snapped to 3-row cards).
+fn split_left_heights(
+    avail: usize,
+    top_count: usize,
+    bot_count: usize,
+    use_caps: bool,
+) -> (usize, usize) {
+    if avail <= 1 {
+        return (avail, 0);
+    }
+    let unit = if use_caps { 3 } else { 1 };
+    let top_want = top_count.max(1) * unit;
+    let bot_want = bot_count.max(1) * unit;
+    if top_want + bot_want <= avail {
+        return (avail - bot_want, bot_want);
+    }
+    let floor = if use_caps {
+        if avail >= 12 { 6 } else { 3 }
+    } else if avail >= 4 {
+        2
+    } else {
+        1
+    };
+    let top_reserve = if top_count == 0 {
+        top_want
+    } else {
+        top_want.max(floor)
+    };
+    let bot_room = avail.saturating_sub(top_reserve);
+    let raw_bot = bot_want.min(bot_room.max(floor));
+    let bot_cap = if use_caps {
+        ((raw_bot / 3) * 3).clamp(3, avail.saturating_sub(3).max(3))
+    } else {
+        raw_bot.clamp(1, avail - 1)
+    };
+    (avail.saturating_sub(bot_cap), bot_cap)
+}
+
 fn render_left_pane(
     buf: &mut Buffer,
     left_box: Rect,
@@ -517,6 +577,8 @@ fn render_left_pane(
         .filter(|(_, r)| r.pane == HUB_VIEW_INBOX)
         .collect();
 
+    let inbox_on_top = ctrl.top_pane == HUB_VIEW_INBOX;
+
     let in_sessions = ctrl.focused_pane == HUB_VIEW_SESSIONS;
     let left_active = ctrl.focus_col == FocusCol::Left;
     let sess_icon_col = if fc.f_sessions {
@@ -537,47 +599,67 @@ fn render_left_pane(
     let inner_x = left_box.x + 1;
     let inner_w = left_box.width.saturating_sub(2);
     let stacked = left_box.height >= 6;
+    let (top_count, bot_count) = if inbox_on_top {
+        (prog_pairs.len(), sess_pairs.len())
+    } else {
+        (sess_pairs.len(), prog_pairs.len())
+    };
 
-    let (use_caps, s_cap, p_cap, sess_area, inbox_area) = if stacked {
+    let (use_caps, top_cap, bot_cap) = if stacked {
         let avail = (left_box.height as usize) - 4;
         let use_caps = avail >= 6;
-        let (s_want, p_want) = if use_caps {
-            (
-                if sess_pairs.is_empty() {
-                    3
-                } else {
-                    sess_pairs.len() * 3
-                },
-                if prog_pairs.is_empty() {
-                    2
-                } else {
-                    prog_pairs.len() * 3
-                },
-            )
-        } else {
-            (sess_pairs.len().max(1), prog_pairs.len().max(1))
-        };
-        let (s_cap, p_cap) = if s_want + p_want <= avail {
-            (s_want, avail - s_want)
-        } else {
-            let mut sc = s_want
-                .min(s_want.min(avail / 2).max(avail.saturating_sub(p_want)))
-                .clamp(1, avail - 1);
-            if use_caps && sc >= 3 {
-                let snapped = (sc / 3) * 3;
-                if snapped >= 3 && avail - snapped >= 1 {
-                    sc = snapped;
-                }
-            }
-            (sc, avail - sc)
-        };
-        let sess_box = Rect::new(left_box.x, left_box.y, left_box.width, s_cap as u16 + 2);
-        let inbox_box = Rect::new(
+        let (tc, bc) = split_left_heights(avail, top_count, bot_count, use_caps);
+        (use_caps, tc, bc)
+    } else {
+        let body_h = left_box.height.saturating_sub(2) as usize;
+        let avail = body_h.saturating_sub(1).max(1);
+        let (tc, bc) = split_left_heights(avail, top_count, bot_count, false);
+        (false, tc, bc)
+    };
+
+    let (s_cap, p_cap) = if inbox_on_top {
+        (bot_cap, top_cap)
+    } else {
+        (top_cap, bot_cap)
+    };
+    let (s_card_h, s_vis) = card_layout(s_cap, use_caps);
+    let (p_card_h, p_vis) = card_layout(p_cap, use_caps);
+
+    let sel_s = sess_pairs
+        .iter()
+        .position(|(_, r)| r.key == ctrl.selected_key);
+    let sel_p = prog_pairs
+        .iter()
+        .position(|(_, r)| r.key == ctrl.selected_key);
+    let s_scr = clamp_scroll(sel_s, ctrl.sessions_scroll, sess_pairs.len(), s_vis);
+    let i_scr = clamp_scroll(sel_p, ctrl.inbox_scroll, prog_pairs.len(), p_vis);
+    hit_map.sessions_max_scroll = sess_pairs.len().saturating_sub(s_vis);
+    hit_map.inbox_max_scroll = prog_pairs.len().saturating_sub(p_vis);
+
+    let sess_scroll_hint = scroll_indicator_spans(
+        s_scr > 0,
+        s_scr + s_vis < sess_pairs.len(),
+        fc.f_sessions,
+    );
+    let inbox_scroll_hint = scroll_indicator_spans(
+        i_scr > 0,
+        i_scr + p_vis < prog_pairs.len(),
+        fc.f_inbox,
+    );
+
+    let (sess_area, inbox_area) = if stacked {
+        let top_box = Rect::new(left_box.x, left_box.y, left_box.width, top_cap as u16 + 2);
+        let bot_box = Rect::new(
             left_box.x,
-            sess_box.bottom(),
+            top_box.bottom(),
             left_box.width,
-            left_box.height - sess_box.height,
+            left_box.height - top_box.height,
         );
+        let (sess_box, inbox_box) = if inbox_on_top {
+            (bot_box, top_box)
+        } else {
+            (top_box, bot_box)
+        };
         T::draw_glass_frame(
             buf,
             sess_box,
@@ -588,7 +670,7 @@ fn render_left_pane(
                 None,
                 in_sessions,
             )],
-            Vec::new(),
+            sess_scroll_hint,
             None,
         );
         T::draw_glass_frame(
@@ -601,14 +683,11 @@ fn render_left_pane(
                 None,
                 !in_sessions,
             )],
-            Vec::new(),
+            inbox_scroll_hint,
             None,
         );
-        hit_map.inbox_div_y = Some(inbox_box.y);
+        hit_map.left_div_y = Some(bot_box.y);
         (
-            use_caps,
-            s_cap,
-            p_cap,
             Rect::new(inner_x, sess_box.y + 1, inner_w, s_cap as u16),
             Rect::new(inner_x, inbox_box.y + 1, inner_w, p_cap as u16),
         )
@@ -618,38 +697,45 @@ fn render_left_pane(
         } else {
             T::BORDER
         };
+        let (top_icon, top_col, top_bold, top_hint, bot_icon, bot_col, bot_bold) = if inbox_on_top {
+            (
+                T::ICON_INBOX,
+                inbox_icon_col,
+                !in_sessions,
+                inbox_scroll_hint,
+                T::ICON_SESSIONS,
+                sess_icon_col,
+                in_sessions,
+            )
+        } else {
+            (
+                T::ICON_SESSIONS,
+                sess_icon_col,
+                in_sessions,
+                sess_scroll_hint,
+                T::ICON_INBOX,
+                inbox_icon_col,
+                !in_sessions,
+            )
+        };
         T::draw_glass_frame(
             buf,
             left_box,
             single_border,
-            vec![T::span_styled(
-                T::ICON_SESSIONS,
-                Some(sess_icon_col),
-                None,
-                in_sessions,
-            )],
-            Vec::new(),
+            vec![T::span_styled(top_icon, Some(top_col), None, top_bold)],
+            top_hint,
             None,
         );
-        let body_h = left_box.height.saturating_sub(2) as usize;
-        let avail = body_h.saturating_sub(1).max(1);
-        let s_want = sess_pairs.len().max(1);
-        let p_want = prog_pairs.len().max(1);
-        let (s_cap, p_cap) = if s_want + p_want <= avail {
-            (s_want, avail - s_want)
-        } else {
-            let sc = s_want.min(s_want.min(avail / 2).max(avail.saturating_sub(p_want)));
-            (sc, avail.saturating_sub(sc).max(1))
-        };
-        let s_h = (s_cap as u16).min(body_h as u16);
-        let div_y = left_box.y + 1 + s_h;
-        let inbox_y = if div_y < left_box.bottom().saturating_sub(1) {
-            hit_map.inbox_div_y = Some(div_y);
+        let body_h = left_box.height.saturating_sub(2);
+        let top_h = (top_cap as u16).min(body_h);
+        let div_y = left_box.y + 1 + top_h;
+        let bot_y = if div_y < left_box.bottom().saturating_sub(1) {
+            hit_map.left_div_y = Some(div_y);
             let div = icon_rule_spans(
                 inner_w as usize,
-                T::ICON_INBOX,
-                inbox_icon_col,
-                !in_sessions,
+                bot_icon,
+                bot_col,
+                bot_bold,
                 T::DIVIDER,
             );
             T::render_spans(buf, inner_x, div_y, inner_w, div, None);
@@ -657,27 +743,15 @@ fn render_left_pane(
         } else {
             div_y
         };
-        let p_h = left_box.bottom().saturating_sub(1).saturating_sub(inbox_y);
-        (
-            false,
-            s_cap,
-            p_cap,
-            Rect::new(inner_x, left_box.y + 1, inner_w, s_h),
-            Rect::new(inner_x, inbox_y, inner_w, p_h),
-        )
+        let bot_h = left_box.bottom().saturating_sub(1).saturating_sub(bot_y);
+        let top_area = Rect::new(inner_x, left_box.y + 1, inner_w, top_h);
+        let bot_area = Rect::new(inner_x, bot_y, inner_w, bot_h);
+        if inbox_on_top {
+            (bot_area, top_area)
+        } else {
+            (top_area, bot_area)
+        }
     };
-
-    let (s_card_h, s_vis) = card_layout(s_cap, use_caps);
-    let (p_card_h, p_vis) = card_layout(p_cap, use_caps);
-
-    let sel_s = sess_pairs
-        .iter()
-        .position(|(_, r)| r.key == ctrl.selected_key);
-    let sel_p = prog_pairs
-        .iter()
-        .position(|(_, r)| r.key == ctrl.selected_key);
-    let s_scr = clamp_scroll(sel_s, ctrl.sessions_scroll, sess_pairs.len(), s_vis);
-    let i_scr = clamp_scroll(sel_p, ctrl.inbox_scroll, prog_pairs.len(), p_vis);
 
     let cw = inner_w.saturating_sub(2) as usize;
 
@@ -686,6 +760,7 @@ fn render_left_pane(
                          cur_y: &mut u16,
                          row_idx: usize,
                          r: &LeftRow,
+                         digit: Option<usize>,
                          card_h: usize,
                          hit_map: &mut HitMap| {
         let e = &r.entry;
@@ -710,7 +785,7 @@ fn render_left_pane(
             );
             let bg = T::surface_bg(sess_st, ctrl.anim_frame, is_sel, left_active, is_hov);
             let mut prefix = T::card_gutter(
-                r.digit,
+                digit,
                 is_sel,
                 is_hov,
                 left_active && in_sessions,
@@ -763,7 +838,7 @@ fn render_left_pane(
         } else {
             let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
             let gutter = T::card_gutter(
-                r.digit,
+                digit,
                 is_sel,
                 is_hov,
                 left_active && !in_sessions,
@@ -904,16 +979,27 @@ fn render_left_pane(
     } else {
         let mut cur_y = 0u16;
         let end = (s_scr + s_vis).min(sess_pairs.len());
-        for &(row_idx, r) in &sess_pairs[s_scr..end] {
+        for (vis_idx, &(row_idx, r)) in sess_pairs[s_scr..end].iter().enumerate() {
             if sess_area.y + cur_y >= sess_area.bottom() {
                 break;
             }
-            draw_row_card(buf, sess_area, &mut cur_y, row_idx, r, s_card_h, hit_map);
+            let digit = (vis_idx < 9).then_some(vis_idx + 1);
+            draw_row_card(
+                buf,
+                sess_area,
+                &mut cur_y,
+                row_idx,
+                r,
+                digit,
+                s_card_h,
+                hit_map,
+            );
+            hit_map.sessions_visible.push(r.key.clone());
         }
     }
 
     if prog_pairs.is_empty() {
-        let y = inbox_area.y + u16::from(use_caps && inbox_area.height >= 3);
+        let y = inbox_area.y + u16::from(use_caps && inbox_area.height >= 2);
         if y < inbox_area.bottom() {
             T::render_spans(
                 buf,
@@ -931,11 +1017,22 @@ fn render_left_pane(
     } else {
         let mut cur_y = 0u16;
         let end = (i_scr + p_vis).min(prog_pairs.len());
-        for &(row_idx, r) in &prog_pairs[i_scr..end] {
+        for (vis_idx, &(row_idx, r)) in prog_pairs[i_scr..end].iter().enumerate() {
             if inbox_area.y + cur_y >= inbox_area.bottom() {
                 break;
             }
-            draw_row_card(buf, inbox_area, &mut cur_y, row_idx, r, p_card_h, hit_map);
+            let digit = (vis_idx < 9).then_some(vis_idx + 1);
+            draw_row_card(
+                buf,
+                inbox_area,
+                &mut cur_y,
+                row_idx,
+                r,
+                digit,
+                p_card_h,
+                hit_map,
+            );
+            hit_map.inbox_visible.push(r.key.clone());
         }
     }
 
@@ -1610,15 +1707,30 @@ fn draw_inspector_block(buf: &mut Buffer, area: Rect, iv: InspectorView) {
 #[allow(clippy::too_many_arguments)]
 fn render_right_details(
     buf: &mut Buffer,
+    panes_box: Rect,
     panes_area: Rect,
     peek_area: Rect,
+    fc: crate::hub::model::FrameColors,
     row: Option<&LeftRow>,
     ctrl: &HubController,
     primary_osc: &[&StatusEntry],
     now_ms: u64,
     hit_map: &mut HitMap,
-) -> Option<i64> {
+) -> (Option<i64>, u16) {
+    let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
+    let draw_panes_frame = |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>| {
+        T::draw_glass_frame(
+            buf,
+            panes_box,
+            fc.panes,
+            vec![T::span_styled(T::ICON_TAB, Some(panes_col), None, fc.f_panes)],
+            scroll_hint,
+            None,
+        );
+    };
+
     let Some(row) = row else {
+        draw_panes_frame(buf, Vec::new());
         let msg = vec![
             T::span_fg("Press ", T::OV0),
             T::span_styled("a", Some(T::TEXT), None, true),
@@ -1637,7 +1749,7 @@ fn render_right_details(
             line,
             None,
         );
-        return None;
+        return (None, 0);
     };
 
     let e = &row.entry;
@@ -1677,28 +1789,33 @@ fn render_right_details(
         ""
     };
 
-    let tile_out = render_tabs_tiles(
-        buf,
-        Rect::new(
-            panes_area.x + 1,
-            panes_area.y,
-            panes_area.width.saturating_sub(2),
-            panes_area.height,
-        ),
-        &TileRenderParams {
-            tabs: &tabs,
-            panes_by_hc: &panes_by_hc,
-            session: &e.session,
-            detail_focus,
-            focus_idx: ctrl.detail_sel_idx,
-            hover_key: &ctrl.hover_detail,
-            hover_delete_key: hover_delete_tile,
-            highlight_hc_id: highlight_hc,
-            frame: ctrl.anim_frame,
-        },
+    let tiles_inner = Rect::new(
+        panes_area.x + 1,
+        panes_area.y,
+        panes_area.width.saturating_sub(2),
+        panes_area.height,
     );
-    hit_map.tiles = tile_out.tiles;
-    for dh in tile_out.delete_hits {
+    let tile_params = TileRenderParams {
+        tabs: &tabs,
+        panes_by_hc: &panes_by_hc,
+        session: &e.session,
+        detail_focus,
+        focus_idx: ctrl.detail_sel_idx,
+        scroll_y: ctrl.panes_scroll,
+        hover_key: &ctrl.hover_detail,
+        hover_delete_key: hover_delete_tile,
+        highlight_hc_id: highlight_hc,
+        frame: ctrl.anim_frame,
+    };
+    let plan = plan_tabs_tiles(tiles_inner, &tile_params);
+    let panes_hint = scroll_indicator_spans(plan.has_above, plan.has_below, fc.f_panes);
+    draw_panes_frame(buf, panes_hint);
+    let delete_hits = draw_planned_tiles(buf, tiles_inner, &plan, &tile_params);
+    let scroll_y = plan.scroll_y;
+
+    hit_map.tiles = plan.tiles;
+    hit_map.panes_snap_ys = plan.snap_ys;
+    for dh in delete_hits {
         hit_map.delete_hits.push(DeleteHit {
             y: dh.y,
             x0: dh.x0,
@@ -1721,7 +1838,7 @@ fn render_right_details(
     }) {
         draw_inspector_block(buf, peek_area, iv);
     }
-    inspected_wid
+    (inspected_wid, scroll_y)
 }
 
 /// Dim rendered backdrop behind floating modals while preserving `Color::Reset` Kitty transparency.
@@ -2163,6 +2280,7 @@ pub fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> Frame
         hit_map: HitMap::default(),
         sessions_scroll: 0,
         inbox_scroll: 0,
+        panes_scroll: 0,
         cursor_xy: None,
         inspected_window_id: None,
     }
@@ -2228,7 +2346,6 @@ fn render_frame_at(
     hit_map.body_y1 = body_y0 + body_h;
 
     let fc = frame_colors(ctrl.focus_col, ctrl.focused_pane, ctrl.mode == Mode::Normal);
-    let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
 
     if has_host_bar {
         render_host_bar(buf, 0, host_bar_h, cols, machines, counts, ctrl, &mut hit_map);
@@ -2240,14 +2357,6 @@ fn render_frame_at(
         global_status_spans(counts.0, counts.1, counts.2, counts.3, ctrl.anim_frame, None)
     };
 
-    T::draw_glass_frame(
-        buf,
-        panes_box,
-        fc.panes,
-        vec![T::span_styled(T::ICON_TAB, Some(panes_col), None, fc.f_panes)],
-        Vec::new(),
-        None,
-    );
     T::draw_glass_frame(
         buf,
         peek_box,
@@ -2267,10 +2376,12 @@ fn render_frame_at(
         &mut hit_map,
     );
     let cur = ctrl.current_row();
-    let inspected_window_id = render_right_details(
+    let (inspected_window_id, panes_scroll) = render_right_details(
         buf,
+        panes_box,
         Rect::new(panes_x0, body_y0, panes_w, body_h),
         peek_inner,
+        fc,
         cur,
         ctrl,
         &primary_osc,
@@ -2298,6 +2409,7 @@ fn render_frame_at(
         hit_map,
         sessions_scroll: s_scr,
         inbox_scroll: i_scr,
+        panes_scroll,
         cursor_xy,
         inspected_window_id,
     }
@@ -2652,6 +2764,7 @@ mod tests {
             layout.hit_map.clone(),
             layout.sessions_scroll,
             layout.inbox_scroll,
+            layout.panes_scroll,
             layout.inspected_window_id,
         );
 
@@ -2800,7 +2913,13 @@ mod tests {
         let mut buf2 = Buffer::empty(area);
         let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l2.inspected_window_id, Some(3));
-        ctrl.commit_render(l2.hit_map, l2.sessions_scroll, l2.inbox_scroll, l2.inspected_window_id);
+        ctrl.commit_render(
+            l2.hit_map,
+            l2.sessions_scroll,
+            l2.inbox_scroll,
+            l2.panes_scroll,
+            l2.inspected_window_id,
+        );
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 3,
             lines: vec!["\x1b[1;31merror[E0308]\x1b[0m: mismatched types".into()],
@@ -2821,7 +2940,13 @@ mod tests {
         let mut buf3 = Buffer::empty(area);
         let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
         assert_eq!(l3.inspected_window_id, Some(1));
-        ctrl.commit_render(l3.hit_map, l3.sessions_scroll, l3.inbox_scroll, l3.inspected_window_id);
+        ctrl.commit_render(
+            l3.hit_map,
+            l3.sessions_scroll,
+            l3.inbox_scroll,
+            l3.panes_scroll,
+            l3.inspected_window_id,
+        );
         assert!(ctrl.apply_preview(crate::protocol::PreviewMessage {
             window_id: 1,
             lines: vec!["\x1b[32m~/app\x1b[0m ❯ git status".into()],
@@ -3111,7 +3236,7 @@ mod tests {
         let left_right_x = layout.hit_map.left_x1;
         let inbox_top_y = layout
             .hit_map
-            .inbox_div_y
+            .left_div_y
             .expect("expected stacked inbox box");
 
         // Two stacked rounded glass boxes on Left: sessions bottom at inbox_top_y - 1, inbox top at inbox_top_y.
@@ -3450,5 +3575,295 @@ mod tests {
             !hdr_toast.contains(T::ICON_FOLDER.trim()),
             "CWD folder chip should yield while toast is visible: {hdr_toast:?}"
         );
+    }
+
+    #[test]
+    fn left_split_grows_bottom_up_and_caps_bottom_at_two_cards_on_overflow() {
+        // Spacious height avail=20 (3-row cards, floor=6 = 2 cards):
+        // 1. Few items: Bottom hugs content (grows bottom-to-top), Top gets all spare height.
+        assert_eq!(split_left_heights(20, 1, 1, true), (17, 3));
+        assert_eq!(split_left_heights(20, 1, 2, true), (14, 6));
+        assert_eq!(split_left_heights(20, 1, 3, true), (11, 9));
+        assert_eq!(split_left_heights(20, 1, 4, true), (8, 12));
+
+        // 2. Bottom overflows while Top has 1 item: Top keeps >= 2-card floor (8), Bottom gets 4 cards (12).
+        assert_eq!(split_left_heights(20, 1, 10, true), (8, 12));
+        //    Bottom overflows while Top is completely empty (0 items): Top drops to 5, Bottom gets 5 cards (15).
+        assert_eq!(split_left_heights(20, 0, 10, true), (5, 15));
+
+        // 3. Both overflow: Top gets priority (14 = 4 cards), Bottom floored at 2 cards (6).
+        assert_eq!(split_left_heights(20, 10, 10, true), (14, 6));
+        assert_eq!(split_left_heights(20, 4, 10, true), (14, 6));
+
+        // 4. Top overflows while Bottom has 1 item or is empty: Bottom takes only 3 rows, Top gets 17 (5 cards).
+        assert_eq!(split_left_heights(20, 10, 1, true), (17, 3));
+        assert_eq!(split_left_heights(20, 10, 0, true), (17, 3));
+
+        // 5. Tight heights still preserve 3-row cards without shrinking to 1 line.
+        assert_eq!(split_left_heights(12, 10, 10, true), (6, 6));
+        assert_eq!(split_left_heights(9, 10, 10, true), (6, 3));
+        assert_eq!(split_left_heights(6, 10, 10, true), (3, 3));
+    }
+
+    #[test]
+    fn ctrl_dot_puts_inbox_on_top_ctrl_a_s_puts_sessions_on_top_and_order_stays_fixed() {
+        let now_ms = 2_000_000_000u64;
+        let snapshot = StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "session:alpha".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    title: "alpha".into(),
+                    session: "alpha".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:p1:".into(),
+                    section: "osc".into(),
+                    state: "blocked".into(),
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    session: "alpha".into(),
+                    window_id: Some(11),
+                    hc_id: "p1".into(),
+                    status_since_ms: now_ms - 60_000,
+                    ..Default::default()
+                },
+            ],
+            session_panes: HashMap::new(),
+            session_tabs: HashMap::new(),
+            machines: Vec::new(),
+            error: String::new(),
+            current_session: "alpha".into(),
+        };
+
+        // 1. Opening via ctrl+. (`view = inbox`) puts Inbox on TOP (spacious) and Sessions on BOTTOM (hugging).
+        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snapshot.clone(),
+            shown: true,
+            view: Some(HUB_VIEW_INBOX.into()),
+        });
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.rows[0].pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.rows[1].pane, HUB_VIEW_SESSIONS);
+
+        let area = Rect::new(0, 0, 120, 24);
+        let mut buf_inbox_top = Buffer::empty(area);
+        let l1 = render_frame_at(&mut buf_inbox_top, area, &ctrl, now_ms, Instant::now());
+        let div1 = l1.hit_map.left_div_y.expect("stacked left boxes");
+        // Bottom box (Sessions, 1 item = 3 inner rows + 2 borders = 5 rows) hugs the bottom (bar_y=23 -> div1=18).
+        assert_eq!(div1, 18);
+        let top_hdr: String = (0..l1.hit_map.left_x1)
+            .map(|x| buf_inbox_top[(x, 0)].symbol())
+            .collect();
+        let bot_hdr: String = (0..l1.hit_map.left_x1)
+            .map(|x| buf_inbox_top[(x, div1)].symbol())
+            .collect();
+        assert!(top_hdr.contains(T::ICON_INBOX.trim()), "expected Inbox icon on top: {top_hdr:?}");
+        assert!(bot_hdr.contains(T::ICON_SESSIONS.trim()), "expected Sessions icon on bottom: {bot_hdr:?}");
+        assert_eq!(buf_inbox_top[(0, 0)].fg, T::CYAN);
+        assert_eq!(buf_inbox_top[(0, div1)].fg, T::BORDER);
+
+        // 2. Pressing Tab or j moves focus into bottom Sessions WITHOUT swapping boxes or changing split height.
+        ctrl.commit_render(
+            l1.hit_map,
+            l1.sessions_scroll,
+            l1.inbox_scroll,
+            l1.panes_scroll,
+            l1.inspected_window_id,
+        );
+        assert!(ctrl.handle_char('j'));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        let mut buf_tabbed = Buffer::empty(area);
+        let l2 = render_frame_at(&mut buf_tabbed, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(l2.hit_map.left_div_y, Some(div1));
+        assert_eq!(buf_tabbed[(0, 0)].fg, T::BORDER);
+        assert_eq!(buf_tabbed[(0, div1)].fg, T::CYAN);
+
+        // 3. Reopening via ctrl+a>s (`view = sessions`) puts Sessions on TOP and Inbox on BOTTOM.
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot,
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+        assert_eq!(ctrl.top_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.rows[0].pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.rows[1].pane, HUB_VIEW_INBOX);
+        let mut buf_sess_top = Buffer::empty(area);
+        let l3 = render_frame_at(&mut buf_sess_top, area, &ctrl, now_ms, Instant::now());
+        let div3 = l3.hit_map.left_div_y.expect("stacked left boxes");
+        let top_hdr3: String = (0..l3.hit_map.left_x1)
+            .map(|x| buf_sess_top[(x, 0)].symbol())
+            .collect();
+        let bot_hdr3: String = (0..l3.hit_map.left_x1)
+            .map(|x| buf_sess_top[(x, div3)].symbol())
+            .collect();
+        assert!(top_hdr3.contains(T::ICON_SESSIONS.trim()));
+        assert!(bot_hdr3.contains(T::ICON_INBOX.trim()));
+    }
+
+    #[test]
+    fn viewport_relative_digits_and_scroll_indicators_across_sessions_inbox_and_panes() {
+        let now_ms = 2_000_000_000u64;
+        let mut entries = Vec::new();
+        for i in 1..=12 {
+            entries.push(StatusEntry {
+                key: format!("session:s{i:02}"),
+                section: "session".into(),
+                state: "open".into(),
+                title: format!("s{i:02}"),
+                session: format!("s{i:02}"),
+                ..Default::default()
+            });
+        }
+        for i in 1..=12 {
+            entries.push(StatusEntry {
+                key: format!("osc:a{i:02}:"),
+                section: "osc".into(),
+                state: "working".into(),
+                app: format!("agent{i:02}"),
+                title: format!("agent{i:02}"),
+                session: "s01".into(),
+                window_id: Some(100 + i as i64),
+                hc_id: format!("a{i:02}"),
+                status_since_ms: now_ms - 10_000,
+                ..Default::default()
+            });
+        }
+        let mut session_panes = HashMap::new();
+        let mut session_tabs = HashMap::new();
+        let mut s1_panes = Vec::new();
+        let mut s1_tabs = Vec::new();
+        for i in 1..=10 {
+            let id = format!("t{i:02}");
+            s1_panes.push(StatusEntry {
+                key: format!("pane:{id}"),
+                section: "pane".into(),
+                state: "live".into(),
+                title: format!("pane-{i:02}"),
+                session: "s01".into(),
+                window_id: Some(i as i64),
+                hc_id: id.clone(),
+                ..Default::default()
+            });
+            s1_tabs.push(TabInfo {
+                panes: vec![id.clone()],
+                active_hc_id: id,
+                splits: None,
+            });
+        }
+        session_panes.insert("s01".into(), s1_panes);
+        session_tabs.insert("s01".into(), s1_tabs);
+
+        let snapshot = StatusSnapshot {
+            entries,
+            session_panes,
+            session_tabs,
+            machines: Vec::new(),
+            error: String::new(),
+            current_session: "s01".into(),
+        };
+
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot,
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+
+        let area = Rect::new(0, 0, 128, 24);
+        let render = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let l = render_frame_at(&mut buf, area, ctrl, now_ms, Instant::now());
+            ctrl.commit_render(
+                l.hit_map,
+                l.sessions_scroll,
+                l.inbox_scroll,
+                l.panes_scroll,
+                l.inspected_window_id,
+            );
+            buf
+        };
+
+        // 1. Top Sessions gets priority (4 visible 3-row cards), Bottom Inbox gets 2 visible 3-row cards,
+        //    Panes keeps 3-row cards and shows ↓ scroll indicators on all 3 overflowing frames.
+        let buf0 = render(&mut ctrl);
+        assert_eq!(ctrl.hit_map.sessions_visible.len(), 4);
+        assert_eq!(ctrl.hit_map.inbox_visible.len(), 2);
+        let div_y = ctrl.hit_map.left_div_y.unwrap();
+        let top_row: String = (0..area.width).map(|x| buf0[(x, 0)].symbol()).collect();
+        let bot_row: String = (0..ctrl.hit_map.left_x1)
+            .map(|x| buf0[(x, div_y)].symbol())
+            .collect();
+        assert!(top_row.contains('↓'), "expected ↓ indicator on top boxes: {top_row:?}");
+        assert!(bot_row.contains('↓'), "expected ↓ indicator on bottom box: {bot_row:?}");
+
+        // Pressing '9' when only 4 Sessions are visible is ignored (only shown items have numbers).
+        assert!(!ctrl.handle_char('9'));
+        assert_eq!(ctrl.selected_key, "session:s01");
+
+        // 2. Scroll Sessions past item 10 -> shown items are s09..=s12 and get viewport digits 1..=4!
+        for _ in 0..11 {
+            assert!(ctrl.handle_char('j'));
+        }
+        assert_eq!(ctrl.selected_key, "session:s12");
+        let buf_s = render(&mut ctrl);
+        assert_eq!(
+            ctrl.hit_map.sessions_visible,
+            vec!["session:s09", "session:s10", "session:s11", "session:s12"]
+        );
+        // First visible card (s09) displays digit '1' even though it is global item #9!
+        let card_x0 = ctrl.hit_map.left_x0 + 1;
+        let first_mid_y = ctrl.hit_map.body_y0 + 1;
+        assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "1");
+        // Pressing '1' selects s09 (first visible session), not s01!
+        assert!(ctrl.handle_char('1'));
+        assert_eq!(ctrl.selected_key, "session:s09");
+
+        // 3. Switch to Inbox (2 visible cards) and scroll to item 12 -> visible items a11, a12 get digits 1, 2!
+        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
+        for _ in 0..11 {
+            assert!(ctrl.handle_char('j'));
+        }
+        assert_eq!(ctrl.selected_key, "osc:a12:");
+        let buf_i = render(&mut ctrl);
+        assert_eq!(ctrl.hit_map.inbox_visible, vec!["osc:a11:", "osc:a12:"]);
+        let inbox1_mid = div_y + 2;
+        assert_eq!(buf_i[(card_x0 + 1, inbox1_mid)].symbol(), "1");
+        assert!(ctrl.handle_char('1'));
+        assert_eq!(ctrl.selected_key, "osc:a11:");
+        assert!(!ctrl.handle_char('3'), "only 2 inbox items visible");
+
+        // 4. Select s01 and scroll Panes via mouse wheel (even while Left is focused!), then enter Panes and use viewport digits.
+        assert!(ctrl.select_row_key("session:s01"));
+        render(&mut ctrl);
+        let panes_cx = ctrl.hit_map.panes_x0 + 2;
+        let panes_cy = ctrl.hit_map.body_y0 + 2;
+        assert!(ctrl.handle_mouse_wheel(panes_cx, panes_cy, false));
+        assert!(ctrl.panes_scroll > 0);
+        render(&mut ctrl);
+        let vis_tiles: Vec<(usize, Option<usize>)> = ctrl
+            .hit_map
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.rect.height > 0)
+            .map(|(i, t)| (i, t.digit))
+            .collect();
+        assert!(vis_tiles.len() >= 4);
+        assert_eq!(vis_tiles[0].0, 1, "wheel scrolled past first tab");
+        assert_eq!(vis_tiles[0].1, Some(1), "first visible tile renumbered to 1");
+        assert_eq!(vis_tiles[1].1, Some(2));
+        // Entering Panes lands on the first visible tile (idx 1), and pressing '2' selects visible tile #2 (idx 2)!
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert_eq!(ctrl.detail_sel_idx, 1);
+        assert!(ctrl.handle_char('2'));
+        assert_eq!(ctrl.detail_sel_idx, 2);
     }
 }

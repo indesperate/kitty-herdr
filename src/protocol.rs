@@ -176,7 +176,6 @@ pub struct BarTab {
     pub active: bool,
     pub status: String,
     pub status_text: String,
-    pub zoomed: bool,
     pub needs_attention: bool,
     pub layout: String,
     pub window_ids: Vec<i64>,
@@ -186,7 +185,7 @@ pub struct BarTab {
 
 impl BarTab {
     pub fn is_zoomed(&self) -> bool {
-        self.zoomed || self.layout == "stack"
+        self.layout == "stack"
     }
 
     /// Classify this tab's non-float split topology (`""` for single pane, or
