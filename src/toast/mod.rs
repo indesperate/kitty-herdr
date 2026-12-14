@@ -1,11 +1,9 @@
 use crate::protocol::{BossMessage, ToastAction, ToastMessage, collapse_ws};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
-use crate::theme as T;
+use crate::theme::{self as T, ANIM_CYCLE, ANIM_INTERVAL};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::io;
 use std::time::{Duration, Instant};
-
-const ANIM_INTERVAL: Duration = Duration::from_millis(33);
 const DEFAULT_URGENT_MS: u64 = 6000;
 const DEFAULT_DONE_MS: u64 = 3500;
 
@@ -57,7 +55,7 @@ impl ToastController {
     }
 
     pub fn advance_anim(&mut self) {
-        self.anim_frame = (self.anim_frame + 1) % 1260;
+        self.anim_frame = (self.anim_frame + 1) % ANIM_CYCLE;
     }
 
     /// Process a single terminal event at `now`; returns `true` if the toast loop should exit.
@@ -462,20 +460,34 @@ mod tests {
         let r2 = row_text(&buf, 2);
 
         let top_prefix = format!("{}{} ", T::VG_FRAME_TL, T::VG_FRAME_H);
-        assert!(r0.starts_with(&top_prefix) && r0.ends_with(T::VG_FRAME_TR), "row0: {r0:?}");
-        assert!(r0.contains(T::sonar_char("blocked", 6)), "row0 missing sonar: {r0:?}");
+        assert!(
+            r0.starts_with(&top_prefix) && r0.ends_with(T::VG_FRAME_TR),
+            "row0: {r0:?}"
+        );
+        assert!(
+            r0.contains(T::sonar_char("blocked", 6)),
+            "row0 missing sonar: {r0:?}"
+        );
         assert!(r0.contains("claude"), "row0 missing app: {r0:?}");
         assert!(r0.contains("vps:dev"), "row0 missing session: {r0:?}");
         assert!(r0.contains("+2"), "row0 missing +2 badge: {r0:?}");
 
-        assert!(r1.starts_with(T::VG_FRAME_V) && r1.ends_with(T::VG_FRAME_V), "row1: {r1:?}");
+        assert!(
+            r1.starts_with(T::VG_FRAME_V) && r1.ends_with(T::VG_FRAME_V),
+            "row1: {r1:?}"
+        );
         assert!(r1.contains("permission"), "row1 missing kind chip: {r1:?}");
         assert!(r1.contains("Run cargo"), "row1 missing msg: {r1:?}");
 
-        assert!(r2.starts_with(T::VG_FRAME_BL) && r2.ends_with(T::VG_FRAME_BR), "row2: {r2:?}");
+        assert!(
+            r2.starts_with(T::VG_FRAME_BL) && r2.ends_with(T::VG_FRAME_BR),
+            "row2: {r2:?}"
+        );
         assert_eq!(
             buf[(1, 2)].symbol(),
-            char::from_u32(T::VG_TOAST_BAR_BASE + 8).unwrap().to_string(),
+            char::from_u32(T::VG_TOAST_BAR_BASE + 8)
+                .unwrap()
+                .to_string(),
             "left half of 50% countdown bar should be full"
         );
         assert_eq!(
@@ -621,7 +633,10 @@ mod tests {
         assert!(!ctrl.handle_event_at(TermEvent::Boss(Box::new(BossMessage::Hidden)), t0));
         assert!(!ctrl.hovered);
         assert!(!ctrl.pointer_hand);
-        assert!(!ctrl.is_animating(t0), "Hidden must immediately stop countdown animation");
+        assert!(
+            !ctrl.is_animating(t0),
+            "Hidden must immediately stop countdown animation"
+        );
 
         assert!(ctrl.handle_event_at(TermEvent::Quit, t0));
     }

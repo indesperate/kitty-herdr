@@ -30,7 +30,6 @@ sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "kitty"))
 
 from _bin import find_test_binary
-
 from herdr.common import SessionKey, encode_hub_snapshot_dcs
 from herdr.drop import parse_uri_list_paths, quote_paste_paths
 from herdr.layout import materialize_session_plan

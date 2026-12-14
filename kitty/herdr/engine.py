@@ -38,26 +38,12 @@ _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _engines: weakref.WeakKeyDictionary[Any, HerdrEngine] = weakref.WeakKeyDictionary()
 
 
-def _is_done_record(rec: Any) -> bool:
-    raw = getattr(rec, "state", "")
-    return str(getattr(raw, "value", raw) or "") == "done"
-
-
 def _clear_done_program_status(win: Any) -> bool:
-    """Clear completed (`done`) OSC 7501 records on a Kitty window without touching working/blocked/error."""
-    ps = getattr(win, "program_status", None)
-    remove_fn = getattr(ps, "remove", None)
-    if not callable(remove_fn):
+    """Unlike Kitty's on_seen_by_user, keep errors until explicitly cleared."""
+    if not win.program_status.remove(lambda record: record.state.value == "done"):
         return False
-    changed = False
-    with suppress(AttributeError, TypeError, *RECOVERABLE_ERRORS):
-        changed = bool(remove_fn(_is_done_record))
-    if changed:
-        notify = getattr(win, "program_status_changed", None)
-        if callable(notify):
-            with suppress(AttributeError, TypeError, *RECOVERABLE_ERRORS):
-                notify()
-    return changed
+    win.program_status_changed()
+    return True
 
 
 class HerdrEngine:
@@ -298,28 +284,19 @@ class HerdrEngine:
             self._bar_bridge.schedule_push(tm)
 
     def _visible_tab_windows(self, window: Any) -> list[Any]:
-        tabref = getattr(window, "tabref", None)
-        tab = None
-        if callable(tabref):
-            with suppress(AttributeError, TypeError, *RECOVERABLE_ERRORS):
-                tab = tabref()
+        tab = window.tabref()
         if tab is None:
             return [window]
-        visible: list[Any] = []
-        seen_ids: set[int] = set()
-        with suppress(AttributeError, TypeError, *RECOVERABLE_ERRORS):
-            for win in tab:
-                if self.hub.is_float_window(win):
-                    continue
-                if win is not window and not getattr(win, "is_visible_in_layout", True):
-                    continue
-                wid = id(win)
-                if wid not in seen_ids:
-                    seen_ids.add(wid)
-                    visible.append(win)
-        if id(window) not in seen_ids:
-            visible.insert(0, window)
-        return visible
+        return [
+            window,
+            *(
+                w
+                for w in tab
+                if w is not window
+                and w.is_visible_in_layout
+                and not self.hub.is_float_window(w)
+            ),
+        ]
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
@@ -384,9 +361,10 @@ class HerdrEngine:
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")
-        if key in (USER_VAR_HC_SESSION, USER_VAR_HC_ID) and not self.hub.is_float_window(
-            window
-        ):
+        if key in (
+            USER_VAR_HC_SESSION,
+            USER_VAR_HC_ID,
+        ) and not self.hub.is_float_window(window):
             sess_key, hc_id = self.windows.ensure_bound(window)
             if (tm := self.windows.window_tm(window)) is not None:
                 self.hub.ensure_bar_in_tm(tm)

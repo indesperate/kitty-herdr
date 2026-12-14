@@ -148,20 +148,13 @@ pub struct PreviewMessage {
 pub enum BarSplitNode {
     Leaf(i64),
     Branch {
-        #[serde(default = "default_true", alias = "horizontal")]
+        #[serde(default = "default_true")]
         h: bool,
         #[serde(default)]
         one: Option<Box<BarSplitNode>>,
         #[serde(default)]
         two: Option<Box<BarSplitNode>>,
     },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct BarWindowGroup {
-    pub id: i64,
-    pub window_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -175,12 +168,12 @@ pub struct BarTab {
     pub cwd: String,
     pub active: bool,
     pub status: String,
-    pub status_text: String,
+    pub status_count: usize,
+    pub progress: Option<i64>,
     pub needs_attention: bool,
     pub layout: String,
-    pub window_ids: Vec<i64>,
+    pub group_ids: Vec<i64>,
     pub splits: Option<BarSplitNode>,
-    pub window_groups: Vec<BarWindowGroup>,
 }
 
 impl BarTab {
@@ -191,147 +184,58 @@ impl BarTab {
     /// Classify this tab's non-float split topology (`""` for single pane, or
     /// `"2h" | "2v" | "3l" | "3r" | "3t" | "3b" | "4g" | "multi"`).
     pub fn split_kind(&self) -> &'static str {
-        let count = self.window_ids.len();
-        if count == 1 || (count == 0 && self.splits.is_none()) {
-            return "";
-        }
-        if let Some(ref tree) = self.splits {
-            let pruned = if self.window_ids.is_empty() {
-                prune_bar_split_tree(tree, None)
-            } else {
-                let mut valid: std::collections::HashSet<i64> =
-                    self.window_ids.iter().copied().collect();
-                for grp in &self.window_groups {
-                    if grp.window_ids.iter().any(|w| valid.contains(w)) {
-                        valid.insert(grp.id);
-                    }
-                }
-                prune_bar_split_tree(tree, Some(&valid))
-            };
-            if let Some(ref norm) = pruned
-                && bar_split_leaves(norm) >= 2
-            {
-                return classify_bar_split_tree(norm);
-            }
-        }
+        let count = self.group_ids.len();
         if count <= 1 {
             return "";
         }
-        match self.layout.as_str() {
-            "horizontal" => {
-                if count == 2 {
-                    "2h"
-                } else {
-                    "multi"
-                }
+        if count > 4 {
+            return "multi";
+        }
+        if let Some(tree) = &self.splits {
+            match tree.shape(&self.group_ids) {
+                Some(SplitShape::Pair(true)) => return "2h",
+                Some(SplitShape::Pair(false)) => return "2v",
+                Some(SplitShape::Map(kind)) => return kind,
+                _ => {}
             }
-            "vertical" => {
-                if count == 2 {
-                    "2v"
-                } else {
-                    "multi"
-                }
-            }
-            "fat" => match count {
-                2 => "2v",
-                3 => "3t",
-                _ => "multi",
-            },
-            "tall" => match count {
-                2 => "2h",
-                3 => "3l",
-                _ => "multi",
-            },
-            _ => match count {
-                2 => "2h",
-                3 => "3l",
-                4 => "4g",
-                _ => "multi",
-            },
+        }
+        match (self.layout.as_str(), count) {
+            ("vertical" | "fat", 2) => "2v",
+            ("fat", 3) => "3t",
+            ("horizontal" | "tall", 2) => "2h",
+            ("tall", 3) => "3l",
+            ("horizontal" | "vertical" | "fat" | "tall", _) => "multi",
+            (_, 2) => "2h",
+            (_, 3) => "3l",
+            _ => "4g",
         }
     }
 }
 
-enum NormSplit {
-    Leaf,
-    Branch {
-        h: bool,
-        one: Box<NormSplit>,
-        two: Box<NormSplit>,
-    },
+enum SplitShape {
+    Pane,
+    Pair(bool),
+    Map(&'static str),
 }
 
-fn prune_bar_split_tree(
-    node: &BarSplitNode,
-    valid: Option<&std::collections::HashSet<i64>>,
-) -> Option<NormSplit> {
-    match node {
-        BarSplitNode::Leaf(id) => match valid {
-            Some(set) if !set.contains(id) => None,
-            _ => Some(NormSplit::Leaf),
-        },
-        BarSplitNode::Branch { h, one, two } => {
-            let p1 = one.as_deref().and_then(|n| prune_bar_split_tree(n, valid));
-            let p2 = two.as_deref().and_then(|n| prune_bar_split_tree(n, valid));
-            match (p1, p2) {
-                (None, other) | (other, None) => other,
-                (Some(a), Some(b)) => Some(NormSplit::Branch {
-                    h: *h,
-                    one: Box::new(a),
-                    two: Box::new(b),
-                }),
-            }
+impl BarSplitNode {
+    // Collapse stale leaves as we classify, without allocating a second split tree.
+    fn shape(&self, groups: &[i64]) -> Option<SplitShape> {
+        use SplitShape::{Map, Pair, Pane};
+        let (h, one, two) = match self {
+            Self::Leaf(id) => return groups.contains(id).then_some(Pane),
+            Self::Branch { h, one, two } => (h, one, two),
+        };
+        let left = one.as_deref().and_then(|n| n.shape(groups));
+        let right = two.as_deref().and_then(|n| n.shape(groups));
+        match (left, right) {
+            (None, other) | (other, None) => other,
+            (Some(Pane), Some(Pane)) => Some(Pair(*h)),
+            (Some(Pane), Some(Pair(axis))) if axis != *h => Some(Map(if *h { "3l" } else { "3t" })),
+            (Some(Pair(axis)), Some(Pane)) if axis != *h => Some(Map(if *h { "3r" } else { "3b" })),
+            (Some(Pair(a)), Some(Pair(b))) if a != *h && b != *h => Some(Map("4g")),
+            _ => Some(Map("multi")),
         }
-    }
-}
-
-fn bar_split_leaves(node: &NormSplit) -> usize {
-    match node {
-        NormSplit::Leaf => 1,
-        NormSplit::Branch { one, two, .. } => bar_split_leaves(one) + bar_split_leaves(two),
-    }
-}
-
-fn classify_bar_split_tree(node: &NormSplit) -> &'static str {
-    let count = bar_split_leaves(node);
-    let NormSplit::Branch { h, one, two } = node else {
-        return "";
-    };
-    match count {
-        0 | 1 => "",
-        2 => {
-            if *h {
-                "2h"
-            } else {
-                "2v"
-            }
-        }
-        3 => {
-            let c1 = bar_split_leaves(one);
-            if *h {
-                if c1 == 1 && matches!(two.as_ref(), NormSplit::Branch { h: false, .. }) {
-                    "3l"
-                } else if c1 == 2 && matches!(one.as_ref(), NormSplit::Branch { h: false, .. }) {
-                    "3r"
-                } else {
-                    "multi"
-                }
-            } else if c1 == 1 && matches!(two.as_ref(), NormSplit::Branch { h: true, .. }) {
-                "3t"
-            } else if c1 == 2 && matches!(one.as_ref(), NormSplit::Branch { h: true, .. }) {
-                "3b"
-            } else {
-                "multi"
-            }
-        }
-        4 if bar_split_leaves(one) == 2
-            && bar_split_leaves(two) == 2
-            && matches!(one.as_ref(), NormSplit::Branch { h: h1, .. } if h1 != h)
-            && matches!(two.as_ref(), NormSplit::Branch { h: h2, .. } if h2 != h) =>
-        {
-            "4g"
-        }
-        _ => "multi",
     }
 }
 
@@ -493,7 +397,8 @@ pub fn addr_machine(address: &str) -> Option<&str> {
     }
 }
 
-pub const SHELL_BIN_NAMES: [&str; 8] = ["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
+pub const SHELL_BIN_NAMES: [&str; 8] =
+    ["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
 pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
 
 pub fn collapse_ws(raw: &str) -> String {
@@ -624,7 +529,7 @@ mod tests {
 
     #[test]
     fn decodes_bar_snapshot_and_toast_messages() {
-        let bar_json = r#"{"herdr":"bar","session":"vps:dev","tabs":[{"tab_id":3,"title":"nvim","active":true,"status":"working","status_text":"42%","layout":"splits","window_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}],"errors":1,"blocked":2,"working":3,"done":4,"hub_open":true}"#;
+        let bar_json = r#"{"herdr":"bar","session":"vps:dev","tabs":[{"tab_id":3,"title":"nvim","active":true,"status":"working","progress":42,"layout":"splits","group_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}],"errors":1,"blocked":2,"working":3,"done":4,"hub_open":true}"#;
         let msg: BossMessage = serde_json::from_str(bar_json).unwrap();
         match msg {
             BossMessage::Bar(bar) => {
@@ -632,6 +537,7 @@ mod tests {
                 assert_eq!(bar.tabs.len(), 1);
                 assert_eq!(bar.tabs[0].tab_id, 3);
                 assert_eq!(bar.tabs[0].split_kind(), "3l");
+                assert_eq!(bar.tabs[0].progress, Some(42));
                 assert!(bar.hub_open);
             }
             _ => panic!("expected Bar"),
@@ -692,67 +598,75 @@ mod tests {
         let parse = |raw: &str| -> BarTab { serde_json::from_str(raw).unwrap() };
 
         // Single pane & empty -> "".
-        assert_eq!(parse(r#"{"window_ids":[1]}"#).split_kind(), "");
-        assert_eq!(parse(r#"{"window_ids":[]}"#).split_kind(), "");
+        assert_eq!(parse(r#"{"group_ids":[1]}"#).split_kind(), "");
+        assert_eq!(parse(r#"{"group_ids":[]}"#).split_kind(), "");
 
-        // 2h / 2v (accepts both `h` and Kitty's native `horizontal` alias).
+        // 2h / 2v.
         assert_eq!(
-            parse(r#"{"window_ids":[1,2],"splits":{"horizontal":true,"one":1,"two":2}}"#)
-                .split_kind(),
+            parse(r#"{"group_ids":[1,2],"splits":{"h":true,"one":1,"two":2}}"#).split_kind(),
             "2h"
         );
         assert_eq!(
-            parse(r#"{"window_ids":[1,2],"splits":{"h":false,"one":1,"two":2}}"#).split_kind(),
+            parse(r#"{"group_ids":[1,2],"splits":{"h":false,"one":1,"two":2}}"#).split_kind(),
             "2v"
         );
 
         // 3l / 3r / 3t / 3b.
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}"#)
+            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}"#)
                 .split_kind(),
             "3l"
         );
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":3}}"#)
+            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":3}}"#)
                 .split_kind(),
             "3r"
         );
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3],"splits":{"h":false,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
+            parse(r#"{"group_ids":[1,2,3],"splits":{"h":false,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
                 .split_kind(),
             "3t"
         );
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3],"splits":{"h":false,"one":{"h":true,"one":1,"two":2},"two":3}}"#)
+            parse(r#"{"group_ids":[1,2,3],"splits":{"h":false,"one":{"h":true,"one":1,"two":2},"two":3}}"#)
                 .split_kind(),
             "3b"
         );
 
         // 4g (2x2 grid) and multi (5 panes or 3 columns).
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3,4],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
+            parse(r#"{"group_ids":[1,2,3,4],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
                 .split_kind(),
             "4g"
         );
         assert_eq!(
-            parse(r#"{"window_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
+            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
                 .split_kind(),
             "multi"
         );
-        assert_eq!(parse(r#"{"window_ids":[1,2,3,4,5]}"#).split_kind(), "multi");
+        assert_eq!(parse(r#"{"group_ids":[1,2,3,4,5]}"#).split_kind(), "multi");
 
-        // Prunes float window IDs absent from window_ids and resolves window_groups IDs.
+        // A group can disappear while Kitty updates the split tree.
         assert_eq!(
-            parse(r#"{"window_ids":[1,2],"splits":{"h":true,"one":1,"two":{"h":false,"one":10,"two":99}},"window_groups":[{"id":10,"window_ids":[2]}]}"#)
+            parse(r#"{"group_ids":[1,2],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":99}}}"#)
                 .split_kind(),
             "2h"
         );
 
         // Non-splits layout fallbacks & stack zoom detection.
-        assert_eq!(parse(r#"{"layout":"vertical","window_ids":[1,2]}"#).split_kind(), "2v");
-        assert_eq!(parse(r#"{"layout":"fat","window_ids":[1,2,3]}"#).split_kind(), "3t");
-        assert_eq!(parse(r#"{"layout":"tall","window_ids":[1,2,3]}"#).split_kind(), "3l");
-        assert!(parse(r#"{"layout":"stack","window_ids":[1,2]}"#).is_zoomed());
+        assert_eq!(
+            parse(r#"{"layout":"vertical","group_ids":[1,2]}"#).split_kind(),
+            "2v"
+        );
+        assert_eq!(
+            parse(r#"{"layout":"fat","group_ids":[1,2,3]}"#).split_kind(),
+            "3t"
+        );
+        assert_eq!(
+            parse(r#"{"layout":"tall","group_ids":[1,2,3]}"#).split_kind(),
+            "3l"
+        );
+        assert!(parse(r#"{"layout":"stack","group_ids":[1,2]}"#).is_zoomed());
     }
 
     #[test]

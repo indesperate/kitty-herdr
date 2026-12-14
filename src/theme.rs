@@ -7,6 +7,10 @@ use ratatui::{
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthChar;
 
+pub const ANIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+// Common multiple of the three pulse periods (30, 36, 42).
+pub const ANIM_CYCLE: usize = 1260;
+
 // Catppuccin Mocha Glass Minimal palette.
 pub const BASE: Color = Color::Rgb(0x11, 0x11, 0x1b);
 pub const TEXT: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
@@ -159,7 +163,9 @@ fn svg_arc_cw(cx: f64, cy: f64, r: f64, start_deg: f64, sweep_deg: f64) -> Strin
 fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
     let top = cy - r;
     let bot = cy + r;
-    format!("M{cx:.1} {top:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {bot:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {top:.1}")
+    format!(
+        "M{cx:.1} {top:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {bot:.1} A{r:.1} {r:.1} 0 1 1 {cx:.1} {top:.1}"
+    )
 }
 
 fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
@@ -168,7 +174,20 @@ fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
     let y1 = y + h;
     format!(
         "M{:.1} {:.1} H{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} V{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} H{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} V{:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1} Z",
-        x + r, y, x1 - r, x1, y + r, y1 - r, x1 - r, y1, x + r, x, y1 - r, y + r, x + r, y
+        x + r,
+        y,
+        x1 - r,
+        x1,
+        y + r,
+        y1 - r,
+        x1 - r,
+        y1,
+        x + r,
+        x,
+        y1 - r,
+        y + r,
+        x + r,
+        y
     )
 }
 
@@ -184,7 +203,9 @@ fn svg_link_u(x_open: f64, x_arc: f64, r: f64, sweep: u8) -> String {
     let (x1, y1) = rot_m45(x_arc, 72.5 - r);
     let (x2, y2) = rot_m45(x_arc, 72.5 + r);
     let (x3, y3) = rot_m45(x_open, 72.5 + r);
-    format!("M{x0:.1} {y0:.1} L{x1:.1} {y1:.1} A{r:.1} {r:.1} 0 0 {sweep} {x2:.1} {y2:.1} L{x3:.1} {y3:.1}")
+    format!(
+        "M{x0:.1} {y0:.1} L{x1:.1} {y1:.1} A{r:.1} {r:.1} 0 0 {sweep} {x2:.1} {y2:.1} L{x3:.1} {y3:.1}"
+    )
 }
 
 fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
@@ -326,10 +347,15 @@ pub fn vg_ui_glyph_registrations() -> String {
         let head_end = (i as f64) * (360.0 / VG_SPINNER_COUNT as f64);
         let tail = svg_arc_cw(50.0, 72.5, 40.0, head_end - 140.0, 90.0);
         let head = svg_arc_cw(50.0, 72.5, 40.0, head_end - 68.0, 68.0);
-        let layers = format!(
-            "stroke=10.5,fg@0.22:{track}|stroke=11.5,fg@0.50:{tail}|stroke=13,fg:{head}"
+        let layers =
+            format!("stroke=10.5,fg@0.22:{track}|stroke=11.5,fg@0.50:{tail}|stroke=13,fg:{head}");
+        push_vg(
+            &mut out,
+            VG_SPINNER_BASE + i as u32,
+            ICON_VB,
+            "contain",
+            &layers,
         );
-        push_vg(&mut out, VG_SPINNER_BASE + i as u32, ICON_VB, "contain", &layers);
     }
 
     // 4. 8-frame Sonar Radar Beacon (U+100020..=U+100027, 2-cell cap-height icon).
@@ -343,7 +369,13 @@ pub fn vg_ui_glyph_registrations() -> String {
         let layers = format!(
             "stroke=8.5,fg@{alpha:.2}:{ring}|fill=nonzero,fg@0.28:{halo}|fill=nonzero,fg:{core}"
         );
-        push_vg(&mut out, VG_SONAR_BASE + i as u32, ICON_VB, "contain", &layers);
+        push_vg(
+            &mut out,
+            VG_SONAR_BASE + i as u32,
+            ICON_VB,
+            "contain",
+            &layers,
+        );
     }
 
     // 5. 17-step Radial Progress Donut (U+100028..=U+100038, 2-cell cap-height icon).
@@ -357,7 +389,13 @@ pub fn vg_ui_glyph_registrations() -> String {
             let arc = svg_arc_cw(50.0, 72.5, 40.0, 0.0, sweep);
             format!("stroke=11,fg@0.24:{track}|stroke=12.5,fg:{arc}")
         };
-        push_vg(&mut out, VG_DONUT_BASE + step as u32, ICON_VB, "contain", &layers);
+        push_vg(
+            &mut out,
+            VG_DONUT_BASE + step as u32,
+            ICON_VB,
+            "contain",
+            &layers,
+        );
     }
 
     // 6. Curved sub-agent tree mid-branch (U+100039).
@@ -370,12 +408,38 @@ pub fn vg_ui_glyph_registrations() -> String {
     );
 
     // 7. Sub-cell Capsule Progress Bar + Shimmer (U+10003A..=U+100047).
-    const PROG_L_PATH: &str = "M100 120 L62 120 C35.5 120 14 155.8 14 200 C14 244.2 35.5 280 62 280 L100 280 Z";
-    const PROG_R_PATH: &str = "M0 120 L38 120 C64.5 120 86 155.8 86 200 C86 244.2 64.5 280 38 280 L0 280 Z";
-    push_vg(&mut out, VG_PROG_L_EMPTY as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg@0.20:{PROG_L_PATH}"));
-    push_vg(&mut out, VG_PROG_L_FULL as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg:{PROG_L_PATH}"));
-    push_vg(&mut out, VG_PROG_R_EMPTY as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg@0.20:{PROG_R_PATH}"));
-    push_vg(&mut out, VG_PROG_R_FULL as u32, STRETCH_VB, "stretch", &format!("fill=nonzero,fg:{PROG_R_PATH}"));
+    const PROG_L_PATH: &str =
+        "M100 120 L62 120 C35.5 120 14 155.8 14 200 C14 244.2 35.5 280 62 280 L100 280 Z";
+    const PROG_R_PATH: &str =
+        "M0 120 L38 120 C64.5 120 86 155.8 86 200 C86 244.2 64.5 280 38 280 L0 280 Z";
+    push_vg(
+        &mut out,
+        VG_PROG_L_EMPTY as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg@0.20:{PROG_L_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_PROG_L_FULL as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{PROG_L_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_PROG_R_EMPTY as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg@0.20:{PROG_R_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_PROG_R_FULL as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{PROG_R_PATH}"),
+    );
     for e in 0..=8u32 {
         let layers = if e == 0 {
             "fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z".to_owned()
@@ -383,9 +447,17 @@ pub fn vg_ui_glyph_registrations() -> String {
             "fill=nonzero,fg:M0 120 H100 V280 H0 Z".to_owned()
         } else {
             let x = (e as f64) * 12.5;
-            format!("fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z|fill=nonzero,fg:M0 120 H{x:.1} V280 H0 Z")
+            format!(
+                "fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z|fill=nonzero,fg:M0 120 H{x:.1} V280 H0 Z"
+            )
         };
-        push_vg(&mut out, VG_PROG_MID_BASE + e, STRETCH_VB, "stretch", &layers);
+        push_vg(
+            &mut out,
+            VG_PROG_MID_BASE + e,
+            STRETCH_VB,
+            "stretch",
+            &layers,
+        );
     }
     push_vg(
         &mut out,
@@ -399,8 +471,20 @@ pub fn vg_ui_glyph_registrations() -> String {
     // Box x: 2..98 (w=96), y: 24.5..120.5 (h=96), gap=8, corner radius=9.
     type SplitRect = (&'static str, f64, f64, f64, f64);
     let split_specs: [(char, &[SplitRect]); 8] = [
-        (VG_SPLIT_2H, &[("fg", 2.0, 24.5, 44.0, 96.0), ("fg@0.42", 54.0, 24.5, 44.0, 96.0)]),
-        (VG_SPLIT_2V, &[("fg", 2.0, 24.5, 96.0, 44.0), ("fg@0.42", 2.0, 76.5, 96.0, 44.0)]),
+        (
+            VG_SPLIT_2H,
+            &[
+                ("fg", 2.0, 24.5, 44.0, 96.0),
+                ("fg@0.42", 54.0, 24.5, 44.0, 96.0),
+            ],
+        ),
+        (
+            VG_SPLIT_2V,
+            &[
+                ("fg", 2.0, 24.5, 96.0, 44.0),
+                ("fg@0.42", 2.0, 76.5, 96.0, 44.0),
+            ],
+        ),
         (
             VG_SPLIT_3L,
             &[
@@ -470,9 +554,17 @@ pub fn vg_ui_glyph_registrations() -> String {
             "fill=nonzero,fg:M0 172 H100 V228 H0 Z".to_owned()
         } else {
             let x = (e as f64) * 12.5;
-            format!("fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z|fill=nonzero,fg:M0 172 H{x:.1} V228 H0 Z")
+            format!(
+                "fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z|fill=nonzero,fg:M0 172 H{x:.1} V228 H0 Z"
+            )
         };
-        push_vg(&mut out, VG_TOAST_BAR_BASE + e, STRETCH_VB, "stretch", &layers);
+        push_vg(
+            &mut out,
+            VG_TOAST_BAR_BASE + e,
+            STRETCH_VB,
+            "stretch",
+            &layers,
+        );
     }
 
     // 10. Seamless multi-row glowing vertical rail segments (U+100059..=U+10005B).
@@ -505,7 +597,13 @@ pub fn vg_ui_glyph_registrations() -> String {
         svg_link_u(60.0, 74.0, 18.5, 1),
         svg_rot_line(34.0, 72.5, 66.0, 72.5),
     );
-    push_vg(&mut out, VG_ATTACHED as u32, ICON_VB, "contain", &att_layers);
+    push_vg(
+        &mut out,
+        VG_ATTACHED as u32,
+        ICON_VB,
+        "contain",
+        &att_layers,
+    );
 
     let det_layers = format!(
         "stroke=10/round/round,fg@0.82:{}|stroke=10/round/round,fg@0.82:{}|stroke=7.5/round/round,fg@0.45:{}|stroke=7.5/round/round,fg@0.45:{}",
@@ -514,7 +612,13 @@ pub fn vg_ui_glyph_registrations() -> String {
         svg_rot_line(46.0, 36.0, 54.0, 48.0),
         svg_rot_line(46.0, 97.0, 54.0, 109.0),
     );
-    push_vg(&mut out, VG_DETACHED as u32, ICON_VB, "contain", &det_layers);
+    push_vg(
+        &mut out,
+        VG_DETACHED as u32,
+        ICON_VB,
+        "contain",
+        &det_layers,
+    );
 
     // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color official program brand icons
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
@@ -886,21 +990,21 @@ pub fn render_spans(
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
-/// Render logical 1-row pill spans (`VG_BTN_L`/`VG_BTN_L_RAIL`/`VG_BTN_L_DONE`..`VG_BTN_R`) as a 2-row
-/// attached browser-style tab strip shared by the Top Bar and the Hub Host Bar (`machines`):
-/// - `y`: bottom 40% rounded top caps (`VG_TAB_TL`/`TOP`/`TR`, `VG_TAB_TL_CYAN`/`TOP_CYAN`/`TR_CYAN`
-///   for runs opened with `VG_BTN_L_RAIL`, or `VG_TAB_TL_GREEN`/`TOP_GREEN`/`TR_GREEN` for runs
-///   opened with `VG_BTN_L_DONE`), leaving 60% open breathing air above.
-/// - `y + 1`: full `1.0x` native text & `2x1` icons with flat solid shoulder cells (`" "` on cap `bg`),
-///   plus a 1px `SURFACE0` bottom hairline divider (`VG_TAB_RULE`) across open gaps when `draw_rule` is true.
-pub fn render_attached_tab_bar(
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    width: u16,
-    line_segs: Vec<Span<'static>>,
-    draw_rule: bool,
-) {
+/// Expand logical pills into two attached rows with accent caps and a bottom
+/// rule. Short docks and compact Hub host bars use the original single row.
+pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span<'static>>) {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = area;
+    if height < 2 {
+        if height == 1 {
+            render_spans(buf, x, y, width, line_segs, None);
+        }
+        return;
+    }
     #[derive(Clone, Copy)]
     enum TabCapAccent {
         None,
@@ -973,7 +1077,7 @@ pub fn render_attached_tab_bar(
             row1_segs.push(span);
         } else {
             row0_segs.push(Span::raw(" ".repeat(w)));
-            if draw_rule && text.chars().all(|c| c == ' ') {
+            if text.chars().all(|c| c == ' ') {
                 row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(w), SURFACE0));
             } else {
                 row1_segs.push(span);
@@ -982,7 +1086,7 @@ pub fn render_attached_tab_bar(
         col += w;
     }
 
-    if draw_rule && col < cols {
+    if col < cols {
         let rem = cols - col;
         row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(rem), SURFACE0));
     }
@@ -1105,14 +1209,7 @@ pub fn draw_glass_frame_with_countdown(
             None,
         );
         if let Some(bg) = inner_bg {
-            render_spans(
-                buf,
-                rect.x + 1,
-                y,
-                rect.width - 2,
-                Vec::new(),
-                Some(bg),
-            );
+            render_spans(buf, rect.x + 1, y, rect.width - 2, Vec::new(), Some(bg));
         }
         render_spans(
             buf,
@@ -1139,7 +1236,15 @@ pub fn draw_glass_frame(
     header_right: Vec<Span<'static>>,
     inner_bg: Option<Color>,
 ) {
-    draw_glass_frame_with_countdown(buf, rect, border_col, header_left, header_right, inner_bg, None);
+    draw_glass_frame_with_countdown(
+        buf,
+        rect,
+        border_col,
+        header_left,
+        header_right,
+        inner_bg,
+        None,
+    );
 }
 
 fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Span<'static> {
@@ -1292,7 +1397,12 @@ pub fn progress_bar_spans(
     }
     let pct = progress.clamp(0, 100) as f64 / 100.0;
     if width == 1 {
-        return vec![span_styled(donut_char(progress).to_string(), Some(color), Some(bg), false)];
+        return vec![span_styled(
+            donut_char(progress).to_string(),
+            Some(color),
+            Some(bg),
+            false,
+        )];
     }
     let inner = width.saturating_sub(2);
     let total_eighths = (width * 8) as f64;
@@ -1336,6 +1446,10 @@ pub fn progress_bar_spans(
 }
 
 /// Whether a status state continuously animates (Bar 30 FPS / Hub 30 FPS).
+pub fn is_program_status(state: &str) -> bool {
+    state == "done" || is_pulsing_state(state)
+}
+
 pub fn is_pulsing_state(state: &str) -> bool {
     matches!(state, "working" | "blocked" | "error")
 }
@@ -1519,6 +1633,47 @@ pub fn state_spans(
         span_styled(glyph, Some(gcol), bg, icon_bold),
         span_styled(format!("{gap}{label}"), Some(label_col), bg, label_bold),
     ]
+}
+
+/// The Hub and Bar share priority and spacing, but the Bar counts only unseen completions.
+#[derive(Default, Clone, Copy)]
+pub struct StatusCounts {
+    pub errors: usize,
+    pub blocked: usize,
+    pub working: usize,
+    pub done: usize,
+}
+
+impl StatusCounts {
+    pub fn nonzero(self) -> impl Iterator<Item = (&'static str, usize)> {
+        [
+            ("error", self.errors),
+            ("blocked", self.blocked),
+            ("working", self.working),
+            ("done", self.done),
+        ]
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+    }
+
+    pub fn spans(self, frame: usize, bg: Option<Color>, hovered: bool) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        for (state, count) in self.nonzero() {
+            if !spans.is_empty() {
+                spans.push(span_styled("  ", None, bg, false));
+            }
+            let fg = if hovered { TEXT } else { SUB1 };
+            spans.extend(state_spans(
+                state,
+                frame,
+                &count.to_string(),
+                fg,
+                bg,
+                hovered,
+            ));
+        }
+        spans
+    }
 }
 
 /// Render an inline `kind` tag (`ICON_CMD` + `kind`) directly on its parent background.
@@ -1745,7 +1900,10 @@ mod tests {
         assert_eq!(display_width(ICON_SESSIONS), 2);
         assert_eq!(display_width(ICON_INBOX), 2);
         assert_eq!(ensure_pua_spacing("\u{f0e8}abc"), "\u{f0e8} abc");
-        assert_eq!(ensure_pua_spacing("\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}"), "\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}");
+        assert_eq!(
+            ensure_pua_spacing("\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}"),
+            "\u{e0b0}\u{e0b0}\u{e0c6}\u{e0c7}"
+        );
         assert_eq!(char_width('\u{e0b0}'), 1);
         assert_eq!(char_width('🚀'), 2);
         assert_eq!(char_width('？'), 2);
@@ -1755,9 +1913,15 @@ mod tests {
         assert_eq!(truncate("\u{f0e8} hello", 3), "\u{f0e8} …");
         assert_eq!(truncate("\u{f0e8} hello", 5), "\u{f0e8} he…");
         assert_eq!(truncate(&format!("{ICON_FOLDER}hello"), 2), "…");
-        assert_eq!(truncate(&format!("{ICON_FOLDER}hello"), 3), format!("{ICON_FOLDER}…"));
+        assert_eq!(
+            truncate(&format!("{ICON_FOLDER}hello"), 3),
+            format!("{ICON_FOLDER}…")
+        );
         assert_eq!(chip_spans("●", "t6x", GREEN)[1].content.as_ref(), "● ");
-        assert_eq!(chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(), ICON_FOLDER);
+        assert_eq!(
+            chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(),
+            ICON_FOLDER
+        );
     }
 
     #[test]
@@ -1809,7 +1973,10 @@ mod tests {
         }
 
         // Selected working keeps selection CYAN/SURFACE0; blocked/error breathe on selected surfaces too.
-        assert_eq!(surface_bg("working", 18, true, true, false), blend(CYAN, 0.24));
+        assert_eq!(
+            surface_bg("working", 18, true, true, false),
+            blend(CYAN, 0.24)
+        );
         assert_eq!(surface_bg("working", 18, true, false, false), SURFACE0);
         assert_ne!(
             surface_bg("blocked", 0, true, true, false),
@@ -1841,7 +2008,10 @@ mod tests {
         for cp in 0x100000u32..=VG_LAST_REGISTERED_CP {
             let ch = char::from_u32(cp).unwrap();
             assert!(is_glyph_protocol_cp(ch), "U+{cp:X} must be in GP block");
-            assert!(!is_pua(ch), "U+{cp:X} must not trigger 2-cell Nerd Font PUA spacing");
+            assert!(
+                !is_pua(ch),
+                "U+{cp:X} must not trigger 2-cell Nerd Font PUA spacing"
+            );
             assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
             let s = ch.to_string();
             assert_eq!(ensure_pua_spacing(&s), s);
@@ -1905,11 +2075,11 @@ mod tests {
 
         // Verify all 168 registrations (U+100000..=U+1000A7) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
-        let messages: Vec<&str> = regs
-            .split("\x1b\\")
-            .filter(|s| !s.is_empty())
-            .collect();
-        assert_eq!(messages.len(), (VG_LAST_REGISTERED_CP - 0x100000 + 1) as usize);
+        let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert_eq!(
+            messages.len(),
+            (VG_LAST_REGISTERED_CP - 0x100000 + 1) as usize
+        );
         for (idx, msg) in messages.iter().enumerate() {
             let expected_cp = 0x100000u32 + idx as u32;
             let body = msg
@@ -1935,7 +2105,9 @@ mod tests {
             let payload = parts[5];
             assert!(!payload.is_empty());
             assert!(
-                payload.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
+                payload
+                    .bytes()
+                    .all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
                 "non-ASCII or ';' in payload for U+{expected_cp:X}: {payload}"
             );
             for layer in payload.split('|') {
@@ -1943,7 +2115,9 @@ mod tests {
                     .split_once(':')
                     .expect("each vg layer must have header:path");
                 assert!(
-                    hdr.starts_with("fill=") || hdr.starts_with("stroke=") || hdr.starts_with("clip="),
+                    hdr.starts_with("fill=")
+                        || hdr.starts_with("stroke=")
+                        || hdr.starts_with("clip="),
                     "invalid layer header in U+{expected_cp:X}: {hdr}"
                 );
                 assert!(
@@ -1972,8 +2146,14 @@ mod tests {
 
         // state_glyph routes working -> orbital, blocked/error -> sonar, done -> static check.
         assert_eq!(state_glyph("working", 0).0, format!("{} ", spinner_char(0)));
-        assert_eq!(state_glyph("blocked", 10).0, format!("{} ", sonar_char("blocked", 10)));
-        assert_eq!(state_glyph("error", 10).0, format!("{} ", sonar_char("error", 10)));
+        assert_eq!(
+            state_glyph("blocked", 10).0,
+            format!("{} ", sonar_char("blocked", 10))
+        );
+        assert_eq!(
+            state_glyph("error", 10).0,
+            format!("{} ", sonar_char("error", 10))
+        );
         assert_eq!(state_glyph("done", 10).0, ICON_CHECK);
 
         // Wide fmt=vg icons carry a trailing space and get 1 extra visual gap before text.
@@ -2046,13 +2226,24 @@ mod tests {
 
         // Glass frame with countdown draws VG_FRAME_* and countdown bottom row.
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 3));
-        draw_glass_frame_with_countdown(&mut buf, Rect::new(0, 0, 8, 3), YELLOW, vec![], vec![], None, Some(0.0));
+        draw_glass_frame_with_countdown(
+            &mut buf,
+            Rect::new(0, 0, 8, 3),
+            YELLOW,
+            vec![],
+            vec![],
+            None,
+            Some(0.0),
+        );
         assert_eq!(buf[(0, 0)].symbol(), VG_FRAME_TL.to_string());
         assert_eq!(buf[(7, 0)].symbol(), VG_FRAME_TR.to_string());
         assert_eq!(buf[(0, 1)].symbol(), VG_FRAME_V.to_string());
         assert_eq!(buf[(7, 1)].symbol(), VG_FRAME_V.to_string());
         assert_eq!(buf[(0, 2)].symbol(), VG_FRAME_BL.to_string());
-        assert_eq!(buf[(1, 2)].symbol(), char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string());
+        assert_eq!(
+            buf[(1, 2)].symbol(),
+            char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string()
+        );
         assert_eq!(buf[(7, 2)].symbol(), VG_FRAME_BR.to_string());
 
         // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.

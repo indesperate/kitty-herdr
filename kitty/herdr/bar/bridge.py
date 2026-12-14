@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from ..common import (
     RECOVERABLE_ERRORS,
@@ -12,6 +12,10 @@ from ..common import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from kitty.program_status import Record
+    from kitty.tabs import Tab
+    from kitty.window import Window
 
     from ..hub import HubWindowManager
     from ..sessions import SessionManager
@@ -31,210 +35,110 @@ class _ToggleHubFn(Protocol):
     ) -> None: ...
 
 
-def _progress_status(win: Any) -> tuple[str, str] | None:
-    prog = getattr(win, "progress", None)
-    state = getattr(prog, "state", None) if prog is not None else None
-    pname = str(getattr(state, "name", "") or "")
-    if pname == "error":
-        return "error", ""
-    if pname == "indeterminate":
-        return "working", ""
-    if pname == "paused":
-        return "blocked", f"{int(getattr(prog, 'percent', 0))}%"
-    if pname == "set":
-        return "working", f"{int(getattr(prog, 'percent', 0))}%"
-    return None
-
-
-def _tab_status_info(
-    tab: Any, boss: Any, is_float: Callable[[Any], bool]
-) -> tuple[str, str]:
-    items: list[tuple[Any, Any]] = []
-    for win in tab:
-        if is_float(win):
-            continue
-        ps = getattr(win, "program_status", None)
-        if ps is None:
-            continue
-        rec = ps.most_urgent()
-        if rec is not None:
-            items.append((rec, ps.rank(rec)))
-    if items:
-        best = max(items, key=lambda item: item[1])[0]
-        raw_state = getattr(best, "state", "")
-        state = str(getattr(raw_state, "value", raw_state) or "")
-        if state in _BAR_STATUS_STATES:
-            count = sum(1 for rec, _ in items if rec.state == best.state)
-            extras = [str(count)] if count > 1 else []
-            if state == "working" and best.progress is not None:
-                extras.append(f"{best.progress}%")
-            return state, " ".join(extras)
-
-    last_wid = getattr(tab, "last_focused_window_with_progress_id", 0)
-    if last_wid:
-        pwin = boss.window_id_map.get(last_wid)
-        if (
-            pwin is not None
-            and not is_float(pwin)
-            and (st := _progress_status(pwin)) is not None
-        ):
-            return st
-    for win in tab:
-        if is_float(win):
-            continue
-        if (st := _progress_status(win)) is not None:
-            return st
-    return "", ""
-
-
-def _tab_active_window(tab: Any, is_float: Callable[[Any], bool]) -> Any | None:
-    windows = getattr(tab, "windows", None)
-    active_win = (
-        getattr(windows, "active_main_window", None) if windows is not None else None
-    ) or getattr(tab, "active_window", None)
-    if active_win is not None and not is_float(active_win):
-        return active_win
-    return None
-
-
-def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> tuple[str, bool]:
-    if name := str(getattr(tab, "name", "") or "").strip():
-        return name, True
-    active_win = _tab_active_window(tab, is_float)
-    if active_win is not None and (
-        title := str(getattr(active_win, "title", "") or "").strip()
-    ):
-        return title, False
-    for win in tab:
-        if is_float(win):
-            continue
-        if title := str(getattr(win, "title", "") or "").strip():
-            return title, False
-    return "", False
-
-
 PaneMeta = tuple[str, str, str]
+Rank = tuple[int, int]
+
+
+class _Pane(NamedTuple):
+    window: Window
+    record: Record | None
+    rank: Rank
+
+    @classmethod
+    def capture(cls, window: Window) -> _Pane:
+        status = window.program_status
+        record = status.most_urgent()
+        return cls(window, record, status.rank(record) if record else (-1, -1))
+
+
+def _tab_status(
+    panes: list[_Pane], last_progress_id: int
+) -> tuple[str, int, int | None]:
+    best = max(panes, key=lambda p: p.rank, default=None)
+    if best and (record := best.record) and record.state.value in _BAR_STATUS_STATES:
+        count = sum(1 for p in panes if p.record and p.record.state == record.state)
+        return record.state.value, count, record.progress
+
+    # OSC 9;4 is a fallback only when no pane has an active OSC 7501 record.
+    fallback: tuple[str, int, int | None] = ("", 0, None)
+    for pane in panes:
+        progress = pane.window.progress
+        match progress.state.name:
+            case "error":
+                status = ("error", 1, None)
+            case "indeterminate":
+                status = ("working", 1, None)
+            case "paused":
+                status = ("blocked", 1, progress.percent)
+            case "set":
+                status = ("working", 1, progress.percent)
+            case _:
+                continue
+        if pane.window.id == last_progress_id:
+            return status
+        if not fallback[0]:
+            fallback = status
+    return fallback
 
 
 def _tab_pane_meta(
-    tab: Any,
-    is_float: Callable[[Any], bool],
-    hc_id_fn: Callable[[Any], str | None],
-    cached_cwd_fn: Callable[[Any], str],
+    panes: list[_Pane],
+    active: Window | None,
+    windows: WindowRegistry,
     hc_pane_meta: dict[str, PaneMeta],
 ) -> PaneMeta:
-    active_win = _tab_active_window(tab, is_float)
-    ordered = (
-        [active_win, *(w for w in tab if not is_float(w) and w is not active_win)]
-        if active_win is not None
-        else [w for w in tab if not is_float(w)]
-    )
     app = osc_title = cwd = ""
-    best_osc_app: tuple[str, Any] | None = None
-    best_osc_title: tuple[str, Any] | None = None
+    best_app: tuple[Rank, str] | None = None
+    best_title: tuple[Rank, str] | None = None
     fallback_app = fallback_title = ""
 
-    for win in ordered:
+    for win, record, rank in panes:
         hc_id = None
-        with suppress(*RECOVERABLE_ERRORS):
-            hc_id = hc_id_fn(win)
-        hc_app, hc_title, hc_cwd = (
-            hc_pane_meta.get(hc_id, ("", "", "")) if hc_id else ("", "", "")
-        )
-
-        ps = getattr(win, "program_status", None)
-        rec = ps.most_urgent() if ps is not None else None
-        w_osc_app = str(getattr(rec, "app", "") or "").strip() if rec is not None else ""
-        raw_t = str(getattr(rec, "title", "") or "").strip() if rec is not None else ""
-        w_osc_title = raw_t if raw_t and raw_t.lower() != w_osc_app.lower() else ""
-
         local_cwd = ""
         with suppress(*RECOVERABLE_ERRORS):
-            raw_cwd = cached_cwd_fn(win)
-            if isinstance(raw_cwd, str):
-                local_cwd = raw_cwd.strip()
-        w_cwd = (
-            (hc_cwd or local_cwd)
-            if (hc_id and "/" in hc_id)
-            else (local_cwd or hc_cwd)
+            hc_id = windows.hc_id(win)
+            local_cwd = windows.cached_cwd(win).strip()
+        hc_app, hc_title, hc_cwd = hc_pane_meta.get(hc_id or "", ("", "", ""))
+        pane_cwd = (
+            (hc_cwd or local_cwd) if hc_id and "/" in hc_id else (local_cwd or hc_cwd)
         )
+        # A child record can inherit its program from an ancestor.
+        pane_app = win.program_status.app_for(record) if record else ""
+        pane_title = record.title.strip() if record else ""
+        if pane_title.casefold() == pane_app.casefold():
+            pane_title = ""
 
-        if win is active_win:
-            app = w_osc_app or hc_app
-            osc_title = w_osc_title or hc_title
-            cwd = w_cwd
+        if win is active:
+            app = pane_app or hc_app
+            osc_title = pane_title or hc_title
+            cwd = pane_cwd or cwd
             if app and osc_title and cwd:
                 return app, osc_title, cwd
             continue
 
-        if ps is not None and rec is not None:
-            rank = ps.rank(rec)
-            if w_osc_app and (best_osc_app is None or rank > best_osc_app[1]):
-                best_osc_app = (w_osc_app, rank)
-            if w_osc_title and (best_osc_title is None or rank > best_osc_title[1]):
-                best_osc_title = (w_osc_title, rank)
-        if not fallback_app and hc_app:
-            fallback_app = hc_app
-        if not fallback_title and hc_title:
-            fallback_title = hc_title
-        if not cwd and w_cwd:
-            cwd = w_cwd
+        if pane_app and (best_app is None or rank > best_app[0]):
+            best_app = rank, pane_app
+        if pane_title and (best_title is None or rank > best_title[0]):
+            best_title = rank, pane_title
+        fallback_app = fallback_app or hc_app
+        fallback_title = fallback_title or hc_title
+        cwd = cwd or pane_cwd
 
     return (
-        app or (best_osc_app[0] if best_osc_app else fallback_app),
-        osc_title or (best_osc_title[0] if best_osc_title else fallback_title),
+        app or (best_app[1] if best_app else fallback_app),
+        osc_title or (best_title[1] if best_title else fallback_title),
         cwd,
     )
 
 
 def _strip_pair_bias(node: Any) -> Any:
-    if isinstance(node, dict):
-        return {
-            "h": bool(node.get("horizontal", True)),
-            "one": _strip_pair_bias(node.get("one")),
-            "two": _strip_pair_bias(node.get("two")),
-        }
-    return node if isinstance(node, int) and not isinstance(node, bool) else None
-
-
-def _tab_raw_splits(
-    tab: Any, main_wids: list[int]
-) -> tuple[Any | None, list[dict[str, Any]]]:
-    if len(main_wids) <= 1:
-        return None, []
-    serialize_fn = getattr(tab, "serialize_layout_state_for_session", None)
-    if not callable(serialize_fn):
-        return None, []
-    lstate = None
-    with suppress(*RECOVERABLE_ERRORS):
-        lstate = serialize_fn()
-    if not isinstance(lstate, dict):
-        return None, []
-    pairs = lstate.get("pairs")
-    if not isinstance(pairs, dict):
-        other = lstate.get("other_layouts")
-        splits_obj = other.get("splits") if isinstance(other, dict) else None
-        pairs = splits_obj.get("pairs") if isinstance(splits_obj, dict) else None
-    if not isinstance(pairs, dict):
-        return None, []
-    groups: list[dict[str, Any]] = []
-    all_wins = lstate.get("all_windows")
-    raw_groups = (
-        all_wins.get("window_groups") if isinstance(all_wins, dict) else None
-    )
-    if isinstance(raw_groups, list):
-        for grp in raw_groups:
-            if not isinstance(grp, dict):
-                continue
-            gid = grp.get("id")
-            wids = grp.get("window_ids")
-            if isinstance(gid, int) and isinstance(wids, list):
-                clean_wids = [
-                    w for w in wids if isinstance(w, int) and not isinstance(w, bool)
-                ]
-                if clean_wids:
-                    groups.append({"id": gid, "window_ids": clean_wids})
-    return _strip_pair_bias(pairs), groups
+    if not isinstance(node, dict):
+        return node
+    return {
+        "h": node.get("horizontal", True),
+        "one": _strip_pair_bias(node.get("one")),
+        "two": _strip_pair_bias(node.get("two")),
+    }
 
 
 class BarBridge:
@@ -310,48 +214,53 @@ class BarBridge:
             self.discard_ready_wid(wid)
         return ok
 
+    def _tab_payload(self, tab: Tab, is_active: bool) -> dict[str, Any]:
+        # Kitty split leaves are group IDs, not window IDs. A group may contain
+        # overlays, and OS-window docks/floats are not part of the split layout.
+        groups = list(tab.windows.iter_all_layoutable_groups())
+        panes = [_Pane.capture(win) for group in groups for win in group]
+        active = tab.windows.active_main_window
+        pinned = tab.name.strip()
+        title = pinned or (active.title.strip() if active else "")
+        if not title:
+            title = next(
+                (p.window.title.strip() for p in panes if p.window.title.strip()), ""
+            )
+        status, count, progress = _tab_status(
+            panes, tab.last_focused_window_with_progress_id
+        )
+        app, osc_title, cwd = _tab_pane_meta(
+            panes, active, self._windows, self._hc_pane_meta
+        )
+        layout = tab.current_layout
+        entry: dict[str, Any] = {
+            "tab_id": tab.id,
+            "title": title,
+            "app": app,
+            "active": is_active,
+            "status": status,
+            "needs_attention": any(g.needs_attention for g in groups),
+            "layout": layout.name,
+            "group_ids": [g.id for g in groups],
+        }
+        if pinned:
+            entry["pinned_title"] = True
+        if osc_title:
+            entry["osc_title"] = osc_title
+        if cwd:
+            entry["cwd"] = cwd
+        if count > 1:
+            entry["status_count"] = count
+        if progress is not None:
+            entry["progress"] = progress
+        if len(groups) > 1 and layout.name == "splits":
+            entry["splits"] = _strip_pair_bias(layout.layout_state()["pairs"])
+        return entry
+
     def build_payload_for_tm(self, tm: Any) -> dict[str, Any]:
-        is_float = self._hub.is_float_window
-        cached_cwd_fn = getattr(self._windows, "cached_cwd", lambda _w: "")
         key = self._windows.tm_session_key(tm)
-        active_tab = getattr(tm, "active_tab", None)
-        tabs: list[dict[str, Any]] = []
-        for tab in tm.tabs:
-            status, status_text = _tab_status_info(tab, self._windows.boss, is_float)
-            layout = getattr(tab, "current_layout", None)
-            layout_name = str(
-                getattr(tab, "_current_layout_name", "")
-                or getattr(layout, "name", "")
-                or ""
-            )
-            main_wids = [int(w.id) for w in tab if not is_float(w)]
-            splits, window_groups = _tab_raw_splits(tab, main_wids)
-            title, pinned_title = _tab_display_title(tab, is_float)
-            app, osc_title, cwd = _tab_pane_meta(
-                tab, is_float, self._windows.hc_id, cached_cwd_fn, self._hc_pane_meta
-            )
-            entry: dict[str, Any] = {
-                "tab_id": int(tab.id),
-                "title": title,
-                "app": app,
-                "active": tab is active_tab,
-                "status": status,
-                "status_text": status_text,
-                "needs_attention": bool(getattr(tab, "needs_attention", False)),
-                "layout": layout_name,
-                "window_ids": main_wids,
-            }
-            if pinned_title:
-                entry["pinned_title"] = True
-            if osc_title:
-                entry["osc_title"] = osc_title
-            if cwd:
-                entry["cwd"] = cwd
-            if splits is not None:
-                entry["splits"] = splits
-            if window_groups:
-                entry["window_groups"] = window_groups
-            tabs.append(entry)
+        active_tab = tm.active_tab
+        tabs = [self._tab_payload(tab, tab is active_tab) for tab in tm.tabs]
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
@@ -438,8 +347,26 @@ class BarBridge:
             self._hub.disable_bar_border(bar_win, tm)
             self.push_for_tm(tm)
 
-    def _dismiss_overlays(self) -> None:
-        self._hub.hide_all_floats()
+    def _move_tab(self, tm: Any, tab_id: int, to_index: int) -> None:
+        target = tm.tab_for_id(tab_id)
+        if target is None:
+            self.push_for_tm(tm)
+            return
+        start = tm.tabs.index(target)
+        end = max(0, min(len(tm.tabs) - 1, to_index))
+        if start != end:
+            active = tm.active_tab
+            step = 1 if start < end else -1
+            for i in range(start, end, step):
+                tm.swap_tabs(i, i + step)
+            # Like Kitty's native tab drop, restore the index without treating
+            # the tab now at the old index as a previously focused tab.
+            if active is not None:
+                tm._set_active_tab(tm.tabs.index(active), store_in_history=False)
+            tm.mark_tab_bar_dirty()
+            if self._on_layout_dirty is not None:
+                self._on_layout_dirty(tm)
+        self.push_for_tm(tm)
 
     def handle_osc(self, bar_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
@@ -462,57 +389,30 @@ class BarBridge:
             return
 
         if action == "focus_tab":
-            tab_id = int(payload.get("tab_id") or 0)
-            target = next((t for t in tm.tabs if int(t.id) == tab_id), None)
+            target = tm.tab_for_id(int(payload.get("tab_id") or 0))
             if target is not None:
-                self._dismiss_overlays()
+                self._hub.hide_all_floats()
                 tm.set_active_tab(target)
                 boss.focus_os_window(os_wid)
                 self.schedule_push(tm)
             return
 
         if action == "move_tab":
-            tab_id = int(payload.get("tab_id") or 0)
-            tabs = list(tm.tabs)
-            if len(tabs) > 1:
-                cur_idx = next(
-                    (i for i, t in enumerate(tabs) if int(t.id) == tab_id), None
-                )
-                if cur_idx is not None:
-                    raw_to = int(payload.get("to_index") or 0)
-                    target_idx = max(0, min(len(tabs) - 1, raw_to))
-                    if target_idx != cur_idx:
-                        active_tab = getattr(tm, "active_tab", None)
-                        step = 1 if cur_idx < target_idx else -1
-                        for i in range(cur_idx, target_idx, step):
-                            tm.swap_tabs(i, i + step)
-                        if active_tab is not None:
-                            with suppress(ValueError):
-                                new_active_idx = list(tm.tabs).index(active_tab)
-                                if hasattr(tm, "_set_active_tab"):
-                                    tm._set_active_tab(new_active_idx)
-                                else:
-                                    tm.set_active_tab(active_tab)
-                        with suppress(AttributeError, RuntimeError):
-                            tm.mark_tab_bar_dirty()
-                        if self._on_layout_dirty is not None:
-                            self._on_layout_dirty(tm)
-                    self.push_for_tm(tm)
+            self._move_tab(
+                tm, int(payload.get("tab_id") or 0), int(payload.get("to_index") or 0)
+            )
             return
 
         if action == "cycle_tab":
-            tabs = list(tm.tabs)
-            if len(tabs) > 1:
-                delta = int(payload.get("delta") or 1)
-                cur_idx = next((i for i, t in enumerate(tabs) if t is tm.active_tab), 0)
-                self._dismiss_overlays()
-                tm.set_active_tab(tabs[(cur_idx + delta) % len(tabs)])
+            if len(tm.tabs) > 1:
+                self._hub.hide_all_floats()
+                tm.next_tab(int(payload.get("delta") or 1))
                 boss.focus_os_window(os_wid)
                 self.schedule_push(tm)
             return
 
         if action == "new_tab":
-            self._dismiss_overlays()
+            self._hub.hide_all_floats()
             key = self._windows.tm_session_key(tm)
             if key is not None:
 
@@ -543,10 +443,9 @@ class BarBridge:
             return
 
         if action == "close_tab":
-            tab_id = int(payload.get("tab_id") or 0)
-            target = next((t for t in tm.tabs if int(t.id) == tab_id), None)
+            target = tm.tab_for_id(int(payload.get("tab_id") or 0))
             if target is not None:
-                self._dismiss_overlays()
+                self._hub.hide_all_floats()
                 hc_ids = [
                     hc_id
                     for w in list(target)

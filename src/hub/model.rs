@@ -1,11 +1,15 @@
 use crate::hub::tiles::Tile;
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, SplitNode, StatusEntry, StatusSnapshot, TabInfo,
+    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, StatusEntry, StatusSnapshot, TabInfo,
     addr_machine, primary_inbox_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
-use ratatui::{layout::Rect, style::Color};
+use ratatui::{
+    layout::{Position, Rect},
+    style::Color,
+};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const HUB_MIN_ROWS: u16 = 4;
@@ -22,11 +26,12 @@ pub enum FocusCol {
     Peek,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub enum Mode {
+    #[default]
     Normal,
-    Prompt,
-    ConfirmRm,
+    Prompt(PromptState),
+    ConfirmRm(ConfirmState),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +65,7 @@ impl LeftRow {
 #[derive(Debug, Clone)]
 pub struct PromptState {
     pub kind: PromptKind,
+    pub input: tui_input::Input,
     pub machine: Option<String>,
     pub session_key: String,
     pub error: String,
@@ -79,18 +85,41 @@ pub enum DeleteTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeleteHit {
-    pub y: u16,
-    pub x0: u16,
-    pub x1: u16,
-    pub target: DeleteTarget,
+pub struct Hit<T> {
+    pub rect: Rect,
+    pub target: T,
+}
+
+fn target_at<T>(hits: &[Hit<T>], pos: Position) -> Option<&T> {
+    hits.iter()
+        .find(|h| h.rect.contains(pos))
+        .map(|h| &h.target)
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct Hover {
+    pub host: Option<String>,
+    pub left: String,
+    pub tile: String,
+    pub button: &'static str,
+    pub delete: Option<DeleteTarget>,
+}
+
+#[derive(Default)]
+pub struct FrameLayout {
+    pub hit_map: HitMap,
+    pub sessions_scroll: usize,
+    pub inbox_scroll: usize,
+    pub panes_scroll: u16,
+    pub peek_scroll: usize,
+    pub cursor_xy: Option<(u16, u16)>,
+    pub inspected_window_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
-    pub host_pills: Vec<(u16, u16, u16, String)>,
-    pub host_bar_h: u16,
-    pub left_rows: HashMap<u16, usize>,
+    pub host_pills: Vec<Hit<String>>,
+    pub left_rows: Vec<Hit<String>>,
     pub sessions_max_scroll: usize,
     pub inbox_max_scroll: usize,
     pub tiles: Vec<Tile>,
@@ -100,54 +129,63 @@ pub struct HitMap {
     pub peek_bottom_anchored: bool,
     pub inspected_entry: Option<StatusEntry>,
     pub inspected_session: String,
-    pub buttons: Vec<(u16, u16, u16, &'static str)>,
-    pub delete_hits: Vec<DeleteHit>,
-    pub left_x0: u16,
-    pub left_x1: u16,
-    pub panes_x0: u16,
-    pub panes_x1: u16,
-    pub peek_x0: u16,
-    pub peek_x1: u16,
-    pub body_y0: u16,
-    pub body_y1: u16,
+    pub buttons: Vec<Hit<&'static str>>,
+    pub delete_hits: Vec<Hit<DeleteTarget>>,
+    pub left: Rect,
+    pub panes: Rect,
+    pub peek: Rect,
     pub left_div_y: Option<u16>,
     pub modal_rect: Option<Rect>,
     pub toast_rect: Option<Rect>,
 }
 
 impl HitMap {
-    pub fn hit_host_pill(&self, cx: u16, cy: u16) -> Option<&str> {
-        let h = self.host_bar_h.max(1);
-        self.host_pills
-            .iter()
-            .find(|(y, x0, x1, _)| cy >= *y && cy < y.saturating_add(h) && cx >= *x0 && cx < *x1)
-            .map(|(_, _, _, k)| k.as_str())
-    }
-
-    pub fn hit_delete(&self, cx: u16, cy: u16) -> Option<&DeleteTarget> {
-        self.delete_hits
-            .iter()
-            .find(|h| cy == h.y && cx >= h.x0 && cx < h.x1)
-            .map(|h| &h.target)
-    }
-
-    pub fn in_modal(&self, cx: u16, cy: u16) -> bool {
-        self.modal_rect.is_some_and(|r| {
-            cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+    pub fn column_at(&self, pos: Position) -> Option<FocusCol> {
+        // Include the header and bottom border, but not the host or action bars.
+        [
+            (self.left, FocusCol::Left),
+            (self.panes, FocusCol::Panes),
+            (self.peek, FocusCol::Peek),
+        ]
+        .into_iter()
+        .find(|(area, _)| {
+            (area.x..area.right()).contains(&pos.x)
+                && (area.y.saturating_sub(1)..=area.bottom()).contains(&pos.y)
         })
+        .map(|(_, column)| column)
     }
 
-    pub fn hit_toast(&self, cx: u16, cy: u16) -> bool {
-        self.toast_rect.is_some_and(|r| {
-            cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
-        })
+    pub fn button_at(&self, pos: Position) -> &'static str {
+        target_at(&self.buttons, pos).copied().unwrap_or_default()
+    }
+
+    /// Both clicks and hover resolve against the last painted frame. Use
+    /// stable row keys, not indices into a potentially newer snapshot.
+    pub fn hover_at(&self, pos: Position) -> Hover {
+        let button = self.button_at(pos);
+        if self.modal_rect.is_some() || !button.is_empty() {
+            return Hover {
+                button,
+                ..Hover::default()
+            };
+        }
+        Hover {
+            host: target_at(&self.host_pills, pos).cloned(),
+            left: target_at(&self.left_rows, pos).cloned().unwrap_or_default(),
+            tile: self
+                .tiles
+                .iter()
+                .find(|tile| tile.rect.contains(pos))
+                .map(|tile| tile.key.clone())
+                .unwrap_or_default(),
+            delete: target_at(&self.delete_hits, pos).cloned(),
+            ..Hover::default()
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameColors {
-    pub sessions: Color,
-    pub inbox: Color,
     pub panes: Color,
     pub peek: Color,
     pub f_sessions: bool,
@@ -164,8 +202,6 @@ pub fn frame_colors(active_col: FocusCol, focused_pane: &str, in_normal: bool) -
     let f_peek = in_normal && active_col == FocusCol::Peek;
     let (fc, bc) = (T::CYAN, T::BORDER);
     FrameColors {
-        sessions: if f_sessions { fc } else { bc },
-        inbox: if f_inbox { fc } else { bc },
         panes: if f_panes { fc } else { bc },
         peek: if f_peek { fc } else { bc },
         f_sessions,
@@ -204,34 +240,25 @@ fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
 }
 
 pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
-    let mut best_rank = 0u8;
-    let mut best_state = "";
-    for st in states {
-        if let Some((rank, norm)) = summary_rank(st)
-            && rank > best_rank
-        {
-            best_rank = rank;
-            best_state = norm;
-        }
-    }
-    best_state
+    states
+        .into_iter()
+        .filter_map(summary_rank)
+        .max()
+        .map_or("", |(_, state)| state)
 }
 
-pub fn counts_from_primary(entries: &[&StatusEntry]) -> (usize, usize, usize, usize) {
-    let (mut errors, mut blocked, mut working, mut done) = (0, 0, 0, 0);
-    for e in entries {
-        let Some((_, st)) = summary_rank(&e.state) else {
-            continue;
-        };
-        match st {
-            "error" => errors += 1,
-            "blocked" => blocked += 1,
-            "working" => working += 1,
-            "done" => done += 1,
+pub fn counts_from_primary(entries: &[&StatusEntry]) -> T::StatusCounts {
+    let mut counts = T::StatusCounts::default();
+    for entry in entries {
+        match entry.state.as_str() {
+            "error" => counts.errors += 1,
+            "blocked" => counts.blocked += 1,
+            "working" => counts.working += 1,
+            "done" => counts.done += 1,
             _ => {}
         }
     }
-    (errors, blocked, working, done)
+    counts
 }
 
 pub fn entry_machine(entry: &StatusEntry) -> &str {
@@ -313,11 +340,7 @@ pub fn other_left_pane(pane: &str) -> &'static str {
     }
 }
 
-pub fn build_left_rows(
-    snapshot: &StatusSnapshot,
-    machine: &str,
-    top_pane: &str,
-) -> Vec<LeftRow> {
+pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str, top_pane: &str) -> Vec<LeftRow> {
     let mut rows = Vec::new();
     let sess: Vec<LeftRow> = snapshot
         .entries
@@ -391,219 +414,145 @@ pub fn sub_agents_for<'a>(
     subs
 }
 
-pub fn tabs_and_panes_for_row(
-    row: &LeftRow,
-    snapshot: &StatusSnapshot,
-) -> (Vec<TabInfo>, HashMap<String, StatusEntry>) {
-    let sname = &row.entry.session;
+pub type PaneIndex<'a> = HashMap<&'a str, &'a StatusEntry>;
+
+/// Session rows borrow their whole split tree. Inbox rows need only the
+/// matching tab, and can arrive before the session's layout snapshot.
+pub fn tabs_and_panes_for_row<'a>(
+    row: &'a LeftRow,
+    snapshot: &'a StatusSnapshot,
+) -> (Cow<'a, [TabInfo]>, PaneIndex<'a>) {
+    let session = &row.entry.session;
     let panes = snapshot
         .session_panes
-        .get(sname)
+        .get(session)
         .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut panes_by_hc: HashMap<String, StatusEntry> = HashMap::with_capacity(panes.len());
-    let mut pane_order: Vec<String> = Vec::with_capacity(panes.len());
-    for p in panes {
-        if !p.hc_id.is_empty() {
-            if !panes_by_hc.contains_key(&p.hc_id) {
-                pane_order.push(p.hc_id.clone());
-            }
-            panes_by_hc.insert(p.hc_id.clone(), p.clone());
-        }
-    }
-    let mut raw_tabs = snapshot
-        .session_tabs
-        .get(sname)
-        .cloned()
         .unwrap_or_default();
-
-    if row.is_session() {
-        if raw_tabs.is_empty() && !pane_order.is_empty() {
-            let active = pane_order[0].clone();
-            raw_tabs.push(TabInfo {
-                panes: pane_order,
-                active_hc_id: active,
-                splits: None,
-            });
-        }
-        return (raw_tabs, panes_by_hc);
-    }
-
-    let hc_id = &row.entry.hc_id;
-    if hc_id.is_empty() {
-        return (Vec::new(), panes_by_hc);
-    }
-    if !panes_by_hc.contains_key(hc_id) {
-        let e = &row.entry;
-        let title = if !e.title.is_empty() {
-            e.title.clone()
-        } else if !e.app.is_empty() {
-            e.app.clone()
-        } else {
-            hc_id.clone()
-        };
-        panes_by_hc.insert(
-            hc_id.clone(),
-            StatusEntry {
-                key: format!("pane:{hc_id}"),
-                section: "pane".to_owned(),
-                state: e.state.clone(),
-                app: e.app.clone(),
-                title,
-                session: sname.clone(),
-                cwd: e.cwd.clone(),
-                window_id: e.window_id,
-                hc_id: hc_id.clone(),
-                ..Default::default()
-            },
-        );
-    }
-
-    let mut matching: Vec<TabInfo> = raw_tabs
-        .into_iter()
-        .filter(|tab| tab.panes.iter().any(|p| p == hc_id))
+    let tabs = snapshot
+        .session_tabs
+        .get(session)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut index: PaneIndex = panes
+        .iter()
+        .filter(|p| !p.hc_id.is_empty())
+        .map(|p| (p.hc_id.as_str(), p))
         .collect();
-    if matching.is_empty() {
-        matching.push(TabInfo {
-            panes: vec![hc_id.clone()],
-            active_hc_id: hc_id.clone(),
-            splits: Some(SplitNode::Leaf(hc_id.clone())),
-        });
-    }
-    (matching, panes_by_hc)
+
+    let ids = if row.is_session() {
+        if !tabs.is_empty() || index.is_empty() {
+            return (Cow::Borrowed(tabs), index);
+        }
+        let mut seen = std::collections::HashSet::new();
+        panes
+            .iter()
+            .filter(|p| !p.hc_id.is_empty() && seen.insert(&p.hc_id))
+            .map(|p| p.hc_id.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let id = &row.entry.hc_id;
+        if id.is_empty() {
+            return (Cow::Borrowed(&[]), index);
+        }
+        index.entry(id).or_insert(&row.entry);
+        if let Some(tab) = tabs.iter().find(|tab| tab.panes.contains(id)) {
+            return (Cow::Borrowed(std::slice::from_ref(tab)), index);
+        }
+        vec![id.clone()]
+    };
+    let tab = TabInfo {
+        active_hc_id: ids[0].clone(),
+        panes: ids,
+        splits: None,
+    };
+    (Cow::Owned(vec![tab]), index)
 }
+
+const NEW_SESSION: ActionBtn = ActionBtn {
+    key: "a",
+    icon: T::ICON_PLUS,
+    label: "new",
+    color: T::GREEN,
+    primary: true,
+};
+const SPLIT_RIGHT: ActionBtn = ActionBtn {
+    key: "|",
+    icon: T::ICON_SPLIT_R,
+    label: "right",
+    color: T::GREEN,
+    primary: false,
+};
+const SPLIT_DOWN: ActionBtn = ActionBtn {
+    key: "-",
+    icon: T::ICON_SPLIT_D,
+    label: "down",
+    color: T::MAUVE,
+    primary: false,
+};
+const DELETE: ActionBtn = ActionBtn {
+    key: "x",
+    icon: T::ICON_TRASH,
+    label: "delete",
+    color: T::RED,
+    primary: false,
+};
+const PEEK: ActionBtn = ActionBtn {
+    key: "p",
+    icon: T::ICON_TERM,
+    label: "peek",
+    color: T::CYAN,
+    primary: true,
+};
+const NEW_TAB: ActionBtn = ActionBtn {
+    key: "a",
+    icon: T::ICON_TAB,
+    label: "tab",
+    color: T::CYAN,
+    primary: false,
+};
+const RENAME: ActionBtn = ActionBtn {
+    key: "r",
+    icon: T::ICON_EDIT,
+    label: "rename",
+    color: T::MAUVE,
+    primary: false,
+};
 
 pub fn actions_for(
     row: Option<&LeftRow>,
     focus_col: FocusCol,
     snapshot: &StatusSnapshot,
-) -> Vec<ActionBtn> {
+) -> &'static [ActionBtn] {
     let Some(row) = row else {
-        return vec![ActionBtn {
-            key: "a",
-            icon: T::ICON_PLUS,
-            label: "new",
-            color: T::GREEN,
-            primary: true,
-        }];
+        return &[NEW_SESSION];
     };
-
     if focus_col == FocusCol::Panes {
-        let sess = find_session_entry(row, snapshot);
-        let is_open = sess.is_some_and(|s| s.state == "open");
-        let splits = if is_open {
-            vec![
-                ActionBtn {
-                    key: "|",
-                    icon: T::ICON_SPLIT_R,
-                    label: "right",
-                    color: T::GREEN,
-                    primary: false,
-                },
-                ActionBtn {
-                    key: "-",
-                    icon: T::ICON_SPLIT_D,
-                    label: "down",
-                    color: T::MAUVE,
-                    primary: false,
-                },
-            ]
-        } else {
-            Vec::new()
+        let open = find_session_entry(row, snapshot).is_some_and(|s| s.state == "open");
+        return match (row.is_session(), open) {
+            (true, true) => &[NEW_TAB, SPLIT_RIGHT, SPLIT_DOWN, DELETE, PEEK],
+            (true, false) => &[NEW_TAB, DELETE, PEEK],
+            (false, true) => &[SPLIT_RIGHT, SPLIT_DOWN, DELETE, PEEK],
+            (false, false) => &[DELETE, PEEK],
         };
-        let del = ActionBtn {
-            key: "x",
-            icon: T::ICON_TRASH,
-            label: "delete",
-            color: T::RED,
-            primary: false,
-        };
-        let peek = ActionBtn {
-            key: "p",
-            icon: T::ICON_TERM,
-            label: "peek",
-            color: T::CYAN,
-            primary: true,
-        };
-        if !row.is_session() {
-            let mut out = splits;
-            out.push(del);
-            out.push(peek);
-            return out;
-        }
-        let mut out = vec![ActionBtn {
-            key: "a",
-            icon: T::ICON_TAB,
-            label: "tab",
-            color: T::CYAN,
-            primary: false,
-        }];
-        out.extend(splits);
-        out.push(del);
-        out.push(peek);
-        return out;
     }
-
     if focus_col == FocusCol::Peek {
-        let has_pane = (!row.is_session() && !row.entry.hc_id.is_empty())
-            || (row.is_session()
-                && snapshot
-                    .session_panes
-                    .get(&row.entry.session)
-                    .is_some_and(|p| !p.is_empty()));
+        let has_pane = if row.is_session() {
+            snapshot
+                .session_panes
+                .get(&row.entry.session)
+                .is_some_and(|p| !p.is_empty())
+        } else {
+            !row.entry.hc_id.is_empty()
+        };
         if has_pane {
-            return vec![ActionBtn {
-                key: "p",
-                icon: T::ICON_TERM,
-                label: "peek",
-                color: T::CYAN,
-                primary: true,
-            }];
+            return &[PEEK];
         }
     }
-
     if row.is_session() {
-        return vec![
-            ActionBtn {
-                key: "a",
-                icon: T::ICON_PLUS,
-                label: "new",
-                color: T::GREEN,
-                primary: true,
-            },
-            ActionBtn {
-                key: "r",
-                icon: T::ICON_EDIT,
-                label: "rename",
-                color: T::MAUVE,
-                primary: false,
-            },
-            ActionBtn {
-                key: "x",
-                icon: T::ICON_TRASH,
-                label: "delete",
-                color: T::RED,
-                primary: false,
-            },
-        ];
+        &[NEW_SESSION, RENAME, DELETE]
+    } else {
+        &[PEEK, DELETE]
     }
-
-    vec![
-        ActionBtn {
-            key: "p",
-            icon: T::ICON_TERM,
-            label: "peek",
-            color: T::CYAN,
-            primary: true,
-        },
-        ActionBtn {
-            key: "x",
-            icon: T::ICON_TRASH,
-            label: "delete",
-            color: T::RED,
-            primary: false,
-        },
-    ]
 }
 
 pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {

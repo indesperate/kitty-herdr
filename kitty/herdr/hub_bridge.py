@@ -38,28 +38,16 @@ _ANSI_STRIP_RE = re.compile(
 def _capture_history_tail(win: Any, max_hist: int) -> list[str]:
     if max_hist <= 0:
         return []
-    screen = getattr(win, "screen", None)
-    if screen is None:
-        return []
     try:
-        is_alt = getattr(screen, "is_using_alternate_linebuf", None)
-        if callable(is_alt) and is_alt() is True:
+        screen = win.screen
+        if screen.is_using_alternate_linebuf():
             return []
-        hb = getattr(screen, "historybuf", None)
-        count = getattr(hb, "count", None)
-        if not isinstance(count, int) or count <= 0:
-            return []
-        line_fn = getattr(hb, "line", None)
-        if not callable(line_fn):
-            return []
-        take = min(count, max_hist)
-        out: list[str] = []
-        # Kitty's HistoryBuf grows upwards: index 0 is the most recently scrolled-off line.
-        for idx in range(take - 1, -1, -1):
-            ansi = line_fn(idx).as_ansi()
-            if isinstance(ansi, str):
-                out.append(ansi.rstrip("\r\n"))
-        return out
+        history = screen.historybuf
+        # Kitty indexes backwards from the newest scrolled-off line.
+        take = min(history.count, max_hist)
+        return [
+            history.line(idx).as_ansi().rstrip("\r\n") for idx in reversed(range(take))
+        ]
     except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
         return []
 
@@ -83,8 +71,6 @@ def capture_window_preview(
     if not screen_lines:
         while lines and not _ANSI_STRIP_RE.sub("", lines[-1]).strip():
             lines.pop()
-    if len(lines) > max_lines:
-        lines = lines[-max_lines:]
     return [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
 
 
@@ -152,7 +138,11 @@ class HubBridge:
         cancel_kitty_timer(timer_id)
 
     def _ensure_preview_timer(self) -> None:
-        if self._preview_timer_id is None and self._inspect_targets and not self._is_shutting_down():
+        if (
+            self._preview_timer_id is None
+            and self._inspect_targets
+            and not self._is_shutting_down()
+        ):
             self._preview_timer_id = schedule_kitty_timer(
                 _PREVIEW_REFRESH_SECS, self._on_preview_timer, repeats=True
             )
@@ -199,9 +189,7 @@ class HubBridge:
                 self._clear_hub_inspect_target(hub_wid)
                 continue
             tm = self._windows.window_tm(hub_win)
-            if tm is not None and self._hub.is_peek_window(
-                getattr(tm, "active_window", None)
-            ):
+            if tm is not None and self._hub.is_peek_window(tm.active_window):
                 continue
             self._push_preview(hub_wid, target_wid, force=False)
         if not self._inspect_targets:

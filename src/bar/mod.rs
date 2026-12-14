@@ -1,17 +1,41 @@
-pub mod ui;
+mod tab;
+mod ui;
 
-use crate::bar::ui::{BarHit, BarHover, HitKind, is_animated, render_bar};
 use crate::protocol::{
     BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_SESSIONS,
 };
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
+use crate::theme::{ANIM_CYCLE, ANIM_INTERVAL};
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
+use ui::{is_animated, render_bar};
 
-const ANIM_INTERVAL: Duration = Duration::from_millis(33);
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 const PENDING_MOVE_TTL: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitKind {
+    Session,
+    Tab,
+    Close,
+    NewTab,
+    Alerts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarHit {
+    pub x0: u16,
+    pub x1: u16,
+    pub kind: HitKind,
+    pub tab_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BarHover {
+    pub kind: Option<HitKind>,
+    pub tab_id: i64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabDrag {
@@ -22,8 +46,25 @@ pub struct TabDrag {
 
 #[derive(Debug, Clone)]
 struct PendingMove {
-    expected_order: Vec<i64>,
-    at: Instant,
+    boss_order: Vec<i64>,
+    deadline: Instant,
+}
+
+fn tab_order(tabs: &[BarTab]) -> Vec<i64> {
+    tabs.iter().map(|tab| tab.tab_id).collect()
+}
+
+/// A tab being opened or closed invalidates the optimistic order.
+fn apply_order(tabs: &mut [BarTab], order: &[i64]) -> bool {
+    if tabs.len() != order.len() {
+        return false;
+    }
+    let positions: HashMap<_, _> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    if positions.len() != tabs.len() || !tabs.iter().all(|t| positions.contains_key(&t.tab_id)) {
+        return false;
+    }
+    tabs.sort_unstable_by_key(|t| positions[&t.tab_id]);
+    true
 }
 
 #[derive(Debug, Default)]
@@ -69,7 +110,13 @@ impl BarController {
             }
             TermEvent::MouseLeave => self.handle_mouse_leave(),
             TermEvent::MouseMove { x, y } => self.handle_mouse_move(x, y),
-            TermEvent::MouseDrag { x, btn, .. } => self.handle_mouse_drag(x, btn, now),
+            TermEvent::MouseDrag { x, y, btn } => {
+                if y < self.bar_rows {
+                    self.handle_mouse_drag(x, btn, now);
+                } else {
+                    self.handle_mouse_leave();
+                }
+            }
             TermEvent::MouseUp { x, y, btn } => self.handle_mouse_up(x, y, btn),
             TermEvent::MouseWheel { up, .. } => {
                 self.outgoing.push(BarAction::CycleTab {
@@ -83,40 +130,27 @@ impl BarController {
     }
 
     fn apply_boss_state(&mut self, mut new_state: BarState, now: Instant) {
-        if let Some(pending) = self.pending_move.as_ref() {
-            let matches_expected = new_state.tabs.len() == pending.expected_order.len()
-                && new_state
-                    .tabs
-                    .iter()
-                    .zip(&pending.expected_order)
-                    .all(|(t, &id)| t.tab_id == id);
-            if matches_expected || now.saturating_duration_since(pending.at) >= PENDING_MOVE_TTL {
+        if let Some(pending) = self.pending_move.as_mut() {
+            let expected = tab_order(&self.state.tabs);
+            pending.boss_order = tab_order(&new_state.tabs);
+            if now >= pending.deadline
+                || pending.boss_order == expected
+                || !apply_order(&mut new_state.tabs, &expected)
+            {
                 self.pending_move = None;
-            } else {
-                let same_set = new_state.tabs.len() == pending.expected_order.len()
-                    && pending
-                        .expected_order
-                        .iter()
-                        .all(|&id| new_state.tabs.iter().any(|t| t.tab_id == id));
-                if same_set {
-                    let mut by_id: HashMap<i64, BarTab> =
-                        new_state.tabs.into_iter().map(|t| (t.tab_id, t)).collect();
-                    if by_id.len() == pending.expected_order.len() {
-                        new_state.tabs = pending
-                            .expected_order
-                            .iter()
-                            .filter_map(|id| by_id.remove(id))
-                            .collect();
-                    } else {
-                        new_state.tabs = by_id.into_values().collect();
-                        self.pending_move = None;
-                    }
-                } else {
-                    self.pending_move = None;
-                }
             }
         }
-
+        // A drag can follow this message in the same poll batch, before
+        // a repaint can supply geometry for the new tab order.
+        if self
+            .state
+            .tabs
+            .iter()
+            .map(|t| t.tab_id)
+            .ne(new_state.tabs.iter().map(|t| t.tab_id))
+        {
+            self.hits.clear();
+        }
         self.state = new_state;
 
         if let Some(d) = self.drag
@@ -143,6 +177,20 @@ impl BarController {
         }
 
         self.dirty = true;
+    }
+
+    fn expire_move(&mut self, now: Instant) {
+        if self
+            .pending_move
+            .as_ref()
+            .is_some_and(|p| now >= p.deadline)
+        {
+            let pending = self.pending_move.take().unwrap();
+            if apply_order(&mut self.state.tabs, &pending.boss_order) {
+                self.hits.clear();
+                self.dirty = true;
+            }
+        }
     }
 
     fn clear_drag(&mut self) {
@@ -197,7 +245,7 @@ impl BarController {
     }
 
     fn handle_mouse_drag(&mut self, x: u16, btn: MouseBtn, now: Instant) {
-        if btn != MouseBtn::Left {
+        if btn != MouseBtn::Left || self.hits.is_empty() {
             return;
         }
         let Some(drag) = self.drag.as_mut() else {
@@ -231,14 +279,14 @@ impl BarController {
 
         let target_idx = drag_target_index(&self.state.tabs, &self.hits, cur_idx, x);
         if target_idx != cur_idx {
+            let pending = self.pending_move.get_or_insert_with(|| PendingMove {
+                boss_order: tab_order(&self.state.tabs),
+                deadline: now + PENDING_MOVE_TTL,
+            });
+            pending.deadline = now + PENDING_MOVE_TTL;
+            move_tab_hits(&mut self.hits, &self.state.tabs, cur_idx, target_idx);
             let tab = self.state.tabs.remove(cur_idx);
             self.state.tabs.insert(target_idx, tab);
-            repack_tab_hits(&mut self.hits, &self.state.tabs);
-            let expected_order = self.state.tabs.iter().map(|t| t.tab_id).collect();
-            self.pending_move = Some(PendingMove {
-                expected_order,
-                at: now,
-            });
             self.outgoing.push(BarAction::MoveTab {
                 tab_id: drag_tab_id,
                 to_index: target_idx,
@@ -248,6 +296,9 @@ impl BarController {
     }
 
     fn handle_mouse_click(&mut self, x: u16, y: u16, btn: MouseBtn, now: Instant) {
+        if self.hits.is_empty() {
+            return;
+        }
         let hit = hit_at(&self.hits, x, y, self.bar_rows);
         let Some(h) = hit else {
             self.clear_drag();
@@ -355,13 +406,18 @@ pub fn run() -> io::Result<()> {
             ctrl.dirty = false;
         }
 
-        let timeout = next_anim.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        // A rejected move need not generate another Boss frame, even on an idle bar.
+        let timeout = next_anim
+            .into_iter()
+            .chain(ctrl.pending_move.as_ref().map(|m| m.deadline))
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let events = host.poll_events(timeout)?;
 
         if let Some(deadline) = next_anim
             && Instant::now() >= deadline
         {
-            frame = (frame + 1) % 1260;
+            frame = (frame + 1) % ANIM_CYCLE;
             next_anim = Some(Instant::now() + ANIM_INTERVAL);
             ctrl.dirty = true;
         }
@@ -376,6 +432,7 @@ pub fn run() -> io::Result<()> {
                 return Ok(());
             }
         }
+        ctrl.expire_move(Instant::now());
     }
 }
 
@@ -431,41 +488,43 @@ fn drag_target_index(tabs: &[BarTab], hits: &[BarHit], cur_idx: usize, x: u16) -
     target_idx
 }
 
-/// Keep cached tab hit coordinates aligned with `tabs` after an optimistic swap within an event batch.
-fn repack_tab_hits(hits: &mut [BarHit], tabs: &[BarTab]) {
-    let mut old_pills: Vec<(i64, u16, u16)> = tabs
-        .iter()
-        .filter_map(|t| tab_pill_range(hits, t.tab_id).map(|(x0, x1)| (t.tab_id, x0, x1)))
-        .collect();
-    if old_pills.len() < 2 {
+/// Multiple drag events can arrive before the next render. Move the dragged
+/// pill to the far edge of the target and slide the crossed pills into its
+/// old slot, preserving their widths and the gap between pills.
+fn move_tab_hits(hits: &mut [BarHit], tabs: &[BarTab], from: usize, to: usize) {
+    let range = |idx: usize| tab_pill_range(hits, tabs[idx].tab_id);
+    let neighbor = if from < to { from + 1 } else { from - 1 };
+    let (Some((x0, x1)), Some((n0, n1)), Some((t0, t1))) =
+        (range(from), range(neighbor), range(to))
+    else {
         return;
-    }
-    old_pills.sort_by_key(|&(_, x0, _)| x0);
-    let start_x = old_pills[0].1;
-    let gap = old_pills[1].1.saturating_sub(old_pills[0].2);
-
-    let ranges: HashMap<i64, (u16, u16)> = old_pills
-        .into_iter()
-        .map(|(id, x0, x1)| (id, (x0, x1)))
-        .collect();
-
-    let mut deltas: HashMap<i64, i32> = HashMap::with_capacity(tabs.len());
-    let mut cursor = start_x;
-    for t in tabs {
-        if let Some(&(old_x0, old_x1)) = ranges.get(&t.tab_id) {
-            let width = old_x1.saturating_sub(old_x0);
-            deltas.insert(t.tab_id, cursor as i32 - old_x0 as i32);
-            cursor = cursor.saturating_add(width).saturating_add(gap);
+    };
+    let (crossed, drag_delta, shift) = if from < to {
+        (
+            n0..t1,
+            i32::from(t1) - i32::from(x1),
+            i32::from(x0) - i32::from(n0),
+        )
+    } else {
+        (
+            t0..n1,
+            i32::from(t0) - i32::from(x0),
+            i32::from(x1) - i32::from(n1),
+        )
+    };
+    for hit in hits {
+        if !matches!(hit.kind, HitKind::Tab | HitKind::Close) {
+            continue;
         }
-    }
-
-    for h in hits.iter_mut() {
-        if matches!(h.kind, HitKind::Tab | HitKind::Close)
-            && let Some(&delta) = deltas.get(&h.tab_id)
-        {
-            h.x0 = (h.x0 as i32 + delta).max(0) as u16;
-            h.x1 = (h.x1 as i32 + delta).max(0) as u16;
-        }
+        let delta = if hit.tab_id == tabs[from].tab_id {
+            drag_delta
+        } else if crossed.contains(&hit.x0) {
+            shift
+        } else {
+            continue;
+        };
+        hit.x0 = (i32::from(hit.x0) + delta) as u16;
+        hit.x1 = (i32::from(hit.x1) + delta) as u16;
     }
 }
 
@@ -907,6 +966,95 @@ mod tests {
             t1 + PENDING_MOVE_TTL + Duration::from_millis(10),
         );
         assert_eq!(tab_ids(&ctrl), vec![2, 1, 3]);
+        assert!(ctrl.pending_move.is_none());
+    }
+
+    #[test]
+    fn consecutive_drag_hits_match_a_fresh_render_in_both_directions() {
+        let mut ctrl = BarController::new();
+        ctrl.state = make_tabs(&[(1, "a", true), (2, "long title", false), (3, "end", false)]);
+        render_into_ctrl(&mut ctrl);
+        for (from, to) in [(0, 2), (2, 0), (0, 1), (1, 0)] {
+            move_tab_hits(&mut ctrl.hits, &ctrl.state.tabs, from, to);
+            let tab = ctrl.state.tabs.remove(from);
+            ctrl.state.tabs.insert(to, tab);
+            let mut repacked = ctrl.hits.clone();
+            repacked.sort_by_key(|hit| hit.x0);
+            render_into_ctrl(&mut ctrl);
+            assert_eq!(repacked, ctrl.hits);
+        }
+    }
+
+    #[test]
+    fn stale_drag_geometry_is_discarded_on_authoritative_reorder() {
+        for boss_refresh in [false, true] {
+            let start = Instant::now();
+            let mut ctrl = BarController::new();
+            ctrl.state = make_tabs(&[
+                (1, "long enough terminal title", true),
+                (2, "x", false),
+                (3, "x", false),
+            ]);
+            let wide = &mut ctrl.state.tabs[0];
+            wide.status = "working".into();
+            wide.status_count = 2;
+            wide.progress = Some(55);
+            wide.group_ids = vec![1, 2];
+            let original = ctrl.state.clone();
+            let render = |ctrl: &mut BarController| {
+                let area = Rect::new(0, 0, 71, 2);
+                ctrl.hits = render_bar(
+                    &mut Buffer::empty(area),
+                    area,
+                    &ctrl.state,
+                    ctrl.hover,
+                    ctrl.dragging_tab_id(),
+                    0,
+                );
+            };
+            render(&mut ctrl);
+            let press = tab_pill_range(&ctrl.hits, 1).unwrap().0;
+            let drag = tab_pill_range(&ctrl.hits, 2).unwrap().1;
+            ctrl.handle_mouse_click(press, 0, MouseBtn::Left, start);
+            ctrl.handle_mouse_drag(drag, MouseBtn::Left, start);
+            assert_eq!(tab_ids(&ctrl), [2, 1, 3]);
+            ctrl.take_actions();
+            render(&mut ctrl);
+            let deadline = start + PENDING_MOVE_TTL;
+            if boss_refresh {
+                ctrl.apply_boss_state(original, deadline);
+            } else {
+                ctrl.expire_move(deadline);
+            }
+            // Another event can arrive in the same batch before any repaint.
+            ctrl.handle_mouse_drag(drag, MouseBtn::Left, deadline);
+            assert_eq!(tab_ids(&ctrl), [1, 2, 3]);
+            assert!(ctrl.take_actions().is_empty());
+            assert!(ctrl.hits.is_empty());
+            render(&mut ctrl);
+            ctrl.handle_mouse_drag(drag, MouseBtn::Left, deadline);
+            assert_eq!(tab_ids(&ctrl), [2, 1, 3]);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_drag_rolls_back_on_idle_timeout_without_losing_fresh_metadata() {
+        let now = Instant::now();
+        let mut ctrl = BarController::new();
+        ctrl.state = make_tabs(&[(1, "alpha", true), (2, "beta", false)]);
+        render_into_ctrl(&mut ctrl);
+        let start = tab_pill_range(&ctrl.hits, 1).unwrap().0;
+        let end = tab_pill_range(&ctrl.hits, 2).unwrap().1;
+        ctrl.handle_mouse_click(start, 0, MouseBtn::Left, now);
+        ctrl.handle_mouse_drag(end, MouseBtn::Left, now);
+        ctrl.handle_mouse_up(end, 0, MouseBtn::Left);
+        ctrl.apply_boss_state(make_tabs(&[(1, "updated", true), (2, "beta", false)]), now);
+        assert_eq!(tab_ids(&ctrl), vec![2, 1]);
+        ctrl.dirty = false;
+        ctrl.expire_move(now + PENDING_MOVE_TTL);
+        assert!(ctrl.dirty);
+        assert_eq!(tab_ids(&ctrl), vec![1, 2]);
+        assert_eq!(ctrl.state.tabs[0].title, "updated");
         assert!(ctrl.pending_move.is_none());
     }
 

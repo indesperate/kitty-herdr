@@ -118,15 +118,14 @@ class PasteTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
-    def test_capture_window_preview_trims_trailing_blank_lines_and_keeps_ansi(self) -> None:
+    def test_capture_window_preview_trims_trailing_blank_lines_and_keeps_ansi(
+        self,
+    ) -> None:
         from herdr.hub_bridge import capture_window_preview
 
         win = Mock()
         win.as_text.return_value = (
-            "\x1b[32mline1\x1b[0m\r\n"
-            "\x1b[1;31mline2\x1b[0m\n"
-            "\x1b[0m   \n"
-            "\n"
+            "\x1b[32mline1\x1b[0m\r\n\x1b[1;31mline2\x1b[0m\n\x1b[0m   \n\n"
         )
         self.assertEqual(
             capture_window_preview(win, max_lines=5),
@@ -137,7 +136,9 @@ class PreviewTests(unittest.TestCase):
             ["\x1b[1;31mline2\x1b[0m"],
         )
 
-    def test_capture_window_preview_slices_bounded_historybuf_and_skips_alt_screen(self) -> None:
+    def test_capture_window_preview_slices_bounded_historybuf_and_skips_alt_screen(
+        self,
+    ) -> None:
         from herdr.hub_bridge import capture_window_preview
 
         accessed: list[int] = []
@@ -173,12 +174,16 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(capture_window_preview(alt_win, max_lines=6), ["alt0", "alt1"])
         self.assertEqual(accessed, [])
 
-    def test_hub_bridge_streams_deduplicated_preview_and_cancels_timer_on_hide(self) -> None:
+    def test_hub_bridge_streams_deduplicated_preview_and_cancels_timer_on_hide(
+        self,
+    ) -> None:
         from herdr.common import encode_hub_preview_dcs
         from herdr.hub_bridge import HubBridge
 
         hub_win = SimpleNamespace(id=99, os_window_id=1)
-        pane_win = SimpleNamespace(id=10, as_text=Mock(return_value="\x1b[36mhi\x1b[0m\n\n"))
+        pane_win = SimpleNamespace(
+            id=10, as_text=Mock(return_value="\x1b[36mhi\x1b[0m\n\n")
+        )
         windows = Mock()
         windows.boss.window_id_map = {99: hub_win, 10: pane_win}
         windows.boss.child_monitor.needs_write.return_value = True
@@ -308,8 +313,12 @@ class PreviewTests(unittest.TestCase):
             win = hub.open_peek_in_tm(tm, "t1")
             self.assertIs(win, peek_win)
             tab.set_float_hidden.assert_not_called()
-            self.assertIn("--type=overlay", fake_launch.parse_launch_args.call_args.args[0])
-            self.assertIs(fake_launch.launch.call_args.kwargs["overlay_target"], hub_win)
+            self.assertIn(
+                "--type=overlay", fake_launch.parse_launch_args.call_args.args[0]
+            )
+            self.assertIs(
+                fake_launch.launch.call_args.kwargs["overlay_target"], hub_win
+            )
             self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _PEEK_FLOAT_SPEC)
 
             # Closing Peek overlay restores Hub's borderless spec while keeping hidden=False.
@@ -328,52 +337,115 @@ class PreviewTests(unittest.TestCase):
             self.assertTrue(restored_hidden.hidden)
 
 
+def bar_window(wid: int, title: str, record: Any = None) -> Any:
+    return SimpleNamespace(
+        id=wid,
+        title=title,
+        program_status=SimpleNamespace(
+            most_urgent=Mock(return_value=record),
+            rank=lambda _: (3, wid),
+            app_for=lambda r: r.app,
+        ),
+        progress=SimpleNamespace(state=SimpleNamespace(name="unset"), percent=0),
+    )
+
+
+class BarGroup(list[Any]):
+    def __init__(self, gid: int, *windows: Any) -> None:
+        super().__init__(windows)
+        self.id = gid
+        self.needs_attention = False
+
+
+def bar_tab(tab_id: int, *groups: BarGroup) -> Any:
+    return SimpleNamespace(
+        id=tab_id,
+        name="",
+        last_focused_window_with_progress_id=0,
+        windows=SimpleNamespace(
+            active_main_window=groups[0][0],
+            iter_all_layoutable_groups=lambda: iter(groups),
+        ),
+        current_layout=SimpleNamespace(name="splits", layout_state=Mock()),
+    )
+
+
 class BarSplitAndToastTests(unittest.TestCase):
-    def test_tab_raw_splits_strips_bias_and_skips_single_pane_tabs(self) -> None:
-        from herdr.bar.bridge import _tab_raw_splits
+    def test_bar_uses_layout_groups_and_inherited_program_status(self) -> None:
+        from herdr.bar.bridge import BarBridge
 
-        class FakeTab(list[Any]):
-            def __init__(self, wids: list[int], layout_state: dict[str, Any] | None) -> None:
-                super().__init__(SimpleNamespace(id=w) for w in wids)
-                self._lstate = layout_state
-                self.serialize_calls = 0
-
-            def serialize_layout_state_for_session(self) -> dict[str, Any] | None:
-                self.serialize_calls += 1
-                return self._lstate
-
-        # Single-pane tabs never call serialize_layout_state_for_session.
-        single = FakeTab([1], {"pairs": {"horizontal": True, "one": 1, "two": 2}})
-        self.assertEqual(_tab_raw_splits(single, [1]), (None, []))
-        self.assertEqual(single.serialize_calls, 0)
-
-        # Multi-pane tabs strip volatile float bias and keep clean window_groups.
-        multi = FakeTab(
-            [1, 2, 3],
-            {
-                "pairs": {
-                    "horizontal": True,
-                    "bias": 0.4321,
-                    "one": 1,
-                    "two": {"horizontal": False, "bias": 0.65, "one": 10, "two": 3},
-                },
-                "all_windows": {
-                    "window_groups": [
-                        {"id": 10, "window_ids": [2], "active_window_id": 2},
-                    ]
-                },
-            },
+        windows = Mock()
+        windows.hc_id.return_value = None
+        windows.cached_cwd.return_value = ""
+        bridge = BarBridge(
+            windows, Mock(), Mock(), toggle_hub=Mock(), is_shutting_down=lambda: False
         )
-        splits, groups = _tab_raw_splits(multi, [1, 2, 3])
-        self.assertEqual(
-            splits,
-            {
-                "h": True,
-                "one": 1,
-                "two": {"h": False, "one": 10, "two": 3},
-            },
+        record = SimpleNamespace(
+            state=SimpleNamespace(value="blocked"), progress=0, title="Approve", app=""
         )
-        self.assertEqual(groups, [{"id": 10, "window_ids": [2]}])
+        active = bar_window(1, "shell", record)
+        active.program_status.app_for = lambda _: "claude"
+        group = BarGroup(10, active, bar_window(2, "overlay"))
+        single = bar_tab(1, group)
+        payload = bridge._tab_payload(single, True)
+        self.assertEqual(payload["group_ids"], [10])
+        single.current_layout.layout_state.assert_not_called()
+        active.program_status.most_urgent.assert_called_once()
+        self.assertEqual(payload["app"], "claude")
+        self.assertEqual(payload["osc_title"], "Approve")
+        self.assertEqual(payload["progress"], 0)
+
+        other = BarGroup(20, bar_window(3, "build", record))
+        other.needs_attention = True
+        multi = bar_tab(2, group, other)
+        multi.current_layout.layout_state.return_value = {
+            "pairs": {"horizontal": False, "bias": 0.65, "one": 10, "two": 20}
+        }
+        payload = bridge._tab_payload(multi, False)
+        self.assertEqual(payload["group_ids"], [10, 20])
+        self.assertEqual(payload["splits"], {"h": False, "one": 10, "two": 20})
+        self.assertTrue(payload["needs_attention"])
+        self.assertEqual(payload["status_count"], 2)
+        self.assertEqual(payload["status"], "blocked")
+
+    def test_move_tab_preserves_focus_without_recording_a_tab_switch(self) -> None:
+        from herdr.bar.bridge import BarBridge
+
+        bridge = BarBridge(
+            Mock(), Mock(), Mock(), toggle_hub=Mock(), is_shutting_down=lambda: False
+        )
+        tabs = [SimpleNamespace(id=i) for i in (1, 2, 3)]
+        tm = Mock(tabs=tabs, active_tab=tabs[0])
+        tm.tab_for_id.side_effect = lambda tid: next(
+            (t for t in tabs if t.id == tid), None
+        )
+
+        def swap(i: int, j: int) -> None:
+            tabs[i], tabs[j] = tabs[j], tabs[i]
+
+        tm.swap_tabs.side_effect = swap
+        with patch.object(bridge, "push_for_tm") as push:
+            bridge._move_tab(tm, 1, 2)
+            self.assertEqual([t.id for t in tabs], [2, 3, 1])
+            tm.set_active_tab.assert_not_called()
+            tm._set_active_tab.assert_called_once_with(2, store_in_history=False)
+            tm.mark_tab_bar_dirty.assert_called_once()
+            push.assert_called_once_with(tm)
+            push.reset_mock()
+            bridge._move_tab(tm, 99, 0)
+            push.assert_called_once_with(tm)
+
+    def test_bar_progress_fallback_prefers_last_focused_pane_in_tab(self) -> None:
+        from herdr.bar.bridge import _Pane, _tab_status
+
+        first = bar_window(1, "build")
+        first.progress.state.name = "indeterminate"
+        second = bar_window(2, "download")
+        second.progress.state.name = "paused"
+        second.progress.percent = 65
+        panes = [_Pane.capture(w) for w in (first, second)]
+        self.assertEqual(_tab_status(panes, 2), ("blocked", 1, 65))
+        self.assertEqual(_tab_status(panes, 99), ("working", 1, None))
 
     def test_toast_payload_includes_duration_ms(self) -> None:
         from herdr.toast import ToastController
@@ -409,29 +481,21 @@ class BarSplitAndToastTests(unittest.TestCase):
     def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_meta(self) -> None:
         from herdr.bar.bridge import BarBridge
 
-        class FakeTab(list[Any]):
-            def __init__(self, tab_id: int, title: str, wins: list[Any]) -> None:
-                super().__init__(wins)
-                self.id = tab_id
-                self.name = ""
-                self.active_window = wins[0] if wins else None
-                self.windows = SimpleNamespace(active_main_window=self.active_window)
-                self.current_layout = SimpleNamespace(name="splits")
-                self.needs_attention = False
-                if wins and not getattr(wins[0], "title", ""):
-                    wins[0].title = title
-
-        osc_ps = Mock()
-        osc_ps.most_urgent.return_value = SimpleNamespace(
-            state="working", app="claude", progress=None
+        win_osc = bar_window(
+            1,
+            "fix bug",
+            SimpleNamespace(
+                state=SimpleNamespace(value="working"),
+                app="claude",
+                title="",
+                progress=None,
+            ),
         )
-        osc_ps.rank.return_value = 3
-        win_osc = SimpleNamespace(id=1, title="fix bug", program_status=osc_ps)
-        win_hc = SimpleNamespace(id=2, title="main.rs", program_status=None)
-        win_plain = SimpleNamespace(id=3, title="nvim foo.rs", program_status=None)
-        t1 = FakeTab(11, "fix bug", [win_osc])
-        t2 = FakeTab(12, "main.rs", [win_hc])
-        t3 = FakeTab(13, "nvim foo.rs", [win_plain])
+        win_hc = bar_window(2, "main.rs")
+        win_plain = bar_window(3, "nvim foo.rs")
+        t1 = bar_tab(11, BarGroup(1, win_osc))
+        t2 = bar_tab(12, BarGroup(2, win_hc))
+        t3 = bar_tab(13, BarGroup(3, win_plain))
         tm = SimpleNamespace(os_window_id=1, tabs=[t1, t2, t3], active_tab=t1)
 
         windows, hub, sessions = Mock(), Mock(), Mock()
@@ -449,7 +513,9 @@ class BarSplitAndToastTests(unittest.TestCase):
             toggle_hub=Mock(),
             is_shutting_down=lambda: False,
         )
-        windows.cached_cwd.side_effect = lambda w: "/home/u/local" if w is win_plain else ""
+        windows.cached_cwd.side_effect = lambda w: (
+            "/home/u/local" if w is win_plain else ""
+        )
         t3.name = "pinned-ops"
         bridge.on_snapshot_pane_meta(
             {"t2": ("nvim src/main.rs", "Fix push", "/srv/remote/repo")}
@@ -475,21 +541,13 @@ class BarSplitAndToastTests(unittest.TestCase):
     def test_bar_payload_prefers_local_cached_cwd_and_remote_hc_cwd(self) -> None:
         from herdr.bar.bridge import BarBridge
 
-        class FakeTab(list[Any]):
-            def __init__(self, tab_id: int, win: Any) -> None:
-                super().__init__([win])
-                self.id = tab_id
-                self.name = ""
-                self.active_window = win
-                self.windows = SimpleNamespace(active_main_window=win)
-                self.current_layout = SimpleNamespace(name="splits")
-                self.needs_attention = False
-
-        local_win = SimpleNamespace(id=1, title="fish", program_status=None)
-        remote_win = SimpleNamespace(id=2, title="fish", program_status=None)
-        t_local = FakeTab(1, local_win)
-        t_remote = FakeTab(2, remote_win)
-        tm = SimpleNamespace(os_window_id=1, tabs=[t_local, t_remote], active_tab=t_local)
+        local_win = bar_window(1, "fish")
+        remote_win = bar_window(2, "fish")
+        t_local = bar_tab(1, BarGroup(1, local_win))
+        t_remote = bar_tab(2, BarGroup(2, remote_win))
+        tm = SimpleNamespace(
+            os_window_id=1, tabs=[t_local, t_remote], active_tab=t_local
+        )
 
         windows, hub, sessions = Mock(), Mock(), Mock()
         windows.boss.os_window_map = {1: tm}
@@ -552,7 +610,9 @@ class BarSplitAndToastTests(unittest.TestCase):
                 "t2": ("lazygit", "", "/srv/repo"),
             }
         )
-        on_snap.assert_called_once_with('{"entries":[]}', (0, 1, 2, 0), False, None, None)
+        on_snap.assert_called_once_with(
+            '{"entries":[]}', (0, 1, 2, 0), False, None, None
+        )
 
     def test_engine_on_cwd_change_pushes_bar_only_when_cwd_changes(self) -> None:
         from herdr.engine import HerdrEngine
@@ -644,7 +704,9 @@ class BarSplitAndToastTests(unittest.TestCase):
                 tabref=lambda: tab,
             )
 
-        w_active = mk_win(1, [FakeState.done, FakeState.working], visible=True, focused=False)
+        w_active = mk_win(
+            1, [FakeState.done, FakeState.working], visible=True, focused=False
+        )
         w_sib = mk_win(2, [FakeState.done], visible=True, focused=False)
         w_hidden = mk_win(3, [FakeState.done], visible=False, focused=False)
         tab = [w_active, w_sib, w_hidden]
@@ -702,10 +764,15 @@ class BarSplitAndToastTests(unittest.TestCase):
         #    (preserving `error` and skipping hidden stacked panes).
         w_active.is_focused = True
         w_active.program_status = FakeProgramStatus(
-            [SimpleNamespace(state=FakeState.done), SimpleNamespace(state=FakeState.error)]
+            [
+                SimpleNamespace(state=FakeState.done),
+                SimpleNamespace(state=FakeState.error),
+            ]
         )
         w_active.program_status_changed.reset_mock()
-        w_sib.program_status = FakeProgramStatus([SimpleNamespace(state=FakeState.done)])
+        w_sib.program_status = FakeProgramStatus(
+            [SimpleNamespace(state=FakeState.done)]
+        )
         w_sib.program_status_changed.reset_mock()
 
         engine.on_focus_change(w_active, {"focused": True})
@@ -766,9 +833,7 @@ class TestBinaryLocatorTests(unittest.TestCase):
                 find_test_binary(root, env={"KITTY_HERDR_BIN": str(rel)}), rel
             )
             with self.assertRaises(FileNotFoundError):
-                find_test_binary(
-                    root, env={"KITTY_HERDR_BIN": str(root / "missing")}
-                )
+                find_test_binary(root, env={"KITTY_HERDR_BIN": str(root / "missing")})
 
 
 if __name__ == "__main__":

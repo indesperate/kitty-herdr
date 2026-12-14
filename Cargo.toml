@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "time", "
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tui-input = { version = "0.15", default-features = false }
+unicode-segmentation = "1"
 unicode-width = "0.2"
 vte = "0.15"
 walkdir = "2"

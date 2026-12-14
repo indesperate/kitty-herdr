@@ -89,38 +89,15 @@ pub struct KeyEvent {
 pub enum TermEvent {
     Boss(Box<BossMessage>),
     Key(KeyEvent),
-    Text {
-        text: String,
-        bracketed_paste: bool,
-    },
+    Text { text: String, bracketed_paste: bool },
     Interrupt,
     Eot,
-    MouseMove {
-        x: u16,
-        y: u16,
-    },
-    MouseDrag {
-        x: u16,
-        #[allow(dead_code)]
-        y: u16,
-        btn: MouseBtn,
-    },
-    MouseUp {
-        x: u16,
-        y: u16,
-        btn: MouseBtn,
-    },
+    MouseMove { x: u16, y: u16 },
+    MouseDrag { x: u16, y: u16, btn: MouseBtn },
+    MouseUp { x: u16, y: u16, btn: MouseBtn },
     MouseLeave,
-    MouseClick {
-        x: u16,
-        y: u16,
-        btn: MouseBtn,
-    },
-    MouseWheel {
-        x: u16,
-        y: u16,
-        up: bool,
-    },
+    MouseClick { x: u16, y: u16, btn: MouseBtn },
+    MouseWheel { x: u16, y: u16, up: bool },
     Resize,
     Quit,
 }
@@ -234,8 +211,7 @@ impl VtInput {
                 SgrState::Idle => {
                     if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
                         if rel > 0 {
-                            self.parser
-                                .advance(&mut self.performer, &bytes[i..i + rel]);
+                            self.parser.advance(&mut self.performer, &bytes[i..i + rel]);
                             i += rel;
                         }
                         if self.performer.in_dcs || self.performer.in_bracketed_paste {
@@ -303,7 +279,9 @@ impl VtInput {
         self.performer.flush_text();
         // If input ended with a standalone ESC byte (legacy terminals without CSI u),
         // arm a short timeout so Escape still fires if no sequence byte follows.
-        if self.sgr_state == SgrState::SawEsc && bytes.last() == Some(&0x1b) && !self.performer.in_dcs
+        if self.sgr_state == SgrState::SawEsc
+            && bytes.last() == Some(&0x1b)
+            && !self.performer.in_dcs
         {
             self.pending_esc_since = Some(Instant::now());
         }
@@ -437,23 +415,6 @@ impl InputPerformer {
         let p0 = iter.next().unwrap_or(&[]);
         let p1 = iter.next().unwrap_or(&[]);
 
-        // Bracketed paste markers.
-        if action == '~' {
-            match p0.first().copied().unwrap_or(0) {
-                200 => {
-                    self.flush_text();
-                    self.in_bracketed_paste = true;
-                    return;
-                }
-                201 => {
-                    self.flush_text();
-                    self.in_bracketed_paste = false;
-                    return;
-                }
-                _ => {}
-            }
-        }
-
         // Ignore Kitty key-release events (event type == 3).
         let event_type = p1.get(1).copied().unwrap_or(1);
         if event_type == 3 {
@@ -476,6 +437,11 @@ impl InputPerformer {
                 4 | 8 => KeyCode::End,
                 5 => KeyCode::PageUp,
                 6 => KeyCode::PageDown,
+                marker @ (200 | 201) => {
+                    self.flush_text();
+                    self.in_bracketed_paste = marker == 200;
+                    return;
+                }
                 _ => return,
             },
             'u' => {
@@ -705,7 +671,6 @@ impl TuiHost {
         out.flush()
     }
 
-
     pub fn draw_frame<F>(&mut self, f: F) -> io::Result<()>
     where
         F: FnOnce(&mut ratatui::Frame) -> Option<(u16, u16)>,
@@ -882,11 +847,19 @@ mod tests {
         ));
         assert!(matches!(
             events[3],
-            TermEvent::MouseWheel { x: 10, y: _, up: true }
+            TermEvent::MouseWheel {
+                x: 10,
+                y: _,
+                up: true
+            }
         ));
         assert!(matches!(
             events[4],
-            TermEvent::MouseWheel { x: 10, y: _, up: false }
+            TermEvent::MouseWheel {
+                x: 10,
+                y: _,
+                up: false
+            }
         ));
         assert!(matches!(events[5], TermEvent::MouseLeave));
     }
@@ -1008,7 +981,9 @@ mod tests {
     #[test]
     fn handles_bracketed_paste() {
         let mut vt = VtInput::new(test_geom());
-        vt.feed(b"\x1b[200~hello world\x1b[201~");
+        vt.feed(b"\x1b[20");
+        vt.feed(b"0~hello world\x1b[20");
+        vt.feed(b"1~");
         let events: Vec<_> = vt.drain_events().collect();
         assert_eq!(events.len(), 1);
         assert!(matches!(

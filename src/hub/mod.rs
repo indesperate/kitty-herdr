@@ -1,25 +1,27 @@
-pub mod ansi;
-pub mod model;
-pub mod state;
-pub mod tiles;
-pub mod ui;
+mod ansi;
+mod model;
+mod pending;
+mod state;
+mod tiles;
+mod ui;
 
 use crate::hub::state::HubController;
-use crate::hub::ui::{FrameLayout, render_frame, render_loading_frame};
 use crate::protocol::{BossMessage, HubAction};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
+use crate::theme::ANIM_INTERVAL;
+use model::FrameLayout;
 use ratatui::{buffer::Buffer, layout::Rect};
 use std::io;
-use std::time::{Duration, Instant};
-
-const ANIM_INTERVAL: Duration = Duration::from_millis(33);
+use std::time::Instant;
+use ui::{render_frame, render_loading_frame};
 
 pub fn run(initial_view: &str) -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
     host.set_pointer_hand(true)?;
 
     let mut ctrl = HubController::new(initial_view);
-    let mut next_anim: Option<Instant> = None;
+    let mut next_anim = None;
+    let mut next_elapsed = None;
     let mut dirty = true;
 
     host.emit_action(&HubAction::Ready)?;
@@ -36,147 +38,73 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                 ctrl.commit_render(layout)
             })?;
             dirty = false;
-        }
-
-        let now = Instant::now();
-        if ctrl.needs_animation() {
-            if next_anim.is_none() {
-                next_anim = Some(now + ANIM_INTERVAL);
-            }
-        } else {
-            next_anim = None;
+            // Keep an absolute deadline: unrelated mouse events shouldn't
+            // postpone the elapsed-time refresh indefinitely.
+            next_elapsed = ui::elapsed_refresh_interval(&ctrl.snapshot)
+                .map(|interval| Instant::now() + interval);
         }
 
         flush_actions(&mut host, &mut ctrl)?;
-
-        let toast_deadline = (!ctrl.hiding).then(|| ctrl.toast_next_deadline(now)).flatten();
-        let mut timeout = match (next_anim, toast_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b).saturating_duration_since(now)),
-            (Some(a), None) => Some(a.saturating_duration_since(now)),
-            (None, Some(b)) => Some(b.saturating_duration_since(now)),
-            (None, None) => None,
-        };
-        let mut elapsed_tick = false;
-        if !ctrl.hiding
-            && !ctrl.closing
-            && ctrl.has_snapshot
-            && let Some(t) = ui::elapsed_refresh_interval(&ctrl.snapshot)
-            && timeout.is_none_or(|cur| t < cur)
-        {
-            timeout = Some(t);
-            elapsed_tick = true;
+        let now = Instant::now();
+        if ctrl.needs_animation() {
+            next_anim.get_or_insert(now + ANIM_INTERVAL);
+        } else {
+            next_anim = None;
         }
+        if ctrl.hiding {
+            next_elapsed = None;
+        }
+        let toast = ctrl.toast_next_deadline(now);
+        let timeout = [next_anim, next_elapsed, toast]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now));
         let events = host.poll_events(timeout)?;
-
         let wake = Instant::now();
-        if let Some(td) = toast_deadline
-            && wake >= td
-        {
-            let _ = ctrl.tick_toast(wake);
-            if !ctrl.hiding {
-                dirty = true;
-            }
-        }
-        if let Some(deadline) = next_anim
-            && wake >= deadline
-        {
-            if ctrl.needs_animation() {
-                ctrl.advance_anim();
-                next_anim = Some(wake + ANIM_INTERVAL);
-                dirty = true;
-            } else {
-                next_anim = None;
-            }
-        } else if elapsed_tick && events.is_empty() && !ctrl.hiding {
+        if toast.is_some_and(|t| wake >= t) {
+            ctrl.tick_toast(wake);
             dirty = true;
         }
-
-        for ev in events {
-            match ev {
-                TermEvent::Quit => {
-                    ctrl.closing = true;
-                    return Ok(());
-                }
-                TermEvent::Resize => {
-                    if !ctrl.hiding {
-                        dirty = true;
+        if next_anim.is_some_and(|t| wake >= t) {
+            ctrl.advance_anim();
+            next_anim = Some(wake + ANIM_INTERVAL);
+            dirty = true;
+        }
+        if next_elapsed.is_some_and(|t| wake >= t) {
+            dirty = true;
+        }
+        for event in events {
+            dirty |= match event {
+                TermEvent::Quit => return Ok(()),
+                TermEvent::Boss(msg) => match *msg {
+                    BossMessage::Snapshot(snap) => ctrl.apply_snapshot(*snap),
+                    BossMessage::Preview(preview) => ctrl.apply_preview(preview),
+                    BossMessage::Reply(reply) => ctrl.apply_reply(reply),
+                    BossMessage::Hidden => {
+                        ctrl.begin_hide();
+                        false
                     }
-                }
-                TermEvent::Interrupt => {
-                    if ctrl.handle_interrupt() {
-                        dirty = true;
-                    }
-                }
-                TermEvent::Eot => {
-                    if ctrl.handle_eot() {
-                        dirty = true;
-                    }
-                }
-                TermEvent::Key(ke) => {
-                    if ctrl.handle_key(ke) {
-                        dirty = true;
-                    }
-                }
+                    BossMessage::Bar(_) | BossMessage::Toast(_) => false,
+                },
+                _ if ctrl.hiding => false,
+                TermEvent::Resize => true,
+                TermEvent::Interrupt => ctrl.handle_interrupt(),
+                TermEvent::Eot => ctrl.handle_eot(),
+                TermEvent::Key(key) => ctrl.handle_key(key),
                 TermEvent::Text {
                     text,
                     bracketed_paste,
-                } => {
-                    if ctrl.handle_text(&text, bracketed_paste) {
-                        dirty = true;
-                    }
-                }
-                TermEvent::MouseMove { x, y } => {
-                    if ctrl.handle_mouse_move(x, y) {
-                        dirty = true;
-                    }
-                }
-                TermEvent::MouseDrag { .. } | TermEvent::MouseUp { .. } => {}
-                TermEvent::MouseLeave => {
-                    if ctrl.hover_host.is_some()
-                        || !ctrl.hover_left.is_empty()
-                        || !ctrl.hover_detail.is_empty()
-                        || !ctrl.hover_btn.is_empty()
-                        || ctrl.hover_delete.is_some()
-                    {
-                        ctrl.clear_hover();
-                        dirty = true;
-                    }
-                }
-                TermEvent::MouseWheel { x, y, up } => {
-                    if ctrl.handle_mouse_wheel(x, y, up) {
-                        dirty = true;
-                    }
-                }
+                } => ctrl.handle_text(&text, bracketed_paste),
+                TermEvent::MouseMove { x, y } => ctrl.handle_mouse_move(x, y),
+                TermEvent::MouseLeave => ctrl.clear_hover(),
+                TermEvent::MouseWheel { x, y, up } => ctrl.handle_mouse_wheel(x, y, up),
                 TermEvent::MouseClick { x, y, btn } => {
-                    if matches!(btn, MouseBtn::Left | MouseBtn::Right)
+                    matches!(btn, MouseBtn::Left | MouseBtn::Right)
                         && ctrl.handle_click(x, y, btn == MouseBtn::Right)
-                    {
-                        dirty = true;
-                    }
                 }
-                TermEvent::Boss(msg) => match *msg {
-                    BossMessage::Snapshot(snap) => {
-                        if ctrl.apply_snapshot(*snap) {
-                            dirty = true;
-                        }
-                    }
-                    BossMessage::Preview(preview) => {
-                        if ctrl.apply_preview(preview) {
-                            dirty = true;
-                        }
-                    }
-                    BossMessage::Reply(reply) => {
-                        if ctrl.apply_reply(reply) {
-                            dirty = true;
-                        }
-                    }
-                    BossMessage::Hidden => {
-                        ctrl.begin_hide();
-                        next_anim = None;
-                    }
-                    BossMessage::Bar(_) | BossMessage::Toast(_) => {}
-                },
-            }
+                TermEvent::MouseDrag { .. } | TermEvent::MouseUp { .. } => false,
+            };
             flush_actions(&mut host, &mut ctrl)?;
         }
     }

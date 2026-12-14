@@ -18,7 +18,12 @@ Kitty terminal integration and native Rust Hub / Dock Bar / Toast TUI for [`herd
 
 Rust owns session naming, labels, terminal creation, and layout planning. The daemon and Hub share session rules in `src/session.rs`; the daemon and `launch-pane` build the same `terminal.run` request in `src/daemon/terminal.rs`. Python captures Kitty windows and applies the daemon's normalized plans in `kitty/herdr/layout.py`. File uploads return paths; `kitty/herdr/drop.py` quotes both local and remote paths at paste time.
 
-The daemon's NDJSON protocol is private to the embedded adapter. Rebuild and install both together after protocol changes. When using a symlinked adapter, set `KITTY_HERDR_BIN` to the matching checkout's binary.
+The daemon's NDJSON and the UI's DCS/OSC messages are private to the embedded adapter. Rebuild and install the binary and adapter together after protocol changes. When using a symlinked adapter, set `KITTY_HERDR_BIN` to the matching checkout's binary.
+
+### UI code map
+
+- **Bar:** `kitty/herdr/bar/bridge.py` reads Kitty layout groups, OSC 7501 records, and progress. Split leaves use **group IDs**, not window IDs. `src/bar/tab.rs` prepares each tab once, `src/bar/ui.rs` fits it to the strip and records hit regions, and `src/bar/mod.rs` handles input and drag reconciliation.
+- **Hub:** `src/hub/state.rs` owns selection and input. `pending.rs` reconciles optimistic changes with snapshots and replies. `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` contains the left cards, Peek inspector, and overlays.
 
 ## Keybindings (`conf.d/herdr.conf`)
 

@@ -716,6 +716,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tui-input",
+ "unicode-segmentation",
  "unicode-width",
  "vte",
  "walkdir",

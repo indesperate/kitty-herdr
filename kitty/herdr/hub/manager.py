@@ -29,7 +29,9 @@ _GLASS_FLOAT_CHROME = (
     "opacity=0.95 border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
-_FLOAT_SPEC = f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
+_FLOAT_SPEC = (
+    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
+)
 _PEEK_FLOAT_SPEC = (
     f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center "
     "opacity=0.95 border-style=solid border-width=1pt border-radius=8pt "
@@ -44,20 +46,6 @@ _TOAST_FLOAT_SPEC = (
 
 def _zero_border() -> int:
     return 0
-
-
-def _disable_dock_border(win: Any, tm: Any) -> None:
-    """Disable Kitty's os-window-dock bottom border on the Top Bar so the active
-    attached tab merges seamlessly into the terminal pane below (browser-tab look)
-    while keeping internal split borders between terminal panes intact."""
-    if win is None or getattr(win, "effective_border", None) is _zero_border:
-        return
-    with suppress(*RECOVERABLE_ERRORS, AttributeError, TypeError):
-        win.effective_border = _zero_border
-        tab = getattr(tm, "active_tab", None)
-        relayout = getattr(tab, "relayout", None) if tab is not None else None
-        if callable(relayout):
-            relayout()
 
 
 class HubWindowManager:
@@ -84,7 +72,7 @@ class HubWindowManager:
     def _iter_tm_docks(self, tm: Any) -> Iterator[Any]:
         if tm is None:
             return
-        for grp in list(getattr(tm, "os_window_docks", ())):
+        for grp in list(tm.os_window_docks):
             yield from grp
 
     def is_hub_window(self, window: Any) -> bool:
@@ -180,8 +168,15 @@ class HubWindowManager:
             launching_set.discard(os_wid)
         return win
 
-    def disable_bar_border(self, win: Any, tm: Any) -> None:
-        _disable_dock_border(win, tm)
+    @staticmethod
+    def disable_bar_border(win: Any, tm: Any) -> None:
+        """DockSpec has no border setting. Override only the Bar window so
+        Kitty still draws borders between regular split panes."""
+        if win is None or win.effective_border is _zero_border:
+            return
+        win.effective_border = _zero_border
+        if (tab := tm.active_tab) is not None:
+            tab.relayout()
 
     def ensure_bar_in_tm(self, tm: Any) -> Any:
         win = self._ensure_chrome_window(
@@ -228,7 +223,7 @@ class HubWindowManager:
         toast_win = self.find_toast_in_tm(tm)
         if toast_win is None:
             return self.ensure_toast_in_tm(tm)
-        prev_active = getattr(tm, "active_window", None)
+        prev_active = tm.active_window
         tab, grp = self._synced_float_tab(toast_win)
         if (
             tab is not None
@@ -240,7 +235,7 @@ class HubWindowManager:
             if (
                 prev_active is not None
                 and prev_active is not toast_win
-                and getattr(tm, "active_window", None) is toast_win
+                and tm.active_window is toast_win
             ):
                 self.boss.set_active_window(
                     prev_active.id, switch_os_window_if_needed=False
