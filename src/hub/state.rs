@@ -42,6 +42,7 @@ impl ToastState {
 pub struct HubController {
     pub focused_pane: &'static str,
     pub top_pane: &'static str,
+    preferred_pane: &'static str,
     pane_last_key: HashMap<&'static str, String>,
     pub snapshot: StatusSnapshot,
     pub machines: Vec<MachineItem>,
@@ -80,6 +81,7 @@ impl HubController {
         Self {
             focused_pane: view,
             top_pane: view,
+            preferred_pane: view,
             pane_last_key: HashMap::new(),
             snapshot: StatusSnapshot::default(),
             machines: Vec::new(),
@@ -471,6 +473,11 @@ impl HubController {
         if self.hover.left != key {
             self.clear_hover();
         }
+        if let Some(pane) = self.current_row().map(|r| r.pane)
+            && pane != self.focused_pane
+        {
+            self.preferred_pane = pane;
+        }
         self.sync_focused_pane();
         changed
     }
@@ -594,7 +601,7 @@ impl HubController {
         let chosen = if shown && !current.is_empty() {
             self.rows
                 .iter()
-                .find(|r| r.pane == self.focused_pane && &r.entry.session == current)
+                .find(|r| r.pane == self.preferred_pane && &r.entry.session == current)
         } else {
             select
                 .as_ref()
@@ -603,9 +610,9 @@ impl HubController {
         let chosen = chosen
             .or_else(|| {
                 self.current_row()
-                    .filter(|r| !pane_changed && r.pane == self.focused_pane)
+                    .filter(|r| !pane_changed && r.pane == self.preferred_pane)
             })
-            .or_else(|| self.default_row(self.focused_pane));
+            .or_else(|| self.default_row(self.preferred_pane));
         self.selected_key = chosen.map(|r| r.key.clone()).unwrap_or_default();
         self.sync_focused_pane();
     }
@@ -624,11 +631,15 @@ impl HubController {
         let mut pane_changed = false;
         if let Some(raw_view) = view {
             let target = normalize_hub_view(&raw_view);
-            pane_changed = target != self.focused_pane || target != self.top_pane;
+            pane_changed = target != self.focused_pane
+                || target != self.top_pane
+                || target != self.preferred_pane;
             self.focused_pane = target;
             self.top_pane = target;
+            self.preferred_pane = target;
         } else if shown {
             self.top_pane = self.focused_pane;
+            self.preferred_pane = self.focused_pane;
         }
         if shown || pane_changed {
             self.hiding = false;
@@ -2766,5 +2777,71 @@ mod tests {
         assert!(ctrl.handle_char('a'));
         assert!(matches!(ctrl.mode, Mode::Prompt(_)));
         assert_eq!(prompt(&ctrl).machine.as_deref(), Some("empty"));
+    }
+
+    #[test]
+    fn inbox_focus_survives_switching_to_no_agents_machine_and_back() {
+        let mut snap = sample_snapshot(true, Some("inbox"));
+        // Give `vps` a second session (still 0 agents) and add a completely empty host.
+        snap.snapshot.entries.push(StatusEntry {
+            key: "session:vps:ops".into(),
+            section: "session".into(),
+            state: "detached".into(),
+            title: "vps:ops".into(),
+            session: "vps:ops".into(),
+            ..Default::default()
+        });
+        snap.snapshot
+            .machines
+            .push(("empty".into(), "connected".into()));
+
+        let mut ctrl = HubController::new("inbox");
+        assert!(ctrl.apply_snapshot(snap.clone()));
+        assert_eq!(ctrl.active_machine, "");
+        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.selected_key, "osc:10:");
+
+        // 1. Switch to `vps` (has sessions, 0 agents) -> falls back to Sessions.
+        //    Browsing `vps` sessions with `j` must NOT overwrite the `ctrl+.` Inbox preference.
+        assert!(ctrl.select_machine("vps"));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.selected_key, "session:vps:prod");
+        assert!(ctrl.handle_char('j'));
+        assert_eq!(ctrl.selected_key, "session:vps:ops");
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+
+        // 2. Switch back to `local` (has agents) -> must restore focus to Agents (Inbox)!
+        assert!(ctrl.select_machine(""));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.selected_key, "osc:10:");
+
+        // 3. Switch to `empty` (0 sessions, 0 agents) and back -> must also restore Agents (Inbox)!
+        assert!(ctrl.select_machine("empty"));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl.select_machine(""));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl.selected_key, "osc:10:");
+
+        // 4. Explicit switch to Sessions on `local` (`Tab`) IS preserved across machine switches.
+        assert!(ctrl.toggle_section());
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl.select_machine("vps"));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl.select_machine(""));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert_eq!(ctrl.selected_key, "session:dev");
+
+        // 5. Opening `ctrl+.` directly on a no-agents host (`vps`) falls back to Sessions on `vps`,
+        //    then switching to `local` (which has agents) focuses Agents (Inbox).
+        let mut snap_vps = snap;
+        snap_vps.snapshot.current_session = "vps:prod".into();
+        let mut ctrl2 = HubController::new("inbox");
+        assert!(ctrl2.apply_snapshot(snap_vps));
+        assert_eq!(ctrl2.active_machine, "vps");
+        assert_eq!(ctrl2.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl2.select_machine(""));
+        assert_eq!(ctrl2.focused_pane, HUB_VIEW_INBOX);
+        assert_eq!(ctrl2.selected_key, "osc:10:");
     }
 }
