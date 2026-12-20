@@ -17,7 +17,6 @@ from .rpc import HerdrClient
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from .store import WorkspaceStore
     from .windows import WindowRegistry
 
 _DROPPED_SESSION_TTL_SECONDS = 60.0
@@ -30,7 +29,6 @@ class RecoveryManager:
         self,
         windows: WindowRegistry,
         client: HerdrClient,
-        store: WorkspaceStore,
         *,
         open_session: Callable[[SessionKey], int],
         session_for_addr: Callable[[str], str | None],
@@ -39,7 +37,6 @@ class RecoveryManager:
     ) -> None:
         self._windows = windows
         self._client = client
-        self._store = store
         self._open_session = open_session
         self._session_for_addr = session_for_addr
         self._is_shutting_down = is_shutting_down
@@ -82,9 +79,9 @@ class RecoveryManager:
             "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
         }
         if sync:
-            self._store.save_snapshot(key, snapshot, touch=touch)
+            self._client.save_snapshot(key, snapshot, touch=touch)
         else:
-            self._store.save_snapshot_notify(key, snapshot, touch=touch)
+            self._client.save_snapshot_notify(key, snapshot, touch=touch)
         self._last_saved_layout[key] = layout
 
     def save_if_changed(
@@ -125,11 +122,11 @@ class RecoveryManager:
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
-        self._store.drop_snapshot(key)
+        self._client.drop_snapshot(key)
 
     def drop_snapshot_notify(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
-        self._store.drop_snapshot_notify(key)
+        self._client.drop_snapshot_notify(key)
 
     def has_pending_recovery(self) -> bool:
         now = time.monotonic()
@@ -194,8 +191,9 @@ class RecoveryManager:
         title: str | None = None,
         default_title: str | None = None,
         initial_title: str | None = None,
+        fetch_titles: bool = True,
     ) -> Any:
-        if not default_title and not title:
+        if fetch_titles and not default_title and not title:
             with suppress(*RECOVERABLE_ERRORS):
                 info = self._client.terminal_info(hc_id, session=key.display)
                 if info is not None:

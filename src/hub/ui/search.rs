@@ -1,52 +1,29 @@
 use super::{
-    FrameView, format_elapsed, is_unseen_attention, overlays::prompt_window,
-    scroll_indicator_spans, summary_icon_span,
+    FrameView,
+    card::{
+        StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
+        draw_rounded_card, push_session_attach_icon,
+    },
+    format_elapsed,
+    overlays::render_text_input_field,
+    scroll_indicator_spans,
 };
-use crate::hub::model::{CLOSE_SLOT, Hit, HitMap, SearchState, highest_status, host_visual};
+use crate::hub::model::{
+    CLOSE_SLOT, Hit, HitMap, SearchState, host_visual, resolve_pane_program_icon,
+    session_highest_status,
+};
 use crate::hub::search::{HighlightStyle, SearchItem, SearchTarget};
 use crate::hub::tiles::format_pane_tile_label;
-use crate::protocol::StatusEntry;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
-    style::{Color, Style},
+    style::Color,
     text::Span,
 };
 
 const SEARCH_PLACEHOLDER: &str = "host, session, app, title, cwd…";
-
-fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
-    if total <= cap || cap == 0 {
-        return 0;
-    }
-    let max_s = total - cap;
-    let mut s = scroll.min(max_s);
-    if let Some(sel) = sel {
-        if sel < s {
-            s = sel;
-        } else if sel >= s + cap {
-            s = sel + 1 - cap;
-        }
-    }
-    s.min(max_s)
-}
-
-fn resolve_pane_program_icon(
-    pane: &StatusEntry,
-    osc: Option<&StatusEntry>,
-) -> (&'static str, Color) {
-    for e in [osc, Some(pane)].into_iter().flatten() {
-        if !e.app.is_empty() {
-            return T::program_icon(&e.app);
-        }
-    }
-    if !pane.title.is_empty() && pane.title != pane.hc_id && !T::is_title_dir_path(&pane.title) {
-        return T::program_icon(&pane.title);
-    }
-    (T::ICON_TERM, T::OV1)
-}
 
 fn render_input_bar(
     buf: &mut Buffer,
@@ -123,26 +100,15 @@ fn render_input_bar(
         hit_map.search_clear = Some(Rect::new(clear_x, input_y, 3, 1));
     }
 
-    let field_w = (card_w as usize).saturating_sub(prefix_w + right_w).max(1);
+    let field_w = (card_w as usize).saturating_sub(prefix_w + right_w).max(1) as u16;
     let text_x = card_x + prefix_w as u16;
-    let (visible, cursor) = prompt_window(&search.input, field_w);
-    if buf.area.contains((text_x, input_y).into()) {
-        let empty = query.is_empty();
-        let placeholder = empty.then(|| T::truncate(SEARCH_PLACEHOLDER, field_w));
-        let style = T::mk_style(
-            Some(if empty { T::OV0 } else { T::TEXT }),
-            Some(bg),
-            !empty,
-            None,
-        );
-        buf.set_stringn(
-            text_x,
-            input_y,
-            placeholder.as_deref().unwrap_or(visible),
-            field_w,
-            style,
-        );
-    }
+    let cursor = render_text_input_field(
+        buf,
+        Rect::new(text_x, input_y, field_w, 1),
+        &search.input,
+        SEARCH_PLACEHOLDER,
+        bg,
+    );
 
     let cx = text_x + cursor as u16;
     (cx < area.right().saturating_sub(1) && input_y < buf.area.bottom()).then_some((cx, input_y))
@@ -164,25 +130,20 @@ fn draw_search_card(
     let width = area.width.saturating_sub(2);
     let inner_w = usize::from(width).max(4);
     let sess = &item.session_entry;
-    let is_open = sess.state == "open";
-    let is_tucked = sess.hidden && !is_open;
+    let is_open = sess.is_open();
+    let is_tucked = sess.is_tucked_hidden();
     let is_hov = !is_sel && ctrl.hover.search_row == item.key;
 
     let (raw_st, unseen, elapsed) = match &item.target {
         SearchTarget::Session { .. } => {
-            let st = highest_status(
-                sess.status_counts
-                    .iter()
-                    .filter(|(_, cnt)| *cnt > 0)
-                    .map(|(st, _)| st.as_str()),
-            );
+            let st = session_highest_status(sess);
             let u = view.unseen_sessions.contains(sess.session.as_str());
             (st, u, None)
         }
         SearchTarget::Pane { pane, .. } => {
             let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
             let (st, u, since_ms) = match osc {
-                Some(o) => (o.state.as_str(), is_unseen_attention(o), o.status_since_ms),
+                Some(o) => (o.state.as_str(), o.is_unseen_attention(), o.status_since_ms),
                 None => (pane.state.as_str(), pane.unseen, pane.status_since_ms),
             };
             let norm_st = if T::is_program_status(st) { st } else { "" };
@@ -193,54 +154,21 @@ fn draw_search_card(
         }
     };
 
-    let bg_st = if is_tucked && raw_st == "working" {
-        ""
-    } else {
-        raw_st
-    };
-    let bg = T::surface_bg(bg_st, ctrl.anim_frame, is_sel, true, is_hov);
-
+    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, is_hov, ctrl.anim_frame);
     let mut content =
         T::card_gutter_dim(digit, is_sel, is_hov, true, bg, T::VG_GUTTER_BAR, is_tucked);
-
-    let (att_icon, mut att_col) = T::session_icon(is_open, sess.hidden);
-    if is_tucked && is_sel {
-        att_col = T::SUB1;
-    }
-    content.push(T::span_styled(
-        format!("{att_icon}{}", T::icon_gap(att_icon)),
-        Some(att_col),
-        Some(bg),
-        false,
-    ));
+    push_session_attach_icon(&mut content, is_open, sess.hidden, is_sel, bg);
 
     // Build right-aligned status badge first so we know exact remaining width.
-    let mut badge: Vec<Span<'static>> = Vec::new();
-    if let Some(mut st_seg) = summary_icon_span(raw_st, bg, ctrl.anim_frame) {
-        if is_tucked && raw_st == "working" {
-            st_seg.style = Style::default().fg(T::SURFACE2).bg(bg);
-        }
-        if unseen && inner_w >= 24 {
-            badge.push(T::span_styled(
-                " ●",
-                Some(T::pulse_color(raw_st, ctrl.anim_frame)),
-                Some(bg),
-                true,
-            ));
-        }
-        if let Some(ref dur) = elapsed
-            && inner_w >= 38
-        {
-            badge.push(T::span_styled(
-                format!(" {dur}"),
-                Some(if unseen { T::SUB0 } else { T::OV1 }),
-                Some(bg),
-                false,
-            ));
-        }
-        badge.push(st_seg);
-        badge.push(T::span_styled(" ", None, Some(bg), false));
-    }
+    let badge = build_status_badge(StatusBadgeSpec {
+        raw_st,
+        is_tucked,
+        show_unseen: unseen && inner_w >= 24,
+        unseen,
+        elapsed: elapsed.as_deref().filter(|_| inner_w >= 38),
+        bg,
+        anim_frame: ctrl.anim_frame,
+    });
     let badge_w = T::spans_width(&badge);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -314,7 +242,7 @@ fn draw_search_card(
     match &item.target {
         SearchTarget::Pane { pane, .. } if rem >= 8 => {
             let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-            let (pi, pc) = resolve_pane_program_icon(pane, osc);
+            let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
             content.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
             content.push(T::span_styled(
                 format!("{pi}{}", T::icon_gap(pi)),
@@ -370,7 +298,7 @@ fn draw_search_card(
         SearchTarget::Session { .. } if rem >= 10 => {
             if let Some(ref pane) = item.preview_pane {
                 let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-                let (pi, pc) = resolve_pane_program_icon(pane, osc);
+                let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
                 content.push(T::span_styled(" · ", Some(T::SURFACE2), Some(bg), false));
                 content.push(T::span_styled(
                     format!("{pi}{}", T::icon_gap(pi)),
@@ -403,39 +331,7 @@ fn draw_search_card(
     }
     drop(engine);
 
-    if !badge.is_empty() {
-        let padding = inner_w.saturating_sub(T::spans_width(&content) + badge_w);
-        if padding > 0 {
-            content.push(T::span_styled(" ".repeat(padding), None, Some(bg), false));
-        }
-        content.extend(badge);
-    }
-
-    let y = area.y + area.height / 2;
-    if width == 0 {
-        T::render_spans(buf, area.x, y, area.width, content, Some(bg));
-    } else {
-        let x = area.x + 1;
-        if area.height == 3 {
-            T::render_spans(
-                buf,
-                x,
-                area.y,
-                width,
-                vec![T::card_cap_top(width as usize, bg)],
-                None,
-            );
-            T::render_spans(
-                buf,
-                x,
-                y + 1,
-                width,
-                vec![T::card_cap_bot(width as usize, bg)],
-                None,
-            );
-        }
-        T::render_spans(buf, x, y, width, content, Some(bg));
-    }
+    draw_rounded_card(buf, area, content, badge, bg);
 
     hit_map.search_rows.push(Hit {
         rect: area,
@@ -461,11 +357,7 @@ pub(super) fn render_search_pane(
     let list_y = inner.y + input_h;
     let list_h = inner.bottom().saturating_sub(list_y) as usize;
     let use_caps = list_h >= 3 && inner.width >= 8;
-    let (card_h, visible) = if use_caps {
-        (3usize, list_h / 3)
-    } else {
-        (1usize, list_h.max(1))
-    };
+    let (card_h, visible) = card_layout(list_h, use_caps);
 
     let total = search.results.len();
     let reveal = (search.reveal_selection && total > 0).then_some(search.sel_idx.min(total - 1));

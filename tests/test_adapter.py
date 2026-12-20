@@ -32,35 +32,34 @@ class SessionTests(unittest.TestCase):
 
     def test_layout_cache_ignores_timestamps_but_explicit_saves_touch(self) -> None:
         key = SessionKey(None, "dev")
-        windows, store, tm = Mock(), Mock(), Mock()
+        windows, client, tm = Mock(), Mock(), Mock()
         windows.boss.is_quitting = False
         windows.is_detaching.return_value = False
         layout = {"active_tab_index": 0, "tabs": [{"title": "main"}]}
         windows.snapshot_tab_manager.return_value = layout
         recovery = RecoveryManager(
             windows,
-            Mock(),
-            store,
+            client,
             open_session=Mock(),
             session_for_addr=Mock(),
             is_shutting_down=lambda: False,
         )
         recovery.save_if_changed(tm, key_hint=key)
         recovery.save_if_changed(tm, key_hint=key)
-        store.save_snapshot_notify.assert_called_once()
+        client.save_snapshot_notify.assert_called_once()
         self.assertNotIn("updated_ms", layout)
         recovery.save_snapshot_sync(tm, key, updated_ms=42)
-        store.save_snapshot.assert_called_once_with(
+        client.save_snapshot.assert_called_once_with(
             key, {**layout, "updated_ms": 42}, touch=True
         )
         recovery.invalidate_saved_layout(key)
         recovery.save_if_changed(tm, key_hint=key)
-        self.assertEqual(store.save_snapshot_notify.call_count, 2)
+        self.assertEqual(client.save_snapshot_notify.call_count, 2)
 
     def test_open_while_async_plan_is_in_flight(self) -> None:
         key = SessionKey(None, "dev")
         windows, client, hub = Mock(), Mock(), Mock()
-        manager = SessionManager(windows, client, Mock(), hub, Mock(), Mock())
+        manager = SessionManager(windows, client, hub, Mock(), Mock())
         tm = SimpleNamespace(os_window_id=42)
         windows.boss.os_window_map = {42: tm}
         windows.boss.add_os_window.return_value = 42
@@ -198,7 +197,6 @@ class PreviewTests(unittest.TestCase):
             Mock(),
             Mock(),
             on_bar_dirty=Mock(),
-            on_snapshot_counts=Mock(),
             has_live_bars=lambda: False,
             is_shutting_down=lambda: False,
         )
@@ -257,7 +255,6 @@ class PreviewTests(unittest.TestCase):
             client,
             sessions,
             on_bar_dirty=Mock(),
-            on_snapshot_counts=Mock(),
             has_live_bars=lambda: False,
             is_shutting_down=lambda: False,
         )
@@ -328,7 +325,6 @@ class PreviewTests(unittest.TestCase):
             client,
             sessions,
             on_bar_dirty=Mock(),
-            on_snapshot_counts=Mock(),
             has_live_bars=lambda: False,
             is_shutting_down=lambda: False,
         )
@@ -351,6 +347,7 @@ class PreviewTests(unittest.TestCase):
         from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine
         from herdr.hub.manager import _FLOAT_SPEC, _PEEK_FLOAT_SPEC, HubWindowManager
+        from herdr.windows import WindowRegistry
 
         class FakeSpec:
             def __init__(self, raw: str, hidden: bool = False) -> None:
@@ -368,7 +365,7 @@ class PreviewTests(unittest.TestCase):
         tab = SimpleNamespace(
             windows=SimpleNamespace(float_for_window_id=lambda _wid: hub_grp),
             set_float_spec=Mock(),
-            set_float_hidden=Mock(),
+            set_float_hidden=Mock(return_value=True),
         )
         hub_win = SimpleNamespace(
             id=51,
@@ -438,12 +435,31 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(restored.raw, _FLOAT_SPEC)
             self.assertFalse(restored.hidden)
 
+            # Hiding Hub while a Peek overlay is mounted closes the Peek overlay and restores _FLOAT_SPEC.
+            hub_grp.append(peek_win)
+            hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
+            tab.set_float_spec.reset_mock()
+            self.assertTrue(hub.hide_in_os_window(7))
+            boss.mark_window_for_close.assert_called_once_with(peek_win)
+            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _FLOAT_SPEC)
+            tab.set_float_hidden.assert_called_once_with(hub_win, True)
+            hub_grp.remove(peek_win)
+
             # If Hub was hidden before Peek finished closing, restore preserves hidden=True.
             hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=True)
             engine.on_close(peek_win, {})
             restored_hidden = tab.set_float_spec.call_args.args[1]
             self.assertEqual(restored_hidden.raw, _FLOAT_SPEC)
             self.assertTrue(restored_hidden.hidden)
+
+            # Forgetting an OS window prunes its stored Hub view state.
+            hub.set_view_for_os_window(7, "search")
+            self.assertEqual(hub.view_for_os_window(7), "search")
+            registry = WindowRegistry(boss, hub, Mock())
+            registry.note_last_session_os_window(7)
+            registry.forget_os_window(7)
+            self.assertIsNone(registry.last_session_os_wid)
+            self.assertEqual(hub.view_for_os_window(7), "inbox")
 
 
 def bar_window(wid: int, title: str, record: Any = None) -> Any:
@@ -626,8 +642,9 @@ class BarSplitAndToastTests(unittest.TestCase):
             "/home/u/local" if w is win_plain else ""
         )
         t3.name = "pinned-ops"
-        bridge.on_snapshot_pane_meta(
-            {"t2": ("nvim src/main.rs", "Fix push", "/srv/remote/repo")}
+        bridge.on_daemon_bar_meta(
+            (0, 0, 0, 0),
+            {"t2": ("nvim src/main.rs", "Fix push", "/srv/remote/repo")},
         )
         payload = bridge.build_payload_for_tm(tm)
         self.assertEqual(
@@ -676,11 +693,12 @@ class BarSplitAndToastTests(unittest.TestCase):
             toggle_hub=Mock(),
             is_shutting_down=lambda: False,
         )
-        bridge.on_snapshot_pane_meta(
+        bridge.on_daemon_bar_meta(
+            (0, 0, 0, 0),
             {
                 "t1": ("fish", "", "/home/u/stale-hc"),
                 "vps/t2": ("fish", "", "/srv/remote/api"),
-            }
+            },
         )
         payload = bridge.build_payload_for_tm(tm)
         self.assertEqual(
@@ -688,9 +706,10 @@ class BarSplitAndToastTests(unittest.TestCase):
             ["/home/u/fresh-local", "/srv/remote/api"],
         )
 
-    def test_event_subscriber_forwards_daemon_pane_meta_without_json_parse(
+    def test_event_subscriber_pushes_atomic_bar_meta_once_per_snapshot(
         self,
     ) -> None:
+        from herdr.bar.bridge import BarBridge
         from herdr.rpc import HcEventSubscriber
 
         msg = {
@@ -705,23 +724,46 @@ class BarSplitAndToastTests(unittest.TestCase):
             "shown": False,
         }
 
+        win = bar_window(1, "shell")
+        tab = bar_tab(11, BarGroup(1, win))
+        tm = SimpleNamespace(os_window_id=1, tabs=[tab], active_tab=tab)
+        bar_win = SimpleNamespace(id=300, os_window_id=1)
+
+        windows, hub, sessions = Mock(), Mock(), Mock()
+        windows.boss.os_window_map = {1: tm}
+        windows.boss.all_tab_managers = [tm]
+        windows.boss.child_monitor.needs_write.return_value = True
+        windows.tm_session_key.return_value = SessionKey(None, "dev")
+        windows.hc_id.return_value = "t1"
+        windows.cached_cwd.return_value = ""
+        hub.find_bar_in_tm.return_value = bar_win
+        hub.find_float_in_tm.return_value = None
+
+        bar_bridge = BarBridge(
+            windows,
+            hub,
+            sessions,
+            toggle_hub=Mock(),
+            is_shutting_down=lambda: False,
+        )
+        bar_bridge._ready_wids.add(300)
+
         on_snap = Mock()
-        on_meta = Mock()
         sub = HcEventSubscriber(
             Mock(),
             on_hub_snapshot=on_snap,
-            on_pane_meta=on_meta,
+            on_bar_meta=bar_bridge.on_daemon_bar_meta,
         )
         sub.handle_message(msg)
-        on_meta.assert_called_once_with(
-            {
-                "t1": ("codex", "Approve push", "/srv/app"),
-                "t2": ("lazygit", "", "/srv/repo"),
-            }
-        )
-        on_snap.assert_called_once_with(
-            '{"entries":[]}', (0, 1, 2, 0), False, None, None
-        )
+
+        # Single atomic Top Bar DCS write containing both updated counts and pane_meta!
+        self.assertEqual(windows.boss.child_monitor.needs_write.call_count, 1)
+        written_dcs = windows.boss.child_monitor.needs_write.call_args.args[1]
+        self.assertIn(b'"blocked":1', written_dcs)
+        self.assertIn(b'"working":2', written_dcs)
+        self.assertIn(b'"app":"codex"', written_dcs)
+        self.assertIn(b'"osc_title":"Approve push"', written_dcs)
+        on_snap.assert_called_once_with('{"entries":[]}', False, None, None)
 
     def test_engine_on_cwd_change_pushes_bar_only_when_cwd_changes(self) -> None:
         from herdr.engine import HerdrEngine

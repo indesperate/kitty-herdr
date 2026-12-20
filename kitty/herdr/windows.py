@@ -18,6 +18,7 @@ from .common import (
     WindowSnap,
     addr_machine,
     cancel_kitty_timer,
+    find_hc_binary,
     iter_tm_windows,
     kitty_fdt,
     make_pane_cmd,
@@ -25,7 +26,7 @@ from .common import (
     parse_session_spec,
     schedule_kitty_timer,
 )
-from .rpc import HerdrClient, find_hc_binary
+from .rpc import HerdrClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -107,6 +108,7 @@ class WindowRegistry:
     def forget_os_window(self, os_window_id: int) -> None:
         if self._last_session_os_wid == os_window_id:
             self._last_session_os_wid = None
+        self.hub.forget_os_window(os_window_id)
 
     def shutdown(self) -> None:
         cancel_kitty_timer(self._pending_flush_timer)

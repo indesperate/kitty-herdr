@@ -3,8 +3,13 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from .common import SessionKey, kitty_fdt, make_pane_cmd, pane_launch_args
-from .rpc import find_hc_binary
+from .common import (
+    SessionKey,
+    find_hc_binary,
+    kitty_fdt,
+    make_pane_cmd,
+    pane_launch_args,
+)
 
 
 def materialize_session_plan(

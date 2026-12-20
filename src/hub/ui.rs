@@ -1,3 +1,4 @@
+mod card;
 mod inspector;
 mod left;
 mod overlays;
@@ -5,14 +6,13 @@ mod search;
 
 use crate::hub::model::{
     DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, Hit, HitMap, LeftRow,
-    MACHINE_LOCAL, MachineItem, Mode, actions_for, counts_from_primary, entry_machine,
-    frame_colors, host_visual, right_actions_for, search_actions_for, tabs_and_panes_for_row,
+    MACHINE_LOCAL, MachineItem, Mode, PrimaryOscIndex, actions_for, counts_from_primary,
+    entry_machine, frame_colors, host_visual, right_actions_for, search_actions_for,
+    tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
-use crate::protocol::{
-    HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, now_epoch_ms, primary_inbox_entries,
-};
+use crate::protocol::{HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, now_epoch_ms};
 use crate::theme as T;
 use inspector::{InspectedPane, render_inspector, resolve_inspected_pane};
 use left::render_left_pane;
@@ -34,10 +34,6 @@ struct FrameView<'a> {
     now_ms: u64,
     osc_by_hc: HashMap<&'a str, &'a StatusEntry>,
     unseen_sessions: HashSet<&'a str>,
-}
-
-fn is_unseen_attention(entry: &StatusEntry) -> bool {
-    entry.unseen && matches!(entry.state.as_str(), "done" | "blocked" | "error")
 }
 
 /// Format elapsed time since `status_since_ms` as compact `"12s"`, `"3m"`, `"1h"`, `"2d"`.
@@ -489,8 +485,8 @@ fn render_frame_at(
     let box_y0: u16 = host_bar_h;
     let bar_y = term_rows.saturating_sub(1);
     let box_h = bar_y.saturating_sub(box_y0).max(3);
-    let primary_osc = primary_inbox_entries(&ctrl.snapshot.entries);
-    let counts = counts_from_primary(&primary_osc);
+    let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
+    let counts = counts_from_primary(&primary_osc.entries);
 
     // Independent rounded glass boxes (stacked Sessions/Inbox on left + Panes + Peek) with a 1-col gap.
     let gap: u16 = if cols >= 64 { 1 } else { 0 };
@@ -519,16 +515,8 @@ fn render_frame_at(
             matches!(ctrl.mode, Mode::Normal),
         ),
         now_ms,
-        osc_by_hc: primary_osc
-            .iter()
-            .filter(|e| !e.hc_id.is_empty())
-            .map(|e| (e.hc_id.as_str(), *e))
-            .collect(),
-        unseen_sessions: primary_osc
-            .iter()
-            .filter(|e| !e.session.is_empty() && is_unseen_attention(e))
-            .map(|e| e.session.as_str())
-            .collect(),
+        osc_by_hc: primary_osc.by_hc,
+        unseen_sessions: primary_osc.unseen_sessions,
     };
 
     if has_host_bar {
@@ -640,59 +628,47 @@ fn render_frame_at(
 
     let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
     let right_btns = right_actions_for(ctrl.focus_col, ctrl.focused_pane, &ctrl.snapshot);
-    if right_btns.is_empty() {
-        render_buttons(
-            buf,
-            bar_area,
-            left_btns,
-            ctrl.hover.button,
-            false,
-            false,
-            &mut hit_map,
-        );
+    let measure = |btns: &[T::ActionBtn], compact: bool| -> usize {
+        btns.iter()
+            .map(|&b| T::spans_width(&T::button_spans(b, false, compact)))
+            .sum::<usize>()
+            + btns.len().saturating_sub(1)
+    };
+    let bw = bar_area.width as usize;
+    let lw_full = measure(left_btns, false);
+    let rw_full = measure(right_btns, false);
+    let rw_compact = measure(right_btns, true);
+    let (right_compact, right_w) = if lw_full + 2 + rw_full <= bw {
+        (false, rw_full)
     } else {
-        let measure = |btns: &[T::ActionBtn], compact: bool| -> usize {
-            btns.iter()
-                .map(|&b| T::spans_width(&T::button_spans(b, false, compact)))
-                .sum::<usize>()
-                + btns.len().saturating_sub(1)
-        };
-        let bw = bar_area.width as usize;
-        let lw_full = measure(left_btns, false);
-        let rw_full = measure(right_btns, false);
-        let rw_compact = measure(right_btns, true);
-        let (right_compact, right_w) = if lw_full + 2 + rw_full <= bw {
-            (false, rw_full)
-        } else {
-            (true, rw_compact)
-        };
-        let show_right = bw >= right_w + 14;
-        let left_w = if show_right {
-            bw.saturating_sub(right_w + 2) as u16
-        } else {
-            bar_area.width
-        };
+        (true, rw_compact)
+    };
+    let show_right = bw >= right_w + 14;
+    let left_w = if show_right {
+        bw.saturating_sub(right_w + 2) as u16
+    } else {
+        bar_area.width
+    };
+    render_buttons(
+        buf,
+        Rect::new(bar_area.x, bar_area.y, left_w, 1),
+        left_btns,
+        ctrl.hover.button,
+        false,
+        false,
+        &mut hit_map,
+    );
+    if show_right {
+        let rx = bar_area.right() - right_w as u16;
         render_buttons(
             buf,
-            Rect::new(bar_area.x, bar_area.y, left_w, 1),
-            left_btns,
+            Rect::new(rx, bar_area.y, right_w as u16, 1),
+            right_btns,
             ctrl.hover.button,
-            false,
-            false,
+            true,
+            right_compact,
             &mut hit_map,
         );
-        if show_right {
-            let rx = bar_area.right() - right_w as u16;
-            render_buttons(
-                buf,
-                Rect::new(rx, bar_area.y, right_w as u16, 1),
-                right_btns,
-                ctrl.hover.button,
-                true,
-                right_compact,
-                &mut hit_map,
-            );
-        }
     }
 
     let cursor_xy = match &ctrl.mode {

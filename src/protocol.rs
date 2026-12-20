@@ -17,7 +17,7 @@ pub const HUB_VIEW_SESSIONS: &str = "sessions";
 pub const HUB_VIEW_SEARCH: &str = "search";
 
 pub fn normalize_left_pane(raw: &str) -> &'static str {
-    if matches!(raw, HUB_VIEW_SESSIONS | "tree") {
+    if raw == HUB_VIEW_SESSIONS {
         HUB_VIEW_SESSIONS
     } else {
         HUB_VIEW_INBOX
@@ -310,6 +310,11 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Whether `state` is an OSC 7501 attention state (`done`, `blocked`, or `error`).
+pub fn is_attention_state(state: &str) -> bool {
+    matches!(state, "done" | "blocked" | "error")
+}
+
 /// Whether an OSC 7501 status record inside a hidden session should still surface in Inbox / Bar.
 pub fn hidden_osc_is_attention(state: &str, unseen: bool) -> bool {
     state == "blocked" || (matches!(state, "error" | "done") && unseen)
@@ -341,7 +346,15 @@ pub struct StatusEntry {
 
 impl StatusEntry {
     pub fn is_open(&self) -> bool {
-        self.window_id.is_some()
+        self.window_id.is_some() || self.state == "open"
+    }
+
+    pub fn is_unseen_attention(&self) -> bool {
+        self.unseen && is_attention_state(&self.state)
+    }
+
+    pub fn is_tucked_hidden(&self) -> bool {
+        self.hidden && !self.is_open()
     }
 }
 
@@ -426,9 +439,14 @@ pub fn addr_machine(address: &str) -> Option<&str> {
     }
 }
 
-pub const SHELL_BIN_NAMES: [&str; 8] =
-    ["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
 pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
+
+pub fn path_basename(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
 
 pub fn collapse_ws(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -448,15 +466,14 @@ pub fn argv_program_title<S: AsRef<str>>(argv: &[S]) -> Option<String> {
         .filter(|s| !s.is_empty())
         .collect();
     let first = *parts.first()?;
-    let prog = std::path::Path::new(first)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(first)
-        .trim_start_matches('-');
+    let prog = path_basename(first).trim_start_matches('-');
     if prog.is_empty() {
         return None;
     }
-    if SHELL_BIN_NAMES.contains(&prog) && parts.len() >= 3 && matches!(parts[1], "-c" | "-lc") {
+    if crate::icons::SHELL_WRAPPERS.contains(&prog)
+        && parts.len() >= 3
+        && matches!(parts[1], "-c" | "-lc")
+    {
         let cmd = collapse_ws(parts[2]);
         if !cmd.is_empty() {
             return Some(cmd.chars().take(40).collect());
@@ -579,7 +596,8 @@ mod tests {
                 assert!(s.shown);
                 assert_eq!(s.view.as_deref(), Some("sessions"));
                 assert_eq!(normalize_hub_view("sessions"), HUB_VIEW_SESSIONS);
-                assert_eq!(normalize_hub_view("tree"), HUB_VIEW_SESSIONS);
+                assert_eq!(normalize_hub_view("search"), HUB_VIEW_SEARCH);
+                assert_eq!(normalize_left_pane("search"), HUB_VIEW_INBOX);
                 assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_INBOX);
                 assert_eq!(s.snapshot.current_session, "s");
                 assert_eq!(s.snapshot.session_tabs["s"][0].panes, vec!["t1", "t2"]);

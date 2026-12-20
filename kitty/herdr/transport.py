@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import _thread
-import importlib
 import json
 import os
 import select
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -18,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from .common import find_ui_binary, log_kitty_error
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
     from pathlib import Path
 
 DEFAULT_CALL_TIMEOUT = 8.0
@@ -32,23 +30,6 @@ class HerdrRPCError(RuntimeError):
         self.rpc_message = message
         self.hint = hint
         super().__init__(f"{message} ({hint})" if hint else message)
-
-
-def find_hc_binary() -> str:
-    which_fn: Callable[[str], str | None] | None = None
-    with suppress(ImportError):
-        which_fn = importlib.import_module("kitty.utils").which
-    for name in ("hc", "herdr-core"):
-        if which_fn is not None and (found := which_fn(name)):
-            return str(found)
-        if found := shutil.which(name):
-            return str(found)
-        local = os.path.expanduser(f"~/.local/bin/{name}")
-        if os.path.isfile(local) and os.access(local, os.X_OK):
-            return local
-    raise FileNotFoundError(
-        "Could not find `hc` or `herdr-core` in PATH or ~/.local/bin"
-    )
 
 
 def _decode_daemon_error(raw: Any) -> Exception:
@@ -112,12 +93,10 @@ class DaemonTransport:
         boss: Any = None,
         socket_path: str | Path | None = None,
         daemon_bin: str | None = None,
-        env: Mapping[str, str] | None = None,
     ) -> None:
         self._tid = _thread.get_ident()
         self._socket_path = str(socket_path) if socket_path is not None else None
         self._daemon_bin = daemon_bin
-        self._env = dict(env) if env is not None else None
 
         self._boss: Any = boss
         self._orig_peer_msg_received: Callable[..., Any] | None = None
@@ -410,7 +389,6 @@ class DaemonTransport:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
-                env=self._env,
             )
         except OSError:
             if notify_srv is not None:

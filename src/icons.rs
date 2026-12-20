@@ -10,7 +10,6 @@
 use crate::theme::{BLUE, CYAN, GREEN, MAUVE, OV1, PEACH, RED, TEXT, YELLOW};
 use ratatui::style::Color;
 use std::fmt::Write as _;
-use std::path::Path;
 
 pub const VG_ICON_FIRST_CP: u32 = 0x10005E;
 pub const VG_ICON_LAST_CP: u32 = 0x10009B;
@@ -249,7 +248,8 @@ const RUNTIME_WRAPPERS: &[&str] = &[
     "node", "nodejs", "bun", "bunx", "python", "python3", "uvx", "npx", "pnpx", "kitten",
 ];
 
-const SHELL_WRAPPERS: &[&str] = &["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
+pub(crate) const SHELL_WRAPPERS: &[&str] =
+    &["sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash"];
 
 const ALL_SHELL_NAMES: &[&str] = &[
     "sh", "bash", "zsh", "fish", "nu", "nushell", "dash", "ash", "csh", "tcsh", "ksh", "elvish",
@@ -325,12 +325,9 @@ pub fn is_title_dir_path(trimmed: &str) -> bool {
 
 fn normalize_token(tok: &str) -> String {
     let trimmed = trim_token_punct(tok);
-    let base = Path::new(trimmed)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(trimmed)
-        .trim_start_matches('-');
-    base.to_ascii_lowercase()
+    crate::protocol::path_basename(trimmed)
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
 }
 
 fn strip_script_ext(name: &str) -> &str {

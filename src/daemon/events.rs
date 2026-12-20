@@ -3,7 +3,7 @@ use crate::daemon::store::{
     term_effective_status, term_is_live_with_pid, term_is_lost, term_label_session,
 };
 pub use crate::protocol::now_epoch_ms;
-use crate::protocol::{addr_machine, collapse_ws};
+use crate::protocol::{addr_machine, collapse_ws, is_attention_state};
 use crate::session::{LABEL_KITTY_SESSION, display_session};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,8 +34,27 @@ fn effective_status_sig(term: &Value) -> Option<StatusSig> {
     })
 }
 
-pub fn is_attention_state(state: &str) -> bool {
-    matches!(state, "done" | "blocked" | "error")
+fn upsert_term_label(obj: &mut serde_json::Map<String, Value>, key: &str, value: String) {
+    let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
+    if !labels.is_object() {
+        *labels = json!({});
+    }
+    if let Some(lobj) = labels.as_object_mut() {
+        lobj.insert(key.to_owned(), Value::String(value));
+    }
+}
+
+fn copy_exit_metadata(dst: &mut serde_json::Map<String, Value>, data: &Value) {
+    for field in ["reason", "exit_code", "signal", "finished_ms"] {
+        match data.get(field) {
+            Some(v) if !v.is_null() => {
+                dst.insert(field.to_owned(), v.clone());
+            }
+            _ => {
+                dst.remove(field);
+            }
+        }
+    }
 }
 
 /// Returns `true` when `prev` already had at least one keyed attention record in
@@ -549,16 +568,7 @@ impl EventTracker {
         };
         self.seen_watermarks.insert(addr.to_owned(), bumped);
         if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
-            let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
-            if !labels.is_object() {
-                *labels = json!({});
-            }
-            if let Some(lobj) = labels.as_object_mut() {
-                lobj.insert(
-                    LABEL_HERDR_SEEN.to_owned(),
-                    Value::String(bumped.to_string()),
-                );
-            }
+            upsert_term_label(obj, LABEL_HERDR_SEEN, bumped.to_string());
         }
         self.clear_retained_status(addr);
         Some(bumped)
@@ -646,16 +656,7 @@ impl EventTracker {
         self.session_by_addr
             .insert(addr.to_owned(), session.to_owned());
         if let Some(obj) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
-            let labels = obj.entry("labels".to_owned()).or_insert_with(|| json!({}));
-            if !labels.is_object() {
-                *labels = json!({});
-            }
-            if let Some(lobj) = labels.as_object_mut() {
-                lobj.insert(
-                    LABEL_KITTY_SESSION.to_owned(),
-                    Value::String(session.to_owned()),
-                );
-            }
+            upsert_term_label(obj, LABEL_KITTY_SESSION, session.to_owned());
         }
     }
 
@@ -1281,16 +1282,7 @@ impl EventTracker {
                         t.insert("state".to_owned(), Value::String("live".to_owned()));
                         t.insert("pid".to_owned(), Value::Null);
                         t.remove("foreground");
-                        for field in ["reason", "exit_code", "signal", "finished_ms"] {
-                            match data.get(field) {
-                                Some(v) if !v.is_null() => {
-                                    t.insert(field.to_owned(), v.clone());
-                                }
-                                _ => {
-                                    t.remove(field);
-                                }
-                            }
-                        }
+                        copy_exit_metadata(t, data);
                     }
                     self.lost_at.insert(addr.to_owned(), now);
                 }
@@ -1300,16 +1292,7 @@ impl EventTracker {
                     if let Some(t) = self.terminals.get_mut(addr).and_then(Value::as_object_mut) {
                         t.insert("state".to_owned(), Value::String("finished".to_owned()));
                         t.remove("foreground");
-                        for field in ["reason", "exit_code", "signal", "finished_ms"] {
-                            match data.get(field) {
-                                Some(v) if !v.is_null() => {
-                                    t.insert(field.to_owned(), v.clone());
-                                }
-                                _ => {
-                                    t.remove(field);
-                                }
-                            }
-                        }
+                        copy_exit_metadata(t, data);
                     }
                     self.lost_at.remove(addr);
                     self.last_attention.remove(addr);
@@ -2421,29 +2404,35 @@ mod tests {
 
         // Hub snapshot must also mark the remote pane unseen (dot visible).
         let listing = tr.live_listing();
-        let snap = build_status_snapshot(
-            &HashSet::new(),
-            &HashMap::new(),
-            Some(&listing),
-            HashMap::new(),
-            String::new(),
-            Some(tr.status_since_map()),
-            Some(tr.seen_watermarks()),
-            &HashSet::new(),
-            false,
-        );
+        let empty_open = HashSet::new();
+        let empty_wins = HashMap::new();
+        let empty_hidden = HashSet::new();
+        let snap = build_status_snapshot(crate::daemon::snapshot::SnapshotInputs {
+            open_sessions: &empty_open,
+            win_by_hc_id: &empty_wins,
+            hc_listing: Some(&listing),
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: Some(tr.status_since_map()),
+            seen_watermarks: Some(tr.seen_watermarks()),
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        });
         let entry = snap
             .entries
             .iter()
             .find(|e| e.section == "osc" && e.hc_id == "vps/t1")
             .expect("remote osc entry");
         assert_eq!(entry.state, "blocked");
-        assert!(entry.unseen, "Hub snapshot must show unseen dot on remote rerun");
+        assert!(
+            entry.unseen,
+            "Hub snapshot must show unseen dot on remote rerun"
+        );
     }
 
     #[test]
     fn remote_pane_with_poisoned_future_seen_watermark_recovers_on_rerun_and_resync() {
-        use crate::daemon::snapshot::build_status_snapshot;
+        use crate::daemon::snapshot::{SnapshotInputs, build_status_snapshot};
 
         let mut tr = EventTracker::default();
         let now = Instant::now();
@@ -2517,17 +2506,20 @@ mod tests {
         assert_eq!(tr.unseen_attention_count(), 1);
 
         let listing = tr.live_listing();
-        let snap = build_status_snapshot(
-            &HashSet::new(),
-            &HashMap::new(),
-            Some(&listing),
-            HashMap::new(),
-            String::new(),
-            Some(tr.status_since_map()),
-            Some(tr.seen_watermarks()),
-            &HashSet::new(),
-            false,
-        );
+        let empty_open = HashSet::new();
+        let empty_wins = HashMap::new();
+        let empty_hidden = HashSet::new();
+        let snap = build_status_snapshot(SnapshotInputs {
+            open_sessions: &empty_open,
+            win_by_hc_id: &empty_wins,
+            hc_listing: Some(&listing),
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: Some(tr.status_since_map()),
+            seen_watermarks: Some(tr.seen_watermarks()),
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        });
         let entry = snap
             .entries
             .iter()

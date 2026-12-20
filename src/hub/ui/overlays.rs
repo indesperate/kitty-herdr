@@ -24,7 +24,7 @@ fn dim_buffer(buf: &mut Buffer, area: Rect) {
 }
 
 /// Keep the insertion point visible without splitting a combined glyph.
-pub(super) fn prompt_window(input: &tui_input::Input, width: usize) -> (&str, usize) {
+fn prompt_window(input: &tui_input::Input, width: usize) -> (&str, usize) {
     let cursor = input.visual_cursor();
     let scroll = cursor.saturating_sub(width.saturating_sub(1));
     let mut skipped = 0;
@@ -37,6 +37,39 @@ pub(super) fn prompt_window(input: &tui_input::Input, width: usize) -> (&str, us
         visible = &visible[glyph.len()..];
     }
     (visible, cursor.saturating_sub(skipped))
+}
+
+/// Render a grapheme-clipped single-line `tui_input::Input` field with placeholder fallback,
+/// returning the relative visual cursor column offset (`0..=area.width`).
+pub(super) fn render_text_input_field(
+    buf: &mut Buffer,
+    area: Rect,
+    input: &tui_input::Input,
+    placeholder_text: &str,
+    bg: Color,
+) -> usize {
+    let field_width = area.width as usize;
+    let (visible, cursor) = prompt_window(input, field_width);
+    if field_width > 0 && buf.area.contains((area.x, area.y).into()) {
+        // Let Ratatui clip user text by grapheme, not by the individual
+        // code points used by the vector-glyph span renderer.
+        let empty = input.value().is_empty();
+        let placeholder = empty.then(|| T::truncate(placeholder_text, field_width));
+        let style = T::mk_style(
+            Some(if empty { T::OV0 } else { T::TEXT }),
+            Some(bg),
+            !empty,
+            None,
+        );
+        buf.set_stringn(
+            area.x,
+            area.y,
+            placeholder.as_deref().unwrap_or(visible),
+            field_width,
+            style,
+        );
+    }
+    cursor
 }
 
 pub(super) fn render_prompt_modal(
@@ -144,8 +177,7 @@ pub(super) fn render_prompt_modal(
         }
     }
 
-    let field_width = content_w.saturating_sub(2) as usize;
-    let (visible, cursor) = prompt_window(&pr.input, field_width);
+    let field_w = content_w.saturating_sub(2);
     T::render_spans(
         buf,
         content_x,
@@ -154,25 +186,13 @@ pub(super) fn render_prompt_modal(
         Vec::new(),
         Some(T::TILE_BG),
     );
-    if buf.area.contains((content_x + 1, field_y).into()) {
-        // Let Ratatui clip user text by grapheme, not by the individual
-        // code points used by the vector-glyph span renderer.
-        let empty = pr.input.value().is_empty();
-        let placeholder = empty.then(|| T::truncate(ph, field_width));
-        let style = T::mk_style(
-            Some(if empty { T::OV0 } else { T::TEXT }),
-            Some(T::TILE_BG),
-            !empty,
-            None,
-        );
-        buf.set_stringn(
-            content_x + 1,
-            field_y,
-            placeholder.as_deref().unwrap_or(visible),
-            field_width,
-            style,
-        );
-    }
+    let cursor = render_text_input_field(
+        buf,
+        Rect::new(content_x + 1, field_y, field_w, 1),
+        &pr.input,
+        ph,
+        T::TILE_BG,
+    );
 
     if btn_y + 1 < modal.bottom() {
         let b_ok = ActionBtn {

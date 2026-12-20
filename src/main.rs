@@ -11,6 +11,7 @@ mod session;
 mod terminal;
 mod theme;
 mod toast;
+mod vg_atlas;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io;
@@ -33,7 +34,7 @@ enum Command {
     Bar,
     /// Run the floating Hub overlay (sessions, inbox, pane tiles, live peek).
     Hub {
-        /// Initial focused section in the left column.
+        /// Initial focused section or mode in Hub.
         #[arg(long, value_enum, default_value_t = HubView::Inbox)]
         view: HubView,
     },
@@ -67,7 +68,6 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum HubView {
     Inbox,
-    #[value(alias = "tree")]
     Sessions,
     Search,
 }

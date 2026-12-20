@@ -1,9 +1,15 @@
 use super::{
-    FrameView, format_elapsed, is_unseen_attention, scroll_indicator_spans, summary_icon_span,
+    FrameView,
+    card::{
+        StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
+        draw_rounded_card, push_session_attach_icon,
+    },
+    format_elapsed, scroll_indicator_spans,
 };
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit,
-    HitMap, LeftRow, highest_status, other_left_pane, tucked_hidden_count,
+    HitMap, LeftRow, other_left_pane, resolve_pane_program_icon, session_highest_status,
+    tucked_hidden_count,
 };
 use crate::protocol::HUB_VIEW_SESSIONS;
 use crate::session::split_session_display;
@@ -11,7 +17,7 @@ use crate::theme as T;
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
-    style::{Color, Style},
+    style::Color,
     text::Span,
 };
 
@@ -37,30 +43,6 @@ fn icon_rule_spans(
     let fill = width.saturating_sub(T::spans_width(&segs));
     segs.push(T::span_fg("─".repeat(fill), rule_col));
     segs
-}
-
-fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
-    if total <= cap || cap == 0 {
-        return 0;
-    }
-    let max_s = total - cap;
-    let mut s = scroll.min(max_s);
-    if let Some(sel) = sel {
-        if sel < s {
-            s = sel;
-        } else if sel >= s + cap {
-            s = sel + 1 - cap;
-        }
-    }
-    s.min(max_s)
-}
-
-fn card_layout(cap: usize, allow_caps: bool) -> (usize, usize) {
-    if allow_caps && cap >= 3 {
-        (3, cap / 3)
-    } else {
-        (1, cap.max(1))
-    }
 }
 
 fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
@@ -184,43 +166,7 @@ impl Card<'_> {
             Some(self.bg),
             self.bold,
         ));
-        if !self.badge.is_empty() {
-            let padding = inner_w.saturating_sub(T::spans_width(&content) + badge_w);
-            if padding > 0 {
-                content.push(T::span_styled(
-                    " ".repeat(padding),
-                    None,
-                    Some(self.bg),
-                    false,
-                ));
-            }
-            content.extend(self.badge);
-        }
-        let y = area.y + area.height / 2;
-        if width == 0 {
-            T::render_spans(buf, area.x, y, area.width, content, Some(self.bg));
-            return;
-        }
-        let x = area.x + 1;
-        if area.height == 3 {
-            T::render_spans(
-                buf,
-                x,
-                area.y,
-                width,
-                vec![T::card_cap_top(width as usize, self.bg)],
-                None,
-            );
-            T::render_spans(
-                buf,
-                x,
-                y + 1,
-                width,
-                vec![T::card_cap_bot(width as usize, self.bg)],
-                None,
-            );
-        }
-        T::render_spans(buf, x, y, width, content, Some(self.bg));
+        draw_rounded_card(buf, area, content, self.badge, self.bg);
     }
 }
 
@@ -241,20 +187,17 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
         );
 
     let mut card = if r.is_session() {
-        let is_open = e.state == "open";
-        let is_tucked = e.hidden && !is_open;
-        let sess_st = highest_status(
-            e.status_counts
-                .iter()
-                .filter(|(_, cnt)| *cnt > 0)
-                .map(|(st, _)| st.as_str()),
+        let is_open = e.is_open();
+        let is_tucked = e.is_tucked_hidden();
+        let sess_st = session_highest_status(e);
+        let bg = card_surface_bg(
+            sess_st,
+            is_tucked,
+            is_sel,
+            left_active,
+            is_hov,
+            ctrl.anim_frame,
         );
-        let bg_st = if is_tucked && sess_st == "working" {
-            ""
-        } else {
-            sess_st
-        };
-        let bg = T::surface_bg(bg_st, ctrl.anim_frame, is_sel, left_active, is_hov);
         let mut prefix = T::card_gutter_dim(
             r.digit,
             is_sel,
@@ -265,36 +208,17 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
             is_tucked,
         );
         let has_unseen = view.unseen_sessions.contains(e.session.as_str());
-        let badge = summary_icon_span(sess_st, bg, ctrl.anim_frame)
-            .map(|mut seg| {
-                if is_tucked && sess_st == "working" {
-                    seg.style = Style::default().fg(T::SURFACE2).bg(bg);
-                }
-                let mut b = Vec::new();
-                if has_unseen && (area.width as usize) >= 22 {
-                    b.push(T::span_styled(
-                        " ●",
-                        Some(T::pulse_color(sess_st, ctrl.anim_frame)),
-                        Some(bg),
-                        true,
-                    ));
-                }
-                b.push(seg);
-                b.push(T::span_styled(" ", None, Some(bg), false));
-                b
-            })
-            .unwrap_or_default();
+        let badge = build_status_badge(StatusBadgeSpec {
+            raw_st: sess_st,
+            is_tucked,
+            show_unseen: has_unseen && (area.width as usize) >= 22,
+            unseen: has_unseen,
+            elapsed: None,
+            bg,
+            anim_frame: ctrl.anim_frame,
+        });
         let (_, short) = split_session_display(&e.session);
-        let (att_icon, mut att_col) = T::session_icon(is_open, e.hidden);
-        if is_tucked && is_sel {
-            att_col = T::SUB1;
-        }
-        prefix.push(T::span_styled(
-            format!("{att_icon}{}", T::icon_gap(att_icon)),
-            Some(att_col),
-            Some(bg),
-            false,
-        ));
+        push_session_attach_icon(&mut prefix, is_open, e.hidden, is_sel, bg);
         let fg = if is_open {
             T::TEXT
         } else if is_tucked {
@@ -325,16 +249,11 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
             T::VG_GUTTER_BAR,
         );
         let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
-        let unseen = is_unseen_attention(e);
+        let unseen = e.is_unseen_attention();
         let elapsed = T::is_program_status(&e.state)
             .then(|| format_elapsed(e.status_since_ms, view.now_ms))
             .flatten();
-        let prog_src = if !e.app.is_empty() {
-            e.app.as_str()
-        } else {
-            e.title.as_str()
-        };
-        let (pi, pc) = T::program_icon(prog_src);
+        let (pi, pc) = resolve_pane_program_icon(None, Some(e));
         let label = if !e.app.is_empty() {
             e.app.as_str()
         } else if !e.title.is_empty() {

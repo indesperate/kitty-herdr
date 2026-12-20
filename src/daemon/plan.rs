@@ -1,6 +1,6 @@
 use crate::daemon::store::{
-    listing_machine_states, listing_terms_by_addr, term_cwd, term_is_restorable,
-    term_label_session, term_session_name,
+    is_machine_connected_or_unlisted, listing_machine_states, listing_terms_by_addr, term_cwd,
+    term_is_restorable, term_label_session, term_session_name,
 };
 use crate::protocol::{addr_machine, term_window_titles};
 use crate::session::{display_session, split_session_display, unused_session_name};
@@ -305,13 +305,7 @@ pub fn pick_host_replacement(
             continue;
         };
         let m = addr_machine(addr);
-        if let Some(mname) = m
-            && machines
-                .get(mname)
-                .map(String::as_str)
-                .unwrap_or("connected")
-                != "connected"
-        {
+        if !is_machine_connected_or_unlisted(&machines, m) {
             continue;
         }
         let disp = display_session(m, &sname);
@@ -336,13 +330,7 @@ pub fn collect_startup_candidates(listing: &Value) -> HashMap<CandidateKey, i64>
 
     for (addr, term) in &terms_by_addr {
         let machine = addr_machine(addr);
-        if let Some(mname) = machine
-            && machines
-                .get(mname)
-                .map(String::as_str)
-                .unwrap_or("connected")
-                != "connected"
-        {
+        if !is_machine_connected_or_unlisted(&machines, machine) {
             continue;
         }
         if !term_is_restorable(term) {

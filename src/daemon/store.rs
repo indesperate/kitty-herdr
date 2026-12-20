@@ -186,6 +186,19 @@ pub fn listing_machine_states(listing: Option<&Value>) -> HashMap<String, String
     out
 }
 
+pub fn is_machine_connected_or_unlisted(
+    machine_states: &HashMap<String, String>,
+    machine: Option<&str>,
+) -> bool {
+    machine.is_none_or(|name| {
+        machine_states
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("connected")
+            == "connected"
+    })
+}
+
 pub fn term_session_name(addr: &str, terms_by_addr: &HashMap<String, &Value>) -> Option<String> {
     let mut cur = addr.to_owned();
     let mut visited = HashSet::new();
@@ -887,10 +900,22 @@ mod tests {
     #[test]
     fn apply_pending_to_qualified_preserves_queued_saves_and_drops() {
         let mut sync = MirrorSync::default();
-        assert!(sync.enqueue_save(Some("vps"), "alpha", &sample_snap("a", "vps/t1", 1), true, None));
+        assert!(sync.enqueue_save(
+            Some("vps"),
+            "alpha",
+            &sample_snap("a", "vps/t1", 1),
+            true,
+            None
+        ));
         let _batch1 = sync.take_batch(Some("vps")).expect("first batch");
         // Enqueue a second save + a drop while batch1 is in flight.
-        assert!(!sync.enqueue_save(Some("vps"), "alpha", &sample_snap("b", "vps/t2", 2), true, None));
+        assert!(!sync.enqueue_save(
+            Some("vps"),
+            "alpha",
+            &sample_snap("b", "vps/t2", 2),
+            true,
+            None
+        ));
         assert!(!sync.enqueue_drop(Some("vps"), "stale", None));
 
         let mut qualified = HashMap::from([

@@ -14,13 +14,13 @@ from .common import (
     USER_VAR_HC_TOAST,
     WRAPPER_BIN_NAMES,
     SessionKey,
+    find_hc_binary,
     find_ui_binary,
     kitty_fdt,
     make_attach_exec_prefix,
     parse_session_spec,
 )
 from .engine import get_engine
-from .rpc import find_hc_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable

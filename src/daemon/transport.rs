@@ -22,7 +22,6 @@ pub const MAX_FRAME_PAYLOAD: usize = 16 << 20;
 pub const KIND_DATA: u8 = 0;
 pub const KIND_CREDIT: u8 = 1;
 pub const KIND_CLOSE: u8 = 2;
-pub const CREDIT_THRESHOLD: usize = 64 * 1024;
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -585,9 +584,7 @@ struct SessionState {
     sub_req_id: Option<u64>,
     event_channel: Option<u32>,
     event_buf: Vec<u8>,
-    last_seq: u64,
     min_seq: u64,
-    credit: HashMap<u32, usize>,
     unknown_frames: HashMap<u32, Vec<(u8, Bytes)>>,
     unknown_bytes: usize,
 }
@@ -600,9 +597,7 @@ impl SessionState {
             sub_req_id: None,
             event_channel: None,
             event_buf: Vec::new(),
-            last_seq: 0,
             min_seq: 0,
-            credit: HashMap::new(),
             unknown_frames: HashMap::new(),
             unknown_bytes: 0,
         }
@@ -850,7 +845,6 @@ async fn handle_subscribe_reply(
     let is_reconnect = *subscribed_once;
     *subscribed_once = true;
     st.event_channel = Some(ch);
-    st.last_seq = seq;
     st.min_seq = seq;
     st.event_buf.clear();
     let _ = ev_tx.send(TransportEvent::Event {
@@ -882,7 +876,6 @@ async fn handle_event_frame(
     if kind == KIND_CLOSE {
         st.event_channel = None;
         st.event_buf.clear();
-        st.credit.remove(&ch);
         let id = send_rpc_frame(framed, st, "events.subscribe", json!({}), None)
             .await
             .map_err(|e| RpcError::connection(format!("herdr-core write failed: {e}")))?;
@@ -891,15 +884,6 @@ async fn handle_event_frame(
     }
     if kind != KIND_DATA {
         return Ok(());
-    }
-    if !payload.is_empty() {
-        let entry = st.credit.entry(ch).or_insert(0);
-        *entry += payload.len();
-        if *entry >= CREDIT_THRESHOLD {
-            let amt = *entry;
-            *entry = 0;
-            send_credit(framed, ch, amt).await?;
-        }
     }
     if st.event_buf.len() + payload.len() > MAX_FRAME_PAYLOAD {
         return Err(RpcError::runtime("event stream line exceeded max payload"));
@@ -925,15 +909,10 @@ async fn handle_event_frame(
             .and_then(|p| p.get("seq"))
             .and_then(Value::as_u64);
         match method {
-            "heartbeat" => {
-                if let Some(s) = seq {
-                    st.last_seq = st.last_seq.max(s);
-                }
-            }
+            "heartbeat" => {}
             "missed" => {
                 if let Some(s) = seq {
                     st.min_seq = s;
-                    st.last_seq = st.last_seq.max(s);
                 }
                 let _ = ev_tx.send(TransportEvent::Event {
                     msg,
@@ -941,11 +920,10 @@ async fn handle_event_frame(
                 });
             }
             "event" => {
-                if let Some(s) = seq {
-                    if s <= st.min_seq {
-                        continue;
-                    }
-                    st.last_seq = st.last_seq.max(s);
+                if let Some(s) = seq
+                    && s <= st.min_seq
+                {
+                    continue;
                 }
                 let _ = ev_tx.send(TransportEvent::Event {
                     msg,
@@ -958,13 +936,8 @@ async fn handle_event_frame(
     if start > 0 {
         st.event_buf.drain(..start);
     }
-    // Flush accumulated credit so the server window stays topped up.
-    if let Some(amt) = st.credit.get_mut(&ch)
-        && *amt > 0
-    {
-        let to_send = *amt;
-        *amt = 0;
-        send_credit(framed, ch, to_send).await?;
+    if !payload.is_empty() {
+        send_credit(framed, ch, payload.len()).await?;
     }
     Ok(())
 }
@@ -987,4 +960,74 @@ async fn send_credit(
         amt -= chunk as usize;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_codec_round_trips_partial_chunks_and_rejects_oversized_frames() {
+        let mut codec = FrameCodec;
+        let mut wire = BytesMut::new();
+        codec
+            .encode(
+                Frame {
+                    channel: 0,
+                    kind: KIND_DATA,
+                    payload: Bytes::from_static(br#"{"id":1}"#),
+                },
+                &mut wire,
+            )
+            .unwrap();
+        codec
+            .encode(
+                Frame {
+                    channel: 7,
+                    kind: KIND_CREDIT,
+                    payload: Bytes::copy_from_slice(&128u32.to_le_bytes()),
+                },
+                &mut wire,
+            )
+            .unwrap();
+
+        let mut recv = BytesMut::new();
+        let mut decoded = Vec::new();
+        for &byte in wire.iter() {
+            recv.put_u8(byte);
+            while let Some(frame) = codec.decode(&mut recv).unwrap() {
+                decoded.push(frame);
+            }
+        }
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].channel, 0);
+        assert_eq!(decoded[0].kind, KIND_DATA);
+        assert_eq!(&decoded[0].payload[..], br#"{"id":1}"#);
+        assert_eq!(decoded[1].channel, 7);
+        assert_eq!(decoded[1].kind, KIND_CREDIT);
+        assert_eq!(&decoded[1].payload[..], &128u32.to_le_bytes());
+
+        // Reject oversized encode.
+        let mut huge_out = BytesMut::new();
+        let err = codec
+            .encode(
+                Frame {
+                    channel: 0,
+                    kind: KIND_DATA,
+                    payload: Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD + 1]),
+                },
+                &mut huge_out,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Reject oversized decode header and clear tainted buffer.
+        let mut bad_hdr = BytesMut::new();
+        bad_hdr.put_u32_le(0);
+        bad_hdr.put_u8(KIND_DATA);
+        bad_hdr.put_u32_le((MAX_FRAME_PAYLOAD as u32) + 1);
+        let err = codec.decode(&mut bad_hdr).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(bad_hdr.is_empty());
+    }
 }

@@ -13,8 +13,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 HOME = os.path.expanduser("~")
-HUB_WIDTH_PCT = 80
-HUB_HEIGHT_PCT = 65
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_SESSIONS = "sessions"
 HUB_VIEW_SEARCH = "search"
@@ -77,6 +75,15 @@ class SessionSnapshot(TypedDict):
     updated_ms: NotRequired[int]
 
 
+def _which_executable(name: str) -> str | None:
+    with suppress(ImportError):
+        if found := importlib.import_module("kitty.utils").which(name):
+            return str(found)
+    if found := shutil.which(name):
+        return str(found)
+    return None
+
+
 def _recorded_bin_candidate() -> str | None:
     herdr_root = os.path.dirname(os.path.realpath(__file__))
     path_file = os.path.join(herdr_root, "_bin_path")
@@ -114,11 +121,8 @@ def find_ui_binary() -> str:
         and os.access(recorded, os.X_OK)
     ):
         return recorded
-    with suppress(ImportError):
-        if found := importlib.import_module("kitty.utils").which("kitty-herdr"):
-            return str(found)
-    if found := shutil.which("kitty-herdr"):
-        return str(found)
+    if found := _which_executable("kitty-herdr"):
+        return found
     repo_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     )
@@ -133,6 +137,18 @@ def find_ui_binary() -> str:
             return cand
     raise FileNotFoundError(
         "Could not find `kitty-herdr` via KITTY_HERDR_BIN, herdr/_bin_path, PATH, mise shims, ~/.local/bin, ~/.cargo/bin, or target/"
+    )
+
+
+def find_hc_binary() -> str:
+    for name in ("hc", "herdr-core"):
+        if found := _which_executable(name):
+            return found
+        local = os.path.expanduser(f"~/.local/bin/{name}")
+        if os.path.isfile(local) and os.access(local, os.X_OK):
+            return local
+    raise FileNotFoundError(
+        "Could not find `hc` or `herdr-core` in PATH or ~/.local/bin"
     )
 
 
@@ -206,7 +222,7 @@ def addr_machine(address: str) -> str | None:
 def normalize_hub_view(raw: str | None) -> str:
     if raw == HUB_VIEW_SEARCH:
         return HUB_VIEW_SEARCH
-    return HUB_VIEW_SESSIONS if raw in (HUB_VIEW_SESSIONS, "tree") else HUB_VIEW_INBOX
+    return HUB_VIEW_SESSIONS if raw == HUB_VIEW_SESSIONS else HUB_VIEW_INBOX
 
 
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")

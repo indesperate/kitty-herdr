@@ -34,7 +34,6 @@ from herdr.common import SessionKey, encode_hub_snapshot_dcs
 from herdr.drop import parse_uri_list_paths, quote_paste_paths
 from herdr.layout import materialize_session_plan
 from herdr.rpc import HcEventSubscriber, HerdrClient
-from herdr.store import WorkspaceStore
 from herdr.transport import DaemonTransport
 
 FRAME_HDR = struct.Struct("<IBI")
@@ -894,19 +893,28 @@ def main() -> None:
         fake_boss = FakeKittyPeerBoss()
         attentions: list[dict[str, Any]] = []
         dirty: list[bool] = []
-        pushed_snaps: list[tuple[str, tuple[int, int, int, int], bool, str | None, int | None]] = []
+        pushed_snaps: list[tuple[str, bool, str | None, int | None]] = []
+        pushed_counts: list[tuple[int, int, int, int]] = []
         pushed_meta: list[dict[str, tuple[str, str, str]]] = []
         transport = DaemonTransport(socket_path=sock, daemon_bin=str(BIN))
         client = HerdrClient(transport)
-        store = WorkspaceStore(client)
+
+        def _on_bar_meta(
+            cnt: tuple[int, int, int, int],
+            meta: dict[str, tuple[str, str, str]] | None,
+        ) -> None:
+            pushed_counts.append(cnt)
+            if meta is not None:
+                pushed_meta.append(meta)
+
         sub = HcEventSubscriber(
             client,
             on_attention=attentions.append,
             on_ui_dirty=dirty.append,
-            on_hub_snapshot=lambda sj, cnt, sh, vw, tw: pushed_snaps.append(
-                (sj, cnt, sh, vw, tw)
+            on_hub_snapshot=lambda sj, sh, vw, tw: pushed_snaps.append(
+                (sj, sh, vw, tw)
             ),
-            on_pane_meta=pushed_meta.append,
+            on_bar_meta=_on_bar_meta,
         )
         transport.subscribe(sub.handle_message)
         # Start with KittyPeerMon wakeup (ZERO polling!).
@@ -931,6 +939,7 @@ def main() -> None:
                 win_by_hc_id: dict[str, dict[str, Any]],
             ) -> dict[str, Any]:
                 pushed_snaps.clear()
+                pushed_counts.clear()
                 client.sync_kitty_windows(
                     open_sessions,
                     win_by_hc_id,
@@ -943,7 +952,8 @@ def main() -> None:
                 while time.monotonic() < dl and not pushed_snaps:
                     fake_boss.pump_main_loop(0.05)
                 assert pushed_snaps, "timed out waiting for 1-hop hub_snapshot push"
-                sj, cnt, _sh, _vw, _tw = pushed_snaps[-1]
+                sj, _sh, _vw, _tw = pushed_snaps[-1]
+                cnt = pushed_counts[-1] if pushed_counts else (0, 0, 0, 0)
                 return {"snapshot_json": sj, "counts": list(cnt)}
 
             # 1. Zero-poll wakeup delivers attention event & ui_dirty automatically!
@@ -988,14 +998,14 @@ def main() -> None:
                     }
                 ],
             }
-            assert store.save_snapshot(SessionKey(None, "dev"), snap, touch=True) is True
-            assert store.save_snapshot(SessionKey(None, "dev"), snap, touch=False) is False
+            assert client.save_snapshot(SessionKey(None, "dev"), snap, touch=True) is True
+            assert client.save_snapshot(SessionKey(None, "dev"), snap, touch=False) is False
             assert srv.doc_val["dev"]["tabs"][0]["title"] == "main"
             assert client.plan_open_session(None, "dev")["tabs"][0]["title"] == "main"
 
             scratch = SessionKey(None, "scratch")
-            store.save_snapshot_notify(scratch, snap)
-            store.drop_snapshot(scratch)
+            client.save_snapshot_notify(scratch, snap)
+            client.drop_snapshot(scratch)
             assert "scratch" not in srv.doc_val and "dev" in srv.doc_val
 
             # 4. 1-hop Hub snapshot push -> 0 terminal.list RPCs + live_for parent fix + pre-encoded snapshot_json!
@@ -1313,7 +1323,7 @@ def main() -> None:
 
             # 8. Async store rename + terminal_kill (finished -> rm) + store delete
             renamed_box: list[SessionKey] = []
-            store.rename_async(
+            client.rename_session_async(
                 SessionKey(None, "dev"), "work", on_reply=renamed_box.append
             )
             deadline = time.monotonic() + 2.0
@@ -1332,7 +1342,7 @@ def main() -> None:
             assert killed_fin and "t_fin" in srv.killed and "t_fin" in srv.removed
 
             deleted_detached: list[bool] = []
-            store.delete_async(
+            client.delete_session_async(
                 SessionKey(None, "detached"),
                 on_reply=lambda _r: deleted_detached.append(True),
             )
@@ -1401,6 +1411,7 @@ def main() -> None:
 
             # 8c. E2E: 1-hop snapshot push, RAM lookups & Rust planning, claim_startup
             pushed_snaps.clear()
+            pushed_counts.clear()
             client.sync_kitty_windows(
                 ["work"],
                 {
@@ -1423,7 +1434,8 @@ def main() -> None:
             while time.monotonic() < deadline and not pushed_snaps:
                 fake_boss.pump_main_loop(0.05)
             assert pushed_snaps, "expected 1-hop hub_snapshot push from sync_kitty_windows"
-            sj, cnt, sh, vw, tw = pushed_snaps[-1]
+            sj, sh, vw, tw = pushed_snaps[-1]
+            cnt = pushed_counts[-1] if pushed_counts else ()
             assert len(cnt) == 4 and sh is True and vw == "sessions" and tw == 77
             assert "work" in json.loads(sj)["session_panes"]
 

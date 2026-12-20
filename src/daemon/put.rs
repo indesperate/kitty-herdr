@@ -42,11 +42,13 @@ pub fn upload_refusal(path: &Path) -> Option<String> {
 }
 
 fn path_display_name(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    let raw = path.to_string_lossy();
+    let base = crate::protocol::path_basename(&raw);
+    if base.is_empty() {
+        raw.into_owned()
+    } else {
+        base.to_owned()
+    }
 }
 
 fn read_and_encode_file(path: &Path) -> Result<(String, String), String> {

@@ -1,5 +1,5 @@
-use crate::hub::model::highest_status;
-use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws, primary_inbox_entries};
+use crate::hub::model::{PrimaryOscIndex, inspector_pane_rank, session_highest_status};
+use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws};
 use crate::session::split_session_display;
 use crate::theme as T;
 use nucleo_matcher::{
@@ -77,25 +77,6 @@ fn urgency_bonus(state: &str, unseen: bool) -> i64 {
     }
 }
 
-fn pane_inspector_rank(osc: Option<&StatusEntry>, pane: &StatusEntry, is_active: bool) -> u8 {
-    let (state, unseen) = match osc {
-        Some(e) => (
-            e.state.as_str(),
-            e.unseen && matches!(e.state.as_str(), "done" | "blocked" | "error"),
-        ),
-        None => (pane.state.as_str(), pane.unseen),
-    };
-    match state {
-        "blocked" => 6,
-        "error" => 5,
-        "done" if unseen => 4,
-        "working" => 3,
-        "done" => 2,
-        _ if is_active => 1,
-        _ => 0,
-    }
-}
-
 /// Ordered panes for `session` following `session_tabs` layout order first, then any orphan live panes.
 fn ordered_session_panes<'a>(
     session: &str,
@@ -136,12 +117,11 @@ pub fn default_session_pane<'a>(
     snapshot: &'a StatusSnapshot,
     osc_by_hc: &HashMap<&str, &'a StatusEntry>,
 ) -> Option<&'a StatusEntry> {
-    let ordered = ordered_session_panes(session, snapshot);
-    ordered
+    ordered_session_panes(session, snapshot)
         .into_iter()
         .min_by_key(|(pane, is_active)| {
             let osc = osc_by_hc.get(pane.hc_id.as_str()).copied();
-            std::cmp::Reverse(pane_inspector_rank(osc, pane, *is_active))
+            std::cmp::Reverse(inspector_pane_rank(osc, Some(pane), *is_active))
         })
         .map(|(pane, _)| pane)
 }
@@ -156,8 +136,9 @@ fn effective_pane_app(pane: &StatusEntry) -> String {
         && title != pane.hc_id
         && !T::is_shell_program(&title)
         && !T::is_title_dir_path(&title)
+        && let Some(cmd) = T::first_command_token(&title)
     {
-        return title.split_whitespace().next().unwrap_or("").to_owned();
+        return cmd.to_owned();
     }
     String::new()
 }
@@ -216,21 +197,7 @@ impl SearchEngine {
             .filter(|(_, st)| st != "connected")
             .map(|(m, _)| m.as_str())
             .collect();
-        let primary_osc = primary_inbox_entries(&snapshot.entries);
-        let osc_by_hc: HashMap<&str, &StatusEntry> = primary_osc
-            .iter()
-            .filter(|e| !e.hc_id.is_empty())
-            .map(|e| (e.hc_id.as_str(), *e))
-            .collect();
-        let unseen_sessions: HashSet<&str> = primary_osc
-            .iter()
-            .filter(|e| {
-                !e.session.is_empty()
-                    && e.unseen
-                    && matches!(e.state.as_str(), "done" | "blocked" | "error")
-            })
-            .map(|e| e.session.as_str())
-            .collect();
+        let osc_index = PrimaryOscIndex::build(&snapshot.entries);
 
         let mut items: Vec<SearchItem> = Vec::new();
         let atoms = &pattern.atoms;
@@ -243,16 +210,11 @@ impl SearchEngine {
                 continue;
             }
             let is_open = sess.state == "open";
-            let is_tucked_hidden = sess.hidden && !is_open;
-            let sess_st = highest_status(
-                sess.status_counts
-                    .iter()
-                    .filter(|(_, cnt)| *cnt > 0)
-                    .map(|(st, _)| st.as_str()),
-            );
-            let sess_unseen = unseen_sessions.contains(sess.session.as_str());
+            let is_tucked_hidden = sess.is_tucked_hidden();
+            let sess_st = session_highest_status(sess);
+            let sess_unseen = osc_index.unseen_sessions.contains(sess.session.as_str());
             let sess_urg = urgency_bonus(sess_st, sess_unseen);
-            let def_pane = default_session_pane(&sess.session, snapshot, &osc_by_hc).cloned();
+            let def_pane = default_session_pane(&sess.session, snapshot, &osc_index.by_hc).cloned();
 
             if atoms.is_empty() {
                 if is_tucked_hidden && !snapshot.show_hidden {
@@ -297,7 +259,7 @@ impl SearchEngine {
             let any_neg_hits_pane = atoms.iter().filter(|a| a.negative).any(|neg_atom| {
                 ordered_panes.iter().any(|(p, _)| {
                     let eff_app = effective_pane_app(p);
-                    let osc = osc_by_hc.get(p.hc_id.as_str()).copied();
+                    let osc = osc_index.by_hc.get(p.hc_id.as_str()).copied();
                     let msg = osc.map_or(p.msg.as_str(), |o| o.msg.as_str());
                     let short_cwd = if p.cwd.is_empty() {
                         String::new()
@@ -358,7 +320,7 @@ impl SearchEngine {
             }
 
             for (pane, _) in ordered_panes {
-                let osc = osc_by_hc.get(pane.hc_id.as_str()).copied();
+                let osc = osc_index.by_hc.get(pane.hc_id.as_str()).copied();
                 let eff_app = effective_pane_app(pane);
                 let osc_title = osc.map_or("", |o| o.title.as_str());
                 let msg = osc.map_or(pane.msg.as_str(), |o| o.msg.as_str());
@@ -379,10 +341,7 @@ impl SearchEngine {
                 ];
                 if let Some(pscore) = self.eval_atoms_on_fields(atoms, &pane_fields) {
                     let (p_state, p_unseen) = match osc {
-                        Some(o) => (
-                            o.state.as_str(),
-                            o.unseen && matches!(o.state.as_str(), "done" | "blocked" | "error"),
-                        ),
+                        Some(o) => (o.state.as_str(), o.is_unseen_attention()),
                         None => (pane.state.as_str(), pane.unseen),
                     };
                     let open_bonus = if is_open { 10 } else { 0 };

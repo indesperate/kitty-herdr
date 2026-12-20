@@ -9,12 +9,12 @@ from .common import (
     USER_VAR_HC_SESSION,
     SessionKey,
     addr_machine,
+    find_hc_binary,
     iter_tm_windows,
     make_attach_exec_prefix,
     parse_session_spec,
 )
 from .layout import materialize_session_plan
-from .rpc import find_hc_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from .hub import HubHostController, HubWindowManager
     from .recovery import RecoveryManager
     from .rpc import HerdrClient
-    from .store import WorkspaceStore
     from .windows import WindowRegistry
 
 
@@ -33,7 +32,6 @@ class SessionManager:
         self,
         windows: WindowRegistry,
         client: HerdrClient,
-        store: WorkspaceStore,
         hub: HubWindowManager,
         hub_host: HubHostController,
         recovery: RecoveryManager,
@@ -42,7 +40,6 @@ class SessionManager:
     ) -> None:
         self._windows = windows
         self._client = client
-        self._store = store
         self._hub = hub
         self._hub_host = hub_host
         self._recovery = recovery
@@ -245,7 +242,6 @@ class SessionManager:
         )
 
     def focus_window(self, window_id: int) -> None:
-        self._hub.close_all_peeks()
         self._hub.hide_all_floats()
         boss = self._windows.boss
         os_wid = boss.set_active_window(window_id, switch_os_window_if_needed=False)
@@ -269,7 +265,14 @@ class SessionManager:
             tm = self._windows.find_open_session_tm(key)
         return tm
 
-    def _finish_attach_in_tm(
+    def _focus_existing_in_tm(self, tm: Any, hc_id: str) -> bool:
+        for w in iter_tm_windows(tm):
+            if self._windows.hc_id(w) == hc_id:
+                self.focus_window(int(w.id))
+                return True
+        return False
+
+    def _spawn_attached_in_tm(
         self,
         tm: Any,
         key: SessionKey,
@@ -280,10 +283,6 @@ class SessionManager:
         default_title: str | None = None,
         initial_title: str | None = None,
     ) -> None:
-        for w in iter_tm_windows(tm):
-            if self._windows.hc_id(w) == hc_id:
-                self.focus_window(int(w.id))
-                return
         new_win = self._recovery.reattach_pane_in_tm(
             tm,
             key,
@@ -292,6 +291,7 @@ class SessionManager:
             title=title,
             default_title=default_title,
             initial_title=initial_title,
+            fetch_titles=False,
         )
         if new_win is not None:
             self.focus_window(int(new_win.id))
@@ -325,17 +325,12 @@ class SessionManager:
             tm = self._windows.boss.os_window_map.get(
                 os_wid
             ) or self._windows.find_open_session_tm(key)
-            if tm is None:
+            if tm is None or self._focus_existing_in_tm(tm, hc_id):
                 on_done()
                 return
-            for w in iter_tm_windows(tm):
-                if self._windows.hc_id(w) == hc_id:
-                    self.focus_window(int(w.id))
-                    on_done()
-                    return
             if title:
                 try:
-                    self._finish_attach_in_tm(tm, key, hc_id, cwd=cwd, title=title)
+                    self._spawn_attached_in_tm(tm, key, hc_id, cwd=cwd, title=title)
                 except Exception as exc:  # noqa: BLE001
                     on_error(exc)
                     return
@@ -349,11 +344,14 @@ class SessionManager:
                 if cur_tm is None or self._windows.is_detaching(cur_tm):
                     on_done()
                     return
+                if self._focus_existing_in_tm(cur_tm, hc_id):
+                    on_done()
+                    return
                 info = raw if isinstance(raw, dict) else {}
                 default_t = str(info.get("default_title") or "") or None
                 initial_t = str(info.get("initial_title") or "") or None
                 try:
-                    self._finish_attach_in_tm(
+                    self._spawn_attached_in_tm(
                         cur_tm,
                         key,
                         hc_id,
@@ -641,7 +639,7 @@ class SessionManager:
             self._apply_renamed_session_windows(cur_tm, old_key, actual_key)
             on_done(actual_key)
 
-        self._store.rename_async(
+        self._client.rename_session_async(
             old_key,
             new_name,
             open_sessions=open_keys,
@@ -695,4 +693,4 @@ class SessionManager:
                     self._windows.unmark_detaching(cur_tm)
             on_error(exc)
 
-        self._store.delete_async(key, on_reply=_on_deleted, on_error=_on_err)
+        self._client.delete_session_async(key, on_reply=_on_deleted, on_error=_on_err)

@@ -7,8 +7,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
-from .common import RECOVERABLE_ERRORS, kitty_fdt
-from .rpc import HerdrClient, find_hc_binary
+from .common import RECOVERABLE_ERRORS, find_hc_binary, kitty_fdt
+from .rpc import HerdrClient
 
 if TYPE_CHECKING:
     from .windows import WindowRegistry
@@ -40,7 +40,6 @@ class MachineInfo(NamedTuple):
     host: str
     via: bool = False
     network: bool = False
-    state: str = ""
 
 
 def _ssh_kitten_sentinel() -> str:
@@ -73,7 +72,6 @@ def parse_machine_info(raw: Any) -> MachineInfo | None:
         host=str(raw.get("host") or "").strip(),
         via=bool(raw.get("via", False)),
         network=bool(raw.get("network", False)),
-        state=str(raw.get("state") or "").strip(),
     )
 
 
@@ -94,22 +92,17 @@ def parse_ssh_target(target: str) -> tuple[str, int]:
     return clean, 0
 
 
-def build_remote_file_conn_data(
-    machine: MachineInfo,
-    *,
-    hc_bin: str | None = None,
-) -> list[Any]:
+def build_remote_file_conn_data(machine: MachineInfo) -> list[Any]:
     """Build Kitty remote_file --ssh-connection-data JSON list for a herdr machine."""
     if not machine.via and not machine.network:
         dest, port = parse_ssh_target(machine.target)
         return ["ssh", dest, port] if port > 0 else ["ssh", dest]
-    resolved_hc = hc_bin or find_hc_binary()
     return [
         _ssh_kitten_sentinel(),
         "/bin/sh",
         "-c",
         _HC_EXEC_SHIM,
-        resolved_hc,
+        find_hc_binary(),
         "--",
         machine.name,
     ]

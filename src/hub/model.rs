@@ -2,7 +2,7 @@ use crate::hub::search::SearchItem;
 use crate::hub::tiles::Tile;
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, StatusEntry, StatusSnapshot, TabInfo,
-    addr_machine, primary_inbox_entries,
+    addr_machine, collapse_ws, primary_inbox_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
@@ -11,7 +11,7 @@ use ratatui::{
     style::Color,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const HUB_MIN_ROWS: u16 = 4;
 pub const MACHINE_LOCAL: &str = "";
@@ -178,6 +178,13 @@ pub struct HitMap {
 }
 
 impl HitMap {
+    /// Whether `pos` falls inside an inner box `area` or its 1-row top/bottom glass borders.
+    pub fn box_contains(area: Rect, pos: Position) -> bool {
+        !area.is_empty()
+            && (area.x..area.right()).contains(&pos.x)
+            && (area.y.saturating_sub(1)..=area.bottom()).contains(&pos.y)
+    }
+
     pub fn column_at(&self, pos: Position) -> Option<FocusCol> {
         // Include the header and bottom border, but not the host or action bars.
         [
@@ -186,10 +193,7 @@ impl HitMap {
             (self.peek, FocusCol::Peek),
         ]
         .into_iter()
-        .find(|(area, _)| {
-            (area.x..area.right()).contains(&pos.x)
-                && (area.y.saturating_sub(1)..=area.bottom()).contains(&pos.y)
-        })
+        .find(|(area, _)| Self::box_contains(*area, pos))
         .map(|(_, column)| column)
     }
 
@@ -289,6 +293,94 @@ pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static
         .map_or("", |(_, state)| state)
 }
 
+pub fn session_highest_status(entry: &StatusEntry) -> &'static str {
+    highest_status(
+        entry
+            .status_counts
+            .iter()
+            .filter(|(_, cnt)| *cnt > 0)
+            .map(|(st, _)| st.as_str()),
+    )
+}
+
+/// Priority rank (`6..=0`) for selecting a session's default inspected/previewed pane:
+/// `blocked (6) > error (5) > unseen done (4) > working (3) > seen done (2) > active (1) > first (0)`.
+pub fn inspector_pane_rank(
+    osc: Option<&StatusEntry>,
+    pane: Option<&StatusEntry>,
+    is_active: bool,
+) -> u8 {
+    let (state, unseen) = match osc {
+        Some(e) => (e.state.as_str(), e.is_unseen_attention()),
+        None => match pane {
+            Some(p) => (p.state.as_str(), p.unseen),
+            None => ("", false),
+        },
+    };
+    match state {
+        "blocked" => 6,
+        "error" => 5,
+        "done" if unseen => 4,
+        "working" => 3,
+        "done" => 2,
+        _ if is_active => 1,
+        _ => 0,
+    }
+}
+
+/// Shared primary OSC 7501 lookup index used by Hub frame rendering and Quick Search.
+pub struct PrimaryOscIndex<'a> {
+    pub entries: Vec<&'a StatusEntry>,
+    pub by_hc: HashMap<&'a str, &'a StatusEntry>,
+    pub unseen_sessions: HashSet<&'a str>,
+}
+
+impl<'a> PrimaryOscIndex<'a> {
+    pub fn build(all_entries: &'a [StatusEntry]) -> Self {
+        let entries = primary_inbox_entries(all_entries);
+        let by_hc = entries
+            .iter()
+            .filter(|e| !e.hc_id.is_empty())
+            .map(|e| (e.hc_id.as_str(), *e))
+            .collect();
+        let unseen_sessions = entries
+            .iter()
+            .filter(|e| !e.session.is_empty() && e.is_unseen_attention())
+            .map(|e| e.session.as_str())
+            .collect();
+        Self {
+            entries,
+            by_hc,
+            unseen_sessions,
+        }
+    }
+}
+
+/// Canonical program icon resolver across Hub Panes tiles, Peek inspector, and Quick Search cards.
+/// Prefers explicit `app` (`osc.app` -> `pane.app`), then path-safe title matching (`pane.title` -> `osc.title`).
+pub fn resolve_pane_program_icon(
+    pane: Option<&StatusEntry>,
+    osc: Option<&StatusEntry>,
+) -> (&'static str, Color) {
+    for entry in [osc, pane].into_iter().flatten() {
+        let app = collapse_ws(&entry.app);
+        if !app.is_empty() {
+            return T::program_icon(&app);
+        }
+    }
+    for entry in [pane, osc].into_iter().flatten() {
+        let title = collapse_ws(&entry.title);
+        if !title.is_empty()
+            && title != entry.hc_id
+            && !T::is_title_dir_path(&title)
+            && let Some(icon) = T::program_icon_match_title(&title)
+        {
+            return icon;
+        }
+    }
+    (T::ICON_TERM, T::OV1)
+}
+
 pub fn counts_from_primary(entries: &[&StatusEntry]) -> T::StatusCounts {
     let mut counts = T::StatusCounts::default();
     for entry in entries {
@@ -386,9 +478,7 @@ pub fn tucked_hidden_count(snapshot: &StatusSnapshot, machine: &str) -> usize {
     snapshot
         .entries
         .iter()
-        .filter(|e| {
-            e.section == "session" && entry_machine(e) == machine && e.hidden && e.state != "open"
-        })
+        .filter(|e| e.section == "session" && entry_machine(e) == machine && e.is_tucked_hidden())
         .count()
 }
 
@@ -400,7 +490,7 @@ pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str, top_pane: &str)
         .filter(|e| {
             e.section == "session"
                 && entry_machine(e) == machine
-                && (snapshot.show_hidden || !e.hidden || e.state == "open")
+                && (snapshot.show_hidden || !e.is_tucked_hidden())
         })
         .enumerate()
         .map(|(i, e)| LeftRow {
@@ -710,10 +800,10 @@ pub fn search_actions_for(
 }
 
 pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
-    let tucked: std::collections::HashSet<&str> = snapshot
+    let tucked: HashSet<&str> = snapshot
         .entries
         .iter()
-        .filter(|e| e.section == "session" && e.hidden && e.state != "open")
+        .filter(|e| e.section == "session" && e.is_tucked_hidden())
         .map(|e| e.session.as_str())
         .collect();
     snapshot.machines.iter().any(|(_, st)| st == "connecting")

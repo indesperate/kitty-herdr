@@ -85,7 +85,6 @@ class HubBridge:
         sessions: SessionManager,
         *,
         on_bar_dirty: Callable[[Any], None],
-        on_snapshot_counts: Callable[[tuple[int, int, int, int]], None],
         has_live_bars: Callable[[], bool],
         is_shutting_down: Callable[[], bool],
     ) -> None:
@@ -94,7 +93,6 @@ class HubBridge:
         self._client = client
         self._sessions = sessions
         self._on_bar_dirty = on_bar_dirty
-        self._on_snapshot_counts = on_snapshot_counts
         self._has_live_bars = has_live_bars
         self._is_shutting_down = is_shutting_down
         self._last_hub_push_at = 0.0
@@ -346,7 +344,6 @@ class HubBridge:
     def broadcast_snapshot(
         self,
         snapshot_json: str,
-        counts: tuple[int, int, int, int],
         *,
         shown: bool = False,
         view: str | None = None,
@@ -354,7 +351,6 @@ class HubBridge:
     ) -> None:
         self._hub_last_snapshot = snapshot_json
         targets = list(self._ready_hub_wids)
-        self._on_snapshot_counts(counts)
         if not targets:
             return
         plain_frame: bytes | None = None
@@ -382,7 +378,6 @@ class HubBridge:
     def on_daemon_snapshot(
         self,
         snapshot_json: str,
-        counts: tuple[int, int, int, int],
         shown: bool,
         view: str | None,
         target_wid: int | None,
@@ -392,7 +387,6 @@ class HubBridge:
         self._last_hub_push_at = time.monotonic()
         self.broadcast_snapshot(
             snapshot_json,
-            counts,
             shown=shown,
             view=view,
             target_wid=target_wid,

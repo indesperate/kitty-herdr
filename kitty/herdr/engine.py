@@ -26,7 +26,6 @@ from .recovery import RecoveryManager
 from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
-from .store import WorkspaceStore
 from .toast import ToastController
 from .transport import DaemonTransport
 from .windows import WindowRegistry
@@ -55,7 +54,6 @@ class HerdrEngine:
         *,
         transport: DaemonTransport | None = None,
         client: HerdrClient | None = None,
-        store: WorkspaceStore | None = None,
         subscriber: HcEventSubscriber | None = None,
         hub: HubWindowManager | None = None,
     ) -> None:
@@ -67,7 +65,6 @@ class HerdrEngine:
             client.transport if client is not None else DaemonTransport(boss=boss)
         )
         self.client = client or HerdrClient(self.transport)
-        self.store = store or WorkspaceStore(self.client)
         self.hub = hub or HubWindowManager(boss, on_hidden=self._notify_hub_hidden)
         self.windows = WindowRegistry(
             boss,
@@ -86,7 +83,6 @@ class HerdrEngine:
         self._recovery = RecoveryManager(
             self.windows,
             self.client,
-            self.store,
             open_session=lambda key: self.sessions.open_session(key, hide_hub=False),
             session_for_addr=lambda addr: self.subscriber.session_for_addr(addr),
             is_shutting_down=lambda: self._shutting_down,
@@ -95,7 +91,6 @@ class HerdrEngine:
         self.sessions = SessionManager(
             self.windows,
             self.client,
-            self.store,
             self.hub,
             self.hub_host,
             self._recovery,
@@ -124,7 +119,6 @@ class HerdrEngine:
             self.client,
             self.sessions,
             on_bar_dirty=self._bar_bridge.schedule_push,
-            on_snapshot_counts=self._bar_bridge.on_snapshot_counts,
             has_live_bars=self._bar_bridge.has_live_bars,
             is_shutting_down=lambda: self._shutting_down,
         )
@@ -141,7 +135,7 @@ class HerdrEngine:
             on_resync=self._recovery.on_missed_resync,
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
-            on_pane_meta=self._bar_bridge.on_snapshot_pane_meta,
+            on_bar_meta=self._bar_bridge.on_daemon_bar_meta,
         )
 
     # --- Internal wiring callbacks ---
@@ -172,6 +166,11 @@ class HerdrEngine:
             self.hub_host.clear_pin(int(hub_win.os_window_id))
         self._hub_bridge.notify_hub_hidden(hub_win)
 
+    def _mark_pane_seen(self, hc_id: str | None) -> None:
+        if hc_id:
+            self.client.mark_seen(hc_id)
+            self._toast.hide_if_addr(hc_id)
+
     def toggle_hub(
         self,
         *,
@@ -193,7 +192,6 @@ class HerdrEngine:
             return
         self._toast.hide_all()
         self.hub.hide_all_floats()
-        self.hub.close_all_peeks()
         self.windows.flush_pending_tags()
 
         addr = str(target_addr or "").strip()
@@ -321,9 +319,7 @@ class HerdrEngine:
             for win in self._visible_tab_windows(window):
                 if _clear_done_program_status(win):
                     cleared = True
-                    if hc_id := self.windows.hc_id(win):
-                        self.client.mark_seen(hc_id)
-                        self._toast.hide_if_addr(hc_id)
+                    self._mark_pane_seen(self.windows.hc_id(win))
             if cleared and (tm := self.windows.window_tm(window)) is not None:
                 self._bar_bridge.schedule_push(tm)
             return
@@ -337,14 +333,10 @@ class HerdrEngine:
         if self.hub_host.is_keeping_open or self.hub_host.restore_pinned(os_wid):
             return
         self.hub.hide_in_os_window(os_wid)
-        self.hub.close_peek_in_os_window(os_wid)
         key, hc_id = self.windows.ensure_bound(window)
         for win in self._visible_tab_windows(window):
             _clear_done_program_status(win)
-            win_hc_id = hc_id if win is window else self.windows.hc_id(win)
-            if win_hc_id:
-                self.client.mark_seen(win_hc_id)
-                self._toast.hide_if_addr(win_hc_id)
+            self._mark_pane_seen(hc_id if win is window else self.windows.hc_id(win))
         if key is not None or self.windows.tm_session_key(tm) is not None:
             self.windows.note_last_session_os_window(os_wid)
         if tm is not None:
@@ -376,9 +368,7 @@ class HerdrEngine:
                     self._hub_bridge.sync_kitty_state()
             if sess_key is not None and getattr(window, "is_focused", False):
                 self.windows.note_last_session_os_window(int(window.os_window_id))
-                if hc_id:
-                    self.client.mark_seen(hc_id)
-                    self._toast.hide_if_addr(hc_id)
+                self._mark_pane_seen(hc_id)
             return
         is_hub = self.hub.is_hub_window(window)
         is_bar = self.hub.is_bar_window(window)

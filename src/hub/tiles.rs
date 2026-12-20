@@ -1,5 +1,6 @@
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, Hit, PaneIndex,
+    resolve_pane_program_icon,
 };
 use crate::protocol::{SplitNode, StatusEntry, TabInfo};
 use crate::theme as T;
@@ -274,11 +275,7 @@ fn draw_tile(
         }
 
         let mut left = T::card_gutter(tile.digit, is_sel, is_hov, gutter_focused, bg, rail_ch);
-        let (icon, icon_col) = if !tile.entry.app.is_empty() {
-            T::program_icon(&tile.entry.app)
-        } else {
-            T::program_icon_match_title(&tile.entry.title).unwrap_or((T::ICON_TERM, T::OV1))
-        };
+        let (icon, icon_col) = resolve_pane_program_icon(Some(&tile.entry), None);
         let show_badge = is_alert
             && if include_close_slot {
                 tw >= DELETE_RESERVE_W
@@ -288,8 +285,7 @@ fn draw_tile(
         let mut tail: Vec<Span<'static>> = if show_badge {
             let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
-            let unseen_dot = tile.entry.unseen
-                && matches!(tile.entry.state.as_str(), "blocked" | "error" | "done");
+            let unseen_dot = tile.entry.is_unseen_attention();
             let donut = tile
                 .entry
                 .progress

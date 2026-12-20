@@ -1,6 +1,9 @@
-use super::{FrameView, format_elapsed, is_unseen_attention, scroll_indicator_spans};
+use super::{FrameView, format_elapsed, scroll_indicator_spans};
 use crate::hub::ansi::parse_ansi_line;
-use crate::hub::model::{HitMap, LeftRow, Mode, find_session_entry, sub_agents_for};
+use crate::hub::model::{
+    HitMap, LeftRow, Mode, find_session_entry, inspector_pane_rank, resolve_pane_program_icon,
+    sub_agents_for,
+};
 use crate::hub::state::HubController;
 use crate::hub::tiles::Tile;
 use crate::protocol::{StatusEntry, collapse_ws};
@@ -67,29 +70,6 @@ struct InspectorView {
     meta: PeekScrollMeta,
 }
 
-fn inspector_pane_rank(
-    osc: Option<&StatusEntry>,
-    pane: Option<&StatusEntry>,
-    is_active: bool,
-) -> u8 {
-    let (state, unseen) = match osc {
-        Some(e) => (e.state.as_str(), is_unseen_attention(e)),
-        None => match pane {
-            Some(p) => (p.state.as_str(), p.unseen),
-            None => ("", false),
-        },
-    };
-    match state {
-        "blocked" => 6,
-        "error" => 5,
-        "done" if unseen => 4,
-        "working" => 3,
-        "done" => 2,
-        _ if is_active => 1,
-        _ => 0,
-    }
-}
-
 /// Use exactly the pane order that navigation and mouse hits use. Tied
 /// urgency goes to the first pane in layout order.
 pub(super) fn resolve_inspected_pane<'a>(
@@ -144,17 +124,17 @@ fn has_active_toast(ctrl: &HubController) -> bool {
 fn resolve_inspector_prog(
     inspected: &InspectedPane<'_>,
 ) -> Option<((&'static str, Color), String)> {
+    let icon = resolve_pane_program_icon(inspected.pane, inspected.osc);
     // Prefer explicit app (OSC 7501 app, then foreground command fallback on pane) over titles.
     for entry in [inspected.osc, inspected.pane].into_iter().flatten() {
         let app = collapse_ws(&entry.app);
         if !app.is_empty() {
-            return Some((T::program_icon(&app), app));
+            return Some((icon, app));
         }
     }
     for entry in [inspected.pane, inspected.osc].into_iter().flatten() {
         let title = collapse_ws(&entry.title);
         if !title.is_empty() && title != entry.hc_id && !T::is_title_dir_path(&title) {
-            let icon = T::program_icon_match_title(&title).unwrap_or((T::ICON_TERM, T::OV1));
             return Some((icon, title));
         }
     }
@@ -507,7 +487,7 @@ fn build_inspector(
     };
 
     let mut out = Vec::new();
-    let unseen = is_unseen_attention(e);
+    let unseen = e.is_unseen_attention();
     let elapsed = T::is_program_status(&e.state)
         .then(|| format_elapsed(e.status_since_ms, now_ms))
         .flatten();
@@ -679,7 +659,7 @@ fn build_inspector(
             if !pct_v.is_empty() {
                 segs.push(T::span_styled(pct_v, Some(sgc), Some(card_bg), false));
             }
-            let sub_unseen = is_unseen_attention(sub);
+            let sub_unseen = sub.is_unseen_attention();
             if sub_unseen && T::spans_width(&segs) + 2 <= width.saturating_sub(1) {
                 segs.push(T::span_styled(
                     " ●",

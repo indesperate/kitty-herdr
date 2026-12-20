@@ -6,34 +6,34 @@ from typing import TYPE_CHECKING, Any
 
 from ..common import (
     HOME,
-    HUB_HEIGHT_PCT,
     HUB_VIEW_INBOX,
-    HUB_WIDTH_PCT,
     RECOVERABLE_ERRORS,
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
     USER_VAR_HC_TOAST,
+    find_hc_binary,
     find_ui_binary,
     kitty_fdt,
     log_kitty_error,
     make_pane_cmd,
     normalize_hub_view,
 )
-from ..rpc import find_hc_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+_HUB_WIDTH_PCT = 80
+_HUB_HEIGHT_PCT = 65
 _GLASS_FLOAT_CHROME = (
     "opacity=0.95 border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
 _FLOAT_SPEC = (
-    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
+    f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
 )
 _PEEK_FLOAT_SPEC = (
-    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center "
+    f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center "
     "opacity=0.95 border-style=solid border-width=1pt border-radius=8pt "
     "border-color=#585b70 border-active-color=#94e2d5 "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
@@ -128,6 +128,9 @@ class HubWindowManager:
     def note_toast_closed(self, os_wid: int) -> None:
         self._launching_toast_os_wids.discard(os_wid)
 
+    def forget_os_window(self, os_wid: int) -> None:
+        self._os_window_views.pop(os_wid, None)
+
     def _ensure_chrome_window(
         self,
         tm: Any,
@@ -215,6 +218,14 @@ class HubWindowManager:
             subcmd="toast",
         )
 
+    def _hide_float_window(self, win: Any) -> bool:
+        if win is None:
+            return False
+        tab, grp = self._synced_float_tab(win)
+        if tab is None or not self._group_is_visible(grp):
+            return False
+        return bool(tab.set_float_hidden(win, True))
+
     def show_toast_in_tm(self, tm: Any) -> Any:
         if tm is None:
             return None
@@ -244,13 +255,7 @@ class HubWindowManager:
 
     def hide_toast_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
-        toast_win = self.find_toast_in_tm(tm)
-        if toast_win is None:
-            return False
-        tab, grp = self._synced_float_tab(toast_win)
-        if tab is None or not self._group_is_visible(grp):
-            return False
-        return bool(tab.set_float_hidden(toast_win, True))
+        return self._hide_float_window(self.find_toast_in_tm(tm))
 
     def hide_all_toasts(self, *, except_os_wid: int | None = None) -> bool:
         hid = False
@@ -400,7 +405,7 @@ class HubWindowManager:
         target_view = normalize_hub_view(view)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
-        self.close_all_peeks()
+        self.close_peek_in_os_window(os_wid)
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
@@ -438,17 +443,13 @@ class HubWindowManager:
         return win, True
 
     def hide_in_os_window(self, os_wid: int) -> bool:
+        closed_peek = self.close_peek_in_os_window(os_wid)
         tm = self.boss.os_window_map.get(os_wid)
         hub_win = self.find_float_in_tm(tm)
-        if hub_win is None:
-            return False
-        tab, grp = self._synced_float_tab(hub_win)
-        if tab is None or not self._group_is_visible(grp):
-            return False
-        hid = bool(tab.set_float_hidden(hub_win, True))
+        hid = self._hide_float_window(hub_win)
         if hid and self._on_hidden is not None:
             self._on_hidden(hub_win)
-        return hid
+        return hid or closed_peek
 
     def hide_all_floats(self, *, except_os_wid: int | None = None) -> bool:
         hid = False
@@ -461,6 +462,5 @@ class HubWindowManager:
         return hid
 
     def focus_session_and_hide_hub(self, target_os_wid: int) -> None:
-        self.close_all_peeks()
         self.hide_all_floats()
         self.boss.focus_os_window(target_os_wid, False)

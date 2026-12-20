@@ -1,18 +1,17 @@
-use crate::daemon::events::is_attention_state;
 use crate::daemon::store::{
     listing_machine_states, listing_terms_by_addr, osc_state_urgency, term_cwd, term_seen_ms,
     term_session_name,
 };
+use crate::icons::SHELL_WRAPPERS;
 use crate::protocol::{
-    SHELL_BIN_NAMES, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
-    hidden_osc_is_attention,
+    SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine, hidden_osc_is_attention,
+    is_attention_state, path_basename,
 };
 use crate::session::{display_session, split_session_display};
 use crate::theme::short_cwd;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 const OSC_STATE_ORDER: [&str; 5] = ["blocked", "error", "done", "working", "idle"];
 
@@ -52,13 +51,6 @@ fn session_sort_key(session: &str) -> (i32, String, String) {
     }
 }
 
-fn basename(s: &str) -> &str {
-    Path::new(s)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(s)
-}
-
 fn format_cmd(term: &Value) -> String {
     if let Some(fg) = term.get("foreground").and_then(Value::as_object) {
         if let Some(arr) = fg.get("argv").and_then(Value::as_array)
@@ -72,7 +64,7 @@ fn format_cmd(term: &Value) -> String {
                         .unwrap_or_else(|| x.to_string())
                 })
                 .collect();
-            parts[0] = basename(&parts[0]).to_owned();
+            parts[0] = path_basename(&parts[0]).to_owned();
             return parts.join(" ");
         }
         if let Some(name) = fg.get("name").and_then(Value::as_str)
@@ -93,12 +85,12 @@ fn format_cmd(term: &Value) -> String {
             })
             .collect();
         if parts.len() >= 3
-            && SHELL_BIN_NAMES.contains(&basename(&parts[0]))
+            && SHELL_WRAPPERS.contains(&path_basename(&parts[0]))
             && matches!(parts[1].as_str(), "-c" | "-lc")
         {
             return parts[2].clone();
         }
-        parts[0] = basename(&parts[0]).to_owned();
+        parts[0] = path_basename(&parts[0]).to_owned();
         return parts.join(" ");
     }
     term.get("title")
@@ -153,17 +145,20 @@ fn resolve_app(rid: &str, app_by_id: &HashMap<&str, &str>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_osc_group(
-    records: &[(String, &serde_json::Map<String, Value>)],
-    key_prefix: &str,
-    session: &str,
-    cwd: &str,
+struct OscGroupCtx<'a> {
+    key_prefix: &'a str,
+    session: &'a str,
+    cwd: &'a str,
     window_id: Option<i64>,
-    hc_id: &str,
-    fallback_title: &str,
+    hc_id: &'a str,
+    fallback_title: &'a str,
     status_since_ms: u64,
     seen_watermark: u64,
+}
+
+fn build_osc_group(
+    records: &[(String, &serde_json::Map<String, Value>)],
+    ctx: OscGroupCtx<'_>,
 ) -> (i32, i32, Vec<StatusEntry>) {
     let urg = records
         .iter()
@@ -188,9 +183,9 @@ fn build_osc_group(
                 .get("status_ms")
                 .and_then(Value::as_u64)
                 .filter(|&ms| ms > 0)
-                .unwrap_or(status_since_ms);
+                .unwrap_or(ctx.status_since_ms);
             StatusEntry {
-                key: format!("osc:{key_prefix}:{rid}"),
+                key: format!("osc:{}:{rid}", ctx.key_prefix),
                 section: "osc".to_owned(),
                 state: rec
                     .get("state")
@@ -216,10 +211,10 @@ fn build_osc_group(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                session: session.to_owned(),
-                cwd: cwd.to_owned(),
-                window_id,
-                hc_id: hc_id.to_owned(),
+                session: ctx.session.to_owned(),
+                cwd: ctx.cwd.to_owned(),
+                window_id: ctx.window_id,
+                hc_id: ctx.hc_id.to_owned(),
                 status_counts: Vec::new(),
                 status_since_ms: entry_since,
                 unseen: false,
@@ -249,14 +244,15 @@ fn build_osc_group(
         }
     }
     for entry in &mut entries {
-        entry.unseen = is_attention_state(&entry.state) && entry.status_since_ms > seen_watermark;
+        entry.unseen =
+            is_attention_state(&entry.state) && entry.status_since_ms > ctx.seen_watermark;
     }
-    if !fallback_title.is_empty()
+    if !ctx.fallback_title.is_empty()
         && let Some(first) = entries.first_mut()
         && first.app.is_empty()
         && first.title.is_empty()
     {
-        first.title = fallback_title.to_owned();
+        first.title = ctx.fallback_title.to_owned();
     }
 
     (bucket_ord, urg, entries)
@@ -416,18 +412,30 @@ pub fn tab_info_from_snap(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_status_snapshot(
-    open_sessions: &HashSet<String>,
-    win_by_hc_id: &HashMap<String, OpenWinInfo>,
-    hc_listing: Option<&Value>,
-    session_tabs: HashMap<String, Vec<TabInfo>>,
-    error: String,
-    status_since_by_addr: Option<&HashMap<String, u64>>,
-    seen_watermarks: Option<&HashMap<String, u64>>,
-    hidden_sessions: &HashSet<String>,
-    show_hidden: bool,
-) -> StatusSnapshot {
+pub struct SnapshotInputs<'a> {
+    pub open_sessions: &'a HashSet<String>,
+    pub win_by_hc_id: &'a HashMap<String, OpenWinInfo>,
+    pub hc_listing: Option<&'a Value>,
+    pub session_tabs: HashMap<String, Vec<TabInfo>>,
+    pub error: String,
+    pub status_since_by_addr: Option<&'a HashMap<String, u64>>,
+    pub seen_watermarks: Option<&'a HashMap<String, u64>>,
+    pub hidden_sessions: &'a HashSet<String>,
+    pub show_hidden: bool,
+}
+
+pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
+    let SnapshotInputs {
+        open_sessions,
+        win_by_hc_id,
+        hc_listing,
+        session_tabs,
+        error,
+        status_since_by_addr,
+        seen_watermarks,
+        hidden_sessions,
+        show_hidden,
+    } = inputs;
     let terms_by_addr = listing_terms_by_addr(hc_listing);
 
     type SessionSortKey = (i32, String, String);
@@ -475,14 +483,16 @@ pub fn build_status_snapshot(
             };
             let (mut b_ord, mut urg, mut grp) = build_osc_group(
                 &hc_recs,
-                &key_prefix,
-                &session,
-                &cwd,
-                open_wid,
-                addr,
-                fallback,
-                status_since_ms,
-                seen_watermark,
+                OscGroupCtx {
+                    key_prefix: &key_prefix,
+                    session: &session,
+                    cwd: &cwd,
+                    window_id: open_wid,
+                    hc_id: addr,
+                    fallback_title: fallback,
+                    status_since_ms,
+                    seen_watermark,
+                },
             );
             if let Some(first) = grp.first() {
                 if !session.is_empty()
@@ -844,17 +854,19 @@ mod tests {
         });
 
         let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
-        let snap = build_status_snapshot(
-            &open,
-            &HashMap::new(),
-            Some(&listing),
-            HashMap::new(),
-            String::new(),
-            None,
-            None,
-            &HashSet::new(),
-            false,
-        );
+        let empty_wins = HashMap::new();
+        let empty_hidden = HashSet::new();
+        let snap = build_status_snapshot(SnapshotInputs {
+            open_sessions: &open,
+            win_by_hc_id: &empty_wins,
+            hc_listing: Some(&listing),
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: None,
+            seen_watermarks: None,
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        });
 
         // t_unseen (unseen done) counts toward Bar done badge; t_seen_done does not.
         assert_eq!(snapshot_counts(&snap), [0, 1, 1, 1]);
@@ -934,18 +946,20 @@ mod tests {
                 }
             ]
         });
+        let empty_open = HashSet::new();
+        let empty_wins = HashMap::new();
         let hidden: HashSet<String> = ["daemon".to_owned()].into_iter().collect();
-        let snap = build_status_snapshot(
-            &HashSet::new(),
-            &HashMap::new(),
-            Some(&listing),
-            HashMap::new(),
-            String::new(),
-            None,
-            None,
-            &hidden,
-            true,
-        );
+        let snap = build_status_snapshot(SnapshotInputs {
+            open_sessions: &empty_open,
+            win_by_hc_id: &empty_wins,
+            hc_listing: Some(&listing),
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: None,
+            seen_watermarks: None,
+            hidden_sessions: &hidden,
+            show_hidden: true,
+        });
         assert!(snap.show_hidden);
         // Only t_unseen_err (1 error) and t_blocked (1 blocked) count; working & seen error omitted!
         assert_eq!(snapshot_counts(&snap), [1, 1, 0, 0]);
@@ -963,7 +977,11 @@ mod tests {
             .find(|e| e.section == "session" && e.session == "daemon")
             .unwrap();
         assert!(sess.hidden);
-        assert!(snap.session_panes["daemon"].iter().any(|p| p.hc_id == "t_work" && p.state == "working"));
+        assert!(
+            snap.session_panes["daemon"]
+                .iter()
+                .any(|p| p.hc_id == "t_work" && p.state == "working")
+        );
     }
 
     #[test]
@@ -1016,17 +1034,19 @@ mod tests {
             ]
         });
         let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
-        let snap = build_status_snapshot(
-            &open,
-            &HashMap::new(),
-            Some(&listing),
-            HashMap::new(),
-            String::new(),
-            None,
-            None,
-            &HashSet::new(),
-            false,
-        );
+        let empty_wins = HashMap::new();
+        let empty_hidden = HashSet::new();
+        let snap = build_status_snapshot(SnapshotInputs {
+            open_sessions: &open,
+            win_by_hc_id: &empty_wins,
+            hc_listing: Some(&listing),
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: None,
+            seen_watermarks: None,
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        });
         let meta = snapshot_pane_meta(&snap);
         assert_eq!(
             meta.get("t1"),

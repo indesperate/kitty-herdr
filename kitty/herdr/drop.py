@@ -211,6 +211,28 @@ class RemoteDropController:
             self._windows.boss.paste_from_clipboard = self._orig_paste_from_clipboard
             self._orig_paste_from_clipboard = None
 
+    def _try_consume_mime_transfer(
+        self,
+        window: Any,
+        key: SessionKey | None,
+        hc_id: str | None,
+        mime_map: dict[str, str],
+        read_mime: Callable[[str], Any],
+    ) -> bool:
+        if "text/uri-list" in mime_map:
+            raw_uris = b""
+            with suppress(Exception):
+                raw_uris = bytes(read_mime(mime_map["text/uri-list"]) or b"")
+            if paths := parse_uri_list_paths(raw_uris):
+                self._handle_paths(window, key, hc_id, paths)
+                return True
+        if not _has_plain_text_mime(mime_map) and (
+            img := _extract_image(mime_map, read_mime)
+        ) is not None:
+            self._handle_image_bytes(window, key, hc_id, img[1], img[0])
+            return True
+        return False
+
     def handle_window_drop(
         self,
         window: Any,
@@ -221,20 +243,11 @@ class RemoteDropController:
             orig_on_drop(drop)
             return
         key, hc_id = self._windows.ensure_bound(window)
-
-        if (raw_uris := drop.get("text/uri-list")) and (
-            paths := parse_uri_list_paths(raw_uris)
-        ):
-            self._handle_paths(window, key, hc_id, paths)
-            return
-
         mime_map = {str(k).strip().lower(): k for k, v in drop.items() if k and v}
-        if not _has_plain_text_mime(mime_map) and (
-            img := _extract_image(mime_map, drop.__getitem__)
-        ) is not None:
-            self._handle_image_bytes(window, key, hc_id, img[1], img[0])
+        if self._try_consume_mime_transfer(
+            window, key, hc_id, mime_map, drop.__getitem__
+        ):
             return
-
         orig_on_drop(drop)
 
     def _paste_from_clipboard(self) -> None:
@@ -273,18 +286,7 @@ class RemoteDropController:
             return
 
         mime_map = {str(m).strip().lower(): str(m) for m in mimes if m}
-        if "text/uri-list" in mime_map:
-            raw_uris = b""
-            with suppress(Exception):
-                raw_uris = bytes(get_data(mime_map["text/uri-list"]) or b"")
-            if paths := parse_uri_list_paths(raw_uris):
-                self._handle_paths(win, key, hc_id, paths)
-                return
-
-        if not _has_plain_text_mime(mime_map) and (
-            img := _extract_image(mime_map, get_data)
-        ) is not None:
-            self._handle_image_bytes(win, key, hc_id, img[1], img[0])
+        if self._try_consume_mime_transfer(win, key, hc_id, mime_map, get_data):
             return
 
         if orig is not None:

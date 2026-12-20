@@ -196,15 +196,16 @@ class BarBridge:
         ):
             self.push_for_tm(tm)
 
-    def on_snapshot_counts(self, counts: tuple[int, int, int, int]) -> None:
+    def on_daemon_bar_meta(
+        self,
+        counts: tuple[int, int, int, int],
+        pane_meta: dict[str, PaneMeta] | None = None,
+    ) -> None:
         changed = counts != self._global_counts
         self._global_counts = counts
-        if changed and self._ready_wids and not self._is_shutting_down():
-            self.push_all()
-
-    def on_snapshot_pane_meta(self, pane_meta: dict[str, PaneMeta]) -> None:
-        changed = pane_meta != self._hc_pane_meta
-        self._hc_pane_meta = pane_meta
+        if pane_meta is not None and pane_meta != self._hc_pane_meta:
+            self._hc_pane_meta = pane_meta
+            changed = True
         if changed and self._ready_wids and not self._is_shutting_down():
             self.push_all()
 

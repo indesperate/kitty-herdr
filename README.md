@@ -23,7 +23,7 @@ The daemon's NDJSON and the UI's DCS/OSC messages are private to the embedded ad
 ### UI code map
 
 - **Bar:** `kitty/herdr/bar/bridge.py` reads Kitty layout groups, OSC 7501 records, and progress. Split leaves use **group IDs**, not window IDs. `src/bar/tab.rs` prepares each tab once, `src/bar/ui.rs` fits it to the strip and records hit regions, and `src/bar/mod.rs` handles input and drag reconciliation.
-- **Hub:** `src/hub/state.rs` owns selection and input. `pending.rs` reconciles optimistic changes with snapshots and replies. `search.rs` implements multi-token field-scoped fuzzy matching (`nucleo-matcher`) with smart session vs deep-pane deduplication (see [`docs/SEARCH.md`](docs/SEARCH.md)). `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` contains the left cards, 2-pane Quick Search renderer, Peek inspector, and overlays (see [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md)).
+- **Hub:** `src/hub/state/` (`mod.rs`, `input.rs`, `search.rs`, `mouse.rs`) owns selection, keyboard/mouse input, and Search mode transitions. `pending.rs` reconciles optimistic changes with snapshots and replies. `search.rs` implements multi-token field-scoped fuzzy matching (`nucleo-matcher`) with smart session vs deep-pane deduplication (see [`docs/SEARCH.md`](docs/SEARCH.md)). `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` (`card.rs`, `left.rs`, `search.rs`, `inspector.rs`, `overlays.rs`) renders shared 3-row rounded card chrome, left cards, 2-pane Quick Search, Peek inspector, and modals (see [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md)).
 
 ## Keybindings (`conf.d/herdr.conf`)
 

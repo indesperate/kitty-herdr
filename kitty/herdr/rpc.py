@@ -3,8 +3,13 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
-from .common import RECOVERABLE_ERRORS, log_kitty_error
-from .transport import DaemonTransport, HerdrRPCError, find_hc_binary
+from .common import (
+    RECOVERABLE_ERRORS,
+    SessionKey,
+    SessionSnapshot,
+    log_kitty_error,
+)
+from .transport import DaemonTransport, HerdrRPCError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -13,7 +18,6 @@ __all__ = [
     "HcEventSubscriber",
     "HerdrClient",
     "HerdrRPCError",
-    "find_hc_binary",
 ]
 
 _EVENT_STATE_TIMEOUT = 2.0
@@ -39,19 +43,17 @@ def _terminal_run_payload(options: TerminalRunOptions) -> dict[str, Any]:
     return payload
 
 
+def _snapshot_payload(
+    key: SessionKey, snapshot: SessionSnapshot, touch: bool
+) -> dict[str, Any]:
+    return {**key._asdict(), "snapshot": snapshot, "touch": touch}
+
+
 class HerdrClient:
     REMOTE_CWD_TIMEOUT = 2.0
 
-    def __init__(
-        self,
-        transport: DaemonTransport | None = None,
-        *,
-        env: dict[str, str] | None = None,
-    ) -> None:
-        self.transport = transport or DaemonTransport(env=env)
-
-    def close(self) -> None:
-        self.transport.close()
+    def __init__(self, transport: DaemonTransport | None = None) -> None:
+        self.transport = transport or DaemonTransport()
 
     def set_terminal_session_async(
         self,
@@ -172,6 +174,80 @@ class HerdrClient:
                 "name": name,
                 "cwd": cwd,
             },
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def save_snapshot(
+        self,
+        key: SessionKey,
+        snapshot: SessionSnapshot,
+        *,
+        touch: bool = False,
+        timeout: float | None = None,
+    ) -> bool:
+        return bool(
+            self.transport.request_sync(
+                "store_save_snapshot",
+                _snapshot_payload(key, snapshot, touch),
+                timeout=timeout,
+            )
+        )
+
+    def save_snapshot_notify(
+        self,
+        key: SessionKey,
+        snapshot: SessionSnapshot,
+        *,
+        touch: bool = False,
+    ) -> None:
+        self.transport.notify(
+            "store_save_snapshot", _snapshot_payload(key, snapshot, touch)
+        )
+
+    def drop_snapshot(self, key: SessionKey) -> None:
+        self.transport.request_sync("store_drop_snapshot", key._asdict())
+
+    def drop_snapshot_notify(self, key: SessionKey) -> None:
+        self.transport.notify("store_drop_snapshot", key._asdict())
+
+    def rename_session_async(
+        self,
+        old_key: SessionKey,
+        new_name: str,
+        *,
+        open_sessions: set[SessionKey] | None = None,
+        on_reply: Callable[[SessionKey], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        def _wrap(res: Any) -> None:
+            if on_reply is not None:
+                on_reply(SessionKey(old_key.machine, str(res)))
+
+        return self.transport.request_async(
+            "store_rename",
+            {
+                "machine": old_key.machine,
+                "old_name": old_key.name,
+                "new_name": new_name,
+                "open_sessions": (
+                    sorted(k.display for k in open_sessions) if open_sessions else []
+                ),
+            },
+            on_reply=_wrap,
+            on_error=on_error,
+        )
+
+    def delete_session_async(
+        self,
+        key: SessionKey,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "store_delete",
+            key._asdict(),
             on_reply=on_reply,
             on_error=on_error,
         )
@@ -393,11 +469,12 @@ class HcEventSubscriber:
         on_restarted: Callable[[str], None] | None = None,
         on_resync: Callable[[], None] | None = None,
         on_ui_dirty: Callable[[bool], None] | None = None,
-        on_hub_snapshot: Callable[
-            [str, tuple[int, int, int, int], bool, str | None, int | None], None
+        on_hub_snapshot: Callable[[str, bool, str | None, int | None], None]
+        | None = None,
+        on_bar_meta: Callable[
+            [tuple[int, int, int, int], dict[str, tuple[str, str, str]] | None], None
         ]
         | None = None,
-        on_pane_meta: Callable[[dict[str, tuple[str, str, str]]], None] | None = None,
     ) -> None:
         self._client = client
         self._on_attention = on_attention
@@ -405,7 +482,7 @@ class HcEventSubscriber:
         self._on_resync = on_resync
         self._on_ui_dirty = on_ui_dirty
         self._on_hub_snapshot = on_hub_snapshot
-        self._on_pane_meta = on_pane_meta
+        self._on_bar_meta = on_bar_meta
 
     def session_for_addr(self, addr: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -428,31 +505,33 @@ class HcEventSubscriber:
             if self._on_ui_dirty is not None:
                 self._on_ui_dirty(bool(msg.get("bar")))
         elif ev == "hub_snapshot":
-            if self._on_pane_meta is not None and isinstance(
-                raw_meta := msg.get("pane_meta"), dict
-            ):
-                self._on_pane_meta(
-                    {
+            raw_counts = msg.get("counts")
+            counts = (
+                (
+                    int(raw_counts[0]),
+                    int(raw_counts[1]),
+                    int(raw_counts[2]),
+                    int(raw_counts[3]),
+                )
+                if isinstance(raw_counts, (list, tuple)) and len(raw_counts) >= 4
+                else (0, 0, 0, 0)
+            )
+            if self._on_bar_meta is not None:
+                parsed_meta: dict[str, tuple[str, str, str]] | None = None
+                if isinstance(raw_meta := msg.get("pane_meta"), dict):
+                    parsed_meta = {
                         str(k): (str(v[0]), str(v[1]), str(v[2]))
                         for k, v in raw_meta.items()
                         if k and isinstance(v, list) and len(v) == 3
                     }
-                )
+                self._on_bar_meta(counts, parsed_meta)
             if self._on_hub_snapshot is not None:
                 snap_json = msg.get("snapshot_json")
-                raw_counts = msg.get("counts") or (0, 0, 0, 0)
                 if isinstance(snap_json, str) and snap_json:
-                    counts = (
-                        int(raw_counts[0]),
-                        int(raw_counts[1]),
-                        int(raw_counts[2]),
-                        int(raw_counts[3]),
-                    )
                     raw_view = msg.get("view")
                     raw_twid = msg.get("target_wid")
                     self._on_hub_snapshot(
                         snap_json,
-                        counts,
                         bool(msg.get("shown")),
                         str(raw_view) if raw_view else None,
                         int(raw_twid) if raw_twid is not None else None,
