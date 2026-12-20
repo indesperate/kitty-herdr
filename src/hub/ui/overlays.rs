@@ -24,7 +24,7 @@ fn dim_buffer(buf: &mut Buffer, area: Rect) {
 }
 
 /// Keep the insertion point visible without splitting a combined glyph.
-fn prompt_window(input: &tui_input::Input, width: usize) -> (&str, usize) {
+pub(super) fn prompt_window(input: &tui_input::Input, width: usize) -> (&str, usize) {
     let cursor = input.visual_cursor();
     let scroll = cursor.saturating_sub(width.saturating_sub(1));
     let mut skipped = 0;

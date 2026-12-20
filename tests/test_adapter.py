@@ -296,6 +296,57 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(hasattr(bridge, "show_hidden"))
         self.assertFalse(hasattr(bridge, "_show_hidden"))
 
+    def test_toggle_hub_switches_live_to_search_and_hides_when_already_in_search(
+        self,
+    ) -> None:
+        from herdr.common import HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS
+        from herdr.hub_bridge import HubBridge
+
+        tm = SimpleNamespace(os_window_id=5)
+        hub_win = SimpleNamespace(id=88, os_window_id=5)
+        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
+        windows.resolve_source.return_value = (None, tm)
+        windows.tm_session_key.return_value = SessionKey(None, "dev")
+        windows.window_tm.return_value = tm
+        windows.boss.window_id_map = {88: hub_win}
+        windows.boss.child_monitor.needs_write.return_value = True
+
+        current_view = [HUB_VIEW_SESSIONS]
+        hub.is_hub_focused_in_tm.return_value = True
+        hub.view_for_os_window.side_effect = lambda _os_wid: current_view[0]
+
+        def fake_show(_tm: Any, *, view: str) -> tuple[Any, bool]:
+            changed = current_view[0] != view
+            current_view[0] = view
+            return hub_win, changed
+
+        hub.show_in_tm.side_effect = fake_show
+
+        bridge = HubBridge(
+            windows,
+            hub,
+            client,
+            sessions,
+            on_bar_dirty=Mock(),
+            on_snapshot_counts=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+        bridge._ready_hub_wids.add(88)
+        bridge._hub_last_snapshot = '{"entries":[]}'
+
+        # 1. Hub already open in `sessions`: `ctrl+a>w` (`toggle=True, view="search"`)
+        #    switches Hub live to `search` instead of hiding it!
+        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SEARCH)
+        hub.hide_in_os_window.assert_not_called()
+        hub.show_in_tm.assert_called_once_with(tm, view=HUB_VIEW_SEARCH)
+        written = windows.boss.child_monitor.needs_write.call_args.args[1]
+        self.assertIn(b'"view":"search"', written)
+
+        # 2. Pressing `ctrl+a>w` again while already in `search` hides Hub.
+        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SEARCH)
+        hub.hide_in_os_window.assert_called_once_with(5)
+
     def test_peek_overlays_visible_hub_and_restores_float_spec_on_close(self) -> None:
         from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine

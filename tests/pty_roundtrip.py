@@ -432,6 +432,23 @@ def test_hub(bin_path: str) -> None:
             {"action": "back"},
         ], f"expected inspect clear + back on Escape: {acts!r}"
 
+        # Re-show Hub directly in Quick Search (`view="search"`), type `claude`, press Enter -> focuses window 10.
+        time.sleep(0.03)
+        os.write(
+            fd,
+            encode_hub_snapshot_dcs(
+                snap_json, shown=True, view="search", current_session="dev"
+            ),
+        )
+        rendered_search = read_until_bytes(fd, b"ctrl+o", timeout=1.5)
+        wait_for_action(rendered_search, {"action": "inspect", "window_id": 10})
+        os.write(fd, b"claude\x1b[13u")
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert acts == [
+            {"action": "inspect", "window_id": None},
+            {"action": "focus", "window_id": 10},
+        ], f"expected inspect clear + focus window 10 from Quick Search: {acts!r}"
+
         # Clean exit on SIGTERM.
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=2.0) == 0

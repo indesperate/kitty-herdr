@@ -1,19 +1,23 @@
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
-    MachineItem, Mode, PromptKind, PromptState, actions_for, build_left_rows, build_machine_items,
-    has_animated_entries, other_left_pane, right_actions_for, tucked_hidden_count,
+    MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_left_rows,
+    build_machine_items, has_animated_entries, other_left_pane, right_actions_for,
+    tucked_hidden_count,
 };
 use crate::hub::pending::{PendingChanges, resulting_session};
+use crate::hub::search::{SearchEngine, SearchTarget};
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, HubOutgoing, PreviewMessage, ReplyMessage,
-    SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
+    HUB_VIEW_INBOX, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, HubAction, HubOutgoing, PreviewMessage,
+    ReplyMessage, SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
+    normalize_left_pane,
 };
 use crate::session::{
     display_session, split_session_display, unused_session_name, validate_session_name,
 };
 use crate::terminal::{KeyCode, KeyEvent};
 use ratatui::layout::Position;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tui_input::{Input, InputRequest};
@@ -64,6 +68,7 @@ pub struct HubController {
     pending_tile_key: String,
     preview_cache: HashMap<i64, Vec<String>>,
     inspected_window_id: Option<i64>,
+    pub(crate) search_engine: RefCell<SearchEngine>,
 
     pub mode: Mode,
     pub toast: Option<ToastState>,
@@ -78,10 +83,16 @@ pub struct HubController {
 impl HubController {
     pub fn new(initial_view: &str) -> Self {
         let view = normalize_hub_view(initial_view);
+        let left_pane = normalize_left_pane(initial_view);
+        let mode = if view == HUB_VIEW_SEARCH {
+            Mode::Search(SearchState::new(false))
+        } else {
+            Mode::Normal
+        };
         Self {
-            focused_pane: view,
-            top_pane: view,
-            preferred_pane: view,
+            focused_pane: left_pane,
+            top_pane: left_pane,
+            preferred_pane: left_pane,
             pane_last_key: HashMap::new(),
             snapshot: StatusSnapshot::default(),
             machines: Vec::new(),
@@ -103,7 +114,8 @@ impl HubController {
             pending_tile_key: String::new(),
             preview_cache: HashMap::new(),
             inspected_window_id: None,
-            mode: Mode::Normal,
+            search_engine: RefCell::new(SearchEngine::default()),
+            mode,
             toast: None,
             anim_frame: 0,
             has_snapshot: false,
@@ -268,7 +280,7 @@ impl HubController {
         if !self.has_snapshot {
             return true;
         }
-        matches!(self.mode, Mode::Normal) && has_animated_entries(&self.snapshot)
+        matches!(self.mode, Mode::Normal | Mode::Search(_)) && has_animated_entries(&self.snapshot)
     }
 
     pub fn advance_anim(&mut self) {
@@ -277,7 +289,7 @@ impl HubController {
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
         let key = std::mem::take(&mut self.pending_tile_key);
-        if !self.has_tile_selection() {
+        if matches!(self.mode, Mode::Search(_)) || !self.has_tile_selection() {
             return false;
         }
         if hit_map.tiles.is_empty() {
@@ -310,11 +322,16 @@ impl HubController {
         {
             self.peek_tile_key.clear();
         }
-        self.sessions_scroll = layout.sessions_scroll;
-        self.inbox_scroll = layout.inbox_scroll;
-        self.panes_scroll = layout.panes_scroll;
+        if let Mode::Search(s) = &mut self.mode {
+            s.scroll = layout.search_scroll;
+            s.reveal_selection = false;
+        } else {
+            self.sessions_scroll = layout.sessions_scroll;
+            self.inbox_scroll = layout.inbox_scroll;
+            self.panes_scroll = layout.panes_scroll;
+            self.reveal_selection = false;
+        }
         self.peek_scroll = layout.peek_scroll;
-        self.reveal_selection = false;
         if !self.hiding && self.inspected_window_id != layout.inspected_window_id {
             self.inspected_window_id = layout.inspected_window_id;
             self.peek_scroll = 0;
@@ -333,9 +350,11 @@ impl HubController {
         self.pane_last_key.insert(pane, row.key.clone());
         if pane != self.focused_pane {
             self.focused_pane = pane;
-            self.emit_action(HubAction::SetView {
-                view: self.focused_pane,
-            });
+            if !matches!(self.mode, Mode::Search(_)) {
+                self.emit_action(HubAction::SetView {
+                    view: self.focused_pane,
+                });
+            }
         }
     }
 
@@ -514,7 +533,7 @@ impl HubController {
     }
 
     pub fn focus_section(&mut self, target_pane: &str) -> bool {
-        let norm = normalize_hub_view(target_pane);
+        let norm = normalize_left_pane(target_pane);
         let mut rows = self.rows.iter().filter(|r| r.pane == norm);
         let Some(first) = rows.next() else {
             if norm == HUB_VIEW_SESSIONS
@@ -602,9 +621,11 @@ impl HubController {
             self.selected_key.clear();
             if self.focused_pane != HUB_VIEW_SESSIONS {
                 self.focused_pane = HUB_VIEW_SESSIONS;
-                self.emit_action(HubAction::SetView {
-                    view: HUB_VIEW_SESSIONS,
-                });
+                if !matches!(self.mode, Mode::Search(_)) {
+                    self.emit_action(HubAction::SetView {
+                        view: HUB_VIEW_SESSIONS,
+                    });
+                }
             }
             return;
         }
@@ -654,10 +675,53 @@ impl HubController {
         self.has_snapshot = true;
         self.snapshot = snapshot;
 
+        let norm_view = view.as_deref().map(normalize_hub_view);
+        if norm_view == Some(HUB_VIEW_SEARCH) {
+            let enter_fresh = shown || !matches!(self.mode, Mode::Search(_));
+            if enter_fresh {
+                self.hiding = false;
+                self.anim_frame = 0;
+                self.peek_scroll = 0;
+                self.mode = Mode::Search(SearchState::new(false));
+                self.clear_toast();
+                self.clear_hover();
+            }
+            self.pending.rebase(&mut self.snapshot);
+            self.prune_preview_cache();
+            if !self.snapshot.error.is_empty() && (shown || self.snapshot.error != prev_err) {
+                let err = self.snapshot.error.clone();
+                self.set_toast(err, true);
+            }
+            self.rebuild_rows(shown, false, None);
+            self.refresh_search_results(enter_fresh);
+            return !self.hiding;
+        }
+
+        if view.is_none() && matches!(self.mode, Mode::Search(_)) {
+            if shown {
+                self.hiding = false;
+                self.anim_frame = 0;
+                self.peek_scroll = 0;
+                self.mode = Mode::Search(SearchState::new(false));
+                self.clear_toast();
+                self.clear_hover();
+            }
+            self.pending.rebase(&mut self.snapshot);
+            self.prune_preview_cache();
+            if !self.snapshot.error.is_empty() && (shown || self.snapshot.error != prev_err) {
+                let err = self.snapshot.error.clone();
+                self.set_toast(err, true);
+            }
+            self.rebuild_rows(shown, false, None);
+            self.refresh_search_results(shown);
+            return !self.hiding;
+        }
+
         let mut pane_changed = false;
         if let Some(raw_view) = view {
-            let target = normalize_hub_view(&raw_view);
-            pane_changed = target != self.focused_pane
+            let target = normalize_left_pane(&raw_view);
+            pane_changed = matches!(self.mode, Mode::Search(_))
+                || target != self.focused_pane
                 || target != self.top_pane
                 || target != self.preferred_pane;
             self.focused_pane = target;
@@ -694,9 +758,183 @@ impl HubController {
         };
         if failed {
             self.rebuild_rows(false, false, None);
+            if matches!(self.mode, Mode::Search(_)) {
+                self.refresh_search_results(false);
+            }
         }
         self.set_toast(error.unwrap_or(note), failed);
         !self.hiding
+    }
+
+    pub fn open_search(&mut self, return_to_hub: bool) -> bool {
+        self.mode = Mode::Search(SearchState::new(return_to_hub));
+        self.peek_scroll = 0;
+        self.clear_toast();
+        self.clear_hover();
+        self.refresh_search_results(true);
+        self.emit_action(HubAction::SetView {
+            view: HUB_VIEW_SEARCH,
+        });
+        true
+    }
+
+    pub fn exit_search(&mut self) -> bool {
+        let return_to_hub = match &self.mode {
+            Mode::Search(s) => s.return_to_hub,
+            _ => return false,
+        };
+        if return_to_hub {
+            self.mode = Mode::Normal;
+            self.peek_scroll = 0;
+            self.clear_hover();
+            self.emit_action(HubAction::SetView {
+                view: self.focused_pane,
+            });
+            true
+        } else {
+            self.run_action(HubAction::Back, "");
+            false
+        }
+    }
+
+    pub(crate) fn refresh_search_results(&mut self, reset_sel: bool) {
+        let (query, prev_key, prev_hc) = match &self.mode {
+            Mode::Search(s) => (
+                s.input.value().to_owned(),
+                (!reset_sel)
+                    .then(|| s.selected().map(|it| it.key.clone()))
+                    .flatten(),
+                s.selected()
+                    .and_then(|it| it.preview_pane.as_ref())
+                    .map(|p| p.hc_id.clone())
+                    .unwrap_or_default(),
+            ),
+            _ => return,
+        };
+        let results = self
+            .search_engine
+            .borrow_mut()
+            .search(&query, &self.snapshot);
+        let Mode::Search(s) = &mut self.mode else {
+            return;
+        };
+        let new_sel = if reset_sel {
+            0
+        } else if let Some(ref k) = prev_key {
+            results
+                .iter()
+                .position(|it| &it.key == k)
+                .unwrap_or_else(|| s.sel_idx.min(results.len().saturating_sub(1)))
+        } else {
+            0
+        };
+        let next_hc = results
+            .get(new_sel)
+            .and_then(|it| it.preview_pane.as_ref())
+            .map(|p| p.hc_id.as_str())
+            .unwrap_or("");
+        let hc_changed = prev_hc != next_hc;
+        s.results = results;
+        s.sel_idx = new_sel;
+        if reset_sel {
+            s.scroll = 0;
+            s.reveal_selection = true;
+        }
+        if hc_changed {
+            self.peek_scroll = 0;
+        }
+    }
+
+    pub fn select_search_index(&mut self, idx: usize) -> bool {
+        let (changed, hc_changed) = {
+            let Mode::Search(s) = &mut self.mode else {
+                return false;
+            };
+            if idx >= s.results.len() {
+                return false;
+            }
+            let prev_hc = s
+                .selected()
+                .and_then(|it| it.preview_pane.as_ref())
+                .map(|p| p.hc_id.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let changed = s.sel_idx != idx;
+            s.sel_idx = idx;
+            s.reveal_selection = true;
+            let next_hc = s
+                .selected()
+                .and_then(|it| it.preview_pane.as_ref())
+                .map(|p| p.hc_id.as_str())
+                .unwrap_or("");
+            (changed, prev_hc != next_hc)
+        };
+        if hc_changed {
+            self.peek_scroll = 0;
+        }
+        if changed {
+            self.clear_hover();
+        }
+        changed
+    }
+
+    pub fn move_search(&mut self, delta: isize) -> bool {
+        let next_idx = {
+            let Mode::Search(s) = &self.mode else {
+                return false;
+            };
+            if s.results.is_empty() {
+                return false;
+            }
+            (s.sel_idx as isize + delta).clamp(0, s.results.len() as isize - 1) as usize
+        };
+        self.select_search_index(next_idx)
+    }
+
+    fn edit_search(&mut self, request: InputRequest) -> bool {
+        let changed = {
+            let Mode::Search(s) = &mut self.mode else {
+                return false;
+            };
+            s.input.handle(request).is_some()
+        };
+        if !changed {
+            return false;
+        }
+        self.clear_hover();
+        self.refresh_search_results(true);
+        true
+    }
+
+    pub fn activate_search_selection(&mut self) -> bool {
+        let target = match &self.mode {
+            Mode::Search(s) => s.selected().map(|it| it.target.clone()),
+            _ => None,
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        match target {
+            SearchTarget::Session { session } => {
+                self.run_action(HubAction::Open { session }, "");
+            }
+            SearchTarget::Pane { session, pane } => {
+                self.activate_pane(&pane, &session);
+            }
+        }
+        false
+    }
+
+    pub fn peek_search_selection(&mut self) -> bool {
+        let hc_id = match &self.mode {
+            Mode::Search(s) => s
+                .selected()
+                .and_then(|it| it.preview_pane.as_ref())
+                .map(|p| p.hc_id.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.peek_terminal(hc_id)
     }
 
     pub fn cancel_mode(&mut self) -> bool {
@@ -918,6 +1156,10 @@ impl HubController {
             return false;
         }
 
+        if key == "/" {
+            return self.open_search(true);
+        }
+
         if key == "." {
             let next = !self.snapshot.show_hidden;
             self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
@@ -1045,6 +1287,9 @@ impl HubController {
     }
 
     pub fn handle_interrupt(&mut self) -> bool {
+        if matches!(self.mode, Mode::Search(_)) {
+            return self.exit_search();
+        }
         if !matches!(self.mode, Mode::Normal) {
             return self.cancel_mode();
         }
@@ -1056,6 +1301,12 @@ impl HubController {
         if matches!(self.mode, Mode::Prompt(_)) {
             return self.edit_prompt(InputRequest::DeleteNextChar);
         }
+        if let Mode::Search(s) = &self.mode {
+            if !s.input.value().is_empty() {
+                return self.edit_search(InputRequest::DeleteNextChar);
+            }
+            return self.exit_search();
+        }
         self.run_action(HubAction::Back, "");
         false
     }
@@ -1063,6 +1314,9 @@ impl HubController {
     pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
         if self.hiding {
             return false;
+        }
+        if matches!(self.mode, Mode::Search(_)) {
+            return self.handle_search_key(ev);
         }
         if matches!(self.mode, Mode::Prompt(_)) {
             return self.handle_prompt_key(ev);
@@ -1095,6 +1349,86 @@ impl HubController {
             KeyCode::Char(c) if !ev.mods.has_non_shift() => self.handle_char(c),
             _ => false,
         }
+    }
+
+    fn handle_search_key(&mut self, ev: KeyEvent) -> bool {
+        match ev.code {
+            KeyCode::Escape => return self.exit_search(),
+            _ if !self.has_snapshot => return false,
+            KeyCode::Enter => return self.activate_search_selection(),
+            KeyCode::Up | KeyCode::BackTab => return self.move_search(-1),
+            KeyCode::Down | KeyCode::Tab => return self.move_search(1),
+            KeyCode::Char('k' | 'K' | 'p' | 'P') if ev.mods.ctrl && !ev.mods.alt => {
+                return self.move_search(-1);
+            }
+            KeyCode::Char('j' | 'J' | 'n' | 'N') if ev.mods.ctrl && !ev.mods.alt => {
+                return self.move_search(1);
+            }
+            KeyCode::Char('o' | 'O') if ev.mods.ctrl && !ev.mods.alt => {
+                return self.peek_search_selection();
+            }
+            KeyCode::Char(d @ '1'..='9') if ev.mods.alt && !ev.mods.ctrl => {
+                let idx = (d as usize) - ('1' as usize);
+                let in_bounds = matches!(&self.mode, Mode::Search(s) if idx < s.results.len());
+                if in_bounds {
+                    self.select_search_index(idx);
+                    return self.activate_search_selection();
+                }
+                return false;
+            }
+            KeyCode::PageUp => {
+                if ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+                    return self.step_peek_scroll(true, self.hit_map.peek_page_step.max(1));
+                }
+                let step = self.hit_map.search_page_step.max(1) as isize;
+                return self.move_search(-step);
+            }
+            KeyCode::PageDown => {
+                if ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+                    return self.step_peek_scroll(false, self.hit_map.peek_page_step.max(1));
+                }
+                let step = self.hit_map.search_page_step.max(1) as isize;
+                return self.move_search(step);
+            }
+            _ => {}
+        }
+
+        let req = match ev.code {
+            KeyCode::Backspace => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::DeletePrevWord
+            } else {
+                InputRequest::DeletePrevChar
+            }),
+            KeyCode::Delete => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::DeleteNextWord
+            } else {
+                InputRequest::DeleteNextChar
+            }),
+            KeyCode::Left => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::GoToPrevWord
+            } else {
+                InputRequest::GoToPrevChar
+            }),
+            KeyCode::Right => Some(if ev.mods.ctrl || ev.mods.alt {
+                InputRequest::GoToNextWord
+            } else {
+                InputRequest::GoToNextChar
+            }),
+            KeyCode::Home => Some(InputRequest::GoToStart),
+            KeyCode::End => Some(InputRequest::GoToEnd),
+            KeyCode::Char('h' | 'H') if ev.mods.ctrl => Some(InputRequest::DeletePrevChar),
+            KeyCode::Char('u' | 'U') if ev.mods.ctrl => Some(InputRequest::DeleteLine),
+            KeyCode::Char('w' | 'W') if ev.mods.ctrl => Some(InputRequest::DeletePrevWord),
+            KeyCode::Char('a' | 'A') if ev.mods.ctrl => Some(InputRequest::GoToStart),
+            KeyCode::Char('e' | 'E') if ev.mods.ctrl => Some(InputRequest::GoToEnd),
+            KeyCode::Char('b' | 'B') if ev.mods.ctrl => Some(InputRequest::GoToPrevChar),
+            KeyCode::Char('f' | 'F') if ev.mods.ctrl => Some(InputRequest::GoToNextChar),
+            KeyCode::Char(c) if !ev.mods.has_non_shift() && (c as u32) >= 0x20 && c != '\x7f' => {
+                Some(InputRequest::InsertChar(c))
+            }
+            _ => None,
+        };
+        req.is_some_and(|r| self.edit_search(r))
     }
 
     fn handle_prompt_key(&mut self, ev: KeyEvent) -> bool {
@@ -1140,6 +1474,11 @@ impl HubController {
     }
 
     pub fn handle_char(&mut self, ch: char) -> bool {
+        if matches!(self.mode, Mode::Search(_)) {
+            return (ch as u32) >= 0x20
+                && ch != '\x7f'
+                && self.edit_search(InputRequest::InsertChar(ch));
+        }
         if matches!(self.mode, Mode::ConfirmRm(_)) {
             return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
         }
@@ -1149,6 +1488,9 @@ impl HubController {
         }
         if !self.has_snapshot {
             return false;
+        }
+        if ch == '/' {
+            return self.open_search(true);
         }
         if ch == '[' {
             return self.move_machine(-1);
@@ -1267,23 +1609,38 @@ impl HubController {
         }
         if bracketed_paste {
             // Paste is data, never a sequence of navigation or confirmation keys.
-            let Mode::Prompt(prompt) = &mut self.mode else {
-                return false;
-            };
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
             if clean.is_empty() {
                 return false;
             }
-            let cursor = prompt.input.cursor();
-            let mut value = prompt.input.value().to_owned();
-            let at = value
-                .char_indices()
-                .nth(cursor)
-                .map_or(value.len(), |(i, _)| i);
-            value.insert_str(at, &clean);
-            prompt.input = Input::new(value).with_cursor(cursor + clean.chars().count());
-            prompt.error.clear();
-            return true;
+            match &mut self.mode {
+                Mode::Prompt(prompt) => {
+                    let cursor = prompt.input.cursor();
+                    let mut value = prompt.input.value().to_owned();
+                    let at = value
+                        .char_indices()
+                        .nth(cursor)
+                        .map_or(value.len(), |(i, _)| i);
+                    value.insert_str(at, &clean);
+                    prompt.input = Input::new(value).with_cursor(cursor + clean.chars().count());
+                    prompt.error.clear();
+                    return true;
+                }
+                Mode::Search(search) => {
+                    let cursor = search.input.cursor();
+                    let mut value = search.input.value().to_owned();
+                    let at = value
+                        .char_indices()
+                        .nth(cursor)
+                        .map_or(value.len(), |(i, _)| i);
+                    value.insert_str(at, &clean);
+                    search.input = Input::new(value).with_cursor(cursor + clean.chars().count());
+                    self.clear_hover();
+                    self.refresh_search_results(true);
+                    return true;
+                }
+                _ => return false,
+            }
         }
         let mut chars = text.chars().peekable();
         let mut dirty = false;
@@ -1291,7 +1648,14 @@ impl HubController {
             if self.hiding {
                 return false;
             }
-            if matches!(self.mode, Mode::Prompt(_)) {
+            if matches!(self.mode, Mode::Search(_)) {
+                dirty |= match ch {
+                    '\r' | '\n' => self.activate_search_selection(),
+                    '\x1b' => self.exit_search(),
+                    c if !c.is_control() => self.edit_search(InputRequest::InsertChar(c)),
+                    _ => false,
+                };
+            } else if matches!(self.mode, Mode::Prompt(_)) {
                 dirty |= match ch {
                     '\r' | '\n' => self.submit_prompt(),
                     '\x1b' => self.cancel_mode(),
@@ -1429,8 +1793,47 @@ impl HubController {
         false
     }
 
+    fn step_search_scroll(&mut self, up: bool) -> bool {
+        let max_s = self.hit_map.search_max_scroll;
+        let Mode::Search(s) = &mut self.mode else {
+            return false;
+        };
+        let cur = s.scroll.min(max_s);
+        let next = if up {
+            cur.saturating_sub(1)
+        } else {
+            cur.saturating_add(1).min(max_s)
+        };
+        if next != s.scroll {
+            s.scroll = next;
+            s.reveal_selection = false;
+            return true;
+        }
+        false
+    }
+
     pub fn handle_mouse_wheel(&mut self, cx: u16, cy: u16, up: bool) -> bool {
-        if self.hiding || !matches!(self.mode, Mode::Normal) || !self.has_snapshot {
+        if self.hiding || !self.has_snapshot {
+            return false;
+        }
+        if matches!(self.mode, Mode::Search(_)) {
+            let peek = self.hit_map.peek;
+            if (peek.x..peek.right()).contains(&cx)
+                && (peek.y.saturating_sub(1)..=peek.bottom()).contains(&cy)
+            {
+                return self.step_peek_scroll(up, 3);
+            }
+            let sb = self.hit_map.search_box;
+            if (sb.x..sb.right()).contains(&cx)
+                && (sb.y.saturating_sub(1)..=sb.bottom()).contains(&cy)
+                && self.step_search_scroll(up)
+            {
+                self.clear_hover();
+                return true;
+            }
+            return false;
+        }
+        if !matches!(self.mode, Mode::Normal) {
             return false;
         }
         match self.hit_map.column_at(Position::new(cx, cy)) {
@@ -1499,11 +1902,86 @@ impl HubController {
         hover_changed || peek_changed
     }
 
+    fn handle_search_click(&mut self, pos: Position, right: bool) -> bool {
+        let hit = self.hit_map.hover_at(pos);
+        if !right {
+            if self.hit_map.toast_rect.is_some_and(|r| r.contains(pos)) {
+                self.clear_toast();
+                return true;
+            }
+            if hit.search_clear {
+                let cleared = if let Mode::Search(s) = &mut self.mode
+                    && !s.input.value().is_empty()
+                {
+                    s.input = Input::default();
+                    true
+                } else {
+                    false
+                };
+                if cleared {
+                    self.clear_hover();
+                    self.refresh_search_results(true);
+                    return true;
+                }
+                return false;
+            }
+            if !hit.button.is_empty() {
+                return match hit.button {
+                    "↵" => self.activate_search_selection(),
+                    "ctrl+o" => self.peek_search_selection(),
+                    "esc" => self.exit_search(),
+                    _ => false,
+                };
+            }
+            if let Some(host) = hit.host {
+                self.mode = Mode::Normal;
+                self.peek_scroll = 0;
+                self.clear_hover();
+                self.emit_action(HubAction::SetView {
+                    view: self.focused_pane,
+                });
+                self.select_machine(&host);
+                return true;
+            }
+        }
+        if !hit.search_row.is_empty() {
+            let found = match &self.mode {
+                Mode::Search(s) => s
+                    .results
+                    .iter()
+                    .position(|r| r.key == hit.search_row)
+                    .map(|idx| (idx, idx == s.sel_idx)),
+                _ => None,
+            };
+            if let Some((idx, already_sel)) = found {
+                if right {
+                    self.select_search_index(idx);
+                    return self.peek_search_selection();
+                }
+                if already_sel {
+                    return self.activate_search_selection();
+                }
+                return self.select_search_index(idx);
+            }
+        }
+        let peek = self.hit_map.peek;
+        if right
+            && (peek.x..peek.right()).contains(&pos.x)
+            && (peek.y.saturating_sub(1)..=peek.bottom()).contains(&pos.y)
+        {
+            return self.peek_search_selection();
+        }
+        false
+    }
+
     pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
         if self.hiding || !self.has_snapshot {
             return false;
         }
         let pos = Position::new(cx, cy);
+        if matches!(self.mode, Mode::Search(_)) {
+            return self.handle_search_click(pos, right);
+        }
         if !matches!(self.mode, Mode::Normal) {
             // Ignore the previous frame's actions until the dialog is drawn.
             let Some(modal) = self.hit_map.modal_rect else {
@@ -3069,5 +3547,236 @@ mod tests {
         assert!(ctrl.snapshot.show_hidden);
         assert_eq!(ctrl.rows.len(), 1);
         assert_eq!(ctrl.selected_key, "session:daemon1");
+    }
+
+    #[test]
+    fn quick_search_ctrl_a_w_vs_slash_navigation_deep_pane_jump_and_live_refresh() {
+        let mut snap = sample_snapshot(true, Some("sessions"));
+        // Add 2 panes on detached remote `vps:prod` + a tucked hidden daemon `redis`.
+        snap.snapshot.session_panes.insert(
+            "vps:prod".into(),
+            vec![
+                StatusEntry {
+                    key: "pane:vps/t1".into(),
+                    section: "pane".into(),
+                    state: "blocked".into(),
+                    app: "claude".into(),
+                    title: "Fix OAuth".into(),
+                    session: "vps:prod".into(),
+                    cwd: "/srv/api".into(),
+                    hc_id: "vps/t1".into(),
+                    unseen: true,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:vps/t2".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: "btop".into(),
+                    session: "vps:prod".into(),
+                    cwd: "/srv/api".into(),
+                    hc_id: "vps/t2".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        snap.snapshot.entries.push(StatusEntry {
+            key: "session:redis".into(),
+            section: "session".into(),
+            state: "detached".into(),
+            session: "redis".into(),
+            cwd: "/srv/redis".into(),
+            hidden: true,
+            ..Default::default()
+        });
+
+        // 1. Inside 3-pane Hub: `/` enters Mode::Search (`return_to_hub = true`) & emits SetView("search").
+        let mut ctrl = HubController::new("sessions");
+        assert!(ctrl.apply_snapshot(snap.clone()));
+        render_and_commit(&mut ctrl, 120, 24);
+        ctrl.take_actions();
+
+        assert!(ctrl.handle_char('/'));
+        assert!(matches!(ctrl.mode, Mode::Search(ref s) if s.return_to_hub));
+        let acts = ctrl.take_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(
+            acts[0].action,
+            HubAction::SetView {
+                view: HUB_VIEW_SEARCH
+            }
+        );
+
+        // Typing `/` Search and pressing `Esc` returns to 3-pane Mode::Normal (never hides Hub!).
+        assert!(ctrl.handle_text("vps prod", false));
+        match &ctrl.mode {
+            Mode::Search(s) => {
+                assert_eq!(s.results.len(), 1);
+                assert_eq!(s.results[0].key, "sess:vps:prod");
+            }
+            _ => panic!("expected Mode::Search"),
+        }
+        render_and_commit(&mut ctrl, 120, 24);
+
+        // Click clear `×` button in search input bar resets query and restores full session list.
+        let clear_rect = ctrl
+            .hit_map
+            .search_clear
+            .expect("expected search_clear hit");
+        assert!(ctrl.handle_click(clear_rect.x + 1, clear_rect.y, false));
+        match &ctrl.mode {
+            Mode::Search(s) => {
+                assert_eq!(s.input.value(), "");
+                assert!(s.results.len() >= 2);
+            }
+            _ => panic!("expected Mode::Search"),
+        }
+
+        // Background snapshot update (`shown: false, view: None`) preserves query & selected item key.
+        assert!(ctrl.handle_text("vp", false));
+        let mut bg_snap = snap.clone();
+        bg_snap.shown = false;
+        bg_snap.view = None;
+        assert!(ctrl.apply_snapshot(bg_snap));
+        match &ctrl.mode {
+            Mode::Search(s) => {
+                assert_eq!(s.input.value(), "vp");
+                assert_eq!(s.results[0].key, "sess:vps:prod");
+            }
+            _ => panic!("expected Mode::Search"),
+        }
+
+        // `Ctrl+O` opens interactive Peek overlay without hiding Hub.
+        ctrl.take_actions();
+        assert!(!ctrl.handle_key(KeyEvent {
+            code: KeyCode::Char('o'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert!(!ctrl.hiding);
+        let peek_acts = ctrl.take_actions();
+        assert_eq!(peek_acts.len(), 1);
+        assert_eq!(
+            peek_acts[0].action,
+            HubAction::Peek {
+                hc_id: "vps/t1".into()
+            }
+        );
+
+        // `Esc` from `/` returns to 3-pane Mode::Normal and emits SetView("sessions").
+        assert!(ctrl.handle_key(KeyEvent {
+            code: KeyCode::Escape,
+            mods: Modifiers::default(),
+        }));
+        assert!(matches!(ctrl.mode, Mode::Normal));
+        assert!(!ctrl.hiding);
+        assert_eq!(
+            ctrl.take_actions()[0].action,
+            HubAction::SetView {
+                view: HUB_VIEW_SESSIONS
+            }
+        );
+
+        // 2. Direct `ctrl+a>w` (`--view search`): `Esc` closes Hub straight back to terminal (`HubAction::Back`).
+        let mut direct_snap = snap.clone();
+        direct_snap.view = Some("search".into());
+        let mut direct = HubController::new("search");
+        assert!(direct.apply_snapshot(direct_snap.clone()));
+        assert!(matches!(direct.mode, Mode::Search(ref s) if !s.return_to_hub));
+        // Must not emit any stray SetView("sessions") on startup!
+        assert!(
+            direct
+                .take_actions()
+                .iter()
+                .all(|a| !matches!(a.action, HubAction::SetView { .. }))
+        );
+
+        assert!(!direct.handle_key(KeyEvent {
+            code: KeyCode::Escape,
+            mods: Modifiers::default(),
+        }));
+        assert!(direct.hiding);
+        assert!(
+            direct
+                .take_actions()
+                .iter()
+                .any(|a| a.action == HubAction::Back)
+        );
+
+        // 3. Session jump (`Enter` on collapsed `"vps prod"`) vs Deep-Pane jump (`"vps prod btop"`).
+        let mut jump_sess = HubController::new("search");
+        jump_sess.apply_snapshot(direct_snap.clone());
+        jump_sess.take_actions();
+        assert!(jump_sess.handle_text("vps prod", false));
+        assert!(!jump_sess.handle_key(KeyEvent {
+            code: KeyCode::Enter,
+            mods: Modifiers::default(),
+        }));
+        assert!(jump_sess.hiding);
+        assert!(jump_sess.take_actions().iter().any(|a| {
+            a.action
+                == HubAction::Open {
+                    session: "vps:prod".into(),
+                }
+        }));
+
+        let mut jump_pane = HubController::new("search");
+        jump_pane.apply_snapshot(direct_snap.clone());
+        jump_pane.take_actions();
+        assert!(jump_pane.handle_text("vps prod btop", false));
+        assert!(!jump_pane.handle_key(KeyEvent {
+            code: KeyCode::Enter,
+            mods: Modifiers::default(),
+        }));
+        assert!(jump_pane.hiding);
+        assert!(jump_pane.take_actions().iter().any(|a| {
+            a.action
+                == HubAction::Attach {
+                    hc_id: "vps/t2".into(),
+                    session: "vps:prod".into(),
+                    cwd: "/srv/api".into(),
+                    title: "btop".into(),
+                }
+        }));
+
+        // 4. `Ctrl+J` / `Ctrl+K` navigation and `Alt+2` instant jump, plus hidden `👻` surfacing.
+        let mut nav = HubController::new("search");
+        nav.apply_snapshot(direct_snap);
+        nav.take_actions();
+        assert!(nav.handle_key(KeyEvent {
+            code: KeyCode::Char('j'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert!(matches!(nav.mode, Mode::Search(ref s) if s.sel_idx == 1));
+        assert!(nav.handle_key(KeyEvent {
+            code: KeyCode::Char('k'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+        assert!(matches!(nav.mode, Mode::Search(ref s) if s.sel_idx == 0));
+
+        // Typing `"redis"` surfaces tucked hidden daemon `redis` and `Alt+1` jumps to it!
+        assert!(nav.handle_text("redis", false));
+        assert!(!nav.handle_key(KeyEvent {
+            code: KeyCode::Char('1'),
+            mods: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        }));
+        assert!(nav.hiding);
+        assert!(nav.take_actions().iter().any(|a| {
+            a.action
+                == HubAction::Open {
+                    session: "redis".into(),
+                }
+        }));
     }
 }

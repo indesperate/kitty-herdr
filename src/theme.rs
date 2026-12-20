@@ -136,12 +136,14 @@ pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
-// 14. Hidden / Daemon session Ghost icon (U+1000A8, 2-cell cap-height Lucide icon).
+// 14. Hidden / Daemon session Ghost icon (U+1000A8) & Quick Search magnifying glass (U+1000A9).
 pub const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
+pub const VG_SEARCH: char = '\u{1000A9}';
+pub const ICON_SEARCH: &str = "\u{1000A9} ";
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_GHOST as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_SEARCH as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -730,6 +732,15 @@ pub fn vg_ui_glyph_registrations() -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M15 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z",
     );
 
+    // 15. Cross-machine Quick Search magnifying glass icon (U+1000A9, Lucide 24x24 mapped to vb=0,0,100,145).
+    push_vg(
+        &mut out,
+        VG_SEARCH as u32,
+        ICON_VB,
+        "contain",
+        "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M3 11a8 8 0 1 0 16 0a8 8 0 1 0-16 0|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M21 21l-4.3-4.3",
+    );
+
     out
 }
 
@@ -814,7 +825,7 @@ pub fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8
+        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000A9
     ) || crate::icons::is_vg_icon_cp(c)
 }
 
@@ -2327,9 +2338,11 @@ mod tests {
             is_vg_wide_icon(VG_ATTACHED)
                 && is_vg_wide_icon(VG_DETACHED)
                 && is_vg_wide_icon(VG_GHOST)
+                && is_vg_wide_icon(VG_SEARCH)
         );
         assert_eq!(icon_gap(ICON_ATTACHED), " ");
         assert_eq!(icon_gap(ICON_DETACHED), " ");
         assert_eq!(icon_gap(ICON_GHOST), " ");
+        assert_eq!(icon_gap(ICON_SEARCH), " ");
     }
 }

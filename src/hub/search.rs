@@ -1,0 +1,906 @@
+use crate::hub::model::highest_status;
+use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws, primary_inbox_entries};
+use crate::session::split_session_display;
+use crate::theme as T;
+use nucleo_matcher::{
+    Config, Matcher, Utf32Str,
+    pattern::{Atom, CaseMatching, Normalization, Pattern},
+};
+use ratatui::{style::Color, text::Span};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_SEARCH_RESULTS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchTarget {
+    Session {
+        session: String,
+    },
+    Pane {
+        session: String,
+        pane: Box<StatusEntry>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchItem {
+    pub key: String,
+    pub target: SearchTarget,
+    pub session_entry: StatusEntry,
+    pub preview_pane: Option<StatusEntry>,
+    pub score: i64,
+}
+
+impl SearchItem {
+    pub fn session_name(&self) -> &str {
+        match &self.target {
+            SearchTarget::Session { session } | SearchTarget::Pane { session, .. } => session,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_deep_pane(&self) -> bool {
+        matches!(self.target, SearchTarget::Pane { .. })
+    }
+}
+
+pub struct SearchEngine {
+    matcher: Matcher,
+    char_buf: Vec<char>,
+    idx_buf: Vec<u32>,
+}
+
+impl Default for SearchEngine {
+    fn default() -> Self {
+        Self {
+            matcher: Matcher::new(Config::DEFAULT),
+            char_buf: Vec::with_capacity(128),
+            idx_buf: Vec::with_capacity(32),
+        }
+    }
+}
+
+impl std::fmt::Debug for SearchEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchEngine").finish_non_exhaustive()
+    }
+}
+
+fn urgency_bonus(state: &str, unseen: bool) -> i64 {
+    match state {
+        "blocked" => 50,
+        "error" => 45,
+        "done" if unseen => 35,
+        "working" => 20,
+        "done" => 8,
+        _ => 0,
+    }
+}
+
+fn pane_inspector_rank(osc: Option<&StatusEntry>, pane: &StatusEntry, is_active: bool) -> u8 {
+    let (state, unseen) = match osc {
+        Some(e) => (
+            e.state.as_str(),
+            e.unseen && matches!(e.state.as_str(), "done" | "blocked" | "error"),
+        ),
+        None => (pane.state.as_str(), pane.unseen),
+    };
+    match state {
+        "blocked" => 6,
+        "error" => 5,
+        "done" if unseen => 4,
+        "working" => 3,
+        "done" => 2,
+        _ if is_active => 1,
+        _ => 0,
+    }
+}
+
+/// Ordered panes for `session` following `session_tabs` layout order first, then any orphan live panes.
+fn ordered_session_panes<'a>(
+    session: &str,
+    snapshot: &'a StatusSnapshot,
+) -> Vec<(&'a StatusEntry, bool)> {
+    let Some(panes) = snapshot.session_panes.get(session) else {
+        return Vec::new();
+    };
+    let by_hc: HashMap<&str, &'a StatusEntry> = panes
+        .iter()
+        .filter(|p| !p.hc_id.is_empty())
+        .map(|p| (p.hc_id.as_str(), p))
+        .collect();
+    let mut out = Vec::with_capacity(panes.len());
+    let mut seen = HashSet::with_capacity(panes.len());
+    if let Some(tabs) = snapshot.session_tabs.get(session) {
+        for tab in tabs {
+            for hc in &tab.panes {
+                if let Some(&p) = by_hc.get(hc.as_str())
+                    && seen.insert(hc.as_str())
+                {
+                    out.push((p, hc == &tab.active_hc_id));
+                }
+            }
+        }
+    }
+    for p in panes {
+        if !p.hc_id.is_empty() && seen.insert(p.hc_id.as_str()) {
+            out.push((p, false));
+        }
+    }
+    out
+}
+
+/// Pick the default Peek pane for a Session row using the same priority as `resolve_inspected_pane`.
+pub fn default_session_pane<'a>(
+    session: &str,
+    snapshot: &'a StatusSnapshot,
+    osc_by_hc: &HashMap<&str, &'a StatusEntry>,
+) -> Option<&'a StatusEntry> {
+    let ordered = ordered_session_panes(session, snapshot);
+    ordered
+        .into_iter()
+        .min_by_key(|(pane, is_active)| {
+            let osc = osc_by_hc.get(pane.hc_id.as_str()).copied();
+            std::cmp::Reverse(pane_inspector_rank(osc, pane, *is_active))
+        })
+        .map(|(pane, _)| pane)
+}
+
+fn effective_pane_app(pane: &StatusEntry) -> String {
+    let app = collapse_ws(&pane.app);
+    if !app.is_empty() {
+        return app;
+    }
+    let title = collapse_ws(&pane.title);
+    if !title.is_empty()
+        && title != pane.hc_id
+        && !T::is_shell_program(&title)
+        && !T::is_title_dir_path(&title)
+    {
+        return title.split_whitespace().next().unwrap_or("").to_owned();
+    }
+    String::new()
+}
+
+impl SearchEngine {
+    fn score_atom_on_field(&mut self, atom: &Atom, text: &str, is_path: bool) -> Option<u16> {
+        self.matcher.config = if is_path {
+            Config::DEFAULT.match_paths()
+        } else {
+            Config::DEFAULT
+        };
+        let hay = Utf32Str::new(text, &mut self.char_buf);
+        atom.score(hay, &mut self.matcher)
+    }
+
+    fn eval_atoms_on_fields(
+        &mut self,
+        atoms: &[Atom],
+        fields: &[(i64, &str, bool)],
+    ) -> Option<i64> {
+        let mut total = 0i64;
+        for atom in atoms {
+            if atom.negative {
+                let passes_all = fields.iter().filter(|(_, text, _)| !text.is_empty()).all(
+                    |(_, text, is_path)| self.score_atom_on_field(atom, text, *is_path).is_some(),
+                );
+                if !passes_all {
+                    return None;
+                }
+            } else {
+                let mut best: Option<i64> = None;
+                for &(weight, text, is_path) in fields {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Some(raw) = self.score_atom_on_field(atom, text, is_path) {
+                        let weighted = i64::from(raw) + weight;
+                        best = Some(best.map_or(weighted, |cur| cur.max(weighted)));
+                    }
+                }
+                total += best?;
+            }
+        }
+        Some(total)
+    }
+
+    fn negative_atom_hits_text(&mut self, atom: &Atom, text: &str, is_path: bool) -> bool {
+        !text.is_empty() && self.score_atom_on_field(atom, text, is_path).is_none()
+    }
+
+    pub fn search(&mut self, raw_query: &str, snapshot: &StatusSnapshot) -> Vec<SearchItem> {
+        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        let offline_machines: HashSet<&str> = snapshot
+            .machines
+            .iter()
+            .filter(|(_, st)| st != "connected")
+            .map(|(m, _)| m.as_str())
+            .collect();
+        let primary_osc = primary_inbox_entries(&snapshot.entries);
+        let osc_by_hc: HashMap<&str, &StatusEntry> = primary_osc
+            .iter()
+            .filter(|e| !e.hc_id.is_empty())
+            .map(|e| (e.hc_id.as_str(), *e))
+            .collect();
+        let unseen_sessions: HashSet<&str> = primary_osc
+            .iter()
+            .filter(|e| {
+                !e.session.is_empty()
+                    && e.unseen
+                    && matches!(e.state.as_str(), "done" | "blocked" | "error")
+            })
+            .map(|e| e.session.as_str())
+            .collect();
+
+        let mut items: Vec<SearchItem> = Vec::new();
+        let atoms = &pattern.atoms;
+        let has_positive = atoms.iter().any(|a| !a.negative);
+
+        for sess in snapshot.entries.iter().filter(|e| e.section == "session") {
+            let (machine_opt, short_name) = split_session_display(&sess.session);
+            let is_remote = machine_opt.is_some();
+            if machine_opt.is_some_and(|m| offline_machines.contains(m)) && sess.state != "open" {
+                continue;
+            }
+            let is_open = sess.state == "open";
+            let is_tucked_hidden = sess.hidden && !is_open;
+            let sess_st = highest_status(
+                sess.status_counts
+                    .iter()
+                    .filter(|(_, cnt)| *cnt > 0)
+                    .map(|(st, _)| st.as_str()),
+            );
+            let sess_unseen = unseen_sessions.contains(sess.session.as_str());
+            let sess_urg = urgency_bonus(sess_st, sess_unseen);
+            let def_pane = default_session_pane(&sess.session, snapshot, &osc_by_hc).cloned();
+
+            if atoms.is_empty() {
+                if is_tucked_hidden && !snapshot.show_hidden {
+                    continue;
+                }
+                let open_bonus = if is_open { 12 } else { 0 };
+                let current_offset = if !snapshot.current_session.is_empty()
+                    && sess.session == snapshot.current_session
+                {
+                    -6
+                } else {
+                    0
+                };
+                let hidden_offset = if is_tucked_hidden { -15 } else { 0 };
+                items.push(SearchItem {
+                    key: format!("sess:{}", sess.session),
+                    target: SearchTarget::Session {
+                        session: sess.session.clone(),
+                    },
+                    session_entry: sess.clone(),
+                    preview_pane: def_pane,
+                    score: sess_urg + open_bonus + current_offset + hidden_offset,
+                });
+                continue;
+            }
+
+            // Purely negative query (e.g. `!deploy`) should still hide tucked daemons unless `.` is ON.
+            if !has_positive && is_tucked_hidden && !snapshot.show_hidden {
+                continue;
+            }
+
+            let host_label = machine_opt.unwrap_or("local");
+            let host_slug = format!("{host_label}:{short_name}");
+            let id_fields = [
+                (24, short_name, false),
+                (20, host_slug.as_str(), false),
+                (16, host_label, false),
+            ];
+            let sess_id_score = self.eval_atoms_on_fields(atoms, &id_fields);
+
+            let ordered_panes = ordered_session_panes(&sess.session, snapshot);
+            let any_neg_hits_pane = atoms.iter().filter(|a| a.negative).any(|neg_atom| {
+                ordered_panes.iter().any(|(p, _)| {
+                    let eff_app = effective_pane_app(p);
+                    let osc = osc_by_hc.get(p.hc_id.as_str()).copied();
+                    let msg = osc.map_or(p.msg.as_str(), |o| o.msg.as_str());
+                    let short_cwd = if p.cwd.is_empty() {
+                        String::new()
+                    } else {
+                        T::short_cwd(&p.cwd, 64, is_remote)
+                    };
+                    self.negative_atom_hits_text(neg_atom, &eff_app, false)
+                        || self.negative_atom_hits_text(neg_atom, &p.title, false)
+                        || self.negative_atom_hits_text(neg_atom, msg, false)
+                        || self.negative_atom_hits_text(neg_atom, &short_cwd, true)
+                })
+            });
+
+            if let Some(id_score) = sess_id_score
+                && !any_neg_hits_pane
+            {
+                let open_bonus = if is_open { 12 } else { 0 };
+                let hidden_offset = if is_tucked_hidden { -8 } else { 0 };
+                items.push(SearchItem {
+                    key: format!("sess:{}", sess.session),
+                    target: SearchTarget::Session {
+                        session: sess.session.clone(),
+                    },
+                    session_entry: sess.clone(),
+                    preview_pane: def_pane,
+                    score: id_score + 25 + sess_urg + open_bonus + hidden_offset,
+                });
+                continue;
+            }
+
+            // Otherwise, evaluate deep panes across {Identity ∪ app ∪ title ∪ msg ∪ short_cwd}.
+            if ordered_panes.is_empty() {
+                let short_cwd = if sess.cwd.is_empty() {
+                    String::new()
+                } else {
+                    T::short_cwd(&sess.cwd, 64, is_remote)
+                };
+                let fallback_fields = [
+                    (24, short_name, false),
+                    (20, host_slug.as_str(), false),
+                    (16, host_label, false),
+                    (4, short_cwd.as_str(), true),
+                ];
+                if let Some(fscore) = self.eval_atoms_on_fields(atoms, &fallback_fields) {
+                    let open_bonus = if is_open { 12 } else { 0 };
+                    let hidden_offset = if is_tucked_hidden { -8 } else { 0 };
+                    items.push(SearchItem {
+                        key: format!("sess:{}", sess.session),
+                        target: SearchTarget::Session {
+                            session: sess.session.clone(),
+                        },
+                        session_entry: sess.clone(),
+                        preview_pane: None,
+                        score: fscore + sess_urg + open_bonus + hidden_offset,
+                    });
+                }
+                continue;
+            }
+
+            for (pane, _) in ordered_panes {
+                let osc = osc_by_hc.get(pane.hc_id.as_str()).copied();
+                let eff_app = effective_pane_app(pane);
+                let osc_title = osc.map_or("", |o| o.title.as_str());
+                let msg = osc.map_or(pane.msg.as_str(), |o| o.msg.as_str());
+                let short_cwd = if pane.cwd.is_empty() {
+                    String::new()
+                } else {
+                    T::short_cwd(&pane.cwd, 64, is_remote)
+                };
+                let pane_fields = [
+                    (24, short_name, false),
+                    (20, host_slug.as_str(), false),
+                    (16, host_label, false),
+                    (14, eff_app.as_str(), false),
+                    (10, pane.title.as_str(), false),
+                    (10, osc_title, false),
+                    (8, msg, false),
+                    (4, short_cwd.as_str(), true),
+                ];
+                if let Some(pscore) = self.eval_atoms_on_fields(atoms, &pane_fields) {
+                    let (p_state, p_unseen) = match osc {
+                        Some(o) => (
+                            o.state.as_str(),
+                            o.unseen && matches!(o.state.as_str(), "done" | "blocked" | "error"),
+                        ),
+                        None => (pane.state.as_str(), pane.unseen),
+                    };
+                    let open_bonus = if is_open { 10 } else { 0 };
+                    let hidden_offset = if is_tucked_hidden { -8 } else { 0 };
+                    items.push(SearchItem {
+                        key: format!("pane:{}", pane.hc_id),
+                        target: SearchTarget::Pane {
+                            session: sess.session.clone(),
+                            pane: Box::new(pane.clone()),
+                        },
+                        session_entry: sess.clone(),
+                        preview_pane: Some(pane.clone()),
+                        score: pscore
+                            + urgency_bonus(p_state, p_unseen)
+                            + open_bonus
+                            + hidden_offset,
+                    });
+                }
+            }
+        }
+
+        items.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.session_name().cmp(b.session_name()))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        items.truncate(MAX_SEARCH_RESULTS);
+        items
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HighlightStyle {
+    pub normal_fg: Color,
+    pub match_fg: Color,
+    pub bg: Option<Color>,
+    pub base_bold: bool,
+}
+
+impl SearchEngine {
+    /// Build styled spans for `text`, highlighting characters matched by positive atoms in `raw_query`.
+    pub fn highlight_spans(
+        &mut self,
+        raw_query: &str,
+        text: &str,
+        is_path: bool,
+        style: HighlightStyle,
+    ) -> Vec<Span<'static>> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        self.idx_buf.clear();
+        self.matcher.config = if is_path {
+            Config::DEFAULT.match_paths()
+        } else {
+            Config::DEFAULT
+        };
+        for atom in pattern.atoms.iter().filter(|a| !a.negative) {
+            let hay = Utf32Str::new(text, &mut self.char_buf);
+            let _ = atom.indices(hay, &mut self.matcher, &mut self.idx_buf);
+        }
+        self.idx_buf.sort_unstable();
+        self.idx_buf.dedup();
+        spans_from_hit_indices(text, &self.idx_buf, style)
+    }
+
+    /// Highlight `(optional host + ":")` and `session` together so both multi-token (`"vps api"`, `"^api"`)
+    /// and single-slug (`"vapi"`, `"vps:api"`) queries highlight every matched character accurately.
+    pub fn highlight_host_and_session(
+        &mut self,
+        raw_query: &str,
+        host: Option<(&str, Color, bool)>,
+        colon_fg: Color,
+        sess: &str,
+        sess_style: HighlightStyle,
+    ) -> Vec<Span<'static>> {
+        let Some((host_txt, host_fg, host_bold)) = host else {
+            return self.highlight_spans(raw_query, sess, false, sess_style);
+        };
+        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        self.matcher.config = Config::DEFAULT;
+        let host_chars = host_txt.chars().count() as u32;
+        let combined = format!("{host_txt}:{sess}");
+        let mut host_hits: Vec<u32> = Vec::new();
+        let mut sess_hits: Vec<u32> = Vec::new();
+        let mut colon_hit = false;
+
+        for atom in pattern.atoms.iter().filter(|a| !a.negative) {
+            self.idx_buf.clear();
+            let h_hay = Utf32Str::new(host_txt, &mut self.char_buf);
+            let h_ok = atom
+                .indices(h_hay, &mut self.matcher, &mut self.idx_buf)
+                .is_some();
+            if h_ok {
+                host_hits.extend_from_slice(&self.idx_buf);
+            }
+
+            self.idx_buf.clear();
+            let s_hay = Utf32Str::new(sess, &mut self.char_buf);
+            let s_ok = atom
+                .indices(s_hay, &mut self.matcher, &mut self.idx_buf)
+                .is_some();
+            if s_ok {
+                sess_hits.extend_from_slice(&self.idx_buf);
+            }
+
+            if !h_ok && !s_ok {
+                self.idx_buf.clear();
+                let c_hay = Utf32Str::new(&combined, &mut self.char_buf);
+                if atom
+                    .indices(c_hay, &mut self.matcher, &mut self.idx_buf)
+                    .is_some()
+                {
+                    for &idx in &self.idx_buf {
+                        if idx < host_chars {
+                            host_hits.push(idx);
+                        } else if idx == host_chars {
+                            colon_hit = true;
+                        } else {
+                            sess_hits.push(idx - host_chars - 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        host_hits.sort_unstable();
+        host_hits.dedup();
+        sess_hits.sort_unstable();
+        sess_hits.dedup();
+
+        let host_style = HighlightStyle {
+            normal_fg: host_fg,
+            match_fg: sess_style.match_fg,
+            bg: sess_style.bg,
+            base_bold: host_bold,
+        };
+        let mut out = spans_from_hit_indices(host_txt, &host_hits, host_style);
+        out.push(T::span_styled(
+            ":",
+            Some(if colon_hit {
+                sess_style.match_fg
+            } else {
+                colon_fg
+            }),
+            sess_style.bg,
+            colon_hit,
+        ));
+        out.extend(spans_from_hit_indices(sess, &sess_hits, sess_style));
+        out
+    }
+}
+
+fn spans_from_hit_indices(text: &str, hits: &[u32], style: HighlightStyle) -> Vec<Span<'static>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if hits.is_empty() {
+        return vec![T::span_styled(
+            text.to_owned(),
+            Some(style.normal_fg),
+            style.bg,
+            style.base_bold,
+        )];
+    }
+
+    let mut spans = Vec::new();
+    let mut cur_run = String::new();
+    let mut cur_matched: Option<bool> = None;
+    let mut hit_cursor = 0usize;
+
+    for (c_idx, ch) in text.chars().enumerate() {
+        while hit_cursor < hits.len() && (hits[hit_cursor] as usize) < c_idx {
+            hit_cursor += 1;
+        }
+        let is_hit = hit_cursor < hits.len() && (hits[hit_cursor] as usize) == c_idx;
+        if cur_matched == Some(is_hit) {
+            cur_run.push(ch);
+        } else {
+            if let Some(prev_hit) = cur_matched
+                && !cur_run.is_empty()
+            {
+                spans.push(T::span_styled(
+                    std::mem::take(&mut cur_run),
+                    Some(if prev_hit {
+                        style.match_fg
+                    } else {
+                        style.normal_fg
+                    }),
+                    style.bg,
+                    if prev_hit { true } else { style.base_bold },
+                ));
+            }
+            cur_run.push(ch);
+            cur_matched = Some(is_hit);
+        }
+    }
+    if let Some(prev_hit) = cur_matched
+        && !cur_run.is_empty()
+    {
+        spans.push(T::span_styled(
+            cur_run,
+            Some(if prev_hit {
+                style.match_fg
+            } else {
+                style.normal_fg
+            }),
+            style.bg,
+            if prev_hit { true } else { style.base_bold },
+        ));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::TabInfo;
+
+    fn sample_multi_machine_snapshot() -> StatusSnapshot {
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "kitty-herdr".to_owned(),
+            vec![
+                StatusEntry {
+                    key: "pane:t1".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: "nvim src/hub/state.rs".into(),
+                    session: "kitty-herdr".into(),
+                    cwd: "/home/alice/code/kitty-herdr".into(),
+                    window_id: Some(1),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:t2".into(),
+                    section: "pane".into(),
+                    state: "done".into(),
+                    app: "cargo".into(),
+                    title: "cargo test".into(),
+                    session: "kitty-herdr".into(),
+                    cwd: "/home/alice/code/kitty-herdr".into(),
+                    window_id: Some(2),
+                    hc_id: "t2".into(),
+                    unseen: true,
+                    ..Default::default()
+                },
+            ],
+        );
+        session_panes.insert(
+            "vps:api".to_owned(),
+            vec![
+                StatusEntry {
+                    key: "pane:vps/t1".into(),
+                    section: "pane".into(),
+                    state: "blocked".into(),
+                    app: "claude".into(),
+                    title: "Fix OAuth refresh".into(),
+                    msg: "Run migration?".into(),
+                    session: "vps:api".into(),
+                    cwd: "/srv/api-gateway".into(),
+                    hc_id: "vps/t1".into(),
+                    unseen: true,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "pane:vps/t2".into(),
+                    section: "pane".into(),
+                    state: "live".into(),
+                    title: "btop".into(),
+                    session: "vps:api".into(),
+                    cwd: "/srv/api-gateway".into(),
+                    hc_id: "vps/t2".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        session_panes.insert(
+            "vps:deploy".to_owned(),
+            vec![StatusEntry {
+                key: "pane:vps/t8".into(),
+                section: "pane".into(),
+                state: "live".into(),
+                title: "lazygit".into(),
+                session: "vps:deploy".into(),
+                cwd: "/srv/infra".into(),
+                hc_id: "vps/t8".into(),
+                ..Default::default()
+            }],
+        );
+        session_panes.insert(
+            "redis-daemon".to_owned(),
+            vec![StatusEntry {
+                key: "pane:t9".into(),
+                section: "pane".into(),
+                state: "working".into(),
+                app: "docker".into(),
+                title: "docker compose up redis".into(),
+                session: "redis-daemon".into(),
+                cwd: "/home/alice/services/redis".into(),
+                hc_id: "t9".into(),
+                ..Default::default()
+            }],
+        );
+
+        let mut session_tabs = HashMap::new();
+        session_tabs.insert(
+            "vps:api".to_owned(),
+            vec![
+                TabInfo {
+                    panes: vec!["vps/t1".into()],
+                    active_hc_id: "vps/t1".into(),
+                    splits: None,
+                },
+                TabInfo {
+                    panes: vec!["vps/t2".into()],
+                    active_hc_id: "vps/t2".into(),
+                    splits: None,
+                },
+            ],
+        );
+
+        StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "osc:vps/t1:".into(),
+                    section: "osc".into(),
+                    state: "blocked".into(),
+                    app: "claude".into(),
+                    title: "Fix OAuth refresh".into(),
+                    msg: "Run migration?".into(),
+                    session: "vps:api".into(),
+                    cwd: "/srv/api-gateway".into(),
+                    hc_id: "vps/t1".into(),
+                    unseen: true,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:kitty-herdr".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    session: "kitty-herdr".into(),
+                    cwd: "/home/alice/code/kitty-herdr".into(),
+                    status_counts: vec![("done".into(), 1)],
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:vps:api".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "vps:api".into(),
+                    cwd: "/srv/api-gateway".into(),
+                    status_counts: vec![("blocked".into(), 1)],
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:vps:deploy".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "vps:deploy".into(),
+                    cwd: "/srv/infra".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "session:redis-daemon".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "redis-daemon".into(),
+                    cwd: "/home/alice/services/redis".into(),
+                    status_counts: vec![("working".into(), 1)],
+                    hidden: true,
+                    ..Default::default()
+                },
+            ],
+            session_panes,
+            session_tabs,
+            machines: vec![("vps".into(), "connected".into())],
+            error: String::new(),
+            current_session: "kitty-herdr".into(),
+            show_hidden: false,
+        }
+    }
+
+    #[test]
+    fn empty_query_shows_one_row_per_visible_session_and_tucks_hidden_daemons() {
+        let snap = sample_multi_machine_snapshot();
+        let mut engine = SearchEngine::default();
+        let res = engine.search("", &snap);
+        let keys: Vec<&str> = res.iter().map(|r| r.key.as_str()).collect();
+        // Blocked `vps:api` ranks #1 ahead of open `kitty-herdr` and detached `vps:deploy`;
+        // unattached hidden `redis-daemon` stays tucked when query is empty.
+        assert_eq!(
+            keys,
+            vec!["sess:vps:api", "sess:kitty-herdr", "sess:vps:deploy"]
+        );
+        assert_eq!(
+            res[0].preview_pane.as_ref().unwrap().hc_id,
+            "vps/t1",
+            "default session preview must pick the blocked pane"
+        );
+    }
+
+    #[test]
+    fn host_and_session_queries_collapse_to_single_session_row_without_pane_spam() {
+        let snap = sample_multi_machine_snapshot();
+        let mut engine = SearchEngine::default();
+
+        let r_vps = engine.search("vp", &snap);
+        assert_eq!(
+            r_vps.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            vec!["sess:vps:api", "sess:vps:deploy"]
+        );
+
+        // `vps api` (and single-slug `vapi`) must return ONE Session row, never 2 pane rows!
+        for q in ["vps api", "api vps", "vapi"] {
+            let r_api = engine.search(q, &snap);
+            assert_eq!(
+                r_api.len(),
+                1,
+                "query {q:?} should collapse to 1 session row"
+            );
+            assert_eq!(r_api[0].key, "sess:vps:api");
+            assert!(!r_api[0].is_deep_pane());
+        }
+
+        // Boundary initials `kh` matches `kitty-herdr` as 1 Session row.
+        let r_kh = engine.search("kh", &snap);
+        assert_eq!(r_kh[0].key, "sess:kitty-herdr");
+        assert!(!r_kh[0].is_deep_pane());
+    }
+
+    #[test]
+    fn deep_pane_queries_combine_host_session_app_title_cwd_and_fzf_negation() {
+        let snap = sample_multi_machine_snapshot();
+        let mut engine = SearchEngine::default();
+
+        // `vps api btop` & `btop` pinpoint Tab 2 (`pane:vps/t2`).
+        for q in ["btop", "vp btop", "vps api btop", "btop vp"] {
+            let res = engine.search(q, &snap);
+            assert_eq!(res.len(), 1, "query {q:?} should pinpoint pane:vps/t2");
+            assert_eq!(res[0].key, "pane:vps/t2");
+            assert!(res[0].is_deep_pane());
+        }
+
+        // `vp cl` / `cl vp` pinpoints Tab 1 (`pane:vps/t1`).
+        for q in ["vp cl", "cl vp", "oauth"] {
+            let res = engine.search(q, &snap);
+            assert_eq!(res.len(), 1, "query {q:?} should pinpoint pane:vps/t1");
+            assert_eq!(res[0].key, "pane:vps/t1");
+        }
+
+        // `state.rs` matches foreground command argv in `kitty-herdr` (`pane:t1`).
+        let r_nvim = engine.search("herdr state.rs", &snap);
+        assert_eq!(r_nvim.len(), 1);
+        assert_eq!(r_nvim[0].key, "pane:t1");
+
+        // fzf negation: `vp !deploy` excludes `vps:deploy` and keeps `sess:vps:api`.
+        let r_neg_sess = engine.search("vp !deploy", &snap);
+        assert_eq!(
+            r_neg_sess
+                .iter()
+                .map(|r| r.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sess:vps:api"]
+        );
+
+        // fzf negation on pane: `vps api !btop` excludes `vps/t2` and keeps `pane:vps/t1`.
+        let r_neg_pane = engine.search("vps api !btop", &snap);
+        assert_eq!(
+            r_neg_pane
+                .iter()
+                .map(|r| r.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pane:vps/t1"]
+        );
+
+        // Single token never scatters letters across unrelated fields.
+        assert!(engine.search("vpbtopz", &snap).is_empty());
+    }
+
+    #[test]
+    fn hidden_ghost_sessions_surface_on_query_match_without_toggling_dot() {
+        let snap = sample_multi_machine_snapshot();
+        let mut engine = SearchEngine::default();
+
+        let r_redis = engine.search("redis", &snap);
+        assert_eq!(r_redis.len(), 1);
+        assert_eq!(r_redis[0].key, "sess:redis-daemon");
+        assert!(r_redis[0].session_entry.hidden);
+
+        // Deep pane match inside a hidden session (`compose`) also surfaces it!
+        let r_compose = engine.search("compose", &snap);
+        assert_eq!(r_compose.len(), 1);
+        assert_eq!(r_compose[0].key, "pane:t9");
+    }
+
+    #[test]
+    fn highlight_spans_marks_matched_graphemes_in_cyan() {
+        let mut engine = SearchEngine::default();
+        let spans = engine.highlight_spans(
+            "kh",
+            "kitty-herdr",
+            false,
+            HighlightStyle {
+                normal_fg: T::TEXT,
+                match_fg: T::CYAN,
+                bg: Some(T::TILE_BG),
+                base_bold: false,
+            },
+        );
+        let highlighted: String = spans
+            .iter()
+            .filter(|s| s.style.fg == Some(T::CYAN))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(highlighted, "kh");
+    }
+}

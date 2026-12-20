@@ -1,3 +1,4 @@
+use crate::hub::search::SearchItem;
 use crate::hub::tiles::Tile;
 use crate::protocol::{
     HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, HubAction, StatusEntry, StatusSnapshot, TabInfo,
@@ -32,6 +33,34 @@ pub enum Mode {
     Normal,
     Prompt(PromptState),
     ConfirmRm(ConfirmState),
+    Search(SearchState),
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchState {
+    pub input: tui_input::Input,
+    pub results: Vec<SearchItem>,
+    pub sel_idx: usize,
+    pub scroll: usize,
+    pub reveal_selection: bool,
+    pub return_to_hub: bool,
+}
+
+impl SearchState {
+    pub fn new(return_to_hub: bool) -> Self {
+        Self {
+            input: tui_input::Input::default(),
+            results: Vec::new(),
+            sel_idx: 0,
+            scroll: 0,
+            reveal_selection: true,
+            return_to_hub,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&SearchItem> {
+        self.results.get(self.sel_idx)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +130,8 @@ pub struct Hover {
     pub host: Option<String>,
     pub left: String,
     pub tile: String,
+    pub search_row: String,
+    pub search_clear: bool,
     pub button: &'static str,
     pub delete: Option<DeleteTarget>,
 }
@@ -110,6 +141,7 @@ pub struct FrameLayout {
     pub hit_map: HitMap,
     pub sessions_scroll: usize,
     pub inbox_scroll: usize,
+    pub search_scroll: usize,
     pub panes_scroll: u16,
     pub peek_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
@@ -122,6 +154,11 @@ pub struct HitMap {
     pub left_rows: Vec<Hit<String>>,
     pub sessions_max_scroll: usize,
     pub inbox_max_scroll: usize,
+    pub search_rows: Vec<Hit<String>>,
+    pub search_clear: Option<Rect>,
+    pub search_box: Rect,
+    pub search_max_scroll: usize,
+    pub search_page_step: usize,
     pub tiles: Vec<Tile>,
     pub panes_snap_ys: Vec<u16>,
     pub peek_max_scroll: usize,
@@ -179,6 +216,10 @@ impl HitMap {
                 .find(|tile| tile.rect.contains(pos))
                 .map(|tile| tile.key.clone())
                 .unwrap_or_default(),
+            search_row: target_at(&self.search_rows, pos)
+                .cloned()
+                .unwrap_or_default(),
+            search_clear: self.search_clear.is_some_and(|r| r.contains(pos)),
             delete: target_at(&self.delete_hits, pos).cloned(),
             ..Hover::default()
         }
@@ -346,10 +387,7 @@ pub fn tucked_hidden_count(snapshot: &StatusSnapshot, machine: &str) -> usize {
         .entries
         .iter()
         .filter(|e| {
-            e.section == "session"
-                && entry_machine(e) == machine
-                && e.hidden
-                && e.state != "open"
+            e.section == "session" && entry_machine(e) == machine && e.hidden && e.state != "open"
         })
         .count()
 }
@@ -563,6 +601,41 @@ const TOGGLE_HIDDEN_ON: ActionBtn = ActionBtn {
     color: T::CYAN,
     primary: true,
 };
+const SEARCH_BTN: ActionBtn = ActionBtn {
+    key: "/",
+    icon: T::ICON_SEARCH,
+    label: "search",
+    color: T::CYAN,
+    primary: false,
+};
+const SEARCH_JUMP: ActionBtn = ActionBtn {
+    key: "↵",
+    icon: T::ICON_SESSIONS,
+    label: "jump",
+    color: T::GREEN,
+    primary: true,
+};
+const SEARCH_PEEK: ActionBtn = ActionBtn {
+    key: "ctrl+o",
+    icon: T::ICON_TERM,
+    label: "peek",
+    color: T::CYAN,
+    primary: false,
+};
+const SEARCH_BACK: ActionBtn = ActionBtn {
+    key: "esc",
+    icon: T::ICON_CLOSE,
+    label: "back",
+    color: T::OV1,
+    primary: false,
+};
+const SEARCH_CLOSE: ActionBtn = ActionBtn {
+    key: "esc",
+    icon: T::ICON_CLOSE,
+    label: "close",
+    color: T::OV1,
+    primary: false,
+};
 
 pub fn actions_for(
     row: Option<&LeftRow>,
@@ -612,12 +685,27 @@ pub fn right_actions_for(
 ) -> &'static [ActionBtn] {
     if focus_col == FocusCol::Left && focused_pane == HUB_VIEW_SESSIONS {
         if snapshot.show_hidden {
-            &[TOGGLE_HIDDEN_ON]
+            &[SEARCH_BTN, TOGGLE_HIDDEN_ON]
         } else {
-            &[TOGGLE_HIDDEN_OFF]
+            &[SEARCH_BTN, TOGGLE_HIDDEN_OFF]
         }
     } else {
-        &[]
+        &[SEARCH_BTN]
+    }
+}
+
+pub fn search_actions_for(
+    has_selection: bool,
+    has_hc_id: bool,
+    return_to_hub: bool,
+) -> &'static [ActionBtn] {
+    match (has_selection, has_hc_id, return_to_hub) {
+        (true, true, true) => &[SEARCH_JUMP, SEARCH_PEEK, SEARCH_BACK],
+        (true, true, false) => &[SEARCH_JUMP, SEARCH_PEEK, SEARCH_CLOSE],
+        (true, false, true) => &[SEARCH_JUMP, SEARCH_BACK],
+        (true, false, false) => &[SEARCH_JUMP, SEARCH_CLOSE],
+        (false, _, true) => &[SEARCH_BACK],
+        (false, _, false) => &[SEARCH_CLOSE],
     }
 }
 

@@ -1,6 +1,7 @@
 mod ansi;
 mod model;
 mod pending;
+mod search;
 mod state;
 mod tiles;
 mod ui;

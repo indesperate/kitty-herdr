@@ -4,9 +4,9 @@ Kitty terminal integration and native Rust Hub / Dock Bar / Toast TUI for [`herd
 
 ## Architecture
 
-- **Native Rust binary (`src/`, `kitty-herdr`)** — single compiled binary built on `ratatui`, `crossterm`, `vte`, and `tui-input`, embedding the full Kitty config (`kitty.conf`, `conf.d/*.conf`) and Boss adapter so one install keeps everything in lockstep.
+- **Native Rust binary (`src/`, `kitty-herdr`)** — single compiled binary built on `ratatui`, `crossterm`, `vte`, `tui-input`, and `nucleo-matcher`, embedding the full Kitty config (`kitty.conf`, `conf.d/*.conf`) and Boss adapter so one install keeps everything in lockstep.
   - `kitty-herdr bar` — 2-row `os-window-dock` session, tab, and status bar (browser-style attached tabs via custom `fmt=vg` vector caps, orbital spinners, donut progress rings, and split-map glyphs).
-  - `kitty-herdr hub [--view inbox|sessions]` — floating 3-column Hub overlay of independent rounded glass boxes (row-0 Host Bar, entry-ordered stacked Sessions + Inbox, scrollable split-pane tiles, live ANSI Peek, and centered floating prompt/confirm modals) with native Kitty `--type=overlay` Peek (`p` attaches directly over the Hub).
+  - `kitty-herdr hub [--view inbox|sessions|search]` — floating 3-column Hub overlay of independent rounded glass boxes (row-0 Host Bar, entry-ordered stacked Sessions + Inbox, scrollable split-pane tiles, live ANSI Peek, centered floating prompt/confirm modals, and 2-pane Cross-Machine Quick Search) with native Kitty `--type=overlay` Peek (`p` or `ctrl+o` in Search attaches directly over the Hub).
   - `kitty-herdr toast` — bottom-right floating attention toast card (`blocked` / `error` / `done`) that never steals focus, auto-hides, and supports click-to-jump / right-click-to-dismiss at 0% idle CPU.
   - `kitty-herdr launch-pane` — creates a remote terminal in the child PTY over a one-shot connection, then execs `hc attach` without blocking Kitty’s GUI thread.
   - `kitty-herdr daemon` — Boss sidecar owning the long-lived framed `herdr-core` Unix socket (Tokio event loop, credit flow control, reconnect/auto-start), event tracking, `kitty-sessions` CAS document store, detached snapshot cache, attention routing (`next_attention`), and `StatusSnapshot` builder (sharing wire types directly with `hub`, `bar`, and `toast`).
@@ -23,12 +23,13 @@ The daemon's NDJSON and the UI's DCS/OSC messages are private to the embedded ad
 ### UI code map
 
 - **Bar:** `kitty/herdr/bar/bridge.py` reads Kitty layout groups, OSC 7501 records, and progress. Split leaves use **group IDs**, not window IDs. `src/bar/tab.rs` prepares each tab once, `src/bar/ui.rs` fits it to the strip and records hit regions, and `src/bar/mod.rs` handles input and drag reconciliation.
-- **Hub:** `src/hub/state.rs` owns selection and input. `pending.rs` reconciles optimistic changes with snapshots and replies. `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` contains the left cards, Peek inspector, and overlays.
+- **Hub:** `src/hub/state.rs` owns selection and input. `pending.rs` reconciles optimistic changes with snapshots and replies. `search.rs` implements multi-token field-scoped fuzzy matching (`nucleo-matcher`) with smart session vs deep-pane deduplication (see [`docs/SEARCH.md`](docs/SEARCH.md)). `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` contains the left cards, 2-pane Quick Search renderer, Peek inspector, and overlays (see [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md)).
 
 ## Keybindings (`conf.d/herdr.conf`)
 
 - `ctrl+.` — toggle floating Hub (Inbox section)
 - `ctrl+a>s` — toggle floating Hub (Sessions section)
+- `ctrl+a>w` — toggle floating Hub directly in 2-pane Cross-Machine Quick Search (`/` enters Quick Search from inside Hub)
 - `ctrl+a>o` / `ctrl+;` — jump to highest-priority unseen attention terminal
 - `ctrl+a>d` — detach current session OS window (terminals keep running in `herdr-core`)
 - `ctrl+\` — close overlay Peek window and return to Hub (when focused on Peek)

@@ -1,17 +1,20 @@
 mod inspector;
 mod left;
 mod overlays;
+mod search;
 
 use crate::hub::model::{
     DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, Hit, HitMap, LeftRow,
-    MACHINE_LOCAL, MachineItem, Mode, actions_for, counts_from_primary, frame_colors, host_visual,
-    right_actions_for, tabs_and_panes_for_row,
+    MACHINE_LOCAL, MachineItem, Mode, actions_for, counts_from_primary, entry_machine,
+    frame_colors, host_visual, right_actions_for, search_actions_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
-use crate::protocol::{StatusEntry, StatusSnapshot, now_epoch_ms, primary_inbox_entries};
+use crate::protocol::{
+    HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, now_epoch_ms, primary_inbox_entries,
+};
 use crate::theme as T;
-use inspector::{render_inspector, resolve_inspected_pane};
+use inspector::{InspectedPane, render_inspector, resolve_inspected_pane};
 use left::render_left_pane;
 use overlays::{render_confirm_modal, render_prompt_modal, render_toast};
 use ratatui::{
@@ -20,6 +23,7 @@ use ratatui::{
     style::Color,
     text::Span,
 };
+use search::render_search_pane;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -163,9 +167,16 @@ fn render_host_bar(
         return;
     }
 
+    let active_host_key: &str = match &ctrl.mode {
+        Mode::Search(s) => s
+            .selected()
+            .map(|it| entry_machine(&it.session_entry))
+            .unwrap_or(ctrl.active_machine.as_str()),
+        _ => ctrl.active_machine.as_str(),
+    };
     let sel_idx = machines
         .iter()
-        .position(|m| m.key == ctrl.active_machine)
+        .position(|m| m.key == active_host_key)
         .unwrap_or(0);
 
     let attached = host_bar_h >= 2;
@@ -191,7 +202,7 @@ fn render_host_bar(
     let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
         .iter()
         .map(|m| {
-            let is_sel = m.key == ctrl.active_machine;
+            let is_sel = m.key == active_host_key;
             let is_hov = ctrl.hover.host.as_deref() == Some(m.key.as_str()) && !is_sel;
             let spans = build_host_pill(m, is_sel, is_hov, ctrl.anim_frame);
             let w = T::spans_width(&spans);
@@ -537,6 +548,84 @@ fn render_frame_at(
         global_status_spans(counts, ctrl.anim_frame, None)
     };
 
+    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
+
+    if let Mode::Search(search_state) = &ctrl.mode {
+        // 2-pane Quick Search: merge `left_box ∪ gap ∪ panes_box` into `search_box`
+        // while keeping `peek_box` at the exact same Rect (`0`-cell movement).
+        let search_box = Rect::new(0, box_y0, panes_box.right(), box_h);
+        hit_map.left = Rect::default();
+        hit_map.panes = Rect::default();
+
+        let (search_scroll, cursor_xy) =
+            render_search_pane(buf, search_box, search_state, &view, &mut hit_map);
+
+        let (inspected_window_id, peek_scroll) = if let Some(item) = search_state.selected() {
+            let temp_row = LeftRow {
+                key: item.session_entry.key.clone(),
+                pane: HUB_VIEW_SESSIONS,
+                entry: item.session_entry.clone(),
+                digit: None,
+            };
+            if let Some(ref pane) = item.preview_pane {
+                let hc_id = pane.hc_id.as_str();
+                let osc = view.osc_by_hc.get(hc_id).copied();
+                let ins = InspectedPane {
+                    hc_id,
+                    osc,
+                    pane: Some(pane),
+                };
+                let wid = ins.window_id();
+                let p_scroll = render_inspector(
+                    buf,
+                    peek_box,
+                    Some((&temp_row, &ins)),
+                    &view,
+                    peek_status,
+                    &mut hit_map,
+                );
+                hit_map.inspected_entry = ins.pane.or(ins.osc).cloned();
+                hit_map.inspected_session = item.session_name().to_owned();
+                (wid, p_scroll)
+            } else {
+                let p_scroll =
+                    render_inspector(buf, peek_box, None, &view, peek_status, &mut hit_map);
+                (None, p_scroll)
+            }
+        } else {
+            let p_scroll = render_inspector(buf, peek_box, None, &view, peek_status, &mut hit_map);
+            (None, p_scroll)
+        };
+
+        let has_sel = search_state.selected().is_some();
+        let has_hc = search_state
+            .selected()
+            .and_then(|it| it.preview_pane.as_ref())
+            .is_some_and(|p| !p.hc_id.is_empty());
+        let btns = search_actions_for(has_sel, has_hc, search_state.return_to_hub);
+        render_buttons(
+            buf,
+            bar_area,
+            btns,
+            ctrl.hover.button,
+            false,
+            false,
+            &mut hit_map,
+        );
+        render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
+
+        return FrameLayout {
+            hit_map,
+            sessions_scroll: ctrl.sessions_scroll,
+            inbox_scroll: ctrl.inbox_scroll,
+            search_scroll,
+            panes_scroll: ctrl.panes_scroll,
+            peek_scroll,
+            cursor_xy,
+            inspected_window_id,
+        };
+    }
+
     let (sessions_scroll, inbox_scroll) = render_left_pane(buf, left_box, &view, &mut hit_map);
     let cur = ctrl.current_row();
     let (inspected_window_id, panes_scroll, peek_scroll) = render_right_details(
@@ -549,7 +638,6 @@ fn render_frame_at(
         &mut hit_map,
     );
 
-    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
     let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
     let right_btns = right_actions_for(ctrl.focus_col, ctrl.focused_pane, &ctrl.snapshot);
     if right_btns.is_empty() {
@@ -613,7 +701,7 @@ fn render_frame_at(
             render_confirm_modal(buf, area, ctrl, confirm, &mut hit_map);
             None
         }
-        Mode::Normal => {
+        Mode::Normal | Mode::Search(_) => {
             render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
             None
         }
@@ -623,6 +711,7 @@ fn render_frame_at(
         hit_map,
         sessions_scroll,
         inbox_scroll,
+        search_scroll: 0,
         panes_scroll,
         peek_scroll,
         cursor_xy,
@@ -2568,7 +2657,10 @@ mod tests {
         );
         assert_eq!(buf_off[(card_x0 + 3, sess1_mid_y)].fg, T::GREEN);
 
-        let htoggle = ctrl.hit_map.hidden_toggle.expect("top-border hidden_toggle");
+        let htoggle = ctrl
+            .hit_map
+            .hidden_toggle
+            .expect("top-border hidden_toggle");
         assert_eq!(htoggle.y, 0);
         assert_eq!(buf_off[(htoggle.x, 0)].symbol(), T::VG_GHOST.to_string());
         assert_eq!(buf_off[(htoggle.x, 0)].fg, T::OV0);
@@ -2591,7 +2683,10 @@ mod tests {
         //    dimmed (`SURFACE2` Ghost, `SURFACE2` digit & label, static TILE_BG without blue breathe).
         assert!(ctrl.handle_char('.'));
         let buf_on = render(&mut ctrl);
-        let htoggle_on = ctrl.hit_map.hidden_toggle.expect("top-border hidden_toggle");
+        let htoggle_on = ctrl
+            .hit_map
+            .hidden_toggle
+            .expect("top-border hidden_toggle");
         assert_eq!(buf_on[(htoggle_on.x, 0)].fg, T::CYAN);
         assert!(buf_on[(htoggle_on.x, 0)].modifier.contains(Modifier::BOLD));
 
@@ -2611,6 +2706,114 @@ mod tests {
         assert!(
             ctrl.hit_map.buttons.iter().all(|b| b.target != "."),
             ". hidden button must only appear in Sessions"
+        );
+    }
+
+    #[test]
+    fn quick_search_renders_2pane_rounded_cards_cyan_highlights_and_zero_movement_peek_box() {
+        let now_ms = 2_000_000_000u64;
+        let area = Rect::new(0, 0, 128, 26);
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "vps:api".to_owned(),
+            vec![StatusEntry {
+                key: "pane:vps/t1".into(),
+                section: "pane".into(),
+                state: "blocked".into(),
+                app: "claude".into(),
+                title: "Fix OAuth".into(),
+                session: "vps:api".into(),
+                cwd: "/srv/api".into(),
+                hc_id: "vps/t1".into(),
+                unseen: true,
+                ..Default::default()
+            }],
+        );
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: StatusSnapshot {
+                entries: vec![
+                    StatusEntry {
+                        key: "session:kitty-herdr".into(),
+                        section: "session".into(),
+                        state: "open".into(),
+                        session: "kitty-herdr".into(),
+                        cwd: "/home/alice/kitty-herdr".into(),
+                        ..Default::default()
+                    },
+                    StatusEntry {
+                        key: "session:vps:api".into(),
+                        section: "session".into(),
+                        state: "detached".into(),
+                        session: "vps:api".into(),
+                        cwd: "/srv/api".into(),
+                        status_counts: vec![("blocked".into(), 1)],
+                        ..Default::default()
+                    },
+                ],
+                session_panes,
+                machines: vec![("vps".into(), "connected".into())],
+                current_session: "kitty-herdr".into(),
+                ..Default::default()
+            },
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+
+        let mut buf_3pane = Buffer::empty(area);
+        let layout_3pane = render_frame_at(&mut buf_3pane, area, &ctrl, now_ms, Instant::now());
+        let peek_rect_3pane = layout_3pane.hit_map.peek;
+        assert!(
+            layout_3pane.hit_map.buttons.iter().any(|b| b.target == "/"),
+            "3-pane Hub must expose clickable `/ search` button"
+        );
+        ctrl.commit_render(layout_3pane);
+
+        // Press `/` -> switch to 2-pane Quick Search.
+        assert!(ctrl.handle_char('/'));
+        assert!(ctrl.handle_text("vapi", false));
+
+        let mut buf_search = Buffer::empty(area);
+        let layout_search = render_frame_at(&mut buf_search, area, &ctrl, now_ms, Instant::now());
+        let peek_rect_search = layout_search.hit_map.peek;
+
+        // 1. Zero-movement Peek invariant: peek inner Rect is identical in 3-pane and 2-pane Search!
+        assert_eq!(
+            peek_rect_search, peek_rect_3pane,
+            "Peek column must move by 0 cells when switching between 3-pane Hub and 2-pane Search"
+        );
+        assert!(layout_search.cursor_xy.is_some());
+        assert_eq!(layout_search.hit_map.search_rows.len(), 1);
+        let card_rect = layout_search.hit_map.search_rows[0].rect;
+        assert_eq!(
+            card_rect.height, 3,
+            "Quick Search must render standard 3-row rounded Hub cards"
+        );
+        assert_eq!(
+            buf_search[(card_rect.x + 1, card_rect.y)].symbol(),
+            T::VG_CAP_TL.to_string()
+        );
+        assert_eq!(
+            buf_search[(card_rect.x + 1, card_rect.y + 2)].symbol(),
+            T::VG_CAP_BL.to_string()
+        );
+
+        // 2. Matched graphemes in `vps:api` are highlighted in bold CYAN on the card row.
+        let card_mid_y = card_rect.y + 1;
+        let has_cyan_bold = (card_rect.x..card_rect.right()).any(|x| {
+            let cell = &buf_search[(x, card_mid_y)];
+            cell.fg == T::CYAN && cell.modifier.contains(Modifier::BOLD) && cell.symbol() == "a"
+        });
+        assert!(
+            has_cyan_bold,
+            "matched character 'a' in vps:api must be highlighted in bold CYAN"
+        );
+
+        // 3. Detached Peek pane shows `ctrl+o` hint in Search mode (instead of `p`).
+        let peek_txt = buf_text(&buf_search, peek_rect_search);
+        assert!(
+            peek_txt.contains("ctrl+o"),
+            "detached Peek in Search mode must advertise ctrl+o: {peek_txt:?}"
         );
     }
 }

@@ -137,7 +137,8 @@ pub(super) fn resolve_inspected_pane<'a>(
 }
 
 fn has_active_toast(ctrl: &HubController) -> bool {
-    matches!(ctrl.mode, Mode::Normal) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
+    matches!(ctrl.mode, Mode::Normal | Mode::Search(_))
+        && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
 }
 
 fn resolve_inspector_prog(
@@ -234,6 +235,7 @@ struct PeekStyle {
     bar_col: Color,
     card_bg: Color,
     is_alert: bool,
+    peek_key: &'static str,
 }
 
 fn push_peek_tail(
@@ -249,6 +251,7 @@ fn push_peek_tail(
         bar_col,
         card_bg,
         is_alert,
+        peek_key,
     } = style;
     let prefix = || {
         vec![
@@ -329,7 +332,7 @@ fn push_peek_tail(
             Some(card_bg),
             false,
         ));
-        hint.push(T::span_styled("p", Some(T::CYAN), Some(card_bg), true));
+        hint.push(T::span_styled(peek_key, Some(T::CYAN), Some(card_bg), true));
         hint.push(T::span_styled(
             " to peek",
             Some(T::OV1),
@@ -430,6 +433,12 @@ fn build_inspector(
         .as_ref()
         .map(|&(icon, ref label)| (icon, label.as_str()));
 
+    let peek_key = if matches!(ctrl.mode, Mode::Search(_)) {
+        "ctrl+o"
+    } else {
+        "p"
+    };
+
     let Some(e) = inspected.osc else {
         if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
             return None;
@@ -455,6 +464,7 @@ fn build_inspector(
                 bar_col: T::SURFACE2,
                 card_bg: T::TILE_BG,
                 is_alert: false,
+                peek_key,
             },
         );
         return Some(InspectorView {
@@ -713,6 +723,7 @@ fn build_inspector(
             bar_col,
             card_bg,
             is_alert,
+            peek_key,
         },
     );
 

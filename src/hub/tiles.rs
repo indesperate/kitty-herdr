@@ -168,7 +168,11 @@ fn layout_tree<'a>(node: &'a SplitNode, rect: Rect, unit: u16, out: &mut Vec<(&'
 /// - OSC 7501 panes: `app · title` (or `app` when title repeats app or is a wrapper cmd)
 /// - Running non-shell foreground programs: live command (`btop`, `gitui`, `nvim src/icons.rs`)
 /// - Idle shells: `shell · short_cwd` (or `short_cwd` when tight)
-fn format_pane_tile_label(entry: &StatusEntry, is_remote: bool, budget: usize) -> String {
+pub(crate) fn format_pane_tile_label(
+    entry: &StatusEntry,
+    is_remote: bool,
+    budget: usize,
+) -> String {
     let app = crate::protocol::collapse_ws(&entry.app);
     let title = crate::protocol::collapse_ws(&entry.title);
 

@@ -69,6 +69,7 @@ enum HubView {
     Inbox,
     #[value(alias = "tree")]
     Sessions,
+    Search,
 }
 
 fn main() -> io::Result<()> {
@@ -79,6 +80,7 @@ fn main() -> io::Result<()> {
             let v = match view {
                 HubView::Inbox => protocol::HUB_VIEW_INBOX,
                 HubView::Sessions => protocol::HUB_VIEW_SESSIONS,
+                HubView::Search => protocol::HUB_VIEW_SEARCH,
             };
             hub::run(v)
         }

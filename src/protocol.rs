@@ -14,12 +14,21 @@ where
 pub const USER_VAR_HC_ACTION: &str = "hc_act";
 pub const HUB_VIEW_INBOX: &str = "inbox";
 pub const HUB_VIEW_SESSIONS: &str = "sessions";
+pub const HUB_VIEW_SEARCH: &str = "search";
 
-pub fn normalize_hub_view(raw: &str) -> &'static str {
+pub fn normalize_left_pane(raw: &str) -> &'static str {
     if matches!(raw, HUB_VIEW_SESSIONS | "tree") {
         HUB_VIEW_SESSIONS
     } else {
         HUB_VIEW_INBOX
+    }
+}
+
+pub fn normalize_hub_view(raw: &str) -> &'static str {
+    if raw == HUB_VIEW_SEARCH {
+        HUB_VIEW_SEARCH
+    } else {
+        normalize_left_pane(raw)
     }
 }
 
