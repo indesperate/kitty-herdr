@@ -3,7 +3,7 @@ name = "kitty-herdr"
 version = "0.1.0"
 edition = "2024"
 description = "Native Rust Hub & Dock Bar TUI for Kitty + herdr-core"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 base64 = "0.22"

@@ -84,3 +84,8 @@ python3 -m unittest discover -s tests
 python3 tests/pty_roundtrip.py
 python3 tests/daemon_roundtrip.py
 ```
+
+## License
+
+kitty-herdr uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+The bundled [Catppuccin Mocha theme](kitty/conf.d/mocha.conf) retains its MIT license.
