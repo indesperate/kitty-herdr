@@ -5,7 +5,7 @@ mod overlays;
 use crate::hub::model::{
     DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, Hit, HitMap, LeftRow,
     MACHINE_LOCAL, MachineItem, Mode, actions_for, counts_from_primary, frame_colors, host_visual,
-    tabs_and_panes_for_row,
+    right_actions_for, tabs_and_panes_for_row,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
@@ -549,15 +549,63 @@ fn render_frame_at(
         &mut hit_map,
     );
 
-    render_buttons(
-        buf,
-        Rect::new(1, bar_y, cols.saturating_sub(2), 1),
-        actions_for(cur, ctrl.focus_col, &ctrl.snapshot),
-        ctrl.hover.button,
-        false,
-        false,
-        &mut hit_map,
-    );
+    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
+    let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
+    let right_btns = right_actions_for(ctrl.focus_col, ctrl.focused_pane, &ctrl.snapshot);
+    if right_btns.is_empty() {
+        render_buttons(
+            buf,
+            bar_area,
+            left_btns,
+            ctrl.hover.button,
+            false,
+            false,
+            &mut hit_map,
+        );
+    } else {
+        let measure = |btns: &[T::ActionBtn], compact: bool| -> usize {
+            btns.iter()
+                .map(|&b| T::spans_width(&T::button_spans(b, false, compact)))
+                .sum::<usize>()
+                + btns.len().saturating_sub(1)
+        };
+        let bw = bar_area.width as usize;
+        let lw_full = measure(left_btns, false);
+        let rw_full = measure(right_btns, false);
+        let rw_compact = measure(right_btns, true);
+        let (right_compact, right_w) = if lw_full + 2 + rw_full <= bw {
+            (false, rw_full)
+        } else {
+            (true, rw_compact)
+        };
+        let show_right = bw >= right_w + 14;
+        let left_w = if show_right {
+            bw.saturating_sub(right_w + 2) as u16
+        } else {
+            bar_area.width
+        };
+        render_buttons(
+            buf,
+            Rect::new(bar_area.x, bar_area.y, left_w, 1),
+            left_btns,
+            ctrl.hover.button,
+            false,
+            false,
+            &mut hit_map,
+        );
+        if show_right {
+            let rx = bar_area.right() - right_w as u16;
+            render_buttons(
+                buf,
+                Rect::new(rx, bar_area.y, right_w as u16, 1),
+                right_btns,
+                ctrl.hover.button,
+                true,
+                right_compact,
+                &mut hit_map,
+            );
+        }
+    }
 
     let cursor_xy = match &ctrl.mode {
         Mode::Prompt(prompt) => render_prompt_modal(buf, area, ctrl, prompt, &mut hit_map),
@@ -703,6 +751,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "dev".into(),
+            ..Default::default()
         };
         let snap = SnapshotMessage {
             snapshot,
@@ -771,6 +820,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "dev".into(),
+            ..Default::default()
         };
         let snap = SnapshotMessage {
             snapshot,
@@ -916,6 +966,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "dev".into(),
+            ..Default::default()
         };
         let snap = SnapshotMessage {
             snapshot,
@@ -1383,6 +1434,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "alpha".into(),
+            ..Default::default()
         };
 
         let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
@@ -1670,6 +1722,7 @@ mod tests {
             18,
             "t1",
             true,
+            false,
             Some((T::program_icon("btop"), "btop")),
             "/srv/repo",
             true,
@@ -1853,6 +1906,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "alpha".into(),
+            ..Default::default()
         };
         let mut ctrl = HubController::new(HUB_VIEW_INBOX);
         ctrl.apply_snapshot(SnapshotMessage {
@@ -1941,6 +1995,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "alpha".into(),
+            ..Default::default()
         };
 
         // 1. Opening via ctrl+. (`view = inbox`) puts Inbox on TOP (spacious) and Sessions on BOTTOM (hugging).
@@ -2072,6 +2127,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "s01".into(),
+            ..Default::default()
         };
 
         let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
@@ -2256,6 +2312,7 @@ mod tests {
             machines: Vec::new(),
             error: String::new(),
             current_session: "dev".into(),
+            ..Default::default()
         };
 
         let area = Rect::new(0, 0, 128, 22);
@@ -2444,6 +2501,116 @@ mod tests {
         assert!(
             first_card_txt.contains('3') && first_card_txt.contains("s03"),
             "expected scrolled top card to show item-bound digit 3 + s03: {first_card_txt:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_sessions_render_ghost_icons_top_border_toggle_and_far_right_dot_button() {
+        let now_ms = 2_000_000_000u64;
+        let area = Rect::new(0, 0, 128, 22);
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: StatusSnapshot {
+                entries: vec![
+                    StatusEntry {
+                        key: "session:open_daemon".into(),
+                        section: "session".into(),
+                        state: "open".into(),
+                        session: "open_daemon".into(),
+                        hidden: true,
+                        ..Default::default()
+                    },
+                    StatusEntry {
+                        key: "session:bg_worker".into(),
+                        section: "session".into(),
+                        state: "detached".into(),
+                        session: "bg_worker".into(),
+                        hidden: true,
+                        status_counts: vec![("working".into(), 1)],
+                        ..Default::default()
+                    },
+                    StatusEntry {
+                        key: "osc:p1:".into(),
+                        section: "osc".into(),
+                        state: "blocked".into(),
+                        app: "claude".into(),
+                        title: "claude".into(),
+                        session: "open_daemon".into(),
+                        hc_id: "t1".into(),
+                        ..Default::default()
+                    },
+                ],
+                current_session: "open_daemon".into(),
+                show_hidden: false,
+                ..Default::default()
+            },
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+
+        let render = |ctrl: &mut HubController| -> Buffer {
+            let mut buf = Buffer::empty(area);
+            let l = render_frame_at(&mut buf, area, ctrl, now_ms, Instant::now());
+            ctrl.commit_render(l);
+            buf
+        };
+
+        // 1. With show_hidden == false:
+        //    - Open hidden session renders GREEN VG_GHOST + bold TEXT.
+        //    - Sessions top border renders `[👻 1]` in OV0 with HitMap.hidden_toggle.
+        //    - Far-right `. hidden` button is pinned to the right edge of bar_y in Sessions.
+        let buf_off = render(&mut ctrl);
+        let card_x0 = ctrl.hit_map.left.x + 1;
+        let sess1_mid_y = ctrl.hit_map.left.y + 1;
+        assert_eq!(
+            buf_off[(card_x0 + 3, sess1_mid_y)].symbol(),
+            T::VG_GHOST.to_string()
+        );
+        assert_eq!(buf_off[(card_x0 + 3, sess1_mid_y)].fg, T::GREEN);
+
+        let htoggle = ctrl.hit_map.hidden_toggle.expect("top-border hidden_toggle");
+        assert_eq!(htoggle.y, 0);
+        assert_eq!(buf_off[(htoggle.x, 0)].symbol(), T::VG_GHOST.to_string());
+        assert_eq!(buf_off[(htoggle.x, 0)].fg, T::OV0);
+
+        let dot_btn = ctrl
+            .hit_map
+            .buttons
+            .iter()
+            .find(|b| b.target == ".")
+            .expect("expected far-right . hidden button in Sessions");
+        assert_eq!(
+            dot_btn.rect.right(),
+            area.width - 1,
+            ". hidden button must sit flush with right margin"
+        );
+        let bar_txt = buf_text(&buf_off, Rect::new(0, area.height - 1, area.width, 1));
+        assert!(bar_txt.contains("hidden") && bar_txt.contains("unhide"));
+
+        // 2. Toggle `.` ON -> top border `[👻 1]` turns CYAN bold, and tucked `bg_worker` renders
+        //    dimmed (`SURFACE2` Ghost, `SURFACE2` digit & label, static TILE_BG without blue breathe).
+        assert!(ctrl.handle_char('.'));
+        let buf_on = render(&mut ctrl);
+        let htoggle_on = ctrl.hit_map.hidden_toggle.expect("top-border hidden_toggle");
+        assert_eq!(buf_on[(htoggle_on.x, 0)].fg, T::CYAN);
+        assert!(buf_on[(htoggle_on.x, 0)].modifier.contains(Modifier::BOLD));
+
+        let sess2_mid_y = sess1_mid_y + 3;
+        assert_eq!(buf_on[(card_x0 + 1, sess2_mid_y)].symbol(), "2");
+        assert_eq!(buf_on[(card_x0 + 1, sess2_mid_y)].fg, T::SURFACE2);
+        assert_eq!(
+            buf_on[(card_x0 + 3, sess2_mid_y)].symbol(),
+            T::VG_GHOST.to_string()
+        );
+        assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].fg, T::SURFACE2);
+        assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].bg, T::TILE_BG);
+
+        // 3. Switch focus to Inbox -> far-right `. hidden` button disappears!
+        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
+        render(&mut ctrl);
+        assert!(
+            ctrl.hit_map.buttons.iter().all(|b| b.target != "."),
+            ". hidden button must only appear in Sessions"
         );
     }
 }

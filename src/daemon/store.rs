@@ -283,6 +283,22 @@ pub fn parse_sessions_doc(doc_reply: &Value) -> (Map<String, Value>, i64) {
     (sessions, version)
 }
 
+pub fn is_session_entry_hidden(val: &Value) -> bool {
+    val.get("hidden").and_then(Value::as_bool) == Some(true)
+}
+
+pub fn extract_hidden_sessions(
+    sessions: &Map<String, Value>,
+    machine: Option<&str>,
+) -> HashSet<String> {
+    let norm_m = machine.filter(|m| !m.is_empty());
+    sessions
+        .iter()
+        .filter(|(name, val)| !name.starts_with('_') && is_session_entry_hidden(val))
+        .map(|(name, _)| crate::session::display_session(norm_m, name))
+        .collect()
+}
+
 pub fn qualify_all_snapshots(
     sessions: &Map<String, Value>,
     machine: Option<&str>,
@@ -420,14 +436,28 @@ pub fn apply_batch(
     let mut doc_changed = false;
 
     for (name, (portable, touch)) in &batch.saves {
+        let mut effective = portable.clone();
+        match portable.get("hidden").and_then(Value::as_bool) {
+            Some(false) => {
+                if let Some(obj) = effective.as_object_mut() {
+                    obj.remove("hidden");
+                }
+            }
+            None if next.get(name).is_some_and(is_session_entry_hidden) => {
+                if let Some(obj) = effective.as_object_mut() {
+                    obj.insert("hidden".to_owned(), Value::Bool(true));
+                }
+            }
+            _ => {}
+        }
         let should_write = match next.get(name) {
             None => true,
-            Some(existing) if existing == portable => false,
-            Some(existing) if !touch && same_layout(existing, portable) => false,
+            Some(existing) if existing == &effective => false,
+            Some(existing) if !touch && same_layout(existing, &effective) => false,
             Some(_) => true,
         };
         if should_write {
-            next.insert(name.clone(), portable.clone());
+            next.insert(name.clone(), effective);
             changed_save_keys.insert(name.clone());
             doc_changed = true;
         }
@@ -783,6 +813,29 @@ mod tests {
         assert_eq!(next2["dev"]["updated_ms"], 999);
         assert!(!next2.contains_key("old"));
         assert_eq!(next2["_meta"], json!({"schema": 2, "custom": [1, 2]}));
+
+        // Hidden session keeps hidden=true across layout saves unless explicitly cleared with hidden=false.
+        let mut base_hid = Map::new();
+        let mut hid_snap = sample_snap("daemon", "t3", 100);
+        hid_snap["hidden"] = json!(true);
+        base_hid.insert("bg".to_owned(), hid_snap);
+        base_hid.insert("stub".to_owned(), json!({"hidden": true}));
+        assert_eq!(
+            extract_hidden_sessions(&base_hid, Some("vps")),
+            HashSet::from(["vps:bg".to_owned(), "vps:stub".to_owned()])
+        );
+        let mut saves_hid = HashMap::new();
+        saves_hid.insert("bg".to_owned(), (sample_snap("daemon2", "t3", 200), true));
+        let (next_hid, _, changed_hid) = apply_batch(
+            &base_hid,
+            &FlushBatch {
+                saves: saves_hid,
+                drops: HashSet::new(),
+                waiters: Vec::new(),
+            },
+        );
+        assert!(changed_hid);
+        assert_eq!(next_hid["bg"]["hidden"], json!(true));
     }
 
     #[test]

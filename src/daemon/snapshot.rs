@@ -5,6 +5,7 @@ use crate::daemon::store::{
 };
 use crate::protocol::{
     SHELL_BIN_NAMES, SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine,
+    hidden_osc_is_attention,
 };
 use crate::session::{display_session, split_session_display};
 use crate::theme::short_cwd;
@@ -222,6 +223,7 @@ fn build_osc_group(
                 status_counts: Vec::new(),
                 status_since_ms: entry_since,
                 unseen: false,
+                hidden: false,
             }
         })
         .collect();
@@ -423,6 +425,8 @@ pub fn build_status_snapshot(
     error: String,
     status_since_by_addr: Option<&HashMap<String, u64>>,
     seen_watermarks: Option<&HashMap<String, u64>>,
+    hidden_sessions: &HashSet<String>,
+    show_hidden: bool,
 ) -> StatusSnapshot {
     let terms_by_addr = listing_terms_by_addr(hc_listing);
 
@@ -469,7 +473,7 @@ pub fn build_status_snapshot(
             } else {
                 cmd.as_str()
             };
-            let (b_ord, urg, grp) = build_osc_group(
+            let (mut b_ord, mut urg, mut grp) = build_osc_group(
                 &hc_recs,
                 &key_prefix,
                 &session,
@@ -492,17 +496,26 @@ pub fn build_status_snapshot(
                 }
                 primary_osc = Some(first.clone());
             }
-            let sort_id = open_wid
-                .map(|w| format!("{w:08}"))
-                .unwrap_or_else(|| addr.clone());
-            inbox_groups.push((
-                b_ord,
-                -urg,
-                session_sort_key(&session),
-                if open_wid.is_some() { 0 } else { 1 },
-                sort_id,
-                grp,
-            ));
+            if !session.is_empty() && hidden_sessions.contains(&session) {
+                grp.retain(|e| hidden_osc_is_attention(&e.state, e.unseen));
+                if let Some(first) = grp.first() {
+                    urg = osc_urgency(&first.state);
+                    b_ord = osc_bucket(urg);
+                }
+            }
+            if !grp.is_empty() {
+                let sort_id = open_wid
+                    .map(|w| format!("{w:08}"))
+                    .unwrap_or_else(|| addr.clone());
+                inbox_groups.push((
+                    b_ord,
+                    -urg,
+                    session_sort_key(&session),
+                    if open_wid.is_some() { 0 } else { 1 },
+                    sort_id,
+                    grp,
+                ));
+            }
         }
 
         if !session.is_empty() {
@@ -600,13 +613,15 @@ pub fn build_status_snapshot(
     let mut all_session_names: HashSet<String> = open_sessions.clone();
     all_session_names.extend(sess_live_counts.keys().cloned());
 
-    type SessionRank = (i32, i32, i32, isize, String);
+    type SessionRank = (i32, i32, i32, i32, isize, String);
     let mut ranked_sessions: Vec<(SessionRank, StatusEntry)> = Vec::new();
     for sname in all_session_names {
         let osc = session_osc.get(&sname);
         let get_osc = |k: &str| osc.and_then(|m| m.get(k)).copied().unwrap_or(0);
 
         let is_open = open_sessions.contains(&sname);
+        let is_hidden = hidden_sessions.contains(&sname);
+        let is_tucked = is_hidden && !is_open;
         let total_live = sess_live_counts.get(&sname).copied().unwrap_or(0) as isize;
         let blocked = get_osc("blocked");
         let errors = get_osc("error");
@@ -635,6 +650,7 @@ pub fn build_status_snapshot(
 
         ranked_sessions.push((
             (
+                if is_tucked { 1 } else { 0 },
                 if has_urgent { 0 } else { 1 },
                 if is_open { 0 } else { 1 },
                 if machine_key.is_none() { 0 } else { 1 },
@@ -648,6 +664,7 @@ pub fn build_status_snapshot(
                 session: sname,
                 cwd: scwd,
                 status_counts,
+                hidden: is_hidden,
                 ..Default::default()
             },
         ));
@@ -671,6 +688,7 @@ pub fn build_status_snapshot(
         machines,
         error,
         current_session: String::new(),
+        show_hidden,
     }
 }
 
@@ -717,10 +735,23 @@ pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String;
             } else {
                 ""
             };
-            if !app.is_empty() || !pane.cwd.is_empty() {
+            let osc_title = if !osc_hcs.contains(pane.hc_id.as_str())
+                && !pane.app.is_empty()
+                && !pane.title.is_empty()
+                && pane.title != pane.hc_id
+                && !pane.title.eq_ignore_ascii_case(&pane.app)
+            {
+                pane.title.as_str()
+            } else {
+                ""
+            };
+            if !app.is_empty() || !osc_title.is_empty() || !pane.cwd.is_empty() {
                 let slot = meta.entry(pane.hc_id.clone()).or_default();
                 if !app.is_empty() {
                     slot[0] = app.to_owned();
+                }
+                if !osc_title.is_empty() {
+                    slot[1] = osc_title.to_owned();
                 }
                 if !pane.cwd.is_empty() {
                     slot[2] = pane.cwd.clone();
@@ -821,6 +852,8 @@ mod tests {
             String::new(),
             None,
             None,
+            &HashSet::new(),
+            false,
         );
 
         // t_unseen (unseen done) counts toward Bar done badge; t_seen_done does not.
@@ -856,6 +889,81 @@ mod tests {
         assert!(!panes_by_hc["t_seen_done"].unseen);
         assert!(!panes_by_hc["t_seen"].unseen);
         assert!(!panes_by_hc["t_working"].unseen);
+    }
+
+    #[test]
+    fn hidden_session_quiets_working_and_seen_done_but_surfaces_attention() {
+        let listing = json!({
+            "machines": [],
+            "terminals": [
+                {
+                    "address": "t_work",
+                    "state": "live",
+                    "pid": 1,
+                    "rm": true,
+                    "labels": {"kitty_session": "daemon"},
+                    "status": {"state": "working", "app": "oscrun", "title": "cargo watch"},
+                    "status_ms": 5000
+                },
+                {
+                    "address": "t_seen_err",
+                    "state": "live",
+                    "pid": 2,
+                    "rm": true,
+                    "labels": {"kitty_session": "daemon", "herdr.seen": "6000"},
+                    "status": {"state": "error", "app": "oscrun"},
+                    "status_ms": 5000
+                },
+                {
+                    "address": "t_unseen_err",
+                    "state": "live",
+                    "pid": 3,
+                    "rm": true,
+                    "labels": {"kitty_session": "daemon", "herdr.seen": "4000"},
+                    "status": {"state": "error", "app": "oscrun"},
+                    "status_ms": 5000
+                },
+                {
+                    "address": "t_blocked",
+                    "state": "live",
+                    "pid": 4,
+                    "rm": true,
+                    "labels": {"kitty_session": "daemon", "herdr.seen": "9000"},
+                    "status": {"state": "blocked", "app": "claude"},
+                    "status_ms": 5000
+                }
+            ]
+        });
+        let hidden: HashSet<String> = ["daemon".to_owned()].into_iter().collect();
+        let snap = build_status_snapshot(
+            &HashSet::new(),
+            &HashMap::new(),
+            Some(&listing),
+            HashMap::new(),
+            String::new(),
+            None,
+            None,
+            &hidden,
+            true,
+        );
+        assert!(snap.show_hidden);
+        // Only t_unseen_err (1 error) and t_blocked (1 blocked) count; working & seen error omitted!
+        assert_eq!(snapshot_counts(&snap), [1, 1, 0, 0]);
+        let osc_ids: HashSet<&str> = snap
+            .entries
+            .iter()
+            .filter(|e| e.section == "osc")
+            .map(|e| e.hc_id.as_str())
+            .collect();
+        assert_eq!(osc_ids, HashSet::from(["t_unseen_err", "t_blocked"]));
+        // Session row carries hidden=true and still retains full per-session status_counts for Peek/Panes.
+        let sess = snap
+            .entries
+            .iter()
+            .find(|e| e.section == "session" && e.session == "daemon")
+            .unwrap();
+        assert!(sess.hidden);
+        assert!(snap.session_panes["daemon"].iter().any(|p| p.hc_id == "t_work" && p.state == "working"));
     }
 
     #[test]
@@ -916,6 +1024,8 @@ mod tests {
             String::new(),
             None,
             None,
+            &HashSet::new(),
+            false,
         );
         let meta = snapshot_pane_meta(&snap);
         assert_eq!(

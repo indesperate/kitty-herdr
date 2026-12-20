@@ -2429,6 +2429,8 @@ mod tests {
             String::new(),
             Some(tr.status_since_map()),
             Some(tr.seen_watermarks()),
+            &HashSet::new(),
+            false,
         );
         let entry = snap
             .entries
@@ -2523,6 +2525,8 @@ mod tests {
             String::new(),
             Some(tr.status_since_map()),
             Some(tr.seen_watermarks()),
+            &HashSet::new(),
+            false,
         );
         let entry = snap
             .entries

@@ -351,6 +351,36 @@ class HerdrClient:
     def set_pending_recovery(self, pending: bool) -> None:
         self.transport.notify("set_pending_recovery", {"pending": pending})
 
+    def set_session_hidden_async(
+        self,
+        machine: str | None,
+        name: str,
+        hidden: bool,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "set_session_hidden",
+            {"machine": machine, "name": name, "hidden": bool(hidden)},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
+    def set_show_hidden_async(
+        self,
+        show_hidden: bool,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> int:
+        return self.transport.request_async(
+            "set_show_hidden",
+            {"show_hidden": bool(show_hidden)},
+            on_reply=on_reply,
+            on_error=on_error,
+        )
+
 
 class HcEventSubscriber:
     """Dispatches high-level herdr-core events pushed by `kitty-herdr daemon`."""

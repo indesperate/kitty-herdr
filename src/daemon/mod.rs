@@ -18,9 +18,10 @@ use crate::daemon::snapshot::{
 };
 use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
-    apply_batch, listing_machine_states, listing_terms_by_addr, parse_sessions_doc,
-    qualify_all_snapshots, rewrite_snapshot_addresses, session_addresses, term_cwd,
-    term_is_live_with_pid, term_is_lost, term_is_restorable, term_session_name,
+    apply_batch, extract_hidden_sessions, is_session_entry_hidden, listing_machine_states,
+    listing_terms_by_addr, parse_sessions_doc, qualify_all_snapshots, rewrite_snapshot_addresses,
+    session_addresses, term_cwd, term_is_live_with_pid, term_is_lost, term_is_restorable,
+    term_session_name,
 };
 use crate::daemon::terminal::{TerminalRun, session_label_params};
 use crate::daemon::transport::{
@@ -33,7 +34,7 @@ use crate::session::{display_session, split_session_display, validate_session_na
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -127,6 +128,10 @@ struct BossRequest {
     pending: bool,
     #[serde(default)]
     target_id: Option<u64>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    show_hidden: bool,
 }
 
 impl BossRequest {
@@ -173,6 +178,7 @@ struct Shared {
     detached_cache: RefCell<DetachedSnapsCache>,
     kitty_state: RefCell<KittyWindowState>,
     snap_push: RefCell<SnapshotPushState>,
+    show_hidden: Cell<bool>,
     out_tx: mpsc::UnboundedSender<Value>,
     in_flight: RefCell<HashMap<u64, JoinHandle<()>>>,
     flush_tasks: RefCell<HashMap<Option<String>, JoinHandle<()>>>,
@@ -621,13 +627,25 @@ fn enqueue_snapshot_change(
     }
 }
 
-fn save_detached_tabs(shared: &Rc<Shared>, machine: Option<&str>, name: &str, tabs: Vec<Value>) {
-    let snapshot = json!({
+fn save_detached_tabs(
+    shared: &Rc<Shared>,
+    machine: Option<&str>,
+    name: &str,
+    tabs: Vec<Value>,
+    reset_hidden: bool,
+) {
+    let mut snapshot = json!({
         "active_tab_index": tabs.len().saturating_sub(1),
         "tabs": tabs,
         "updated_ms": now_epoch_ms(),
     });
+    if reset_hidden && let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("hidden".to_owned(), Value::Bool(false));
+    }
     enqueue_snapshot_change(shared, machine, name, Some((&snapshot, true)), None);
+    if reset_hidden && let Some(obj) = snapshot.as_object_mut() {
+        obj.remove("hidden");
+    }
     shared
         .detached_cache
         .borrow_mut()
@@ -663,7 +681,7 @@ async fn op_create_session(
         )
         .await?;
     let addr = created["address"].as_str().unwrap_or_default();
-    save_detached_tabs(shared, machine, &clean, vec![tab_snapshot(&[addr])]);
+    save_detached_tabs(shared, machine, &clean, vec![tab_snapshot(&[addr])], true);
     Ok(json!({ "address": addr }))
 }
 
@@ -723,7 +741,7 @@ async fn op_spawn_detached_tab(
         }
     }
     tabs.push(tab_snapshot(&[addr]));
-    save_detached_tabs(shared, machine, name, tabs);
+    save_detached_tabs(shared, machine, name, tabs, false);
     Ok(json!({ "address": addr }))
 }
 
@@ -1057,13 +1075,110 @@ async fn op_pick_new_session_key(
     }))
 }
 
+async fn op_set_session_hidden(
+    shared: &Rc<Shared>,
+    machine: Option<&str>,
+    name: &str,
+    hidden: bool,
+) -> Result<Value, RpcError> {
+    let clean = validate_session_name(name).map_err(RpcError::value)?;
+    shared
+        .cas_update_sessions_doc(machine, false, |mut sessions| {
+            if hidden {
+                match sessions.get_mut(&clean) {
+                    Some(val) if is_session_entry_hidden(val) => (sessions, false, ()),
+                    Some(val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("hidden".to_owned(), Value::Bool(true));
+                        } else {
+                            *val = json!({"hidden": true});
+                        }
+                        (sessions, true, ())
+                    }
+                    None => {
+                        sessions.insert(clean.clone(), json!({"hidden": true}));
+                        (sessions, true, ())
+                    }
+                }
+            } else {
+                match sessions.get_mut(&clean) {
+                    Some(val) if is_session_entry_hidden(val) => {
+                        let drop_stub = if let Some(obj) = val.as_object_mut() {
+                            obj.remove("hidden");
+                            !obj.contains_key("tabs")
+                        } else {
+                            true
+                        };
+                        if drop_stub {
+                            sessions.remove(&clean);
+                        }
+                        (sessions, true, ())
+                    }
+                    _ => (sessions, false, ()),
+                }
+            }
+        })
+        .await?;
+    notify_ui_dirty(shared, true);
+    Ok(Value::Bool(hidden))
+}
+
+fn cached_or_snap_hidden_for_machine(
+    shared: &Shared,
+    machine: Option<&str>,
+    snaps: Option<&HashMap<String, Value>>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(doc) = shared.mirror.borrow().cached_sessions(machine) {
+        out.extend(extract_hidden_sessions(doc, machine));
+    }
+    if let Some(snaps) = snaps {
+        let norm_m = machine.filter(|m| !m.is_empty());
+        for (name, snap) in snaps {
+            if is_session_entry_hidden(snap) {
+                out.insert(display_session(norm_m, name));
+            }
+        }
+    }
+    out
+}
+
 async fn op_plan_host_replacement(
     shared: &Rc<Shared>,
     closing_session: Option<&str>,
     open_sessions: &[String],
 ) -> Result<Value, RpcError> {
     let listing = current_listing(shared).await?;
-    let picked = pick_host_replacement(closing_session, open_sessions, &listing);
+    let terms_by_addr = listing_terms_by_addr(Some(&listing));
+    let machine_states = listing_machine_states(Some(&listing));
+    let mut machines: HashSet<Option<String>> = HashSet::new();
+    for (addr, info) in &terms_by_addr {
+        if !term_is_restorable(info) {
+            continue;
+        }
+        let m = addr_machine(addr).map(str::to_owned);
+        let connected = m.as_deref().is_none_or(|name| {
+            machine_states
+                .get(name)
+                .map(String::as_str)
+                .unwrap_or("connected")
+                == "connected"
+        });
+        if connected {
+            machines.insert(m);
+        }
+    }
+    let fetched = join_all(machines.into_iter().map(|m| async move {
+        let _ = fetch_qualified_snaps_with_cap(shared, m.clone(), Some(STARTUP_REMOTE_DOC_TIMEOUT))
+            .await;
+        cached_or_snap_hidden_for_machine(shared, m.as_deref(), None)
+    }))
+    .await;
+    let mut hidden_sessions = HashSet::new();
+    for set in fetched {
+        hidden_sessions.extend(set);
+    }
+    let picked = pick_host_replacement(closing_session, open_sessions, &listing, &hidden_sessions);
     Ok(json!({"session": picked}))
 }
 
@@ -1125,7 +1240,16 @@ async fn op_claim_startup(shared: &Rc<Shared>) -> Result<Value, RpcError> {
     .await;
     let snaps_by_machine: HashMap<Option<String>, HashMap<String, Value>> =
         fetched.into_iter().collect();
-    let Some(best) = rank_best_startup_candidate(&candidates, &snaps_by_machine) else {
+    let mut hidden_sessions = HashSet::new();
+    for (m, snaps) in &snaps_by_machine {
+        hidden_sessions.extend(cached_or_snap_hidden_for_machine(
+            shared,
+            m.as_deref(),
+            Some(snaps),
+        ));
+    }
+    let Some(best) = rank_best_startup_candidate(&candidates, &snaps_by_machine, &hidden_sessions)
+    else {
         return Ok(Value::Null);
     };
     let best_snap = snaps_by_machine
@@ -1145,6 +1269,7 @@ async fn build_hub_snapshot(
     win_by_hc_id: HashMap<String, OpenWinInfo>,
     open_snaps: HashMap<String, Value>,
 ) -> StatusSnapshot {
+    let show_hidden = shared.show_hidden.get();
     let listing = match current_listing(shared).await {
         Ok(l) => l,
         Err(err) => {
@@ -1158,6 +1283,8 @@ async fn build_hub_snapshot(
                 err_str,
                 None,
                 None,
+                &HashSet::new(),
+                show_hidden,
             );
         }
     };
@@ -1165,38 +1292,49 @@ async fn build_hub_snapshot(
     let terms_by_addr = listing_terms_by_addr(Some(&listing));
     let machine_states = listing_machine_states(Some(&listing));
 
-    let mut detached_machines: Vec<Option<String>> = Vec::new();
+    let mut doc_machines: Vec<Option<String>> = Vec::new();
     let mut seen_m: HashSet<Option<String>> = HashSet::new();
+    let mut note_machine = |m: Option<String>| {
+        if seen_m.insert(m.clone()) {
+            let connected = m.as_deref().is_none_or(|name| {
+                machine_states
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or("connected")
+                    == "connected"
+            });
+            if connected {
+                doc_machines.push(m);
+            }
+        }
+    };
+    for s in &open_sessions {
+        let (m, _) = split_session_display(s);
+        note_machine(m.map(str::to_owned));
+    }
     for (addr, info) in &terms_by_addr {
         if !term_is_restorable(info) {
             continue;
         }
-        if let Some(sname) = term_session_name(addr, &terms_by_addr) {
-            let m = addr_machine(addr).map(str::to_owned);
-            let disp = display_session(m.as_deref(), &sname);
-            if !open_snaps.contains_key(&disp) && seen_m.insert(m.clone()) {
-                let connected = m.as_deref().is_none_or(|name| {
-                    machine_states
-                        .get(name)
-                        .map(String::as_str)
-                        .unwrap_or("connected")
-                        == "connected"
-                });
-                if connected {
-                    detached_machines.push(m);
-                }
-            }
+        if term_session_name(addr, &terms_by_addr).is_some() {
+            note_machine(addr_machine(addr).map(str::to_owned));
         }
     }
 
     let mut all_snaps = open_snaps;
+    let mut hidden_sessions = HashSet::new();
     let fetched = join_all(
-        detached_machines
+        doc_machines
             .into_iter()
             .map(|m| fetch_qualified_snaps_with_cap(shared, m, None)),
     )
     .await;
     for (m, snaps) in fetched {
+        hidden_sessions.extend(cached_or_snap_hidden_for_machine(
+            shared,
+            m.as_deref(),
+            Some(&snaps),
+        ));
         for (name, snap) in snaps {
             let disp = display_session(m.as_deref(), &name);
             all_snaps.entry(disp).or_insert(snap);
@@ -1218,6 +1356,8 @@ async fn build_hub_snapshot(
         String::new(),
         Some(ev.status_since_map()),
         Some(ev.seen_watermarks()),
+        &hidden_sessions,
+        show_hidden,
     )
 }
 
@@ -1458,6 +1598,15 @@ async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<Value, RpcEr
             .await
         }
         "store_delete" => op_store_delete(&shared, req.machine.as_deref(), &req.name).await,
+        "set_session_hidden" => {
+            op_set_session_hidden(&shared, req.machine.as_deref(), &req.name, req.hidden).await
+        }
+        "set_show_hidden" => {
+            if shared.show_hidden.replace(req.show_hidden) != req.show_hidden {
+                notify_ui_dirty(&shared, false);
+            }
+            Ok(Value::Bool(req.show_hidden))
+        }
         "put_files" => put_files(&shared.transport, &req.addr, &req.paths, req.unlink_after).await,
         other => Err(RpcError::value(format!("Unknown daemon op {other:?}"))),
     }
@@ -1771,6 +1920,7 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
             detached_cache: RefCell::new(DetachedSnapsCache::default()),
             kitty_state: RefCell::new(KittyWindowState::default()),
             snap_push: RefCell::new(SnapshotPushState::default()),
+            show_hidden: Cell::new(false),
             out_tx,
             in_flight: RefCell::new(HashMap::new()),
             flush_tasks: RefCell::new(HashMap::new()),
@@ -2163,6 +2313,7 @@ mod tests {
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
                 kitty_state: RefCell::new(KittyWindowState::default()),
                 snap_push: RefCell::new(SnapshotPushState::default()),
+                show_hidden: Cell::new(false),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
                 flush_tasks: RefCell::new(HashMap::new()),
@@ -2312,6 +2463,34 @@ mod tests {
             assert_eq!(put_calls.borrow().len(), 1);
             assert_eq!(put_calls.borrow()[0].2, B64.encode(b"PNGDATA"));
 
+            // set_show_hidden + set_session_hidden update daemon RAM / SESSIONS_DOC and push hub_snapshot.
+            dispatch_line(&shared, r#"{"id":50,"op":"set_show_hidden","show_hidden":true}"#);
+            let sh_reply = next_matching(&mut out_rx, |v| v["id"] == 50).await;
+            assert_eq!(sh_reply["ok"], true);
+            assert_eq!(sh_reply["result"], json!(true));
+            let pushed_sh = next_matching(&mut out_rx, |v| v["event"] == "hub_snapshot").await;
+            let sh_snap: Value =
+                serde_json::from_str(pushed_sh["snapshot_json"].as_str().unwrap()).unwrap();
+            assert_eq!(sh_snap["show_hidden"], true);
+
+            dispatch_line(
+                &shared,
+                r#"{"id":51,"op":"set_session_hidden","name":"detached","hidden":true}"#,
+            );
+            let hid_reply = next_matching(&mut out_rx, |v| v["id"] == 51).await;
+            assert_eq!(hid_reply["ok"], true);
+            assert_eq!(hid_reply["result"], json!(true));
+            let pushed_hid = next_matching(&mut out_rx, |v| v["event"] == "hub_snapshot").await;
+            let hid_snap: Value =
+                serde_json::from_str(pushed_hid["snapshot_json"].as_str().unwrap()).unwrap();
+            let det_entry = hid_snap["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["section"] == "session" && e["session"] == "detached")
+                .unwrap();
+            assert_eq!(det_entry["hidden"], true);
+
             ev_handle.abort();
             server.abort();
             drop(shared);
@@ -2428,6 +2607,7 @@ mod tests {
                 detached_cache: RefCell::new(DetachedSnapsCache::default()),
                 kitty_state: RefCell::new(KittyWindowState::default()),
                 snap_push: RefCell::new(SnapshotPushState::default()),
+                show_hidden: Cell::new(false),
                 out_tx,
                 in_flight: RefCell::new(HashMap::new()),
                 flush_tasks: RefCell::new(HashMap::new()),

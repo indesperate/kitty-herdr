@@ -164,6 +164,7 @@ pub(super) fn build_inspector_header(
     width: usize,
     hc_id: &str,
     is_open: bool,
+    is_hidden: bool,
     prog: Option<((&'static str, Color), &str)>,
     cwd: &str,
     is_remote: bool,
@@ -175,7 +176,11 @@ pub(super) fn build_inspector_header(
         (width / 2).saturating_sub(8).max(4)
     };
     if !hc_id.is_empty() && width >= 14 {
-        let (st_icon, st_col) = T::attach_icon(is_open);
+        let (st_icon, st_col) = if is_hidden && !is_open {
+            (T::ICON_GHOST, T::OV1)
+        } else {
+            T::session_icon(is_open, is_hidden)
+        };
         left.push(Span::raw(" "));
         left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
     }
@@ -412,6 +417,7 @@ fn build_inspector(
         .unwrap_or(fallback_cwd);
     let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
     let is_open = inspected_wid.is_some();
+    let is_hidden = find_session_entry(row, &ctrl.snapshot).is_some_and(|s| s.hidden);
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
     let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
     let peek_scroll = if inspected_wid == ctrl.inspected_window_id() {
@@ -432,6 +438,7 @@ fn build_inspector(
             width,
             inspected.hc_id,
             is_open,
+            is_hidden,
             prog_ref,
             header_cwd,
             is_remote,
@@ -470,6 +477,7 @@ fn build_inspector(
         width,
         inspected.hc_id,
         is_open,
+        is_hidden,
         prog_ref,
         header_cwd,
         is_remote,

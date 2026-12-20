@@ -523,6 +523,23 @@ class HubBridge:
                 on_error=on_err,
             )
             return True
+        if action == "set_hidden" and payload.get("session"):
+            key = parse_session_spec(str(payload["session"]))
+            self._client.set_session_hidden_async(
+                key.machine,
+                key.name,
+                bool(payload.get("hidden")),
+                on_reply=lambda _res: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
+        if action == "set_show_hidden":
+            self._client.set_show_hidden_async(
+                bool(payload.get("show_hidden")),
+                on_reply=lambda _res: self._finish_async_hub_action(hub_wid, req_id),
+                on_error=on_err,
+            )
+            return True
         return False
 
     def handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:

@@ -288,6 +288,7 @@ pub fn pick_host_replacement(
     closing_session: Option<&str>,
     open_sessions: &[String],
     listing: &Value,
+    hidden_sessions: &HashSet<String>,
 ) -> Option<String> {
     let terms_by_addr = listing_terms_by_addr(Some(listing));
     let machines = listing_machine_states(Some(listing));
@@ -295,7 +296,7 @@ pub fn pick_host_replacement(
     let closing = closing_session.filter(|s| !s.is_empty());
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut candidates: Vec<(u8, String)> = Vec::new();
+    let mut candidates: Vec<(u8, u8, String)> = Vec::new();
     for (addr, info) in &terms_by_addr {
         if !term_is_restorable(info) {
             continue;
@@ -318,11 +319,13 @@ pub fn pick_host_replacement(
             continue;
         }
         if seen.insert(disp.clone()) {
-            candidates.push((if m.is_none() { 0 } else { 1 }, disp));
+            let hid_rank = u8::from(hidden_sessions.contains(&disp));
+            let loc_rank = u8::from(m.is_some());
+            candidates.push((hid_rank, loc_rank, disp));
         }
     }
     candidates.sort();
-    candidates.into_iter().next().map(|(_, disp)| disp)
+    candidates.into_iter().next().map(|(_, _, disp)| disp)
 }
 
 /// Collect candidate detached sessions for startup restore along with fallback activity timestamps.
@@ -363,13 +366,21 @@ pub fn collect_startup_candidates(listing: &Value) -> HashMap<CandidateKey, i64>
     candidates
 }
 
-/// Pick the highest-ranked startup candidate given per-machine session snapshots.
+/// Pick the highest-ranked non-hidden startup candidate given per-machine session snapshots.
 pub fn rank_best_startup_candidate(
     candidates: &HashMap<CandidateKey, i64>,
     snaps_by_machine: &HashMap<Option<String>, HashMap<String, Value>>,
+    hidden_sessions: &HashSet<String>,
 ) -> Option<CandidateKey> {
     candidates
         .iter()
+        .filter(|(k, _)| {
+            !hidden_sessions.contains(&k.display())
+                && !snaps_by_machine
+                    .get(&k.machine)
+                    .and_then(|m| m.get(&k.name))
+                    .is_some_and(crate::daemon::store::is_session_entry_hidden)
+        })
         .max_by(|(k1, fb1), (k2, fb2)| {
             let u1 = snaps_by_machine
                 .get(&k1.machine)
@@ -582,22 +593,36 @@ mod tests {
             ]
         });
         assert_eq!(
-            pick_host_replacement(Some("cur"), &["cur".to_owned()], &listing).as_deref(),
+            pick_host_replacement(Some("cur"), &["cur".to_owned()], &listing, &HashSet::new())
+                .as_deref(),
             Some("zeta")
         );
         assert_eq!(
             pick_host_replacement(
                 Some("cur"),
                 &["cur".to_owned(), "zeta".to_owned()],
-                &listing
+                &listing,
+                &HashSet::new(),
             )
             .as_deref(),
             Some("up:b")
         );
+        // Hidden local session falls behind non-hidden remote session, but still works as last resort.
+        let hidden = HashSet::from(["zeta".to_owned()]);
+        assert_eq!(
+            pick_host_replacement(Some("cur"), &["cur".to_owned()], &listing, &hidden).as_deref(),
+            Some("up:b")
+        );
+        let all_hidden = HashSet::from(["zeta".to_owned(), "up:b".to_owned()]);
+        assert_eq!(
+            pick_host_replacement(Some("cur"), &["cur".to_owned()], &listing, &all_hidden)
+                .as_deref(),
+            Some("zeta")
+        );
     }
 
     #[test]
-    fn startup_candidate_ranking_prefers_snapshot_updated_ms_then_fallback_ms() {
+    fn startup_candidate_ranking_prefers_snapshot_updated_ms_and_skips_hidden() {
         let listing = json!({
             "machines": [{"name": "vps", "state": "connected"}, {"name": "off", "state": "disconnected"}],
             "terminals": [
@@ -617,7 +642,14 @@ mod tests {
             Some("vps".into()),
             HashMap::from([("remote-b".into(), json!({"updated_ms": 400}))]),
         );
-        let best = rank_best_startup_candidate(&cands, &snaps).unwrap();
+        let best = rank_best_startup_candidate(&cands, &snaps, &HashSet::new()).unwrap();
         assert_eq!(best.display(), "local-a");
+
+        // When local-a is hidden, remote-b is chosen; when both are hidden, None (fresh shell).
+        let hid_local = HashSet::from(["local-a".to_owned()]);
+        let best2 = rank_best_startup_candidate(&cands, &snaps, &hid_local).unwrap();
+        assert_eq!(best2.display(), "vps:remote-b");
+        let hid_all = HashSet::from(["local-a".to_owned(), "vps:remote-b".to_owned()]);
+        assert!(rank_best_startup_candidate(&cands, &snaps, &hid_all).is_none());
     }
 }

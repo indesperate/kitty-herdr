@@ -130,6 +130,7 @@ pub struct HitMap {
     pub inspected_entry: Option<StatusEntry>,
     pub inspected_session: String,
     pub buttons: Vec<Hit<&'static str>>,
+    pub hidden_toggle: Option<Rect>,
     pub delete_hits: Vec<Hit<DeleteTarget>>,
     pub left: Rect,
     pub panes: Rect,
@@ -340,12 +341,29 @@ pub fn other_left_pane(pane: &str) -> &'static str {
     }
 }
 
+pub fn tucked_hidden_count(snapshot: &StatusSnapshot, machine: &str) -> usize {
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| {
+            e.section == "session"
+                && entry_machine(e) == machine
+                && e.hidden
+                && e.state != "open"
+        })
+        .count()
+}
+
 pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str, top_pane: &str) -> Vec<LeftRow> {
     let mut rows = Vec::new();
     let sess: Vec<LeftRow> = snapshot
         .entries
         .iter()
-        .filter(|e| e.section == "session" && entry_machine(e) == machine)
+        .filter(|e| {
+            e.section == "session"
+                && entry_machine(e) == machine
+                && (snapshot.show_hidden || !e.hidden || e.state == "open")
+        })
         .enumerate()
         .map(|(i, e)| LeftRow {
             key: e.key.clone(),
@@ -517,6 +535,34 @@ const RENAME: ActionBtn = ActionBtn {
     color: T::MAUVE,
     primary: false,
 };
+const HIDE_SESSION: ActionBtn = ActionBtn {
+    key: "H",
+    icon: T::ICON_GHOST,
+    label: "hide",
+    color: T::BLUE,
+    primary: false,
+};
+const UNHIDE_SESSION: ActionBtn = ActionBtn {
+    key: "H",
+    icon: T::ICON_GHOST,
+    label: "unhide",
+    color: T::CYAN,
+    primary: false,
+};
+const TOGGLE_HIDDEN_OFF: ActionBtn = ActionBtn {
+    key: ".",
+    icon: T::ICON_GHOST,
+    label: "hidden",
+    color: T::OV1,
+    primary: false,
+};
+const TOGGLE_HIDDEN_ON: ActionBtn = ActionBtn {
+    key: ".",
+    icon: T::ICON_GHOST,
+    label: "hidden",
+    color: T::CYAN,
+    primary: true,
+};
 
 pub fn actions_for(
     row: Option<&LeftRow>,
@@ -549,23 +595,52 @@ pub fn actions_for(
         }
     }
     if row.is_session() {
-        &[NEW_SESSION, RENAME, DELETE]
+        if row.entry.hidden {
+            &[NEW_SESSION, UNHIDE_SESSION, RENAME, DELETE]
+        } else {
+            &[NEW_SESSION, HIDE_SESSION, RENAME, DELETE]
+        }
     } else {
         &[PEEK, DELETE]
     }
 }
 
+pub fn right_actions_for(
+    focus_col: FocusCol,
+    focused_pane: &str,
+    snapshot: &StatusSnapshot,
+) -> &'static [ActionBtn] {
+    if focus_col == FocusCol::Left && focused_pane == HUB_VIEW_SESSIONS {
+        if snapshot.show_hidden {
+            &[TOGGLE_HIDDEN_ON]
+        } else {
+            &[TOGGLE_HIDDEN_OFF]
+        }
+    } else {
+        &[]
+    }
+}
+
 pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
+    let tucked: std::collections::HashSet<&str> = snapshot
+        .entries
+        .iter()
+        .filter(|e| e.section == "session" && e.hidden && e.state != "open")
+        .map(|e| e.session.as_str())
+        .collect();
     snapshot.machines.iter().any(|(_, st)| st == "connecting")
         || snapshot.entries.iter().any(|e| {
             (e.section == "osc" && T::is_pulsing_state(&e.state))
                 || (e.section == "session"
-                    && e.status_counts
-                        .iter()
-                        .any(|(st, c)| *c > 0 && T::is_pulsing_state(st)))
+                    && (!tucked.contains(e.session.as_str()) || snapshot.show_hidden)
+                    && e.status_counts.iter().any(|(st, c)| {
+                        *c > 0
+                            && T::is_pulsing_state(st)
+                            && (!tucked.contains(e.session.as_str()) || st != "working")
+                    }))
         })
-        || snapshot
-            .session_panes
-            .values()
-            .any(|panes| panes.iter().any(|p| T::is_pulsing_state(&p.state)))
+        || snapshot.session_panes.iter().any(|(sess, panes)| {
+            (!tucked.contains(sess.as_str()) || snapshot.show_hidden)
+                && panes.iter().any(|p| T::is_pulsing_state(&p.state))
+        })
 }

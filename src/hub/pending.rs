@@ -166,6 +166,32 @@ fn apply_patch(snapshot: &mut StatusSnapshot, action: &HubAction) -> bool {
             }
             true
         }
+        HubAction::SetHidden { session, hidden } if !session.is_empty() => {
+            let mut changed = false;
+            for entry in &mut snapshot.entries {
+                if entry.section == "session" && entry.session == *session && entry.hidden != *hidden
+                {
+                    entry.hidden = *hidden;
+                    changed = true;
+                }
+            }
+            if *hidden {
+                let before = snapshot.entries.len();
+                snapshot.entries.retain(|e| {
+                    e.section != "osc"
+                        || e.session != *session
+                        || crate::protocol::hidden_osc_is_attention(&e.state, e.unseen)
+                });
+                if snapshot.entries.len() != before {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        HubAction::SetShowHidden { show_hidden } if snapshot.show_hidden != *show_hidden => {
+            snapshot.show_hidden = *show_hidden;
+            true
+        }
         _ => false,
     }
 }

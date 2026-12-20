@@ -238,6 +238,64 @@ class PreviewTests(unittest.TestCase):
             bridge.notify_hub_hidden(hub_win)
             cancel_timer.assert_called_once_with(777)
 
+    def test_hub_bridge_forwards_set_hidden_and_set_show_hidden_statelessly(
+        self,
+    ) -> None:
+        from herdr.common import encode_hub_reply_dcs
+        from herdr.hub_bridge import HubBridge
+
+        hub_win = SimpleNamespace(id=99, os_window_id=1)
+        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
+        windows.boss.window_id_map = {99: hub_win}
+        windows.boss.child_monitor.needs_write.return_value = True
+        windows.boss.all_tab_managers = []
+        hub.is_float_visible.return_value = True
+        hub.is_any_hub_visible.return_value = True
+        bridge = HubBridge(
+            windows,
+            hub,
+            client,
+            sessions,
+            on_bar_dirty=Mock(),
+            on_snapshot_counts=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+        bridge._ready_hub_wids.add(99)
+        self.assertFalse(hasattr(bridge, "show_hidden"))
+        self.assertFalse(hasattr(bridge, "_show_hidden"))
+
+        bridge.handle_hub_osc(
+            hub_win,
+            {
+                "action": "set_hidden",
+                "session": "vps:daemon",
+                "hidden": True,
+                "id": 7,
+            },
+        )
+        client.set_session_hidden_async.assert_called_once()
+        args, kwargs = client.set_session_hidden_async.call_args
+        self.assertEqual(args, ("vps", "daemon", True))
+        kwargs["on_reply"](True)
+        windows.boss.child_monitor.needs_write.assert_called_with(
+            99, encode_hub_reply_dcs(7, error=None)
+        )
+
+        bridge.handle_hub_osc(
+            hub_win,
+            {"action": "set_show_hidden", "show_hidden": True, "id": 8},
+        )
+        client.set_show_hidden_async.assert_called_once()
+        args2, kwargs2 = client.set_show_hidden_async.call_args
+        self.assertEqual(args2, (True,))
+        kwargs2["on_reply"](True)
+        windows.boss.child_monitor.needs_write.assert_called_with(
+            99, encode_hub_reply_dcs(8, error=None)
+        )
+        self.assertFalse(hasattr(bridge, "show_hidden"))
+        self.assertFalse(hasattr(bridge, "_show_hidden"))
+
     def test_peek_overlays_visible_hub_and_restores_float_spec_on_close(self) -> None:
         from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine

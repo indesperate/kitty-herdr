@@ -136,8 +136,12 @@ pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
+// 14. Hidden / Daemon session Ghost icon (U+1000A8, 2-cell cap-height Lucide icon).
+pub const VG_GHOST: char = '\u{1000A8}';
+pub const ICON_GHOST: &str = "\u{1000A8} ";
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_BTN_L_DONE as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_GHOST as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -717,6 +721,15 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #a6e3a142 / 1 #a6e3a100):M48 84 H100 V316 H48 Z|fill=nonzero,#a6e3a1:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
     );
 
+    // 14. Hidden / Daemon session Ghost icon (U+1000A8, Lucide 24x24 mapped to vb=0,0,100,145).
+    push_vg(
+        &mut out,
+        VG_GHOST as u32,
+        ICON_VB,
+        "contain",
+        "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M15 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z",
+    );
+
     out
 }
 
@@ -801,7 +814,7 @@ pub fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D
+        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8
     ) || crate::icons::is_vg_icon_cp(c)
 }
 
@@ -811,6 +824,15 @@ pub fn attach_icon(is_open: bool) -> (&'static str, Color) {
         (ICON_ATTACHED, GREEN)
     } else {
         (ICON_DETACHED, OV1)
+    }
+}
+
+/// 2-cell cap-height vector icon + color combining attachment (`GREEN` vs muted) and hidden Ghost role.
+pub fn session_icon(is_open: bool, is_hidden: bool) -> (&'static str, Color) {
+    match (is_hidden, is_open) {
+        (true, true) => (ICON_GHOST, GREEN),
+        (true, false) => (ICON_GHOST, SURFACE2),
+        (false, _) => attach_icon(is_open),
     }
 }
 
@@ -1568,6 +1590,18 @@ pub fn card_gutter(
     bg: Color,
     rail_ch: char,
 ) -> Vec<Span<'static>> {
+    card_gutter_dim(digit, is_sel, is_hov, section_focused, bg, rail_ch, false)
+}
+
+pub fn card_gutter_dim(
+    digit: Option<usize>,
+    is_sel: bool,
+    is_hov: bool,
+    section_focused: bool,
+    bg: Color,
+    rail_ch: char,
+    dim: bool,
+) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(2);
     if let Some((rc, bold)) = card_rail_color(is_sel, section_focused) {
         out.push(span_styled(rail_ch.to_string(), Some(rc), Some(bg), bold));
@@ -1578,12 +1612,19 @@ pub fn card_gutter(
         Some(d) => {
             let fg = if is_sel {
                 if section_focused { CYAN } else { TEXT }
+            } else if dim {
+                if is_hov { OV1 } else { SURFACE2 }
             } else if is_hov {
                 MAUVE
             } else {
                 blend(MAUVE, if section_focused { 0.72 } else { 0.44 })
             };
-            out.push(span_styled(format!("{d} "), Some(fg), Some(bg), true));
+            out.push(span_styled(
+                format!("{d} "),
+                Some(fg),
+                Some(bg),
+                !dim || is_sel,
+            ));
         }
         None => {
             out.push(span_styled("  ", None, Some(bg), false));
@@ -2275,11 +2316,20 @@ mod tests {
         assert_eq!(unsel_foc[1].style.bg, Some(TILE_BG));
         assert_eq!(unsel_foc[1].style.fg, Some(blend(MAUVE, 0.72)));
 
-        // Attached/detached 2-cell cap-height chain-link / split-link icons.
+        // Attached/detached/hidden-ghost 2-cell cap-height icons.
         assert_eq!(attach_icon(true), (ICON_ATTACHED, GREEN));
         assert_eq!(attach_icon(false), (ICON_DETACHED, OV1));
-        assert!(is_vg_wide_icon(VG_ATTACHED) && is_vg_wide_icon(VG_DETACHED));
+        assert_eq!(session_icon(true, false), (ICON_ATTACHED, GREEN));
+        assert_eq!(session_icon(false, false), (ICON_DETACHED, OV1));
+        assert_eq!(session_icon(true, true), (ICON_GHOST, GREEN));
+        assert_eq!(session_icon(false, true), (ICON_GHOST, SURFACE2));
+        assert!(
+            is_vg_wide_icon(VG_ATTACHED)
+                && is_vg_wide_icon(VG_DETACHED)
+                && is_vg_wide_icon(VG_GHOST)
+        );
         assert_eq!(icon_gap(ICON_ATTACHED), " ");
         assert_eq!(icon_gap(ICON_DETACHED), " ");
+        assert_eq!(icon_gap(ICON_GHOST), " ");
     }
 }

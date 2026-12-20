@@ -107,6 +107,13 @@ pub enum HubAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
+    SetHidden {
+        session: String,
+        hidden: bool,
+    },
+    SetShowHidden {
+        show_hidden: bool,
+    },
 }
 
 /// Outgoing Hub action envelope with optional request correlation `id`.
@@ -290,6 +297,15 @@ pub struct ToastMessage {
     pub duration_ms: u64,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Whether an OSC 7501 status record inside a hidden session should still surface in Inbox / Bar.
+pub fn hidden_osc_is_attention(state: &str, unseen: bool) -> bool {
+    state == "blocked" || (matches!(state, "error" | "done") && unseen)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StatusEntry {
@@ -310,6 +326,8 @@ pub struct StatusEntry {
     pub status_counts: Vec<(String, usize)>,
     pub status_since_ms: u64,
     pub unseen: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 impl StatusEntry {
@@ -358,6 +376,8 @@ pub struct StatusSnapshot {
     pub error: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub current_session: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_hidden: bool,
 }
 
 pub fn now_epoch_ms() -> u64 {

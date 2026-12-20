@@ -1,7 +1,7 @@
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
     MachineItem, Mode, PromptKind, PromptState, actions_for, build_left_rows, build_machine_items,
-    has_animated_entries, other_left_pane,
+    has_animated_entries, other_left_pane, right_actions_for, tucked_hidden_count,
 };
 use crate::hub::pending::{PendingChanges, resulting_session};
 use crate::hub::tiles::{Dir, Tile, spatial_move};
@@ -405,10 +405,15 @@ impl HubController {
     }
 
     fn default_row(&self, pane: &'static str) -> Option<&LeftRow> {
-        self.rows
-            .iter()
-            .find(|r| r.pane == pane)
-            .or_else(|| self.rows.first())
+        if let Some(found) = self.rows.iter().find(|r| r.pane == pane) {
+            return Some(found);
+        }
+        if pane == HUB_VIEW_SESSIONS
+            && tucked_hidden_count(&self.snapshot, &self.active_machine) > 0
+        {
+            return None;
+        }
+        self.rows.first()
     }
 
     fn reset_detail(&mut self) {
@@ -512,6 +517,22 @@ impl HubController {
         let norm = normalize_hub_view(target_pane);
         let mut rows = self.rows.iter().filter(|r| r.pane == norm);
         let Some(first) = rows.next() else {
+            if norm == HUB_VIEW_SESSIONS
+                && tucked_hidden_count(&self.snapshot, &self.active_machine) > 0
+            {
+                let changed = self.focused_pane != norm
+                    || self.focus_col != FocusCol::Left
+                    || !self.selected_key.is_empty()
+                    || !self.peek_tile_key.is_empty();
+                self.reset_detail();
+                self.selected_key.clear();
+                if self.focused_pane != norm {
+                    self.focused_pane = norm;
+                    self.emit_action(HubAction::SetView { view: norm });
+                }
+                self.clear_hover();
+                return changed;
+            }
             if self.focus_col == FocusCol::Left && self.peek_tile_key.is_empty() {
                 return false;
             }
@@ -532,7 +553,7 @@ impl HubController {
     }
 
     pub fn move_left(&mut self, delta: isize) -> bool {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() || self.selected_key.is_empty() {
             return false;
         }
         let idx = self
@@ -597,11 +618,16 @@ impl HubController {
         }
 
         self.reset_detail();
+        let target_pane = if shown || pane_changed {
+            self.preferred_pane
+        } else {
+            self.focused_pane
+        };
         let current = &self.snapshot.current_session;
         let chosen = if shown && !current.is_empty() {
             self.rows
                 .iter()
-                .find(|r| r.pane == self.preferred_pane && &r.entry.session == current)
+                .find(|r| r.pane == target_pane && &r.entry.session == current)
         } else {
             select
                 .as_ref()
@@ -610,9 +636,9 @@ impl HubController {
         let chosen = chosen
             .or_else(|| {
                 self.current_row()
-                    .filter(|r| !pane_changed && r.pane == self.preferred_pane)
+                    .filter(|r| !pane_changed && r.pane == target_pane)
             })
-            .or_else(|| self.default_row(self.preferred_pane));
+            .or_else(|| self.default_row(target_pane));
         self.selected_key = chosen.map(|r| r.key.clone()).unwrap_or_default();
         self.sync_focused_pane();
     }
@@ -881,12 +907,21 @@ impl HubController {
 
     pub fn trigger_action(&mut self, key: &str) -> bool {
         let row = self.current_row().cloned();
-        if key != "↵"
-            && !actions_for(row.as_ref(), self.focus_col, &self.snapshot)
+        let allowed = key == "↵"
+            || actions_for(row.as_ref(), self.focus_col, &self.snapshot)
                 .iter()
                 .any(|a| a.key == key)
-        {
+            || right_actions_for(self.focus_col, self.focused_pane, &self.snapshot)
+                .iter()
+                .any(|a| a.key == key);
+        if !allowed {
             return false;
+        }
+
+        if key == "." {
+            let next = !self.snapshot.show_hidden;
+            self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
+            return true;
         }
 
         if key == "a" && self.focus_col != FocusCol::Panes {
@@ -965,6 +1000,26 @@ impl HubController {
                     note,
                 );
                 true
+            }
+            "H" => {
+                if row.is_session() {
+                    let next = !row.entry.hidden;
+                    let (_, short) = split_session_display(&row.entry.session);
+                    let note = if next {
+                        format!("hid {short}")
+                    } else {
+                        format!("unhid {short}")
+                    };
+                    self.run_action(
+                        HubAction::SetHidden {
+                            session: row.entry.session,
+                            hidden: next,
+                        },
+                        note,
+                    );
+                    return true;
+                }
+                false
             }
             "r" => {
                 if row.is_session() {
@@ -1196,6 +1251,8 @@ impl HubController {
                     false
                 }
                 'a' => self.trigger_action("a"),
+                'H' => self.trigger_action("H"),
+                '.' => self.trigger_action("."),
                 'p' => self.trigger_action("p"),
                 'r' => self.trigger_action("r"),
                 'x' => self.trigger_action("x"),
@@ -1473,6 +1530,18 @@ impl HubController {
                 self.clear_toast();
                 return true;
             }
+            if self.hit_map.hidden_toggle.is_some_and(|r| r.contains(pos)) {
+                self.focus_col = FocusCol::Left;
+                if self.focused_pane != HUB_VIEW_SESSIONS {
+                    self.focused_pane = HUB_VIEW_SESSIONS;
+                    self.emit_action(HubAction::SetView {
+                        view: HUB_VIEW_SESSIONS,
+                    });
+                }
+                let next = !self.snapshot.show_hidden;
+                self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
+                return true;
+            }
             if !hit.button.is_empty() {
                 return self.trigger_action(hit.button);
             }
@@ -1649,6 +1718,7 @@ mod tests {
             machines: vec![("vps".into(), "connected".into())],
             error: String::new(),
             current_session: "dev".into(),
+            ..Default::default()
         };
         SnapshotMessage {
             snapshot,
@@ -2843,5 +2913,161 @@ mod tests {
         assert!(ctrl2.select_machine(""));
         assert_eq!(ctrl2.focused_pane, HUB_VIEW_INBOX);
         assert_eq!(ctrl2.selected_key, "osc:10:");
+    }
+
+    #[test]
+    fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
+        let mut snap = sample_snapshot(true, Some("sessions"));
+        // Add an open hidden session (`logs`) and a detached hidden session (`worker`).
+        snap.snapshot.entries.push(StatusEntry {
+            key: "session:logs".into(),
+            section: "session".into(),
+            state: "open".into(),
+            session: "logs".into(),
+            hidden: true,
+            ..Default::default()
+        });
+        snap.snapshot.entries.push(StatusEntry {
+            key: "session:worker".into(),
+            section: "session".into(),
+            state: "detached".into(),
+            session: "worker".into(),
+            hidden: true,
+            ..Default::default()
+        });
+
+        let mut ctrl = HubController::new("sessions");
+        assert!(ctrl.apply_snapshot(snap));
+        render_and_commit(&mut ctrl, 120, 24);
+
+        // 1. When show_hidden == false, open hidden `logs` stays visible while detached `worker` is tucked.
+        let session_names: Vec<&str> = ctrl
+            .rows
+            .iter()
+            .filter(|r| r.is_session())
+            .map(|r| r.entry.session.as_str())
+            .collect();
+        assert_eq!(session_names, vec!["dev", "logs"]);
+
+        // 2. Pressing `H` on open session `dev` is Tag Only: emits SetHidden(true), keeps `dev` open & visible.
+        assert_eq!(ctrl.selected_key, "session:dev");
+        ctrl.take_actions();
+        assert!(ctrl.handle_char('H'));
+        let acts = ctrl.take_actions();
+        assert_eq!(acts.len(), 1);
+        let hide_req_id = acts[0].id;
+        assert_eq!(
+            acts[0].action,
+            HubAction::SetHidden {
+                session: "dev".into(),
+                hidden: true,
+            }
+        );
+        assert!(
+            ctrl.rows
+                .iter()
+                .any(|r| r.key == "session:dev" && r.entry.hidden && r.entry.state == "open")
+        );
+
+        // 3. Pressing `.` in Sessions emits SetShowHidden(true) and reveals tucked `worker` in 0 ms.
+        assert!(ctrl.handle_char('.'));
+        let acts = ctrl.take_actions();
+        assert_eq!(acts.len(), 1);
+        let dot_req_id = acts[0].id;
+        assert_eq!(
+            acts[0].action,
+            HubAction::SetShowHidden { show_hidden: true }
+        );
+        assert!(ctrl.snapshot.show_hidden);
+        assert!(ctrl.rows.iter().any(|r| r.key == "session:worker"));
+
+        // Settle pending RPC replies, then re-open Hub (`shown: true`) with daemon-owned `show_hidden: true`.
+        ctrl.apply_reply(ReplyMessage {
+            id: hide_req_id,
+            error: None,
+        });
+        ctrl.apply_reply(ReplyMessage {
+            id: dot_req_id,
+            error: None,
+        });
+        let mut reopen = sample_snapshot(true, Some("sessions"));
+        reopen.snapshot.show_hidden = true;
+        reopen.snapshot.entries.push(StatusEntry {
+            key: "session:worker".into(),
+            section: "session".into(),
+            state: "detached".into(),
+            session: "worker".into(),
+            hidden: true,
+            ..Default::default()
+        });
+        assert!(ctrl.apply_snapshot(reopen));
+        assert!(ctrl.snapshot.show_hidden);
+        assert!(ctrl.rows.iter().any(|r| r.key == "session:worker"));
+        render_and_commit(&mut ctrl, 120, 24);
+
+        // 5. `.` is strictly scoped to Left + Sessions: no-op in Inbox, Panes, and Peek.
+        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
+        ctrl.take_actions();
+        assert!(!ctrl.handle_char('.'));
+        assert!(ctrl.take_actions().is_empty());
+
+        assert!(ctrl.focus_section(HUB_VIEW_SESSIONS));
+        assert_eq!(ctrl.selected_key, "session:dev");
+        render_and_commit(&mut ctrl, 120, 24);
+        ctrl.take_actions();
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
+        assert!(!ctrl.handle_char('.'));
+        assert!(ctrl.handle_char('l'));
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Peek);
+        assert!(!ctrl.handle_char('.'));
+        assert!(ctrl.take_actions().is_empty());
+
+        // 6. Clicking the Sessions top-border `[👻 N]` indicator focuses Sessions and toggles show_hidden.
+        let toggle_rect = ctrl
+            .hit_map
+            .hidden_toggle
+            .expect("expected top-border hidden_toggle rect");
+        assert!(ctrl.handle_click(toggle_rect.x, toggle_rect.y, false));
+        assert_eq!(ctrl.focus_col, FocusCol::Left);
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(!ctrl.snapshot.show_hidden);
+        let toggle_acts = ctrl.take_actions();
+        let last_act = toggle_acts.last().unwrap();
+        assert_eq!(
+            last_act.action,
+            HubAction::SetShowHidden { show_hidden: false }
+        );
+        ctrl.apply_reply(ReplyMessage {
+            id: last_act.id,
+            error: None,
+        });
+
+        // 7. All-hidden host (0 visible sessions, 0 inbox items): Sessions keeps focus and `.` reveals them!
+        let all_hidden = SnapshotMessage {
+            snapshot: StatusSnapshot {
+                entries: vec![StatusEntry {
+                    key: "session:daemon1".into(),
+                    section: "session".into(),
+                    state: "detached".into(),
+                    session: "daemon1".into(),
+                    hidden: true,
+                    ..Default::default()
+                }],
+                show_hidden: false,
+                ..Default::default()
+            },
+            shown: true,
+            view: Some("sessions".into()),
+        };
+        assert!(ctrl.apply_snapshot(all_hidden));
+        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+        assert!(ctrl.rows.is_empty());
+        ctrl.take_actions();
+        assert!(ctrl.handle_char('.'));
+        assert!(ctrl.snapshot.show_hidden);
+        assert_eq!(ctrl.rows.len(), 1);
+        assert_eq!(ctrl.selected_key, "session:daemon1");
     }
 }
