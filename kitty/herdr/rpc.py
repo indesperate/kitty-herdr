@@ -428,6 +428,55 @@ class HerdrClient:
             timeout=eff_timeout,
         )
 
+    def stat_remote_async(
+        self,
+        machine: str,
+        path: str,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float = 12.0,
+    ) -> int:
+        return self.transport.request_async(
+            "stat_remote",
+            {"machine": machine, "path": path},
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=timeout,
+        )
+
+    def get_file_async(
+        self,
+        machine: str,
+        path: str,
+        *,
+        dest: str = "",
+        open_temp: bool = False,
+        expected_kind: str | None = None,
+        expected_size: int | None = None,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        eff_timeout = 3600.0 if timeout is None else timeout
+        payload: dict[str, Any] = {
+            "machine": machine,
+            "path": path,
+            "dest": dest,
+            "open_temp": bool(open_temp),
+        }
+        if expected_kind:
+            payload["expected_kind"] = expected_kind
+        if expected_size is not None:
+            payload["expected_size"] = int(expected_size)
+        return self.transport.request_async(
+            "get_file",
+            payload,
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=eff_timeout,
+        )
+
     def set_pending_recovery(self, pending: bool) -> None:
         self.transport.notify("set_pending_recovery", {"pending": pending})
 

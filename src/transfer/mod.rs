@@ -6,7 +6,7 @@ use std::io;
 use std::time::Instant;
 
 pub fn is_active_phase(phase: &str) -> bool {
-    matches!(phase, "uploading" | "finalizing")
+    matches!(phase, "uploading" | "downloading" | "finalizing")
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -43,7 +43,7 @@ pub fn transfer_percent(state: &TransferMessage) -> Option<i64> {
     match state.phase.as_str() {
         "done" => Some(100),
         "finalizing" => Some(99),
-        "uploading" => {
+        "uploading" | "downloading" => {
             if state.bytes_total == 0 {
                 return None;
             }
@@ -334,10 +334,11 @@ fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
 }
 
 fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
+    let total_bytes = state.bytes_total.max(state.bytes_sent);
     if state.files_total > 1 {
         let count = format!("{} items", state.files_total);
-        if state.bytes_total > 0 {
-            let full = format!("100% · {} · {count}", format_bytes(state.bytes_total));
+        if total_bytes > 0 {
+            let full = format!("100% · {} · {count}", format_bytes(total_bytes));
             if T::display_width(&full) <= max_w {
                 return full;
             }
@@ -347,8 +348,8 @@ fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
             return with_count;
         }
     }
-    if state.bytes_total > 0 {
-        let sized = format!("100% · {}", format_bytes(state.bytes_total));
+    if total_bytes > 0 {
+        let sized = format!("100% · {}", format_bytes(total_bytes));
         if T::display_width(&sized) <= max_w {
             return sized;
         }
@@ -407,7 +408,7 @@ fn build_body_spans(
         "error" => {
             let msg = collapse_ws(&state.message);
             let text = if msg.is_empty() {
-                "Upload failed"
+                "Transfer failed"
             } else {
                 msg.as_str()
             };
@@ -443,11 +444,25 @@ fn build_body_spans(
                 spans.push(T::span_styled(stats, Some(T::SUB1), inner_bg, false));
                 spans
             } else {
-                let dest = collapse_ws(&state.dest);
-                let text = if !dest.is_empty() {
-                    format!("→ {}", truncate_left_path(&dest, content_w.saturating_sub(2)))
+                let text = if state.bytes_sent > 0 {
+                    if state.speed_bps > 0 {
+                        format!(
+                            "{} · {}/s",
+                            format_bytes(state.bytes_sent),
+                            format_bytes(state.speed_bps)
+                        )
+                    } else {
+                        format_bytes(state.bytes_sent)
+                    }
                 } else {
-                    "Uploading…".to_owned()
+                    let dest = collapse_ws(&state.dest);
+                    if !dest.is_empty() {
+                        format!("→ {}", truncate_left_path(&dest, content_w.saturating_sub(2)))
+                    } else if state.phase == "downloading" {
+                        "Downloading…".to_owned()
+                    } else {
+                        "Uploading…".to_owned()
+                    }
                 };
                 vec![T::span_styled(
                     T::truncate(&text, content_w),

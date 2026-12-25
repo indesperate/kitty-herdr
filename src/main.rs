@@ -7,6 +7,7 @@ mod icons;
 mod install;
 mod launch_pane;
 mod protocol;
+mod remote_file;
 mod session;
 mod terminal;
 mod theme;
@@ -43,6 +44,8 @@ enum Command {
     Toast,
     /// Run the compact per-pane floating file transfer progress card.
     Transfer,
+    /// Run the floating per-pane remote file/folder action & save-path prompt card.
+    RemoteFile,
     /// Run the Boss sidecar daemon owning the framed herdr-core socket, store, and snapshot engine.
     Daemon {
         /// Override herdr-core Unix socket path (used for testing).
@@ -89,6 +92,7 @@ fn main() -> io::Result<()> {
         }
         Command::Toast => toast::run(),
         Command::Transfer => transfer::run(),
+        Command::RemoteFile => remote_file::run(),
         Command::Daemon {
             socket,
             notify_sock,

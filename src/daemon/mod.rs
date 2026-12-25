@@ -1,4 +1,5 @@
 pub mod events;
+pub mod get;
 mod ops;
 pub mod plan;
 pub mod put;
@@ -121,6 +122,16 @@ pub(super) struct BossRequest {
     pub(super) hidden: bool,
     #[serde(default)]
     pub(super) show_hidden: bool,
+    #[serde(default)]
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) dest: String,
+    #[serde(default)]
+    pub(super) open_temp: bool,
+    #[serde(default)]
+    pub(super) expected_kind: Option<String>,
+    #[serde(default)]
+    pub(super) expected_size: Option<u64>,
 }
 
 impl BossRequest {
@@ -128,7 +139,7 @@ impl BossRequest {
         self.timeout_ms
             .map(Duration::from_millis)
             .unwrap_or_else(|| {
-                if self.op == "put_files" {
+                if matches!(self.op.as_str(), "put_files" | "get_file") {
                     SSH_TRANSFER_TIMEOUT
                 } else {
                     DEFAULT_CALL_TIMEOUT

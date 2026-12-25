@@ -62,9 +62,35 @@ Transfer progress is rendered by a dedicated 3-row Kitty `--type=float-window` (
 | `error` / refusal | Static `RED` border + reason text (`0 FPS`) | Auto-closes after `4.0 s`; left-click or right-click dismisses immediately |
 | Target pane closed mid-upload | Cancels in-flight daemon upload and closes float immediately | Immediate |
 
-## 4. Wire Protocol
+## 4. Click-to-Download (`file://` Hyperlinks — `kitty-herdr remote-file`)
 
-- **Daemon → Boss (`NDJSON`)**: `{"event":"transfer_progress","req_id":...,"phase":"uploading"|"finalizing","label":...,"route":"ssh"|"hc","dest":...,"ephemeral":bool,"bytes_sent":u64,"bytes_total":u64,"speed_bps":u64,"files_done":usize,"files_total":usize}` (throttled to ~10 Hz plus immediate start/item/finalizing edges).
+Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces Kitty's built-in `remote_file` kitten with our Catppuccin Glass Minimal floating UI (`src/remote_file/mod.rs`, `kitty/herdr/remote_file.py`) and hybrid daemon backend (`src/daemon/get.rs`).
+
+### Click Flow & Actions
+
+1. **Instant Click-Anchored Popover**: Captures the exact clicked cell via `window.current_mouse_position()` (falling back to cursor), opens a 4-row focusable `--type=float-window` (`kitty-herdr remote-file`) anchored directly underneath the link (auto-flipping above near the bottom edge), and probes the remote path via `stat_remote` (`O(1)` `stat` for files + 1 s bounded `du` for folders).
+2. **Action Set by Remote Kind**:
+   - **Remote file**: **`o Open`** (downloads to a private `0700` temp dir `kitty-herdr-open-*`, opens with Kitty's `open_url_with` / OS default app, cleaned up via `boss.atexit.rmtree`) and **`s Save`**.
+   - **Remote folder**: **`s Save`** only.
+   - Clicking outside the float or pressing `Esc` cancels cleanly and restores focus to the terminal pane.
+3. **Catppuccin Floating Save Path Prompt (No OS Dialog)**:
+   - Pressing `s` (or clicking `Save`) switches the float **in-place** to an editable path input prefilled with `<last-used-dir or ~/Downloads>/<name>` (abbreviated with `~`).
+   - Supports full readline-style editing (`Ctrl+A`/`E`/`U`/`W`, bracketed paste), **`Tab` local filesystem path completion** (longest common prefix + candidate cycling), and live collision preview (`Exists → name-2.ext`).
+   - Remembers the last chosen directory in `$XDG_CACHE_HOME/kitty-herdr/download-dir.txt`.
+4. **Download Progress & Transport**:
+   - **SSH machines (`!via && !network`)**:
+     - **Files (any size)**: Streams raw bytes via `ssh` (`ControlMaster=auto`) into local `<dir>/.herdr-part-<hex>`, checks exact byte count on EOF, and publishes atomically with collision-safe `-2` naming.
+     - **Folders (any size)**: Streams remote `tar -C "$p" -cf - .` through the daemon byte counter into local `tar -C <dir>/.herdr-dir-<hex> -xf -`, moving atomically into place (collision-safe `-2`) only after both `ssh` and `tar` exit `0`.
+   - **Non-SSH machines (`via` / Herdr Network)**:
+     - **Files `<= 8 MiB`**: Downloaded as raw binary via `herdr-core` `machine.exec` (`cat` with explicit `8 MiB` + `truncated` guards).
+     - **Files `> 8 MiB` and folders**: Refused cleanly right inside the action card (*requires SSH machine*).
+   - **Progress UI**: Reuses the exact same non-focusable 3-row `kitty-herdr transfer` float anchored at the click cell (`Open` stays quiet under `1 MiB` / `500 ms`; `Save` opens immediately and settles to static `GREEN` `100% · <size>` for `1.2 s`). Clicking `×` or right-clicking cancels `ssh`/`tar` immediately and removes `.herdr-part-*` / `.herdr-dir-*`.
+
+## 5. Wire Protocol
+
+- **Daemon → Boss (`NDJSON`)**: `{"event":"transfer_progress","req_id":...,"phase":"uploading"|"downloading"|"finalizing","label":...,"route":"ssh"|"hc","dest":...,"ephemeral":bool,"bytes_sent":u64,"bytes_total":u64,"speed_bps":u64,"files_done":usize,"files_total":usize}` (throttled to ~10 Hz plus immediate start/item/finalizing edges).
 - **Boss → `kitty-herdr transfer` (`DCS @kitty-cmd`)**: `{"herdr":"transfer", ...}` (`BossMessage::Transfer(TransferMessage)`) and `{"herdr":"hidden"}` (`BossMessage::Hidden`).
 - **`kitty-herdr transfer` → Boss (`OSC 1337 SetUserVar=hc_act`)**: `transfer_ready`, `cancel_transfer`, `dismiss_transfer`.
-- **Boss → Daemon (`NDJSON`)**: `put_files` (`addr`, `paths`, `cwd`, `unlink_after`, `stage_only`) and `cancel` (`target_id`).
+- **Boss → `kitty-herdr remote-file` (`DCS @kitty-cmd`)**: `{"herdr":"remote_file", ...}` (`BossMessage::RemoteFile(RemoteFileMessage)`).
+- **`kitty-herdr remote-file` → Boss (`OSC 1337 SetUserVar=hc_act`)**: `remote_file_ready`, `remote_file_open`, `remote_file_save`, `remote_file_cancel`.
+- **Boss → Daemon (`NDJSON`)**: `put_files` (`addr`, `paths`, `cwd`, `unlink_after`, `stage_only`), `stat_remote` (`machine`, `path`), `get_file` (`machine`, `path`, `dest`, `open_temp`, `expected_kind`, `expected_size`), and `cancel` (`target_id`).

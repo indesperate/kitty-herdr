@@ -8,6 +8,7 @@ use crate::daemon::plan::{
     collect_startup_candidates, pick_host_replacement, pick_new_session_name,
     rank_best_startup_candidate, single_created_session_plan,
 };
+use crate::daemon::get::{GetFileParams, get_file, stat_remote};
 use crate::daemon::put::put_files;
 use crate::daemon::snapshot::{
     OpenWinInfo, SnapshotInputs, build_status_snapshot, tab_info_from_snap,
@@ -1082,6 +1083,24 @@ pub(super) async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<V
                 req.cwd.as_deref(),
                 req.unlink_after,
                 req.stage_only,
+            )
+            .await
+        }
+        "stat_remote" => {
+            stat_remote(&shared, req.machine.as_deref().unwrap_or(""), &req.path).await
+        }
+        "get_file" => {
+            get_file(
+                &shared,
+                GetFileParams {
+                    req_id: req.id.unwrap_or(0),
+                    machine: req.machine.as_deref().unwrap_or(""),
+                    remote_path: &req.path,
+                    dest: &req.dest,
+                    open_temp: req.open_temp,
+                    expected_kind: req.expected_kind.as_deref(),
+                    expected_size: req.expected_size,
+                },
             )
             .await
         }

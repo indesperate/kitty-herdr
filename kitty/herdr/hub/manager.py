@@ -11,6 +11,7 @@ from ..common import (
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
+    USER_VAR_HC_REMOTE_FILE,
     USER_VAR_HC_TOAST,
     USER_VAR_HC_TRANSFER,
     find_hc_binary,
@@ -46,28 +47,72 @@ _TOAST_FLOAT_SPEC = (
 _TRANSFER_FLOAT_WIDTH = 46
 _TRANSFER_FLOAT_MIN_WIDTH = 24
 _TRANSFER_FLOAT_HEIGHT = 3
+_REMOTE_FILE_FLOAT_WIDTH = 54
+_REMOTE_FILE_FLOAT_MIN_WIDTH = 30
+_REMOTE_FILE_FLOAT_HEIGHT = 4
 
 
-def compute_transfer_float_spec(target_window: Any) -> str:
-    """Compute a per-pane float-window spec placed under the cursor (auto-flipping above near bottom)."""
+def _compute_pane_float_spec(
+    target_window: Any,
+    *,
+    anchor_cell: tuple[int, int] | None,
+    max_width: int,
+    min_width: int,
+    max_height: int,
+    focusable: bool,
+) -> str:
     screen = getattr(target_window, "screen", None)
     cols = max(1, int(getattr(screen, "columns", 80) or 80))
     rows = max(1, int(getattr(screen, "lines", 24) or 24))
-    cursor = getattr(screen, "cursor", None)
-    cx = max(0, min(cols - 1, int(getattr(cursor, "x", 0) or 0)))
-    cy = max(0, min(rows - 1, int(getattr(cursor, "y", 0) or 0)))
+    if anchor_cell is not None:
+        raw_x, raw_y = anchor_cell
+    else:
+        cursor = getattr(screen, "cursor", None)
+        raw_x = int(getattr(cursor, "x", 0) or 0)
+        raw_y = int(getattr(cursor, "y", 0) or 0)
+    cx = max(0, min(cols - 1, int(raw_x)))
+    cy = max(0, min(rows - 1, int(raw_y)))
 
-    height = min(_TRANSFER_FLOAT_HEIGHT, rows)
-    width = min(_TRANSFER_FLOAT_WIDTH, max(_TRANSFER_FLOAT_MIN_WIDTH, cols - 2), cols)
+    height = min(max_height, rows)
+    width = min(max_width, max(min_width, cols - 2), cols)
 
     if cy + 1 + height <= rows:
         y = cy + 1
     else:
         y = max(0, cy - height)
     x = max(0, min(cx, cols - width))
+    focus_flag = "yes" if focusable else "no"
     return (
         f"size={width}x{height} anchor=top-left offset={x},{y} "
-        f"focusable=no {_GLASS_FLOAT_CHROME}"
+        f"focusable={focus_flag} {_GLASS_FLOAT_CHROME}"
+    )
+
+
+def compute_transfer_float_spec(
+    target_window: Any, *, anchor_cell: tuple[int, int] | None = None
+) -> str:
+    """Compute a per-pane transfer float-window spec placed under the cursor/click (auto-flipping above near bottom)."""
+    return _compute_pane_float_spec(
+        target_window,
+        anchor_cell=anchor_cell,
+        max_width=_TRANSFER_FLOAT_WIDTH,
+        min_width=_TRANSFER_FLOAT_MIN_WIDTH,
+        max_height=_TRANSFER_FLOAT_HEIGHT,
+        focusable=False,
+    )
+
+
+def compute_remote_file_float_spec(
+    target_window: Any, *, anchor_cell: tuple[int, int] | None = None
+) -> str:
+    """Compute a focusable per-pane remote-file action/prompt float-window spec anchored at click/cursor."""
+    return _compute_pane_float_spec(
+        target_window,
+        anchor_cell=anchor_cell,
+        max_width=_REMOTE_FILE_FLOAT_WIDTH,
+        min_width=_REMOTE_FILE_FLOAT_MIN_WIDTH,
+        max_height=_REMOTE_FILE_FLOAT_HEIGHT,
+        focusable=True,
     )
 
 
@@ -76,7 +121,7 @@ def _zero_border() -> int:
 
 
 class HubWindowManager:
-    """Manages native Kitty float-os-window Hub, Toast, transfer floats, top dock bars, and Peek overlays."""
+    """Manages native Kitty float-os-window Hub, Toast, transfer/remote-file floats, top dock bars, and Peek overlays."""
 
     def __init__(
         self,
@@ -117,10 +162,15 @@ class HubWindowManager:
     def is_transfer_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_TRANSFER))
 
-    def transfer_req_id(self, window: Any) -> int | None:
+    def is_remote_file_window(self, window: Any) -> bool:
+        return window is not None and bool(
+            window.user_vars.get(USER_VAR_HC_REMOTE_FILE)
+        )
+
+    def _positive_int_var(self, window: Any, key: str) -> int | None:
         if window is None:
             return None
-        raw = window.user_vars.get(USER_VAR_HC_TRANSFER)
+        raw = window.user_vars.get(key)
         if not raw:
             return None
         try:
@@ -129,6 +179,12 @@ class HubWindowManager:
             return None
         return val if val > 0 else None
 
+    def transfer_req_id(self, window: Any) -> int | None:
+        return self._positive_int_var(window, USER_VAR_HC_TRANSFER)
+
+    def remote_file_req_id(self, window: Any) -> int | None:
+        return self._positive_int_var(window, USER_VAR_HC_REMOTE_FILE)
+
     def is_float_window(self, window: Any) -> bool:
         return (
             self.is_hub_window(window)
@@ -136,6 +192,7 @@ class HubWindowManager:
             or self.is_peek_window(window)
             or self.is_toast_window(window)
             or self.is_transfer_window(window)
+            or self.is_remote_file_window(window)
         )
 
     def find_float_in_tm(self, tm: Any) -> Any:
@@ -310,24 +367,32 @@ class HubWindowManager:
                 hid = True
         return hid
 
-    def open_transfer_float_for_window(self, target_window: Any, req_id: int) -> Any:
-        """Open a non-focusable float-window attached to `target_window` positioned under its cursor."""
+    def _open_pane_float(
+        self,
+        target_window: Any,
+        *,
+        spec: str,
+        user_var: str,
+        req_id: int,
+        subcmd: str,
+        keep_focus: bool,
+    ) -> Any:
         if target_window is None or getattr(target_window, "destroyed", False):
             return None
         tab = target_window.tabref()
         if tab is None:
             return None
-        spec = compute_transfer_float_spec(target_window)
         launch_args = [
             "--type=float-window",
             f"--next-to=id:{int(target_window.id)}",
             f"--float-spec={spec}",
-            "--keep-focus",
             "--spacing=padding=0",
             "--spacing=margin=0",
-            f"--var={USER_VAR_HC_TRANSFER}={int(req_id)}",
+            f"--var={user_var}={int(req_id)}",
             f"--cwd={HOME}",
         ]
+        if keep_focus:
+            launch_args.insert(3, "--keep-focus")
         try:
             launch_mod = importlib.import_module("kitty.launch")
             ui_bin = find_ui_binary()
@@ -335,16 +400,56 @@ class HubWindowManager:
             return launch_mod.launch(
                 self.boss,
                 opts,
-                [ui_bin, "transfer"],
+                [ui_bin, subcmd],
                 target_tab=tab,
                 force_target_tab=True,
                 use_launch_wrapper=False,
             )
         except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
-            log_kitty_error(f"herdr transfer float launch failed: {exc}")
+            log_kitty_error(f"herdr {subcmd} float launch failed: {exc}")
             return None
 
+    def open_transfer_float_for_window(
+        self,
+        target_window: Any,
+        req_id: int,
+        *,
+        anchor_cell: tuple[int, int] | None = None,
+    ) -> Any:
+        """Open a non-focusable float-window attached to `target_window` positioned under its cursor/click."""
+        return self._open_pane_float(
+            target_window,
+            spec=compute_transfer_float_spec(target_window, anchor_cell=anchor_cell),
+            user_var=USER_VAR_HC_TRANSFER,
+            req_id=req_id,
+            subcmd="transfer",
+            keep_focus=True,
+        )
+
     def close_transfer_float(self, float_win: Any) -> None:
+        if float_win is None or getattr(float_win, "destroyed", False):
+            return
+        with suppress(*RECOVERABLE_ERRORS, AttributeError):
+            self.boss.mark_window_for_close(float_win)
+
+    def open_remote_file_float_for_window(
+        self,
+        target_window: Any,
+        req_id: int,
+        *,
+        anchor_cell: tuple[int, int] | None = None,
+    ) -> Any:
+        """Open a focusable per-pane remote-file action/save-path float anchored at click/cursor."""
+        return self._open_pane_float(
+            target_window,
+            spec=compute_remote_file_float_spec(target_window, anchor_cell=anchor_cell),
+            user_var=USER_VAR_HC_REMOTE_FILE,
+            req_id=req_id,
+            subcmd="remote-file",
+            keep_focus=False,
+        )
+
+    def close_remote_file_float(self, float_win: Any) -> None:
         if float_win is None or getattr(float_win, "destroyed", False):
             return
         with suppress(*RECOVERABLE_ERRORS, AttributeError):

@@ -1737,6 +1737,33 @@ def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
                         ).encode(),
                     )
                     return
+                if method == "machine.exec":
+                    argv = params.get("argv") or []
+                    proc = subprocess.run(argv, capture_output=True, check=False)
+                    max_out = 8 * 1024 * 1024
+                    truncated = len(proc.stdout) > max_out
+                    stdout = proc.stdout[:max_out]
+                    self._send(
+                        conn,
+                        0,
+                        0,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "code": proc.returncode,
+                                    "signal": None,
+                                    "stdout": base64.b64encode(stdout).decode("ascii"),
+                                    "stderr": base64.b64encode(proc.stderr).decode("ascii"),
+                                    "truncated": truncated,
+                                    "timed_out": False,
+                                    "ms": 5,
+                                },
+                            }
+                        ).encode(),
+                    )
+                    return
                 super()._handle_rpc(conn, req)
 
         srv = _TransferServer(sock)
@@ -1784,6 +1811,43 @@ def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
                     fake_boss.pump_main_loop(0.05)
                 assert not errs, f"put_files failed: {errs!r}"
                 return out
+
+            def _run_stat(machine: str, path: str) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                errs: list[Exception] = []
+                client.stat_remote_async(
+                    machine, path, on_reply=out.update, on_error=errs.append
+                )
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl and not out and not errs:
+                    fake_boss.pump_main_loop(0.05)
+                assert not errs, f"stat_remote failed: {errs!r}"
+                return out
+
+            def _run_get(
+                machine: str,
+                path: str,
+                *,
+                dest: str = "",
+                open_temp: bool = False,
+                expect_err: bool = False,
+            ) -> tuple[dict[str, Any], list[Exception]]:
+                out: dict[str, Any] = {}
+                errs: list[Exception] = []
+                client.get_file_async(
+                    machine,
+                    path,
+                    dest=dest,
+                    open_temp=open_temp,
+                    on_reply=out.update,
+                    on_error=errs.append,
+                )
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl and not out and not errs:
+                    fake_boss.pump_main_loop(0.05)
+                if not expect_err:
+                    assert not errs, f"get_file failed: {errs!r}"
+                return out, errs
 
             # 1. Large (> 8 MiB) real file over SSH -> lands in CWD, emits progress, collision-safe.
             big_file = td / "big.bin"
@@ -1841,6 +1905,85 @@ def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
             refused_names = {r["name"]: r["reason"] for r in res_via["refused"]}
             assert "big.bin" in refused_names and "SSH" in refused_names["big.bin"]
             assert "my folder" in refused_names and "SSH" in refused_names["my folder"]
+
+            # 5. Click-to-download: stat_remote + get_file (SSH 9 MiB file, open_temp, SSH folder tar,
+            #    collision-safe local `-2`, and non-SSH `via` binary exec + refusals).
+            dl_dir = td / "downloads"
+            dl_dir.mkdir()
+
+            st_big = _run_stat("sshbox", str(remote_cwd / "big.bin"))
+            assert st_big["kind"] == "file" and st_big["size"] == len(big_payload)
+            assert st_big["route"] == "ssh" and st_big["can_download"] is True
+
+            st_dir = _run_stat("sshbox", str(remote_cwd / "my folder"))
+            assert st_dir["kind"] == "dir" and st_dir["can_download"] is True
+
+            st_miss = _run_stat("sshbox", str(remote_cwd / "does-not-exist"))
+            assert st_miss["kind"] == "missing" and st_miss["can_download"] is False
+
+            progress_events.clear()
+            dl_big, _ = _run_get("sshbox", str(remote_cwd / "big.bin"), dest=str(dl_dir))
+            assert dl_big["path"] == str(dl_dir / "big.bin")
+            assert dl_big["bytes"] == len(big_payload)
+            assert (dl_dir / "big.bin").read_bytes() == big_payload
+            assert any(
+                e["phase"] == "downloading"
+                and e["route"] == "ssh"
+                and e["bytes_total"] == len(big_payload)
+                for e in progress_events
+            ), f"expected SSH download progress events: {progress_events!r}"
+
+            # Collision-safe second download gets `-2`.
+            dl_big2, _ = _run_get("sshbox", str(remote_cwd / "big.bin"), dest=str(dl_dir))
+            assert dl_big2["path"] == str(dl_dir / "big-2.bin")
+
+            # Open action downloads to private kitty-herdr-open-* temp dir.
+            dl_open, _ = _run_get("sshbox", str(remote_cwd / "big.bin"), open_temp=True)
+            open_path = Path(dl_open["path"])
+            open_tdir = Path(dl_open["temp_dir"])
+            assert open_tdir.name.startswith("kitty-herdr-open-")
+            assert open_path.read_bytes() == big_payload
+            for p in (open_path, open_tdir):
+                if p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    p.rmdir()
+
+            # Folder download streams tar over SSH and preserves nested files (+ collision `-2`).
+            dl_folder, _ = _run_get(
+                "sshbox", str(remote_cwd / "my folder"), dest=str(dl_dir / "saved folder")
+            )
+            assert dl_folder["kind"] == "dir"
+            assert dl_folder["path"] == str(dl_dir / "saved folder")
+            assert (dl_dir / "saved folder" / "sub" / "hello.txt").read_bytes() == b"hello folder"
+
+            dl_folder2, _ = _run_get(
+                "sshbox", str(remote_cwd / "my folder"), dest=str(dl_dir / "saved folder")
+            )
+            assert dl_folder2["path"] == str(dl_dir / "saved folder-2")
+
+            # Non-SSH (`via`) machine: binary <= 8 MiB downloads via machine.exec;
+            # > 8 MiB files & folders are cleanly refused in stat_remote and get_file.
+            bin_sample = td / "icon.png"
+            bin_bytes = b"\x89PNG\r\n\x1a\n\x00\xff\x01binary"
+            bin_sample.write_bytes(bin_bytes)
+            st_via_ok = _run_stat("viabox", str(bin_sample))
+            assert st_via_ok["kind"] == "file" and st_via_ok["route"] == "hc" and st_via_ok["can_download"] is True
+
+            dl_via_ok, _ = _run_get("viabox", str(bin_sample), dest=str(dl_dir))
+            assert dl_via_ok["route"] == "hc"
+            assert Path(dl_via_ok["path"]).read_bytes() == bin_bytes
+
+            st_via_big = _run_stat("viabox", str(remote_cwd / "big.bin"))
+            assert st_via_big["can_download"] is False and "8 MiB" in st_via_big["refusal"]
+
+            st_via_dir = _run_stat("viabox", str(remote_cwd / "my folder"))
+            assert st_via_dir["can_download"] is False and "SSH" in st_via_dir["refusal"]
+
+            _, errs_via_dir = _run_get(
+                "viabox", str(remote_cwd / "my folder"), dest=str(dl_dir), expect_err=True
+            )
+            assert errs_via_dir and "SSH" in str(errs_via_dir[0])
         finally:
             if prev_ssh is None:
                 os.environ.pop("KITTY_HERDR_SSH_BIN", None)

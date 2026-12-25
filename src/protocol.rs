@@ -77,6 +77,20 @@ pub enum TransferAction {
     DismissTransfer { req_id: u64 },
 }
 
+/// Outgoing RemoteFile prompt actions sent to Kitty Boss via OSC 1337.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action")]
+pub enum RemoteFileAction {
+    #[serde(rename = "remote_file_ready")]
+    Ready,
+    #[serde(rename = "remote_file_open")]
+    Open { req_id: u64 },
+    #[serde(rename = "remote_file_save")]
+    Save { req_id: u64, dest: String },
+    #[serde(rename = "remote_file_cancel")]
+    Cancel { req_id: u64 },
+}
+
 /// Outgoing Hub actions sent to Kitty Boss via OSC 1337.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -159,6 +173,7 @@ pub enum BossMessage {
     Reply(ReplyMessage),
     Toast(ToastMessage),
     Transfer(TransferMessage),
+    RemoteFile(RemoteFileMessage),
     Hidden,
 }
 
@@ -342,6 +357,32 @@ pub struct TransferMessage {
     pub message: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RemoteFileMessage {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub req_id: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub machine: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub hostname: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub remote_path: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub size: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub route: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub can_download: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub default_save_dir: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub error: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -700,6 +741,30 @@ mod tests {
         let b64 = &osc["\x1b]1337;SetUserVar=hc_act=".len()..osc.len() - 1];
         let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
         assert_eq!(decoded, json!({"action": "cancel_transfer", "req_id": 17}));
+
+        let rf_json = r#"{"herdr":"remote_file","req_id":21,"machine":"vps","hostname":"vps.lan","remote_path":"/srv/app/logs","name":"logs","kind":"dir","size":4096,"route":"ssh","can_download":true,"default_save_dir":"/home/u/Downloads","error":null}"#;
+        let msg: BossMessage = serde_json::from_str(rf_json).unwrap();
+        match msg {
+            BossMessage::RemoteFile(rf) => {
+                assert_eq!(rf.req_id, 21);
+                assert_eq!(rf.machine, "vps");
+                assert_eq!(rf.kind, "dir");
+                assert_eq!(rf.size, 4096);
+                assert!(rf.can_download);
+                assert_eq!(rf.error, "");
+            }
+            _ => panic!("expected RemoteFile"),
+        }
+        let rf_osc = encode_hub_osc(&RemoteFileAction::Save {
+            req_id: 21,
+            dest: "/home/u/Downloads/logs".into(),
+        });
+        let b64 = &rf_osc["\x1b]1337;SetUserVar=hc_act=".len()..rf_osc.len() - 1];
+        let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            json!({"action": "remote_file_save", "req_id": 21, "dest": "/home/u/Downloads/logs"})
+        );
     }
 
     #[test]

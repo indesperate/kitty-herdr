@@ -16,7 +16,7 @@ pub const MAX_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
 pub const PUT_FILE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const SSH_TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 
-const CHUNK_SIZE: usize = 64 * 1024;
+pub(super) const CHUNK_SIZE: usize = 64 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const STAGING_TMP_DIR: &str = "/tmp/herdr-paste";
 
@@ -267,7 +267,7 @@ fn path_display_name(path: &Path) -> String {
     }
 }
 
-fn shell_single_quote(s: &str) -> String {
+pub(super) fn shell_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -281,7 +281,7 @@ fn shell_single_quote(s: &str) -> String {
     out
 }
 
-fn random_part_id() -> String {
+pub(super) fn random_part_id() -> String {
     format!("{:016x}", fastrand::u64(..))
 }
 
@@ -292,7 +292,7 @@ fn split_stem_ext(name: &str) -> (&str, &str) {
     }
 }
 
-fn candidate_name(name: &str, attempt: usize) -> String {
+pub fn candidate_name(name: &str, attempt: usize) -> String {
     if attempt <= 1 {
         return name.to_owned();
     }
@@ -434,7 +434,7 @@ fn ensure_ssh_control_dir() -> Option<PathBuf> {
     Some(base)
 }
 
-fn build_ssh_command(dest: &str, port: Option<u16>, remote_cmd: &str) -> Command {
+pub(super) fn build_ssh_command(dest: &str, port: Option<u16>, remote_cmd: &str) -> Command {
     let custom_bin = std::env::var("KITTY_HERDR_SSH_BIN")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -465,31 +465,31 @@ fn build_ssh_command(dest: &str, port: Option<u16>, remote_cmd: &str) -> Command
     cmd
 }
 
-struct ProgressEmitter<'a> {
+pub(super) struct ProgressEmitter<'a> {
     shared: &'a Shared,
     req_id: u64,
     route: &'static str,
     dest: String,
     ephemeral: bool,
-    bytes_total: u64,
+    pub(super) bytes_total: u64,
     files_total: usize,
-    bytes_sent: u64,
-    files_done: usize,
+    pub(super) bytes_sent: u64,
+    pub(super) files_done: usize,
     last_emit: Instant,
     last_sample_at: Instant,
     last_sample_bytes: u64,
     ema_bps: f64,
-    label: String,
+    pub(super) label: String,
 }
 
-struct ProgressInit {
-    req_id: u64,
-    route: &'static str,
-    dest: String,
-    ephemeral: bool,
-    bytes_total: u64,
-    files_total: usize,
-    label: String,
+pub(super) struct ProgressInit {
+    pub(super) req_id: u64,
+    pub(super) route: &'static str,
+    pub(super) dest: String,
+    pub(super) ephemeral: bool,
+    pub(super) bytes_total: u64,
+    pub(super) files_total: usize,
+    pub(super) label: String,
 }
 
 #[derive(Clone, Copy)]
@@ -501,7 +501,7 @@ struct SshEndpoint<'a> {
 }
 
 impl<'a> ProgressEmitter<'a> {
-    fn new(shared: &'a Shared, init: ProgressInit) -> Self {
+    pub(super) fn new(shared: &'a Shared, init: ProgressInit) -> Self {
         let now = Instant::now();
         Self {
             shared,
@@ -521,7 +521,7 @@ impl<'a> ProgressEmitter<'a> {
         }
     }
 
-    fn emit(&mut self, phase: &str, force: bool) {
+    pub(super) fn emit(&mut self, phase: &str, force: bool) {
         if self.req_id == 0 {
             return;
         }
@@ -542,6 +542,11 @@ impl<'a> ProgressEmitter<'a> {
             self.last_sample_bytes = self.bytes_sent;
         }
         self.last_emit = now;
+        let reported_sent = if self.bytes_total > 0 {
+            self.bytes_sent.min(self.bytes_total)
+        } else {
+            self.bytes_sent
+        };
         self.shared.send_event(json!({
             "event": "transfer_progress",
             "req_id": self.req_id,
@@ -550,7 +555,7 @@ impl<'a> ProgressEmitter<'a> {
             "route": self.route,
             "dest": self.dest,
             "ephemeral": self.ephemeral,
-            "bytes_sent": self.bytes_sent.min(self.bytes_total),
+            "bytes_sent": reported_sent,
             "bytes_total": self.bytes_total,
             "speed_bps": self.ema_bps.round() as u64,
             "files_done": self.files_done,
@@ -558,9 +563,13 @@ impl<'a> ProgressEmitter<'a> {
         }));
     }
 
-    fn add_bytes(&mut self, n: u64) {
+    pub(super) fn add_bytes_phase(&mut self, n: u64, phase: &str) {
         self.bytes_sent = self.bytes_sent.saturating_add(n);
-        self.emit("uploading", false);
+        self.emit(phase, false);
+    }
+
+    fn add_bytes(&mut self, n: u64) {
+        self.add_bytes_phase(n, "uploading");
     }
 }
 
@@ -884,8 +893,10 @@ async fn upload_via_terminal_put(
     Ok(remote.to_owned())
 }
 
-async fn resolve_machine_target(shared: &Rc<Shared>, addr: &str) -> Option<MachineTarget> {
-    let mname = addr_machine(addr)?;
+pub(super) async fn resolve_machine_target_by_name(
+    shared: &Rc<Shared>,
+    mname: &str,
+) -> Option<MachineTarget> {
     if !shared.events.borrow().machines_loaded() {
         refresh_machines_now(shared).await;
     }
@@ -894,6 +905,11 @@ async fn resolve_machine_target(shared: &Rc<Shared>, addr: &str) -> Option<Machi
         .borrow()
         .machine(mname)
         .and_then(MachineTarget::from_value)
+}
+
+async fn resolve_machine_target(shared: &Rc<Shared>, addr: &str) -> Option<MachineTarget> {
+    let mname = addr_machine(addr)?;
+    resolve_machine_target_by_name(shared, mname).await
 }
 
 async fn resolve_dest_cwd(shared: &Shared, addr: &str, req_cwd: Option<&str>) -> Option<String> {

@@ -72,7 +72,12 @@ class HerdrEngine:
             self.client,
             on_window_bound=self._on_window_bound,
         )
-        self._remote_file = RemoteFileController(self.windows, self.client)
+        self._remote_file = RemoteFileController(
+            self.windows,
+            self.hub,
+            self.client,
+            is_shutting_down=lambda: self._shutting_down,
+        )
         self.windows.set_open_url_handler(self._remote_file.handle_open_url)
         self.hub_host = HubHostController(
             self.windows,
@@ -136,10 +141,14 @@ class HerdrEngine:
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
             on_bar_meta=self._bar_bridge.on_daemon_bar_meta,
-            on_transfer_progress=self._drop.on_transfer_progress,
+            on_transfer_progress=self._on_transfer_progress,
         )
 
     # --- Internal wiring callbacks ---
+
+    def _on_transfer_progress(self, msg: dict[str, Any]) -> None:
+        self._drop.on_transfer_progress(msg)
+        self._remote_file.on_transfer_progress(msg)
 
     def _schedule_bar_push(self, tm: Any) -> None:
         self._bar_bridge.schedule_push(tm)
@@ -299,6 +308,9 @@ class HerdrEngine:
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
+        if self.hub.is_remote_file_window(window):
+            self._remote_file.on_remote_file_focus_change(window, focused)
+            return
         if (
             self.hub.is_bar_window(window)
             or self.hub.is_toast_window(window)
@@ -376,8 +388,9 @@ class HerdrEngine:
         is_bar = self.hub.is_bar_window(window)
         is_toast = self.hub.is_toast_window(window)
         is_transfer = self.hub.is_transfer_window(window)
+        is_remote_file = self.hub.is_remote_file_window(window)
         if key != USER_VAR_HC_ACTION or not (
-            is_hub or is_bar or is_toast or is_transfer
+            is_hub or is_bar or is_toast or is_transfer or is_remote_file
         ):
             return
         with suppress(AttributeError):
@@ -391,7 +404,15 @@ class HerdrEngine:
             kind = (
                 "bar"
                 if is_bar
-                else ("toast" if is_toast else ("transfer" if is_transfer else "hub"))
+                else (
+                    "toast"
+                    if is_toast
+                    else (
+                        "transfer"
+                        if is_transfer
+                        else ("remote_file" if is_remote_file else "hub")
+                    )
+                )
             )
             log_kitty_error(f"herdr invalid {kind} OSC payload: {exc}")
             return
@@ -399,8 +420,11 @@ class HerdrEngine:
             self._bar_bridge.handle_osc(window, payload)
         elif is_toast:
             self._toast.handle_osc(window, payload)
+        elif is_remote_file:
+            self._remote_file.handle_remote_file_osc(window, payload)
         elif is_transfer:
-            self._drop.handle_transfer_osc(window, payload)
+            if not self._remote_file.handle_transfer_osc(window, payload):
+                self._drop.handle_transfer_osc(window, payload)
         else:
             self._hub_bridge.handle_hub_osc(window, payload)
 
@@ -413,14 +437,19 @@ class HerdrEngine:
             self._toast.discard_ready_wid(int(window.id))
             self.hub.note_toast_closed(int(window.os_window_id))
             return
+        if self.hub.is_remote_file_window(window):
+            self._remote_file.on_remote_file_float_closed(int(window.id))
+            return
         if self.hub.is_transfer_window(window):
             self._drop.on_transfer_float_closed(int(window.id))
+            self._remote_file.on_transfer_float_closed(int(window.id))
             return
         if self.hub.is_peek_window(window):
             self.hub.restore_hub_float_spec(int(window.os_window_id))
             return
         wid = int(window.id)
         self._drop.on_target_window_closed(wid)
+        self._remote_file.on_target_window_closed(wid)
         win_key, hc_id = self.windows.ensure_bound(window)
         self.windows.forget_window(wid)
 
@@ -512,6 +541,7 @@ class HerdrEngine:
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._remote_file.shutdown()
         self._drop.shutdown()
         self._toast.shutdown()
         self.windows.shutdown()

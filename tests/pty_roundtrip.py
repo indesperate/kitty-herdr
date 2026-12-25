@@ -31,6 +31,7 @@ from herdr.common import (
     encode_hub_preview_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
+    encode_remote_file_dcs,
     encode_toast_dcs,
     encode_transfer_dcs,
 )
@@ -650,6 +651,98 @@ def test_transfer(bin_path: str) -> None:
             proc.wait(timeout=2.0)
 
 
+def test_remote_file(bin_path: str) -> None:
+    proc, fd = spawn_in_pty(
+        [bin_path, "remote-file"], rows=4, cols=54, xpx=540, ypx=80
+    )
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "remote_file_ready"}], (
+            f"unexpected remote_file ready: {acts!r}"
+        )
+        assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
+
+        vg_frame_tl = "\U00100008".encode()
+        vg_frame_br = "\U0010000B".encode()
+        vg_frame_h = "\U0010000C".encode()
+        initial = raw
+        if vg_frame_br not in initial:
+            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
+        assert (vg_frame_tl + vg_frame_h) in initial, (
+            f"remote_file glass top frame missing: {initial!r}"
+        )
+
+        # Push probed file payload -> Open + Save render; pressing `o` emits remote_file_open.
+        os.write(
+            fd,
+            encode_remote_file_dcs(
+                {
+                    "req_id": 21,
+                    "machine": "vps",
+                    "hostname": "vps.lan",
+                    "remote_path": "/srv/work/budget.pdf",
+                    "name": "budget.pdf",
+                    "kind": "file",
+                    "size": 4 * 1024 * 1024,
+                    "route": "ssh",
+                    "can_download": True,
+                    "default_save_dir": "/tmp",
+                    "error": "",
+                }
+            ),
+        )
+        rendered = read_until_bytes(fd, b"Save", timeout=1.5)
+        assert b"Open" in rendered, f"file Open button missing: {rendered!r}"
+        assert b"SSH" in rendered, f"route tag missing: {rendered!r}"
+
+        os.write(fd, b"o")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "remote_file_open", "req_id": 21}], (
+            f"unexpected remote_file_open action: {acts!r}"
+        )
+
+        # Push probed folder payload -> Save only; pressing `s` enters path prompt, Enter emits save.
+        os.write(
+            fd,
+            encode_remote_file_dcs(
+                {
+                    "req_id": 22,
+                    "machine": "vps",
+                    "hostname": "vps.lan",
+                    "remote_path": "/srv/work/builds",
+                    "name": "builds",
+                    "kind": "dir",
+                    "size": 0,
+                    "route": "ssh",
+                    "can_download": True,
+                    "default_save_dir": "/tmp",
+                    "error": "",
+                }
+            ),
+        )
+        dir_out = read_until_bytes(fd, b"folder", timeout=1.5)
+        assert b"Open" not in dir_out, f"folder must not show Open: {dir_out!r}"
+
+        os.write(fd, b"s")
+        prompt_out = read_until_bytes(fd, b"Tab complete", timeout=1.5)
+        assert b"/tmp/builds" in prompt_out, f"default save path missing: {prompt_out!r}"
+
+        os.write(fd, b"\r")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [
+            {"action": "remote_file_save", "req_id": 22, "dest": "/tmp/builds"}
+        ], f"unexpected remote_file_save action: {acts!r}"
+
+        # Clean exit on Ctrl+C (also emits cancel).
+        os.write(fd, b"\x03")
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=2.0)
+
+
 def main() -> None:
     bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
@@ -661,6 +754,8 @@ def main() -> None:
     print("  toast PTY roundtrip (toast_ready + render + hover + jump/dismiss + hidden): OK")
     test_transfer(bin_path)
     print("  transfer PTY roundtrip (transfer_ready + progress + cancel + done + dismiss): OK")
+    test_remote_file(bin_path)
+    print("  remote-file PTY roundtrip (ready + file Open + folder Save prompt): OK")
 
 
 if __name__ == "__main__":

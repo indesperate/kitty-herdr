@@ -1013,6 +1013,7 @@ class BarSplitAndToastTests(unittest.TestCase):
         engine.hub.is_bar_window.return_value = False
         engine.hub.is_toast_window.return_value = False
         engine.hub.is_transfer_window.return_value = False
+        engine.hub.is_remote_file_window.return_value = False
         engine.hub.is_peek_window.return_value = False
         engine.hub.is_hub_window.return_value = False
         engine.hub.is_float_window.return_value = False
@@ -1131,6 +1132,246 @@ class TestBinaryLocatorTests(unittest.TestCase):
             )
             with self.assertRaises(FileNotFoundError):
                 find_test_binary(root, env={"KITTY_HERDR_BIN": str(root / "missing")})
+
+
+class RemoteFileControllerTests(unittest.TestCase):
+    def test_remote_file_float_spec_anchors_at_click_and_flips_near_bottom(self) -> None:
+        from herdr.hub.manager import compute_remote_file_float_spec
+
+        win = SimpleNamespace(
+            screen=SimpleNamespace(columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2))
+        )
+        mid = compute_remote_file_float_spec(win, anchor_cell=(15, 10))
+        self.assertIn("size=54x4", mid)
+        self.assertIn("offset=15,11", mid)
+        self.assertIn("focusable=yes", mid)
+
+        bottom = compute_remote_file_float_spec(win, anchor_cell=(80, 28))
+        self.assertIn("size=54x4", bottom)
+        # Flips above click (28 - 4 = 24) and clamps x to 100 - 54 = 46.
+        self.assertIn("offset=46,24", bottom)
+
+    def test_click_flow_file_open_folder_save_cancel_and_focus_dismiss(self) -> None:
+        import os
+        import tempfile
+
+        from herdr.remote_file import RemoteFileController
+
+        with tempfile.TemporaryDirectory() as td:
+            prev_xdg = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = td
+            try:
+                written: list[tuple[int, bytes]] = []
+                opened_urls: list[str] = []
+                atexit_rmtrees: list[str] = []
+                timers: list[tuple[float, Any]] = []
+
+                target_win = SimpleNamespace(
+                    id=50,
+                    os_window_id=1,
+                    destroyed=False,
+                    current_mouse_position=lambda: {"cell_x": 12, "cell_y": 8},
+                    screen=SimpleNamespace(
+                        columns=100, lines=30, cursor=SimpleNamespace(x=0, y=0)
+                    ),
+                )
+                prompt_win = SimpleNamespace(id=501, destroyed=False, user_vars={})
+                progress_win = SimpleNamespace(id=601, destroyed=False, user_vars={})
+                boss = SimpleNamespace(
+                    window_id_map={50: target_win, 501: prompt_win, 601: progress_win},
+                    child_monitor=SimpleNamespace(
+                        needs_write=lambda wid, data: (written.append((wid, data)), True)[1]
+                    ),
+                    set_active_window=Mock(),
+                    show_error=Mock(),
+                    open_url=opened_urls.append,
+                    atexit=SimpleNamespace(rmtree=atexit_rmtrees.append),
+                )
+                windows = Mock()
+                windows.boss = boss
+                windows.ensure_bound.return_value = (SessionKey("vps", "work"), "vps/t1")
+                windows.resolve_cwd.return_value = "/srv/work"
+
+                hub = Mock()
+                hub.open_remote_file_float_for_window.return_value = prompt_win
+                hub.open_transfer_float_for_window.return_value = progress_win
+                hub.remote_file_req_id.return_value = None
+                hub.transfer_req_id.return_value = None
+
+                stat_cbs: dict[str, Any] = {}
+                get_cbs: dict[str, Any] = {}
+                client = Mock()
+                client.transport = Mock()
+                client.lookup_machine.return_value = {
+                    "name": "vps",
+                    "target": "alice@vps.lan",
+                    "host": "vps.lan",
+                    "via": False,
+                    "network": False,
+                }
+
+                def _stat_async(machine, path, *, on_reply=None, on_error=None, **_kw):
+                    stat_cbs.clear()
+                    stat_cbs.update(
+                        machine=machine, path=path, on_reply=on_reply, on_error=on_error
+                    )
+                    return 700
+
+                def _get_async(
+                    machine,
+                    path,
+                    *,
+                    dest="",
+                    open_temp=False,
+                    expected_kind=None,
+                    expected_size=None,
+                    on_reply=None,
+                    on_error=None,
+                    **_kw,
+                ):
+                    get_cbs.clear()
+                    get_cbs.update(
+                        machine=machine,
+                        path=path,
+                        dest=dest,
+                        open_temp=open_temp,
+                        expected_kind=expected_kind,
+                        expected_size=expected_size,
+                        on_reply=on_reply,
+                        on_error=on_error,
+                    )
+                    return 800
+
+                client.stat_remote_async.side_effect = _stat_async
+                client.get_file_async.side_effect = _get_async
+
+                ctrl = RemoteFileController(windows, hub, client)
+
+                def _sched(delay, cb):
+                    timers.append((delay, cb))
+                    return len(timers)
+
+                with (
+                    patch("herdr.remote_file.schedule_kitty_timer", side_effect=_sched),
+                    patch("herdr.remote_file.cancel_kitty_timer"),
+                ):
+                    # 1. Click relative file URL -> opens prompt float at click cell (12, 8) + probes.
+                    handled = ctrl.handle_open_url(
+                        boss, target_win, "file://vps.lan/srv/work/report.pdf", 1
+                    )
+                    self.assertTrue(handled)
+                    hub.open_remote_file_float_for_window.assert_called_once_with(
+                        target_win, 1, anchor_cell=(12, 8)
+                    )
+                    self.assertEqual(stat_cbs["machine"], "vps")
+                    self.assertEqual(stat_cbs["path"], "/srv/work/report.pdf")
+
+                    # Float becomes ready & stat arrives -> DCS pushed with probed file metadata.
+                    ctrl.handle_remote_file_osc(prompt_win, {"action": "remote_file_ready"})
+                    stat_cbs["on_reply"](
+                        {
+                            "kind": "file",
+                            "size": 5000,
+                            "route": "ssh",
+                            "can_download": True,
+                            "refusal": "",
+                        }
+                    )
+                    self.assertTrue(
+                        any(b'"kind":"file"' in data for wid, data in written if wid == 501)
+                    )
+
+                    # Choosing Open closes prompt, restores focus, starts get_file(open_temp=True).
+                    ctrl.handle_remote_file_osc(
+                        prompt_win, {"action": "remote_file_open", "req_id": 1}
+                    )
+                    hub.close_remote_file_float.assert_called_once_with(prompt_win)
+                    boss.set_active_window.assert_called_with(
+                        50, switch_os_window_if_needed=False
+                    )
+                    self.assertTrue(get_cbs["open_temp"])
+                    # Small Open (<= 1 MiB) stays quiet under 500ms.
+                    hub.open_transfer_float_for_window.assert_not_called()
+
+                    # Completion opens local file & registers temp dir cleanup.
+                    with patch("herdr.remote_file.open_local_file") as open_mock:
+                        get_cbs["on_reply"](
+                            {
+                                "path": "/tmp/kitty-herdr-open-abc/report.pdf",
+                                "temp_dir": "/tmp/kitty-herdr-open-abc",
+                                "kind": "file",
+                                "bytes": 5000,
+                                "route": "ssh",
+                            }
+                        )
+                        open_mock.assert_called_once_with(
+                            boss,
+                            "/tmp/kitty-herdr-open-abc/report.pdf",
+                            temp_dir="/tmp/kitty-herdr-open-abc",
+                        )
+
+                    # 2. Click folder -> Save opens transfer float immediately at click cell & settles done.
+                    hub.reset_mock()
+                    written.clear()
+                    timers.clear()
+                    ctrl.handle_open_url(
+                        boss, target_win, "file://vps.lan/srv/work/logs", 1
+                    )
+                    ctrl.handle_remote_file_osc(prompt_win, {"action": "remote_file_ready"})
+                    stat_cbs["on_reply"](
+                        {
+                            "kind": "dir",
+                            "size": 0,
+                            "route": "ssh",
+                            "can_download": True,
+                            "refusal": "",
+                        }
+                    )
+                    save_dest = os.path.join(td, "logs")
+                    ctrl.handle_remote_file_osc(
+                        prompt_win,
+                        {"action": "remote_file_save", "req_id": 2, "dest": save_dest},
+                    )
+                    self.assertFalse(get_cbs["open_temp"])
+                    self.assertEqual(get_cbs["dest"], save_dest)
+                    hub.open_transfer_float_for_window.assert_called_once_with(
+                        target_win, 800, anchor_cell=(12, 8)
+                    )
+                    ctrl.handle_transfer_osc(progress_win, {"action": "transfer_ready"})
+                    get_cbs["on_reply"](
+                        {
+                            "path": save_dest,
+                            "temp_dir": None,
+                            "kind": "dir",
+                            "bytes": 4096,
+                            "route": "ssh",
+                        }
+                    )
+                    self.assertTrue(
+                        any(b'"phase":"done"' in data for wid, data in written if wid == 601)
+                    )
+                    # Firing auto-close timer closes progress float cleanly.
+                    self.assertTrue(timers)
+                    timers[-1][1]()
+                    hub.close_transfer_float.assert_called_once_with(progress_win)
+
+                    # 3. Focus loss after initial focus auto-closes prompt and cancels pending probe.
+                    hub.reset_mock()
+                    client.transport.cancel.reset_mock()
+                    ctrl.handle_open_url(
+                        boss, target_win, "file://vps.lan/srv/work/slow.bin", 1
+                    )
+                    ctrl.on_remote_file_focus_change(prompt_win, False)
+                    hub.close_remote_file_float.assert_not_called()
+                    ctrl.on_remote_file_focus_change(prompt_win, True)
+                    ctrl.on_remote_file_focus_change(prompt_win, False)
+                    hub.close_remote_file_float.assert_called_once_with(prompt_win)
+                    client.transport.cancel.assert_called_once_with(700)
+            finally:
+                if prev_xdg is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = prev_xdg
 
 
 if __name__ == "__main__":
