@@ -24,6 +24,7 @@ USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_BAR = "hc_bar"
 USER_VAR_HC_PEEK = "hc_peek"
 USER_VAR_HC_TOAST = "hc_toast"
+USER_VAR_HC_TRANSFER = "hc_transfer"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 
@@ -290,6 +291,10 @@ def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
 
 def encode_toast_dcs(payload: dict[str, Any]) -> bytes:
     return encode_hub_dcs({"herdr": "toast", **payload})
+
+
+def encode_transfer_dcs(payload: dict[str, Any]) -> bytes:
+    return encode_hub_dcs({"herdr": "transfer", **payload})
 
 
 def _history_lines() -> int:

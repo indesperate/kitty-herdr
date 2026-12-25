@@ -86,7 +86,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                         ctrl.begin_hide();
                         false
                     }
-                    BossMessage::Bar(_) | BossMessage::Toast(_) => false,
+                    BossMessage::Bar(_) | BossMessage::Toast(_) | BossMessage::Transfer(_) => false,
                 },
                 _ if ctrl.hiding => false,
                 TermEvent::Resize => true,

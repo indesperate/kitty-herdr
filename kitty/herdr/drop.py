@@ -5,11 +5,11 @@ import re
 import socket
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from .common import cancel_kitty_timer, schedule_kitty_timer
+from .common import cancel_kitty_timer, encode_transfer_dcs, schedule_kitty_timer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,7 +19,12 @@ if TYPE_CHECKING:
     from .rpc import HerdrClient
     from .windows import WindowRegistry
 
-_SLOW_UPLOAD_NOTICE_DELAY = 1.0
+_QUIET_TRANSFER_BYTES = 1 * 1024 * 1024
+_QUIET_TRANSFER_DELAY = 0.5
+_DONE_CLOSE_DELAY = 1.2
+_CANCELLED_CLOSE_DELAY = 1.0
+_ERROR_CLOSE_DELAY = 4.0
+
 _SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9/._+=:@%~,-]+$")
 _IMAGE_MIME_SUFFIXES: dict[str, str] = {
     "image/png": ".png",
@@ -166,18 +171,36 @@ def _has_plain_text_mime(mimes: Any) -> bool:
     return False
 
 
+def _initial_label(paths: list[str], label: str | None) -> str:
+    if label:
+        return label
+    if not paths:
+        return "transfer"
+    first = os.path.basename(paths[0].rstrip("/")) or paths[0]
+    if len(paths) == 1:
+        return first
+    return f"{first} +{len(paths) - 1}"
+
+
 @dataclass(slots=True)
 class _UploadState:
     req_id: int
     os_wid: int
     target_wid: int
     label: str
-    timer_id: int | None = None
-    notice_shown: bool = False
+    ephemeral: bool
+    quiet_timer_id: int | None = None
+    close_timer_id: int | None = None
+    float_wid: int | None = None
+    float_ready: bool = False
+    float_launched: bool = False
+    settled: bool = False
+    cancelled: bool = False
+    payload: dict[str, Any] = field(default_factory=dict)
 
 
 class RemoteDropController:
-    """Handles file/image drag-and-drop and clipboard paste for local and remote panes."""
+    """Handles file/folder/image drag-and-drop and clipboard paste for local and remote panes."""
 
     def __init__(
         self,
@@ -185,7 +208,7 @@ class RemoteDropController:
         hub: HubWindowManager,
         client: HerdrClient,
         *,
-        set_status_notice: Callable[[int, str], None],
+        set_status_notice: Callable[[int, str], None] | None = None,
         is_shutting_down: Callable[[], bool],
     ) -> None:
         self._windows = windows
@@ -194,6 +217,7 @@ class RemoteDropController:
         self._set_status_notice = set_status_notice
         self._is_shutting_down = is_shutting_down
         self._uploads: dict[int, _UploadState] = {}
+        self._float_wid_to_req: dict[int, int] = {}
         self._orig_paste_from_clipboard: Callable[[], Any] | None = None
 
     def install_clipboard_hook(self) -> None:
@@ -300,6 +324,7 @@ class RemoteDropController:
         paths: list[str],
         *,
         unlink_after: bool = False,
+        stage_only: bool = False,
         label: str | None = None,
     ) -> None:
         if key is None or key.machine is None:
@@ -310,12 +335,22 @@ class RemoteDropController:
         elif not hc_id:
             error = "Remote pane is still connecting; try dropping again in a moment."
         else:
-            # The daemon validates upload sources; only the resulting paths are pasted.
-            upload_label = label or (
-                "↑ Sending file…" if len(paths) == 1 else "↑ Sending files…"
-            )
+            remote_cwd: str | None = None
+            if not stage_only and not unlink_after:
+                with suppress(Exception):
+                    raw_cwd = self._windows.resolve_cwd(
+                        window, target_machine=key.machine
+                    )
+                    if isinstance(raw_cwd, str) and raw_cwd.startswith("/"):
+                        remote_cwd = raw_cwd
             self._start_remote_upload(
-                window, hc_id, paths, unlink_after=unlink_after, label=upload_label
+                window,
+                hc_id,
+                paths,
+                cwd=remote_cwd,
+                unlink_after=unlink_after,
+                stage_only=stage_only,
+                label=_initial_label(paths, label),
             )
             return
 
@@ -337,16 +372,234 @@ class RemoteDropController:
             self._windows.boss.show_error("herdr-core (file drop)", str(exc))
             return
         self._handle_paths(
-            window, key, hc_id, [tmp_path], unlink_after=True, label="↑ Sending image…"
+            window,
+            key,
+            hc_id,
+            [tmp_path],
+            unlink_after=True,
+            stage_only=True,
+            label=f"image{_image_suffix_for_mime(mime)}",
         )
 
-    def _sync_os_window_notice(self, os_wid: int) -> None:
-        active_label = ""
-        for state in self._uploads.values():
-            if state.os_wid == os_wid and state.notice_shown:
-                active_label = state.label
-                break
-        self._set_status_notice(os_wid, active_label)
+    # --- Per-pane float-window lifecycle ---
+
+    def _write_to_float(self, wid: int, payload: dict[str, Any]) -> bool:
+        cm = getattr(self._windows.boss, "child_monitor", None)
+        needs_write = getattr(cm, "needs_write", None)
+        if not callable(needs_write):
+            return False
+        return bool(needs_write(wid, encode_transfer_dcs(payload)))
+
+    def _push_float_payload(self, state: _UploadState) -> None:
+        if state.float_wid is None or not state.float_ready or not state.payload:
+            return
+        if not self._write_to_float(state.float_wid, state.payload):
+            state.float_ready = False
+
+    def _dismiss_settled_for_target(self, target_wid: int, *, except_req: int) -> None:
+        for req_id, st in list(self._uploads.items()):
+            if req_id != except_req and st.target_wid == target_wid and st.settled:
+                self._cleanup_state(req_id, close_float=True)
+
+    def _ensure_float_open(self, state: _UploadState) -> bool:
+        if self._is_shutting_down():
+            return False
+        if state.float_launched:
+            return state.float_wid is not None
+        cancel_kitty_timer(state.quiet_timer_id)
+        state.quiet_timer_id = None
+        state.float_launched = True
+        self._dismiss_settled_for_target(state.target_wid, except_req=state.req_id)
+
+        target_win = self._windows.boss.window_id_map.get(state.target_wid)
+        if target_win is None or getattr(target_win, "destroyed", False):
+            return False
+        opener = getattr(self._hub, "open_transfer_float_for_window", None)
+        if not callable(opener):
+            return False
+        float_win = opener(target_win, state.req_id)
+        if float_win is None:
+            return False
+        raw_wid = getattr(float_win, "id", None)
+        if not isinstance(raw_wid, int) or raw_wid <= 0:
+            return False
+        state.float_wid = raw_wid
+        self._float_wid_to_req[raw_wid] = state.req_id
+        return True
+
+    def _cleanup_state(self, req_id: int, *, close_float: bool) -> None:
+        state = self._uploads.pop(req_id, None)
+        if state is None:
+            return
+        cancel_kitty_timer(state.quiet_timer_id)
+        state.quiet_timer_id = None
+        cancel_kitty_timer(state.close_timer_id)
+        state.close_timer_id = None
+        float_wid = state.float_wid
+        state.float_wid = None
+        state.float_ready = False
+        if float_wid is not None:
+            self._float_wid_to_req.pop(float_wid, None)
+            if close_float:
+                float_win = self._windows.boss.window_id_map.get(float_wid)
+                closer = getattr(self._hub, "close_transfer_float", None)
+                if float_win is not None and callable(closer):
+                    closer(float_win)
+
+    def _schedule_auto_close(self, state: _UploadState, delay: float) -> None:
+        cancel_kitty_timer(state.close_timer_id)
+        req_id = state.req_id
+
+        def _on_close_timer(_timer_id: int | None = None) -> None:
+            cur = self._uploads.get(req_id)
+            if cur is not None:
+                cur.close_timer_id = None
+            self._cleanup_state(req_id, close_float=True)
+
+        state.close_timer_id = schedule_kitty_timer(delay, _on_close_timer)
+
+    def _settle_with_float(
+        self,
+        state: _UploadState,
+        *,
+        phase: str,
+        message: str,
+        delay: float,
+        open_if_hidden: bool,
+    ) -> bool:
+        cancel_kitty_timer(state.quiet_timer_id)
+        state.quiet_timer_id = None
+        state.settled = True
+        state.payload = {
+            **state.payload,
+            "req_id": state.req_id,
+            "phase": phase,
+            "label": state.payload.get("label") or state.label,
+            "message": message,
+            "duration_ms": int(delay * 1000),
+        }
+        if not state.float_launched:
+            if not open_if_hidden:
+                self._cleanup_state(state.req_id, close_float=False)
+                return False
+            if not self._ensure_float_open(state):
+                self._cleanup_state(state.req_id, close_float=False)
+                return False
+        elif state.float_wid is None:
+            self._cleanup_state(state.req_id, close_float=False)
+            return False
+
+        self._push_float_payload(state)
+        self._schedule_auto_close(state, delay)
+        return True
+
+    # --- Daemon progress events & float OSC actions ---
+
+    def on_transfer_progress(self, msg: dict[str, Any]) -> None:
+        if self._is_shutting_down():
+            return
+        try:
+            req_id = int(msg.get("req_id") or 0)
+        except (TypeError, ValueError):
+            return
+        state = self._uploads.get(req_id)
+        if state is None or state.settled or state.cancelled:
+            return
+        state.payload = {
+            "req_id": req_id,
+            "phase": str(msg.get("phase") or "uploading"),
+            "label": str(msg.get("label") or state.label),
+            "route": str(msg.get("route") or ""),
+            "dest": str(msg.get("dest") or ""),
+            "bytes_sent": int(msg.get("bytes_sent") or 0),
+            "bytes_total": int(msg.get("bytes_total") or 0),
+            "speed_bps": int(msg.get("speed_bps") or 0),
+            "files_done": int(msg.get("files_done") or 0),
+            "files_total": int(msg.get("files_total") or 0),
+            "message": "",
+            "duration_ms": 0,
+        }
+        # Large non-ephemeral uploads (> 1 MiB) open the progress card immediately;
+        # small files and temp clipboard images stay silent unless they outlive 500 ms.
+        if (
+            not state.float_launched
+            and not state.ephemeral
+            and state.payload["bytes_total"] > _QUIET_TRANSFER_BYTES
+        ):
+            self._ensure_float_open(state)
+        self._push_float_payload(state)
+
+    def handle_transfer_osc(self, float_win: Any, payload: dict[str, Any]) -> None:
+        if self._is_shutting_down():
+            return
+        action = payload.get("action")
+        float_wid = int(float_win.id)
+        req_id = self._float_wid_to_req.get(float_wid)
+        if req_id is None:
+            req_id = self._hub.transfer_req_id(float_win)
+        if req_id is None:
+            raw_req = payload.get("req_id")
+            if isinstance(raw_req, int) and raw_req > 0:
+                req_id = raw_req
+
+        if action == "transfer_ready":
+            state = self._uploads.get(req_id) if req_id is not None else None
+            if state is None:
+                self._hub.close_transfer_float(float_win)
+                return
+            state.float_wid = float_wid
+            state.float_ready = True
+            self._float_wid_to_req[float_wid] = state.req_id
+            self._push_float_payload(state)
+            return
+
+        if action == "cancel_transfer":
+            if req_id is not None:
+                self.cancel_upload(req_id)
+            return
+
+        if action == "dismiss_transfer":
+            if req_id is not None:
+                self._cleanup_state(req_id, close_float=True)
+            else:
+                self._hub.close_transfer_float(float_win)
+            return
+
+    def cancel_upload(self, req_id: int) -> None:
+        state = self._uploads.get(req_id)
+        if state is None or state.settled or state.cancelled:
+            return
+        state.cancelled = True
+        self._client.transport.cancel(req_id)
+        self._settle_with_float(
+            state,
+            phase="cancelled",
+            message="Cancelled · partial cleaned",
+            delay=_CANCELLED_CLOSE_DELAY,
+            open_if_hidden=False,
+        )
+
+    def on_transfer_float_closed(self, float_wid: int) -> None:
+        req_id = self._float_wid_to_req.pop(float_wid, None)
+        if req_id is None:
+            return
+        state = self._uploads.get(req_id)
+        if state is None:
+            return
+        state.float_wid = None
+        state.float_ready = False
+        if state.settled:
+            self._cleanup_state(req_id, close_float=False)
+
+    def on_target_window_closed(self, target_wid: int) -> None:
+        for req_id, state in list(self._uploads.items()):
+            if state.target_wid != target_wid:
+                continue
+            if not state.settled and not state.cancelled:
+                self._client.transport.cancel(req_id)
+            self._cleanup_state(req_id, close_float=True)
+
+    # --- Upload start & callbacks ---
 
     def _start_remote_upload(
         self,
@@ -354,69 +607,131 @@ class RemoteDropController:
         hc_id: str,
         paths: list[str],
         *,
+        cwd: str | None,
         unlink_after: bool,
+        stage_only: bool,
         label: str,
     ) -> None:
         os_wid = int(window.os_window_id)
         target_wid = int(window.id)
+        ephemeral = stage_only or unlink_after
         state = _UploadState(
-            req_id=0, os_wid=os_wid, target_wid=target_wid, label=label
+            req_id=0,
+            os_wid=os_wid,
+            target_wid=target_wid,
+            label=label,
+            ephemeral=ephemeral,
+            payload={
+                "req_id": 0,
+                "phase": "uploading",
+                "label": label,
+                "route": "",
+                "dest": cwd or "",
+                "bytes_sent": 0,
+                "bytes_total": 0,
+                "speed_bps": 0,
+                "files_done": 0,
+                "files_total": len(paths),
+                "message": "",
+                "duration_ms": 0,
+            },
         )
         finished = False
 
-        def _finish() -> None:
+        def _on_quiet_timer(_timer_id: int | None = None) -> None:
+            state.quiet_timer_id = None
+            if finished or state.settled or state.cancelled or self._is_shutting_down():
+                return
+            self._ensure_float_open(state)
+
+        def _on_reply(res: Any) -> None:
             nonlocal finished
             if finished:
                 return
             finished = True
-            if state.req_id:
-                self._uploads.pop(state.req_id, None)
-            cancel_kitty_timer(state.timer_id)
-            state.timer_id = None
-            if state.notice_shown:
-                state.notice_shown = False
-                self._sync_os_window_notice(state.os_wid)
-
-        def _on_slow_timer(_timer_id: int | None = None) -> None:
-            state.timer_id = None
-            if finished or self._is_shutting_down():
+            cancel_kitty_timer(state.quiet_timer_id)
+            state.quiet_timer_id = None
+            if state.cancelled or self._is_shutting_down():
                 return
-            state.notice_shown = True
-            self._sync_os_window_notice(state.os_wid)
-
-        def _on_reply(res: Any) -> None:
-            _finish()
-            if self._is_shutting_down() or not isinstance(res, dict):
+            if not isinstance(res, dict):
+                self._cleanup_state(state.req_id, close_float=True)
                 return
+
             uploaded = res.get("paths")
-            if isinstance(uploaded, list) and (quoted := quote_paste_paths(uploaded)):
+            pasted_paths: list[str] = (
+                [p for p in uploaded if isinstance(p, str)]
+                if isinstance(uploaded, list)
+                else []
+            )
+            if pasted_paths and (quoted := quote_paste_paths(pasted_paths)):
                 target_win = self._windows.boss.window_id_map.get(target_wid)
                 if target_win is not None:
                     _paste_quoted_text(target_win, quoted)
+
             raw_refused = res.get("refused")
-            if isinstance(raw_refused, list) and raw_refused:
-                lines = [
-                    f"{item.get('name', '?')}: {item.get('reason', 'refused')}"
-                    for item in raw_refused
-                    if isinstance(item, dict)
-                ]
-                if lines:
+            refused_lines = [
+                f"{item.get('name', '?')}: {item.get('reason', 'refused')}"
+                for item in (raw_refused if isinstance(raw_refused, list) else [])
+                if isinstance(item, dict)
+            ]
+            if refused_lines:
+                err_msg = "; ".join(refused_lines)
+                shown = self._settle_with_float(
+                    state,
+                    phase="error",
+                    message=err_msg,
+                    delay=_ERROR_CLOSE_DELAY,
+                    open_if_hidden=True,
+                )
+                if not shown:
                     self._windows.boss.show_error(
-                        "herdr-core (file drop)", "\n".join(lines)
+                        "herdr-core (file drop)", "\n".join(refused_lines)
                     )
+                return
+
+            if pasted_paths:
+                done_msg = (
+                    pasted_paths[0]
+                    if len(pasted_paths) == 1
+                    else f"{len(pasted_paths)} items pasted"
+                )
+                self._settle_with_float(
+                    state,
+                    phase="done",
+                    message=done_msg,
+                    delay=_DONE_CLOSE_DELAY,
+                    open_if_hidden=False,
+                )
+            else:
+                self._cleanup_state(state.req_id, close_float=True)
 
         def _on_error(exc: Exception) -> None:
-            _finish()
-            if not self._is_shutting_down():
-                self._windows.boss.show_error(
-                    "herdr-core (file drop)", str(exc) or type(exc).__name__
-                )
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            cancel_kitty_timer(state.quiet_timer_id)
+            state.quiet_timer_id = None
+            if state.cancelled or self._is_shutting_down():
+                return
+            err_msg = str(exc) or type(exc).__name__
+            shown = self._settle_with_float(
+                state,
+                phase="error",
+                message=err_msg,
+                delay=_ERROR_CLOSE_DELAY,
+                open_if_hidden=True,
+            )
+            if not shown:
+                self._windows.boss.show_error("herdr-core (file drop)", err_msg)
 
         try:
             req_id = self._client.put_files_async(
                 hc_id,
                 paths,
+                cwd=cwd,
                 unlink_after=unlink_after,
+                stage_only=stage_only,
                 on_reply=_on_reply,
                 on_error=_on_error,
             )
@@ -428,15 +743,17 @@ class RemoteDropController:
 
         if not finished:
             state.req_id = req_id
+            state.payload["req_id"] = req_id
             self._uploads[req_id] = state
-            state.timer_id = schedule_kitty_timer(
-                _SLOW_UPLOAD_NOTICE_DELAY, _on_slow_timer
+            state.quiet_timer_id = schedule_kitty_timer(
+                _QUIET_TRANSFER_DELAY, _on_quiet_timer
             )
 
     def shutdown(self) -> None:
         self._uninstall_clipboard_hook()
         for req_id, state in list(self._uploads.items()):
-            cancel_kitty_timer(state.timer_id)
-            state.timer_id = None
-            self._client.transport.cancel(req_id)
+            if not state.settled and not state.cancelled:
+                self._client.transport.cancel(req_id)
+            self._cleanup_state(req_id, close_float=True)
         self._uploads.clear()
+        self._float_wid_to_req.clear()

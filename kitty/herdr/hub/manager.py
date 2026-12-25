@@ -12,6 +12,7 @@ from ..common import (
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
     USER_VAR_HC_TOAST,
+    USER_VAR_HC_TRANSFER,
     find_hc_binary,
     find_ui_binary,
     kitty_fdt,
@@ -42,6 +43,32 @@ _BAR_DOCK_SPEC = "edge=top size=2 focusable=no"
 _TOAST_FLOAT_SPEC = (
     f"size=46x3 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
 )
+_TRANSFER_FLOAT_WIDTH = 46
+_TRANSFER_FLOAT_MIN_WIDTH = 24
+_TRANSFER_FLOAT_HEIGHT = 3
+
+
+def compute_transfer_float_spec(target_window: Any) -> str:
+    """Compute a per-pane float-window spec placed under the cursor (auto-flipping above near bottom)."""
+    screen = getattr(target_window, "screen", None)
+    cols = max(1, int(getattr(screen, "columns", 80) or 80))
+    rows = max(1, int(getattr(screen, "lines", 24) or 24))
+    cursor = getattr(screen, "cursor", None)
+    cx = max(0, min(cols - 1, int(getattr(cursor, "x", 0) or 0)))
+    cy = max(0, min(rows - 1, int(getattr(cursor, "y", 0) or 0)))
+
+    height = min(_TRANSFER_FLOAT_HEIGHT, rows)
+    width = min(_TRANSFER_FLOAT_WIDTH, max(_TRANSFER_FLOAT_MIN_WIDTH, cols - 2), cols)
+
+    if cy + 1 + height <= rows:
+        y = cy + 1
+    else:
+        y = max(0, cy - height)
+    x = max(0, min(cx, cols - width))
+    return (
+        f"size={width}x{height} anchor=top-left offset={x},{y} "
+        f"focusable=no {_GLASS_FLOAT_CHROME}"
+    )
 
 
 def _zero_border() -> int:
@@ -49,7 +76,7 @@ def _zero_border() -> int:
 
 
 class HubWindowManager:
-    """Manages native Kitty float-os-window Hub, Toast, top dock bars, and Peek overlays."""
+    """Manages native Kitty float-os-window Hub, Toast, transfer floats, top dock bars, and Peek overlays."""
 
     def __init__(
         self,
@@ -87,12 +114,28 @@ class HubWindowManager:
     def is_toast_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_TOAST))
 
+    def is_transfer_window(self, window: Any) -> bool:
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_TRANSFER))
+
+    def transfer_req_id(self, window: Any) -> int | None:
+        if window is None:
+            return None
+        raw = window.user_vars.get(USER_VAR_HC_TRANSFER)
+        if not raw:
+            return None
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if val > 0 else None
+
     def is_float_window(self, window: Any) -> bool:
         return (
             self.is_hub_window(window)
             or self.is_bar_window(window)
             or self.is_peek_window(window)
             or self.is_toast_window(window)
+            or self.is_transfer_window(window)
         )
 
     def find_float_in_tm(self, tm: Any) -> Any:
@@ -266,6 +309,46 @@ class HubWindowManager:
             if self.hide_toast_in_os_window(os_wid):
                 hid = True
         return hid
+
+    def open_transfer_float_for_window(self, target_window: Any, req_id: int) -> Any:
+        """Open a non-focusable float-window attached to `target_window` positioned under its cursor."""
+        if target_window is None or getattr(target_window, "destroyed", False):
+            return None
+        tab = target_window.tabref()
+        if tab is None:
+            return None
+        spec = compute_transfer_float_spec(target_window)
+        launch_args = [
+            "--type=float-window",
+            f"--next-to=id:{int(target_window.id)}",
+            f"--float-spec={spec}",
+            "--keep-focus",
+            "--spacing=padding=0",
+            "--spacing=margin=0",
+            f"--var={USER_VAR_HC_TRANSFER}={int(req_id)}",
+            f"--cwd={HOME}",
+        ]
+        try:
+            launch_mod = importlib.import_module("kitty.launch")
+            ui_bin = find_ui_binary()
+            opts, _ = launch_mod.parse_launch_args(launch_args)
+            return launch_mod.launch(
+                self.boss,
+                opts,
+                [ui_bin, "transfer"],
+                target_tab=tab,
+                force_target_tab=True,
+                use_launch_wrapper=False,
+            )
+        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
+            log_kitty_error(f"herdr transfer float launch failed: {exc}")
+            return None
+
+    def close_transfer_float(self, float_win: Any) -> None:
+        if float_win is None or getattr(float_win, "destroyed", False):
+            return
+        with suppress(*RECOVERABLE_ERRORS, AttributeError):
+            self.boss.mark_window_for_close(float_win)
 
     def _set_hub_float_spec(self, hub_win: Any, spec_str: str) -> None:
         tab, grp = self._synced_float_tab(hub_win)

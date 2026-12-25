@@ -32,6 +32,7 @@ from herdr.common import (
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     encode_toast_dcs,
+    encode_transfer_dcs,
 )
 
 OSC_RE = re.compile(rb"\x1b\]1337;SetUserVar=hc_act=([A-Za-z0-9+/=]+)\x07")
@@ -552,6 +553,100 @@ def test_toast(bin_path: str) -> None:
             proc.wait(timeout=2.0)
 
 
+def test_transfer(bin_path: str) -> None:
+    proc, fd = spawn_in_pty(
+        [bin_path, "transfer"], rows=3, cols=46, xpx=460, ypx=60
+    )
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "transfer_ready"}], (
+            f"unexpected transfer ready: {acts!r}"
+        )
+        assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
+
+        vg_frame_tl = "\U00100008".encode()
+        vg_frame_br = "\U0010000B".encode()
+        vg_frame_h = "\U0010000C".encode()
+        vg_toast_full = "\U00100058".encode()
+        initial = raw
+        if vg_frame_br not in initial:
+            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
+        assert (vg_frame_tl + vg_frame_h) in initial, (
+            f"transfer glass top frame missing: {initial!r}"
+        )
+        assert b"\xc3\x97" in initial, f"transfer cancel × missing: {initial!r}"
+
+        # Push uploading state via real encode_transfer_dcs and verify label + SSH + 50% + speed.
+        os.write(
+            fd,
+            encode_transfer_dcs(
+                {
+                    "req_id": 42,
+                    "phase": "uploading",
+                    "label": "bundle.zip",
+                    "route": "ssh",
+                    "dest": "/srv/work",
+                    "bytes_sent": 120 * 1024 * 1024,
+                    "bytes_total": 240 * 1024 * 1024,
+                    "speed_bps": 48 * 1024 * 1024,
+                    "files_done": 0,
+                    "files_total": 1,
+                    "message": "",
+                    "duration_ms": 0,
+                }
+            ),
+        )
+        rendered = read_until_bytes(fd, b"50%", timeout=1.5)
+        assert b"bundle.zip" in rendered, f"transfer label missing: {rendered!r}"
+        assert b"SSH" in rendered, f"transfer route tag missing: {rendered!r}"
+        assert b"48.0M/s" in rendered, f"transfer speed missing: {rendered!r}"
+
+        # Click × on Row 0 (col 42 -> xpx ~425, row 0 -> ypx 10) emits cancel_transfer.
+        os.write(fd, b"\x1b[<0;425;10M\x1b[<0;425;10m")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "cancel_transfer", "req_id": 42}], (
+            f"unexpected transfer cancel action: {acts!r}"
+        )
+
+        # Push done state -> hairline countdown renders and left-click emits dismiss_transfer.
+        os.write(
+            fd,
+            encode_transfer_dcs(
+                {
+                    "req_id": 42,
+                    "phase": "done",
+                    "label": "bundle.zip",
+                    "route": "ssh",
+                    "dest": "/srv/work",
+                    "bytes_sent": 240 * 1024 * 1024,
+                    "bytes_total": 240 * 1024 * 1024,
+                    "speed_bps": 0,
+                    "files_done": 1,
+                    "files_total": 1,
+                    "message": "/srv/work/bundle.zip",
+                    "duration_ms": 1200,
+                }
+            ),
+        )
+        done_out = read_until_bytes(fd, vg_toast_full, timeout=1.5)
+        assert vg_toast_full in done_out, f"done countdown bar missing: {done_out!r}"
+
+        os.write(fd, b"\x1b[<0;120;30M\x1b[<0;120;30m")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "dismiss_transfer", "req_id": 42}], (
+            f"unexpected transfer dismiss action: {acts!r}"
+        )
+
+        # Clean exit on Ctrl+C.
+        os.write(fd, b"\x03")
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=2.0)
+
+
 def main() -> None:
     bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
@@ -561,6 +656,8 @@ def main() -> None:
     print("  hub PTY roundtrip (snapshot + live ANSI preview + top host bar + native Peek): OK")
     test_toast(bin_path)
     print("  toast PTY roundtrip (toast_ready + render + hover + jump/dismiss + hidden): OK")
+    test_transfer(bin_path)
+    print("  transfer PTY roundtrip (transfer_ready + progress + cancel + done + dismiss): OK")
 
 
 if __name__ == "__main__":

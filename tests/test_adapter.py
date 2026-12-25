@@ -98,7 +98,9 @@ class PasteTests(unittest.TestCase):
         win = SimpleNamespace(id=5, os_window_id=7, paste_text=Mock())
         windows.boss.window_id_map = {5: win}
         windows.ensure_bound.return_value = (SessionKey("vps", "dev"), "vps/t3")
+        windows.resolve_cwd.return_value = "/srv/work/api"
         hub.is_float_window.return_value = False
+        client.put_files_async.return_value = 11
         controller = RemoteDropController(
             windows,
             hub,
@@ -111,9 +113,152 @@ class PasteTests(unittest.TestCase):
                 win, {"text/uri-list": b"file:///tmp/source.png"}, Mock()
             )
         win.paste_text.assert_not_called()
-        reply = client.put_files_async.call_args.kwargs["on_reply"]
+        call_kwargs = client.put_files_async.call_args.kwargs
+        self.assertEqual(call_kwargs["cwd"], "/srv/work/api")
+        self.assertFalse(call_kwargs["stage_only"])
+        self.assertFalse(call_kwargs["unlink_after"])
+        reply = call_kwargs["on_reply"]
         reply({"paths": ["/remote/it's here.png"], "refused": []})
         win.paste_text.assert_called_once_with("'/remote/it'\\''s here.png' ")
+
+    def test_transfer_float_positions_under_cursor_and_flips_near_bottom(self) -> None:
+        from herdr.hub.manager import compute_transfer_float_spec
+
+        mid_win = SimpleNamespace(
+            screen=SimpleNamespace(
+                columns=100, lines=24, cursor=SimpleNamespace(x=10, y=5)
+            )
+        )
+        spec_mid = compute_transfer_float_spec(mid_win)
+        self.assertIn("size=46x3", spec_mid)
+        self.assertIn("anchor=top-left", spec_mid)
+        self.assertIn("offset=10,6", spec_mid)
+        self.assertIn("focusable=no", spec_mid)
+
+        # Near bottom row (y=22 on 24-row screen) -> flips cleanly above cursor (y=19).
+        bot_win = SimpleNamespace(
+            screen=SimpleNamespace(
+                columns=100, lines=24, cursor=SimpleNamespace(x=80, y=22)
+            )
+        )
+        spec_bot = compute_transfer_float_spec(bot_win)
+        self.assertIn("offset=54,19", spec_bot)
+
+        # Narrow pane clamps width cleanly.
+        narrow_win = SimpleNamespace(
+            screen=SimpleNamespace(
+                columns=30, lines=10, cursor=SimpleNamespace(x=25, y=2)
+            )
+        )
+        spec_narrow = compute_transfer_float_spec(narrow_win)
+        self.assertIn("size=28x3", spec_narrow)
+        self.assertIn("offset=2,3", spec_narrow)
+
+    def test_small_and_clipboard_transfers_stay_quiet_while_large_files_open_float_and_cancel(
+        self,
+    ) -> None:
+        windows, hub, client = Mock(), Mock(), Mock()
+        win = SimpleNamespace(id=5, os_window_id=7, paste_text=Mock())
+        float_win = SimpleNamespace(id=88, os_window_id=7, user_vars={"hc_transfer": "21"})
+        windows.boss.window_id_map = {5: win, 88: float_win}
+        windows.boss.child_monitor.needs_write.return_value = True
+        windows.ensure_bound.return_value = (SessionKey("vps", "dev"), "vps/t3")
+        windows.resolve_cwd.return_value = "/srv/work"
+        hub.is_float_window.return_value = False
+        hub.open_transfer_float_for_window.return_value = float_win
+        hub.transfer_req_id.return_value = 21
+
+        timers: list[tuple[float, Any]] = []
+
+        def _fake_timer(delay: float, cb: Any, **_kw: Any) -> int:
+            timers.append((delay, cb))
+            return len(timers)
+
+        controller = RemoteDropController(
+            windows,
+            hub,
+            client,
+            is_shutting_down=lambda: False,
+        )
+
+        # 1. Small file (<= 1 MiB) stays silent before 0.5s timer and finishes with zero float spawn.
+        client.put_files_async.return_value = 20
+        with patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer):
+            controller.handle_window_drop(
+                win, {"text/uri-list": b"file:///tmp/tiny.txt"}, Mock()
+            )
+            controller.on_transfer_progress(
+                {
+                    "req_id": 20,
+                    "phase": "uploading",
+                    "label": "tiny.txt",
+                    "route": "ssh",
+                    "bytes_sent": 50,
+                    "bytes_total": 100,
+                }
+            )
+            hub.open_transfer_float_for_window.assert_not_called()
+            reply_small = client.put_files_async.call_args.kwargs["on_reply"]
+            reply_small({"paths": ["/srv/work/tiny.txt"], "refused": []})
+        hub.open_transfer_float_for_window.assert_not_called()
+        win.paste_text.assert_called_once_with("/srv/work/tiny.txt ")
+
+        # 2. Clipboard image sends stage_only=True, cwd=None, unlink_after=True and stays silent.
+        client.put_files_async.return_value = 22
+        with (
+            patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer),
+            patch("herdr.drop._write_temp_image", return_value="/tmp/herdr-drop-1.png"),
+        ):
+            controller.handle_window_drop(win, {"image/png": b"\x89PNGdata"}, Mock())
+            img_kwargs = client.put_files_async.call_args.kwargs
+            self.assertIsNone(img_kwargs["cwd"])
+            self.assertTrue(img_kwargs["stage_only"])
+            self.assertTrue(img_kwargs["unlink_after"])
+            controller.on_transfer_progress(
+                {
+                    "req_id": 22,
+                    "phase": "uploading",
+                    "label": "image.png",
+                    "route": "hc",
+                    "bytes_sent": 100,
+                    "bytes_total": 2 * 1024 * 1024,
+                }
+            )
+            hub.open_transfer_float_for_window.assert_not_called()
+            img_kwargs["on_reply"]({"paths": ["/tmp/hc/image.png"], "refused": []})
+
+        # 3. Large real file (> 1 MiB) opens transfer float immediately, pushes DCS on ready, and supports cancel.
+        client.put_files_async.return_value = 21
+        timers.clear()
+        with patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer):
+            controller.handle_window_drop(
+                win, {"text/uri-list": b"file:///tmp/big.tar.gz"}, Mock()
+            )
+            controller.on_transfer_progress(
+                {
+                    "req_id": 21,
+                    "phase": "uploading",
+                    "label": "big.tar.gz",
+                    "route": "ssh",
+                    "dest": "/srv/work",
+                    "bytes_sent": 1024 * 1024,
+                    "bytes_total": 10 * 1024 * 1024,
+                    "speed_bps": 5 * 1024 * 1024,
+                }
+            )
+            hub.open_transfer_float_for_window.assert_called_once_with(win, 21)
+            controller.handle_transfer_osc(float_win, {"action": "transfer_ready"})
+            self.assertTrue(windows.boss.child_monitor.needs_write.called)
+
+            # Clicking `×` cancels daemon transfer and arms auto-close timer.
+            controller.handle_transfer_osc(
+                float_win, {"action": "cancel_transfer", "req_id": 21}
+            )
+            client.transport.cancel.assert_called_with(21)
+            # Trigger auto-close timer -> closes float cleanly.
+            self.assertTrue(timers)
+            timers[-1][1]()
+            hub.close_transfer_float.assert_called_once_with(float_win)
 
 
 class PreviewTests(unittest.TestCase):
@@ -867,6 +1012,7 @@ class BarSplitAndToastTests(unittest.TestCase):
         engine.hub = Mock()
         engine.hub.is_bar_window.return_value = False
         engine.hub.is_toast_window.return_value = False
+        engine.hub.is_transfer_window.return_value = False
         engine.hub.is_peek_window.return_value = False
         engine.hub.is_hub_window.return_value = False
         engine.hub.is_float_window.return_value = False

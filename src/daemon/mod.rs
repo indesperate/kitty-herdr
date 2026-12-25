@@ -9,7 +9,7 @@ pub mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker};
 use crate::daemon::ops::{build_hub_snapshot, execute_op};
-use crate::daemon::put::PUT_FILE_TIMEOUT;
+use crate::daemon::put::SSH_TRANSFER_TIMEOUT;
 use crate::daemon::snapshot::{OpenWinInfo, snapshot_counts, snapshot_pane_meta};
 use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
@@ -112,6 +112,8 @@ pub(super) struct BossRequest {
     #[serde(default)]
     pub(super) unlink_after: bool,
     #[serde(default)]
+    pub(super) stage_only: bool,
+    #[serde(default)]
     pub(super) pending: bool,
     #[serde(default)]
     pub(super) target_id: Option<u64>,
@@ -127,7 +129,7 @@ impl BossRequest {
             .map(Duration::from_millis)
             .unwrap_or_else(|| {
                 if self.op == "put_files" {
-                    PUT_FILE_TIMEOUT.saturating_mul(self.paths.len().max(1) as u32)
+                    SSH_TRANSFER_TIMEOUT
                 } else {
                     DEFAULT_CALL_TIMEOUT
                 }
@@ -177,6 +179,10 @@ impl Shared {
             Ok(result) => json!({"id": boss_id, "ok": true, "result": result}),
             Err(error) => json!({"id": boss_id, "ok": false, "error": error}),
         };
+        let _ = self.out_tx.send(msg);
+    }
+
+    pub(super) fn send_event(&self, msg: Value) {
         let _ = self.out_tx.send(msg);
     }
 

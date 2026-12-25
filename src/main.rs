@@ -11,6 +11,7 @@ mod session;
 mod terminal;
 mod theme;
 mod toast;
+mod transfer;
 mod vg_atlas;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -40,6 +41,8 @@ enum Command {
     },
     /// Run the compact floating attention toast notification overlay.
     Toast,
+    /// Run the compact per-pane floating file transfer progress card.
+    Transfer,
     /// Run the Boss sidecar daemon owning the framed herdr-core socket, store, and snapshot engine.
     Daemon {
         /// Override herdr-core Unix socket path (used for testing).
@@ -85,6 +88,7 @@ fn main() -> io::Result<()> {
             hub::run(v)
         }
         Command::Toast => toast::run(),
+        Command::Transfer => transfer::run(),
         Command::Daemon {
             socket,
             notify_sock,

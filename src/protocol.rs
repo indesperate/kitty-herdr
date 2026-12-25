@@ -68,6 +68,15 @@ pub enum ToastAction {
     DismissToast,
 }
 
+/// Outgoing Transfer float actions sent to Kitty Boss via OSC 1337.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TransferAction {
+    TransferReady,
+    CancelTransfer { req_id: u64 },
+    DismissTransfer { req_id: u64 },
+}
+
 /// Outgoing Hub actions sent to Kitty Boss via OSC 1337.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -149,6 +158,7 @@ pub enum BossMessage {
     Preview(PreviewMessage),
     Reply(ReplyMessage),
     Toast(ToastMessage),
+    Transfer(TransferMessage),
     Hidden,
 }
 
@@ -302,6 +312,34 @@ pub struct ToastMessage {
     pub msg: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub extra_count: usize,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct TransferMessage {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub req_id: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub route: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub dest: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub bytes_sent: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub bytes_total: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub speed_bps: u64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub files_done: usize,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub files_total: usize,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub message: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub duration_ms: u64,
 }
@@ -638,6 +676,30 @@ mod tests {
             }
             _ => panic!("expected Toast"),
         }
+
+        let transfer_json = r#"{"herdr":"transfer","req_id":17,"phase":"uploading","label":"dataset.tar.gz","route":"ssh","dest":"/srv/app","bytes_sent":1024,"bytes_total":2048,"speed_bps":512,"files_done":0,"files_total":1,"message":null,"duration_ms":null}"#;
+        let msg: BossMessage = serde_json::from_str(transfer_json).unwrap();
+        match msg {
+            BossMessage::Transfer(t) => {
+                assert_eq!(t.req_id, 17);
+                assert_eq!(t.phase, "uploading");
+                assert_eq!(t.label, "dataset.tar.gz");
+                assert_eq!(t.route, "ssh");
+                assert_eq!(t.dest, "/srv/app");
+                assert_eq!(t.bytes_sent, 1024);
+                assert_eq!(t.bytes_total, 2048);
+                assert_eq!(t.speed_bps, 512);
+                assert_eq!(t.files_total, 1);
+                assert_eq!(t.message, "");
+                assert_eq!(t.duration_ms, 0);
+            }
+            _ => panic!("expected Transfer"),
+        }
+
+        let osc = encode_hub_osc(&TransferAction::CancelTransfer { req_id: 17 });
+        let b64 = &osc["\x1b]1337;SetUserVar=hc_act=".len()..osc.len() - 1];
+        let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
+        assert_eq!(decoded, json!({"action": "cancel_transfer", "req_id": 17}));
     }
 
     #[test]

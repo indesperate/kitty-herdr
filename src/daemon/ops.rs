@@ -1073,7 +1073,18 @@ pub(super) async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<V
             }
             Ok(Value::Bool(req.show_hidden))
         }
-        "put_files" => put_files(&shared.transport, &req.addr, &req.paths, req.unlink_after).await,
+        "put_files" => {
+            put_files(
+                &shared,
+                req.id.unwrap_or(0),
+                &req.addr,
+                &req.paths,
+                req.cwd.as_deref(),
+                req.unlink_after,
+                req.stage_only,
+            )
+            .await
+        }
         other => Err(RpcError::value(format!("Unknown daemon op {other:?}"))),
     }
 }

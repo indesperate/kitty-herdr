@@ -1,6 +1,6 @@
 # Kitty Herdr — UI Design Spec
 
-Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`), **Top Bar** (`src/bar/`), and **Floating Toast** (`src/toast/`). Shared color tokens and layout primitives live in `src/theme.rs` (Catppuccin Mocha Glass Minimal), structural/animated `fmt=vg` vector glyph payloads live in `src/vg_atlas.rs`, and embedded Lucide UI icons plus full-color official brand program icons live in `src/icons.rs`.
+Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`), **Top Bar** (`src/bar/`), **Floating Toast** (`src/toast/`), and **Floating Transfer Card** (`src/transfer/`, see [`docs/TRANSFER.md`](TRANSFER.md)). Shared color tokens and layout primitives live in `src/theme.rs` (Catppuccin Mocha Glass Minimal), structural/animated `fmt=vg` vector glyph payloads live in `src/vg_atlas.rs`, and embedded Lucide UI icons plus full-color official brand program icons live in `src/icons.rs`.
 
 ## 1. One Color = One Meaning
 
@@ -9,10 +9,10 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 | `CYAN` | `#94e2d5` | Focused selection (`VG_GUTTER_BAR`, focused Hub card tint, Top Bar focused tab top accent rail `VG_TAB_*_CYAN` + refined `14%` glass tint, & active Hub pane glass box border) & local host icon |
 | `SURFACE0` | `#313244` | Unfocused selection background & local session pill cap |
 | `YELLOW` | `#f9e2af` | `blocked` status (sonar beacon + alert surface tint) & `ICON_CMD` (`kind` icon) |
-| `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete hover |
-| `BLUE` | `#89b4fa` | `working` status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
-| `GREEN` | `#a6e3a1` | `done` status (calm static check) & attached chain-link (`VG_ATTACHED`) |
-| `MAUVE` | `#cba6f7` | Remote host pill, remote session cap & unboxed shortcut digits `1..9` on unselected Hub cards and inactive Top Bar tabs |
+| `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete/cancel hover |
+| `BLUE` | `#89b4fa` | `working` / active transfer status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
+| `GREEN` | `#a6e3a1` | `done` / transfer complete status (calm static check) & attached chain-link (`VG_ATTACHED`) |
+| `MAUVE` | `#cba6f7` | Remote host pill, remote session cap, `hc` transfer route tag & unboxed shortcut digits `1..9` on unselected Hub cards and inactive Top Bar tabs |
 | `PEACH` | `#fab387` | Folder path chip, empty-session `a` hint & warm Inspector program chip accents (Claude, Zsh, Git, Cargo, Pi) |
 | `TILE_BG` | `#181825` | Unified default card/tile surface across Sessions, Inbox, Panes, Peek, and inactive Top Bar tabs over Kitty transparent outer glass (`Color::Reset`) |
 | `OV1` / `OV0` | `#7f849c` / `#6c7086` | Detached split-link (`VG_DETACHED`), `idle` state, muted metadata, split-layout map on idle tabs & unfocused `VG_GUTTER_BAR` |
@@ -32,6 +32,7 @@ Single source of visual truth across all three TUI surfaces: **Hub** (`src/hub/`
 - **Top Bar**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`).
 - **Hub**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`) — silky-smooth orbital spinner, sonar radar rings, and Peek progress shimmer while open; drops straight to **0 FPS** when hidden or idle.
 - **Floating Toast**: Transient 30 FPS (`33 ms` tick) only while a toast is visible so the bottom-border hairline countdown drains smoothly in sync with Boss's auto-hide timer (`duration_ms`, default `6000 ms` for `blocked`/`error`, `3500 ms` for `done`) and urgent sonar rings pulse; drops immediately to **0 FPS** (`poll_events(None)`) when hidden or expired.
+- **Floating Transfer Card (`kitty-herdr transfer`)**: Transient per-pane `--type=float-window` anchored under the cursor (auto-flipping above near the bottom edge, see [`docs/TRANSFER.md`](TRANSFER.md)). Animates at 30 FPS while active (`uploading`/`finalizing` orbital spinner + shimmer capsule bar) or draining its post-finish countdown (`1.2 s` `done`, `1.0 s` `cancelled`, `4.0 s` `error`), then closes the float window completely so idle panes carry **0** background processes and **0% CPU**.
 - **Phase alignment**: `LCM(30, 36, 42) = 1260`, so all three pulses wrap cleanly with zero phase jump.
 - **Idle sleep**: Both Hub (`has_animated_entries`) and Top Bar (`is_animated`) gate ticks on `T::is_pulsing_state` (`working` | `blocked` | `error`) + `connecting` machines, dropping to **0 FPS** when everything is `idle` or `done`.
 

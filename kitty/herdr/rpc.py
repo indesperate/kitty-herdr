@@ -404,21 +404,25 @@ class HerdrClient:
         addr: str,
         paths: list[str],
         *,
+        cwd: str | None = None,
         unlink_after: bool = False,
+        stage_only: bool = False,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        eff_timeout = (
-            max(125.0, 120.0 * max(1, len(paths)) + 5.0) if timeout is None else timeout
-        )
+        eff_timeout = 3600.0 if timeout is None else timeout
+        payload: dict[str, Any] = {
+            "addr": addr,
+            "paths": list(paths),
+            "unlink_after": bool(unlink_after),
+            "stage_only": bool(stage_only),
+        }
+        if cwd:
+            payload["cwd"] = cwd
         return self.transport.request_async(
             "put_files",
-            {
-                "addr": addr,
-                "paths": list(paths),
-                "unlink_after": bool(unlink_after),
-            },
+            payload,
             on_reply=on_reply,
             on_error=on_error,
             timeout=eff_timeout,
@@ -475,6 +479,7 @@ class HcEventSubscriber:
             [tuple[int, int, int, int], dict[str, tuple[str, str, str]] | None], None
         ]
         | None = None,
+        on_transfer_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._client = client
         self._on_attention = on_attention
@@ -483,6 +488,7 @@ class HcEventSubscriber:
         self._on_ui_dirty = on_ui_dirty
         self._on_hub_snapshot = on_hub_snapshot
         self._on_bar_meta = on_bar_meta
+        self._on_transfer_progress = on_transfer_progress
 
     def session_for_addr(self, addr: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
@@ -495,6 +501,9 @@ class HcEventSubscriber:
         if ev == "attention":
             if str(msg.get("addr") or "") and self._on_attention is not None:
                 self._on_attention(msg)
+        elif ev == "transfer_progress":
+            if self._on_transfer_progress is not None:
+                self._on_transfer_progress(msg)
         elif ev == "restarted":
             if (addr := str(msg.get("addr") or "")) and self._on_restarted is not None:
                 self._on_restarted(addr)

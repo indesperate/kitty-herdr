@@ -136,6 +136,7 @@ class HerdrEngine:
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
             on_bar_meta=self._bar_bridge.on_daemon_bar_meta,
+            on_transfer_progress=self._drop.on_transfer_progress,
         )
 
     # --- Internal wiring callbacks ---
@@ -301,6 +302,7 @@ class HerdrEngine:
         if (
             self.hub.is_bar_window(window)
             or self.hub.is_toast_window(window)
+            or self.hub.is_transfer_window(window)
             or self.hub.is_peek_window(window)
         ):
             return
@@ -373,7 +375,10 @@ class HerdrEngine:
         is_hub = self.hub.is_hub_window(window)
         is_bar = self.hub.is_bar_window(window)
         is_toast = self.hub.is_toast_window(window)
-        if key != USER_VAR_HC_ACTION or not (is_hub or is_bar or is_toast):
+        is_transfer = self.hub.is_transfer_window(window)
+        if key != USER_VAR_HC_ACTION or not (
+            is_hub or is_bar or is_toast or is_transfer
+        ):
             return
         with suppress(AttributeError):
             window.user_vars.pop(USER_VAR_HC_ACTION, None)
@@ -383,13 +388,19 @@ class HerdrEngine:
         try:
             payload = decode_hub_osc_value(raw)
         except (TypeError, ValueError) as exc:
-            kind = "bar" if is_bar else ("toast" if is_toast else "hub")
+            kind = (
+                "bar"
+                if is_bar
+                else ("toast" if is_toast else ("transfer" if is_transfer else "hub"))
+            )
             log_kitty_error(f"herdr invalid {kind} OSC payload: {exc}")
             return
         if is_bar:
             self._bar_bridge.handle_osc(window, payload)
         elif is_toast:
             self._toast.handle_osc(window, payload)
+        elif is_transfer:
+            self._drop.handle_transfer_osc(window, payload)
         else:
             self._hub_bridge.handle_hub_osc(window, payload)
 
@@ -402,10 +413,14 @@ class HerdrEngine:
             self._toast.discard_ready_wid(int(window.id))
             self.hub.note_toast_closed(int(window.os_window_id))
             return
+        if self.hub.is_transfer_window(window):
+            self._drop.on_transfer_float_closed(int(window.id))
+            return
         if self.hub.is_peek_window(window):
             self.hub.restore_hub_float_spec(int(window.os_window_id))
             return
         wid = int(window.id)
+        self._drop.on_target_window_closed(wid)
         win_key, hc_id = self.windows.ensure_bound(window)
         self.windows.forget_window(wid)
 

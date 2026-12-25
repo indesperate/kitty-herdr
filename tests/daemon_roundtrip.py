@@ -1604,14 +1604,251 @@ def main() -> None:
 
             # 9. First-launch sync-before-start & inject_peer fallback regressions
             _test_first_launch_boot_sequences(sock)
+            # 10. Hybrid SSH streaming (large >8 MiB file + collision + folder tar + progress)
+            #     vs clipboard staging vs non-SSH (`via`) CWD file.write & refusals.
+            _test_ssh_and_cwd_transfers(str(BIN))
         finally:
             transport.close()
             fake_boss.close()
             srv.close()
     print(
         "Python Boss (KittyPeerMon 0-poll) -> daemon (1-hop push/plan/startup/attention/next_attention/mark_seen) "
-        "-> launch-pane -> hub E2E: OK"
+        "-> launch-pane -> transfer (SSH/tar/CWD/staging) -> hub E2E: OK"
     )
+
+
+def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="herdr-transfer-e2e-") as tmp:
+        td = Path(tmp)
+        sock = td / "hc.sock"
+        remote_cwd = td / "remote_cwd"
+        remote_cwd.mkdir()
+        via_cwd = td / "via_cwd"
+        via_cwd.mkdir()
+
+        # Fake `ssh` executable that strips flags/dest and runs the remote command locally.
+        fake_ssh = td / "fake-ssh"
+        fake_ssh.write_text(
+            "#!/bin/sh\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --) shift; shift; break ;;\n"
+            "    -o|-p) shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "exec /bin/sh -c \"$1\"\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        class _TransferServer(MockHerdrCore):
+            def __init__(self, sock_path: Path) -> None:
+                super().__init__(sock_path)
+                self.file_writes: list[tuple[str, str, bytes]] = []
+
+            def _handle_rpc(self, conn: socket.socket, req: dict[str, Any]) -> None:
+                rid = req["id"]
+                method = req["method"]
+                params = req.get("params") or {}
+                if method == "machine.list":
+                    self._send(
+                        conn,
+                        0,
+                        0,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "machines": [
+                                        {
+                                            "name": "sshbox",
+                                            "id": "sshbox-id",
+                                            "target": "alice@box.lan:2222",
+                                            "host": "box.lan",
+                                            "via": False,
+                                            "network": False,
+                                            "state": "connected",
+                                        },
+                                        {
+                                            "name": "viabox",
+                                            "id": "viabox-id",
+                                            "target": "fly ssh console",
+                                            "host": "fly.internal",
+                                            "via": True,
+                                            "network": False,
+                                            "state": "connected",
+                                        },
+                                    ]
+                                },
+                            }
+                        ).encode(),
+                    )
+                    return
+                if method == "file.read":
+                    target_path = Path(params.get("cwd") or "/") / params["path"]
+                    if not target_path.exists():
+                        self._send(
+                            conn,
+                            0,
+                            0,
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rid,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "no file",
+                                        "data": {"kind": "not_found"},
+                                    },
+                                }
+                            ).encode(),
+                        )
+                    else:
+                        self._send(
+                            conn,
+                            0,
+                            0,
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rid,
+                                    "result": {"text": "", "first": 1, "last": 0, "lines": 0},
+                                }
+                            ).encode(),
+                        )
+                    return
+                if method == "file.write":
+                    raw = base64.b64decode(params["data"])
+                    dst = Path(params.get("cwd") or "/") / params["path"]
+                    dst.write_bytes(raw)
+                    self.file_writes.append((params.get("on", ""), str(dst), raw))
+                    self._send(
+                        conn,
+                        0,
+                        0,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {"path": str(dst), "bytes": len(raw)},
+                            }
+                        ).encode(),
+                    )
+                    return
+                super()._handle_rpc(conn, req)
+
+        srv = _TransferServer(sock)
+        fake_boss = FakeKittyPeerBoss()
+        prev_ssh = os.environ.get("KITTY_HERDR_SSH_BIN")
+        os.environ["KITTY_HERDR_SSH_BIN"] = str(fake_ssh)
+        transport = DaemonTransport(
+            boss=fake_boss, socket_path=sock, daemon_bin=bin_path
+        )
+        client = HerdrClient(transport)
+        progress_events: list[dict[str, Any]] = []
+        sub = HcEventSubscriber(
+            client, on_transfer_progress=progress_events.append
+        )
+        transport.subscribe(sub.handle_message)
+        transport.start(
+            fake_boss,
+            add_timer=fake_boss.add_timer,
+            remove_timer=fake_boss.remove_timer,
+        )
+        try:
+            assert client.lookup_machine("sshbox") is not None
+
+            def _run_put(
+                addr: str,
+                paths: list[str],
+                *,
+                cwd: str | None = None,
+                unlink_after: bool = False,
+                stage_only: bool = False,
+            ) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                errs: list[Exception] = []
+                client.put_files_async(
+                    addr,
+                    paths,
+                    cwd=cwd,
+                    unlink_after=unlink_after,
+                    stage_only=stage_only,
+                    on_reply=out.update,
+                    on_error=errs.append,
+                )
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl and not out and not errs:
+                    fake_boss.pump_main_loop(0.05)
+                assert not errs, f"put_files failed: {errs!r}"
+                return out
+
+            # 1. Large (> 8 MiB) real file over SSH -> lands in CWD, emits progress, collision-safe.
+            big_file = td / "big.bin"
+            big_payload = (b"0123456789abcdef" * 64) * (9 * 1024)  # 9 MiB
+            big_file.write_bytes(big_payload)
+            progress_events.clear()
+            res1 = _run_put("sshbox/t1", [str(big_file)], cwd=str(remote_cwd))
+            assert res1["paths"] == [str(remote_cwd / "big.bin")], f"unexpected: {res1!r}"
+            assert not res1["refused"]
+            assert (remote_cwd / "big.bin").read_bytes() == big_payload
+            assert any(
+                e["route"] == "ssh" and e["bytes_total"] == len(big_payload)
+                for e in progress_events
+            ), f"expected SSH progress events: {progress_events!r}"
+
+            # Second drop of same filename gets `-2` suffix without clobbering.
+            res2 = _run_put("sshbox/t1", [str(big_file)], cwd=str(remote_cwd))
+            assert res2["paths"] == [str(remote_cwd / "big-2.bin")], f"unexpected: {res2!r}"
+
+            # 2. Directory drop over SSH streams tar into CWD.
+            folder = td / "my folder"
+            (folder / "sub").mkdir(parents=True)
+            (folder / "sub" / "hello.txt").write_bytes(b"hello folder")
+            res_dir = _run_put("sshbox/t1", [str(folder)], cwd=str(remote_cwd))
+            assert res_dir["paths"] == [str(remote_cwd / "my folder")], f"unexpected: {res_dir!r}"
+            assert (remote_cwd / "my folder" / "sub" / "hello.txt").read_bytes() == b"hello folder"
+
+            # 3. Clipboard image (`stage_only=True, unlink_after=True`) uses hc staging, not CWD.
+            clip = td / "clip.png"
+            clip.write_bytes(b"\x89PNGclip")
+            res_clip = _run_put(
+                "sshbox/t1",
+                [str(clip)],
+                cwd=None,
+                unlink_after=True,
+                stage_only=True,
+            )
+            assert res_clip["paths"] == ["/tmp/hc-files/clip.png"]
+            assert not clip.exists()
+            assert not (remote_cwd / "clip.png").exists()
+
+            # 4. Non-SSH (`via`) machine: small real file -> file.write into CWD (collision-safe),
+            #    while >8 MiB file & folders are cleanly refused.
+            small = td / "note.txt"
+            small.write_bytes(b"via note")
+            (via_cwd / "note.txt").write_bytes(b"existing")
+            res_via = _run_put(
+                "viabox/t2",
+                [str(small), str(big_file), str(folder)],
+                cwd=str(via_cwd),
+            )
+            assert res_via["paths"] == [str(via_cwd / "note-2.txt")], f"unexpected: {res_via!r}"
+            assert (via_cwd / "note.txt").read_bytes() == b"existing"
+            assert (via_cwd / "note-2.txt").read_bytes() == b"via note"
+            refused_names = {r["name"]: r["reason"] for r in res_via["refused"]}
+            assert "big.bin" in refused_names and "SSH" in refused_names["big.bin"]
+            assert "my folder" in refused_names and "SSH" in refused_names["my folder"]
+        finally:
+            if prev_ssh is None:
+                os.environ.pop("KITTY_HERDR_SSH_BIN", None)
+            else:
+                os.environ["KITTY_HERDR_SSH_BIN"] = prev_ssh
+            transport.close()
+            fake_boss.close()
+            srv.close()
 
 
 if __name__ == "__main__":
