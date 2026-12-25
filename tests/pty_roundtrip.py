@@ -608,7 +608,7 @@ def test_transfer(bin_path: str) -> None:
             f"unexpected transfer cancel action: {acts!r}"
         )
 
-        # Push done state -> hairline countdown renders and left-click emits dismiss_transfer.
+        # Push done state -> static green 100% bar (no countdown animation) and left-click dismisses.
         os.write(
             fd,
             encode_transfer_dcs(
@@ -628,8 +628,11 @@ def test_transfer(bin_path: str) -> None:
                 }
             ),
         )
-        done_out = read_until_bytes(fd, vg_toast_full, timeout=1.5)
-        assert vg_toast_full in done_out, f"done countdown bar missing: {done_out!r}"
+        done_out = read_until_bytes(fd, b"240M", timeout=1.5)
+        assert b"100%" in done_out, f"done 100% label missing: {done_out!r}"
+        assert vg_toast_full not in done_out, (
+            f"unexpected toast countdown glyph on done transfer: {done_out!r}"
+        )
 
         os.write(fd, b"\x1b[<0;120;30M\x1b[<0;120;30m")
         _, acts = read_osc_actions(fd, wait_count=1)

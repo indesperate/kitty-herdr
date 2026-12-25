@@ -3,22 +3,10 @@ use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use crate::theme::{self as T, ANIM_CYCLE, ANIM_INTERVAL};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::io;
-use std::time::{Duration, Instant};
-
-const DEFAULT_DONE_MS: u64 = 1200;
-const DEFAULT_CANCELLED_MS: u64 = 1000;
-const DEFAULT_ERROR_MS: u64 = 4000;
+use std::time::Instant;
 
 pub fn is_active_phase(phase: &str) -> bool {
     matches!(phase, "uploading" | "finalizing")
-}
-
-fn default_duration_ms(phase: &str) -> u64 {
-    match phase {
-        "error" => DEFAULT_ERROR_MS,
-        "cancelled" => DEFAULT_CANCELLED_MS,
-        _ => DEFAULT_DONE_MS,
-    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -104,8 +92,6 @@ pub struct TransferController {
     pub pointer_hand: bool,
     pub cancel_range: Option<(u16, u16)>,
     pub dirty: bool,
-    pub settled_at: Option<Instant>,
-    pub duration: Duration,
     pub anim_frame: usize,
     pressed: Option<(MouseBtn, bool)>,
     outgoing: Vec<TransferAction>,
@@ -123,18 +109,8 @@ impl TransferController {
         std::mem::take(&mut self.outgoing)
     }
 
-    pub fn remaining_frac(&self, now: Instant) -> Option<f64> {
-        let settled = self.settled_at?;
-        let total = self.duration.as_secs_f64();
-        if total <= 0.0 {
-            return Some(0.0);
-        }
-        let elapsed = now.saturating_duration_since(settled).as_secs_f64();
-        Some((1.0 - elapsed / total).clamp(0.0, 1.0))
-    }
-
-    pub fn is_animating(&self, now: Instant) -> bool {
-        is_active_phase(&self.state.phase) || self.remaining_frac(now).is_some_and(|f| f > 0.0)
+    pub fn is_animating(&self) -> bool {
+        is_active_phase(&self.state.phase)
     }
 
     pub fn advance_anim(&mut self) {
@@ -148,8 +124,8 @@ impl TransferController {
                 .is_some_and(|(x0, x1)| x >= x0 && x < x1)
     }
 
-    /// Process a single terminal event at `now`; returns `true` if the loop should exit.
-    pub fn handle_event_at(&mut self, ev: TermEvent, now: Instant) -> bool {
+    /// Process a single terminal event; returns `true` if the loop should exit.
+    pub fn handle_event(&mut self, ev: TermEvent) -> bool {
         match ev {
             TermEvent::Quit | TermEvent::Interrupt | TermEvent::Eot => return true,
             TermEvent::Resize => self.dirty = true,
@@ -157,35 +133,19 @@ impl TransferController {
                 BossMessage::Transfer(new_state) => {
                     let active = is_active_phase(&new_state.phase);
                     let was_active = is_active_phase(&self.state.phase);
-                    let ms = if new_state.duration_ms > 0 {
-                        new_state.duration_ms
-                    } else {
-                        default_duration_ms(&new_state.phase)
-                    };
                     self.state = new_state;
-                    if active {
-                        self.settled_at = None;
-                        self.duration = Duration::ZERO;
-                        if !was_active {
-                            self.anim_frame = 0;
-                        }
-                    } else if !self.state.phase.is_empty() {
-                        self.settled_at = Some(now);
-                        self.duration = Duration::from_millis(ms);
-                    } else {
-                        self.settled_at = None;
-                        self.duration = Duration::ZERO;
+                    if active && !was_active {
+                        self.anim_frame = 0;
                     }
                     self.dirty = true;
                 }
                 BossMessage::Hidden => {
-                    if self.hovered || self.settled_at.is_some() || !self.state.phase.is_empty() {
+                    if self.hovered || !self.state.phase.is_empty() {
                         self.dirty = true;
                     }
                     self.state.phase.clear();
                     self.hovered = false;
                     self.cancel_hovered = false;
-                    self.settled_at = None;
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
@@ -373,6 +333,29 @@ fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
     parts.pop().unwrap_or_default()
 }
 
+fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
+    if state.files_total > 1 {
+        let count = format!("{} items", state.files_total);
+        if state.bytes_total > 0 {
+            let full = format!("100% · {} · {count}", format_bytes(state.bytes_total));
+            if T::display_width(&full) <= max_w {
+                return full;
+            }
+        }
+        let with_count = format!("100% · {count}");
+        if T::display_width(&with_count) <= max_w {
+            return with_count;
+        }
+    }
+    if state.bytes_total > 0 {
+        let sized = format!("100% · {}", format_bytes(state.bytes_total));
+        if T::display_width(&sized) <= max_w {
+            return sized;
+        }
+    }
+    "100%".to_owned()
+}
+
 fn build_body_spans(
     state: &TransferMessage,
     content_w: usize,
@@ -384,17 +367,27 @@ fn build_body_spans(
     }
     match state.phase.as_str() {
         "done" => {
-            let msg = collapse_ws(&state.message);
-            let mut spans = vec![T::span_styled("→ ".to_owned(), Some(T::GREEN), inner_bg, true)];
-            let rem = content_w.saturating_sub(2);
-            let body = if !msg.is_empty() {
-                truncate_left_path(&msg, rem)
-            } else if state.bytes_total > 0 {
-                T::truncate(&format!("{} · pasted", format_bytes(state.bytes_total)), rem)
-            } else {
-                T::truncate("pasted", rem)
-            };
-            spans.push(T::span_styled(body, Some(T::TEXT), inner_bg, false));
+            let bar_bg = inner_bg.unwrap_or(Color::Reset);
+            let stats_budget = content_w.saturating_sub(8);
+            let stats = build_done_stats(state, stats_budget);
+            let stats_w = T::display_width(&stats);
+            let bar_w = content_w.saturating_sub(stats_w + 1);
+            let mut spans = Vec::new();
+            if bar_w >= 4 {
+                spans.extend(T::progress_bar_spans(
+                    100,
+                    bar_w.min(20),
+                    T::GREEN,
+                    bar_bg,
+                    0,
+                    false,
+                ));
+                let pad = content_w.saturating_sub(T::spans_width(&spans) + stats_w);
+                if pad > 0 {
+                    spans.push(T::span_styled(" ".repeat(pad), None, inner_bg, false));
+                }
+            }
+            spans.push(T::span_styled(stats, Some(T::GREEN), inner_bg, false));
             spans
         }
         "cancelled" => {
@@ -475,7 +468,6 @@ pub fn render_transfer(
     hovered: bool,
     cancel_hovered: bool,
     frame: usize,
-    countdown_frac: Option<f64>,
 ) -> Option<(u16, u16)> {
     if area.width == 0 || area.height == 0 {
         return None;
@@ -510,20 +502,7 @@ pub fn render_transfer(
     let (header_left, header_right, has_right) =
         build_header_spans(state, inner_w, &icon, icon_col, cancel_hovered);
 
-    let bar_frac = if is_active_phase(&state.phase) {
-        None
-    } else {
-        countdown_frac
-    };
-    T::draw_glass_frame_with_countdown(
-        buf,
-        area,
-        border_col,
-        header_left,
-        header_right,
-        inner_bg,
-        bar_frac,
-    );
+    T::draw_glass_frame(buf, area, border_col, header_left, header_right, inner_bg);
 
     let content_x = area.x + 2;
     let content_w = area.width.saturating_sub(4);
@@ -548,8 +527,6 @@ pub fn run() -> io::Result<()> {
 
     loop {
         if ctrl.dirty {
-            let now = Instant::now();
-            let countdown = ctrl.remaining_frac(now);
             host.draw_frame(|f| {
                 let area = f.area();
                 ctrl.cancel_range = render_transfer(
@@ -559,7 +536,6 @@ pub fn run() -> io::Result<()> {
                     ctrl.hovered,
                     ctrl.cancel_hovered,
                     ctrl.anim_frame,
-                    countdown,
                 );
                 None
             })?;
@@ -567,7 +543,7 @@ pub fn run() -> io::Result<()> {
         }
 
         let now = Instant::now();
-        if ctrl.is_animating(now) {
+        if ctrl.is_animating() {
             if next_anim.is_none() {
                 next_anim = Some(now + ANIM_INTERVAL);
             }
@@ -583,7 +559,7 @@ pub fn run() -> io::Result<()> {
         {
             ctrl.advance_anim();
             ctrl.dirty = true;
-            if ctrl.is_animating(wake) {
+            if ctrl.is_animating() {
                 next_anim = Some(wake + ANIM_INTERVAL);
             } else {
                 next_anim = None;
@@ -591,7 +567,7 @@ pub fn run() -> io::Result<()> {
         }
 
         for ev in events {
-            let quit = ctrl.handle_event_at(ev, wake);
+            let quit = ctrl.handle_event(ev);
             host.set_pointer_hand(ctrl.pointer_hand)?;
             for act in ctrl.take_actions() {
                 host.emit_action(&act)?;
@@ -635,7 +611,7 @@ mod tests {
         let area = Rect::new(0, 0, 46, 3);
         let mut buf = Buffer::empty(area);
         let msg = sample_uploading();
-        let cancel = render_transfer(&mut buf, area, &msg, false, false, 4, None);
+        let cancel = render_transfer(&mut buf, area, &msg, false, false, 4);
         assert!(cancel.is_some());
 
         let r0 = row_text(&buf, 0);
@@ -648,139 +624,110 @@ mod tests {
         assert_eq!(buf[(0, 0)].fg, T::BLUE);
         assert_eq!(buf[(1, 1)].bg, Color::Reset);
 
-        // Done renders green check, destination path, and bottom hairline countdown.
+        // Done keeps the 100% progress bar turned static green on a plain green frame (no countdown).
         let mut done_msg = msg.clone();
         done_msg.phase = "done".into();
         done_msg.message = "/home/user/work/api/dataset.tar.gz".into();
         let mut done_buf = Buffer::empty(area);
-        render_transfer(&mut done_buf, area, &done_msg, false, false, 0, Some(0.5));
+        render_transfer(&mut done_buf, area, &done_msg, false, false, 0);
         assert_eq!(done_buf[(0, 0)].fg, T::GREEN);
-        assert!(row_text(&done_buf, 1).contains("dataset.tar.gz"));
-        assert_eq!(
-            done_buf[(1, 2)].symbol(),
-            char::from_u32(T::VG_TOAST_BAR_BASE + 8)
-                .unwrap()
-                .to_string()
-        );
+        assert_eq!(done_buf[(2, 1)].fg, T::GREEN);
+        assert!(row_text(&done_buf, 1).contains("100%"));
+        assert!(row_text(&done_buf, 1).contains("240M"));
+        assert_eq!(done_buf[(1, 2)].symbol(), T::VG_FRAME_H.to_string());
+        assert_eq!(done_buf[(1, 2)].fg, T::GREEN);
 
         // Narrow widths never panic.
         for (w, h) in [(0, 0), (4, 1), (10, 3), (20, 3), (30, 3), (46, 3)] {
             let small = Rect::new(0, 0, w, h);
             let mut b = Buffer::empty(small);
-            render_transfer(&mut b, small, &msg, true, true, 2, Some(0.5));
+            render_transfer(&mut b, small, &msg, true, true, 2);
         }
     }
 
     #[test]
     fn handles_cancel_dismiss_hover_and_zero_idle_fps() {
-        let t0 = Instant::now();
         let mut ctrl = TransferController::new();
-        assert!(!ctrl.is_animating(t0), "empty transfer idles at 0 FPS");
+        assert!(!ctrl.is_animating(), "empty transfer idles at 0 FPS");
 
-        assert!(!ctrl.handle_event_at(
-            TermEvent::Boss(Box::new(BossMessage::Transfer(sample_uploading()))),
-            t0,
-        ));
-        assert!(ctrl.is_animating(t0));
+        assert!(!ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Transfer(
+            sample_uploading()
+        )))));
+        assert!(ctrl.is_animating());
 
         let area = Rect::new(0, 0, 46, 3);
         let mut buf = Buffer::empty(area);
-        ctrl.cancel_range = render_transfer(&mut buf, area, &ctrl.state, false, false, 0, None);
+        ctrl.cancel_range = render_transfer(&mut buf, area, &ctrl.state, false, false, 0);
         let (cx0, _cx1) = ctrl.cancel_range.unwrap();
 
         // Clicking body while uploading does NOT cancel accidentally; clicking `×` DOES.
-        ctrl.handle_event_at(
-            TermEvent::MouseClick {
-                x: 4,
-                y: 1,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
-        ctrl.handle_event_at(
-            TermEvent::MouseUp {
-                x: 4,
-                y: 1,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
+        ctrl.handle_event(TermEvent::MouseClick {
+            x: 4,
+            y: 1,
+            btn: MouseBtn::Left,
+        });
+        ctrl.handle_event(TermEvent::MouseUp {
+            x: 4,
+            y: 1,
+            btn: MouseBtn::Left,
+        });
         assert!(ctrl.take_actions().is_empty());
 
         // Left-click `×` cancels.
-        ctrl.handle_event_at(
-            TermEvent::MouseClick {
-                x: cx0 + 1,
-                y: 0,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
-        ctrl.handle_event_at(
-            TermEvent::MouseUp {
-                x: cx0 + 1,
-                y: 0,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
+        ctrl.handle_event(TermEvent::MouseClick {
+            x: cx0 + 1,
+            y: 0,
+            btn: MouseBtn::Left,
+        });
+        ctrl.handle_event(TermEvent::MouseUp {
+            x: cx0 + 1,
+            y: 0,
+            btn: MouseBtn::Left,
+        });
         assert_eq!(
             ctrl.take_actions(),
             vec![TransferAction::CancelTransfer { req_id: 42 }]
         );
 
         // Right-click anywhere while uploading cancels.
-        ctrl.handle_event_at(
-            TermEvent::MouseClick {
-                x: 10,
-                y: 1,
-                btn: MouseBtn::Right,
-            },
-            t0,
-        );
-        ctrl.handle_event_at(
-            TermEvent::MouseUp {
-                x: 10,
-                y: 1,
-                btn: MouseBtn::Right,
-            },
-            t0,
-        );
+        ctrl.handle_event(TermEvent::MouseClick {
+            x: 10,
+            y: 1,
+            btn: MouseBtn::Right,
+        });
+        ctrl.handle_event(TermEvent::MouseUp {
+            x: 10,
+            y: 1,
+            btn: MouseBtn::Right,
+        });
         assert_eq!(
             ctrl.take_actions(),
             vec![TransferAction::CancelTransfer { req_id: 42 }]
         );
 
-        // Transition to done -> left-click anywhere dismisses, and animation stops after duration.
+        // Transition to done -> static color change (0 FPS immediately) and left-click dismisses.
         let mut done = sample_uploading();
         done.phase = "done".into();
         done.duration_ms = 1200;
-        ctrl.handle_event_at(TermEvent::Boss(Box::new(BossMessage::Transfer(done))), t0);
-        assert!(ctrl.is_animating(t0));
-        assert!(!ctrl.is_animating(t0 + Duration::from_millis(1300)));
+        ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Transfer(done))));
+        assert!(!ctrl.is_animating(), "settled done state stays at 0 FPS");
 
-        ctrl.handle_event_at(
-            TermEvent::MouseClick {
-                x: 10,
-                y: 1,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
-        ctrl.handle_event_at(
-            TermEvent::MouseUp {
-                x: 10,
-                y: 1,
-                btn: MouseBtn::Left,
-            },
-            t0,
-        );
+        ctrl.handle_event(TermEvent::MouseClick {
+            x: 10,
+            y: 1,
+            btn: MouseBtn::Left,
+        });
+        ctrl.handle_event(TermEvent::MouseUp {
+            x: 10,
+            y: 1,
+            btn: MouseBtn::Left,
+        });
         assert_eq!(
             ctrl.take_actions(),
             vec![TransferAction::DismissTransfer { req_id: 42 }]
         );
 
-        ctrl.handle_event_at(TermEvent::Boss(Box::new(BossMessage::Hidden)), t0);
-        assert!(!ctrl.is_animating(t0));
+        ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Hidden)));
+        assert!(!ctrl.is_animating());
     }
 }
