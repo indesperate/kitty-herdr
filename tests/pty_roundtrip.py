@@ -186,13 +186,21 @@ def test_bar(bin_path: str) -> None:
             f"expected bottom hairline divider VG_TAB_RULE: {rendered!r}"
         )
 
-        # Left-click on Row 1 (py = 30) of session pill at col 3 (px = 35) -> toggle_hub sessions.
+        # Left-click session pill -> toggle_hub sessions; right-click -> search; alerts pill -> activity.
         os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")
+        os.write(fd, b"\x1b[<2;35;30M\x1b[<2;35;30m")
+        os.write(fd, b"\x1b[<0;955;30M\x1b[<0;955;30m")
         # Wheel up on Row 0 cap (py = 10) -> cycle_tab -1.
         os.write(fd, b"\x1b[<64;35;10M")
-        _, acts = read_osc_actions(fd, wait_count=2)
+        _, acts = read_osc_actions(fd, wait_count=4)
         assert {"action": "toggle_hub", "view": "sessions"} in acts, (
-            f"missing toggle_hub from row-1 click: {acts!r}"
+            f"missing toggle_hub sessions from row-1 left-click: {acts!r}"
+        )
+        assert {"action": "toggle_hub", "view": "search"} in acts, (
+            f"missing toggle_hub search from row-1 right-click: {acts!r}"
+        )
+        assert {"action": "toggle_hub", "view": "activity"} in acts, (
+            f"missing toggle_hub activity from alerts click: {acts!r}"
         )
         assert {"action": "cycle_tab", "delta": -1} in acts, (
             f"missing cycle_tab: {acts!r}"
@@ -393,48 +401,36 @@ def test_hub(bin_path: str) -> None:
         ), f"bad create: {acts!r}"
         req_id = non_inspect[0]["id"]
 
-        # Reply from Boss, then send Hidden + fresh shown snapshot on inbox view.
+        # Reply from Boss, then send Hidden + fresh shown snapshot on compact Activity view (`Alt+.`).
         os.write(fd, encode_hub_reply_dcs(req_id))
         os.write(fd, encode_hub_hidden_dcs())
         time.sleep(0.04)
         os.write(
             fd,
             encode_hub_snapshot_dcs(
-                snap_json, shown=True, view="inbox", current_session="dev"
+                snap_json, shown=True, view="activity", current_session="dev"
             ),
         )
         rendered = read_until_bytes(fd, b"Approve?", timeout=1.5)
-        assert b"Approve?" in rendered, (
-            f"expected inbox entry to render: {rendered!r}"
+        assert b"Approve?" in rendered and b"activity" in rendered, (
+            f"expected compact activity entry to render: {rendered!r}"
         )
-        wait_for_action(rendered, {"action": "inspect", "window_id": 10})
 
-        # Overlay Peek: pressing 'p' on inbox row emits `peek` while keeping Hub open underneath.
-        os.write(fd, b"p")
+        # Overlay Peek: pressing Ctrl+O on Activity row emits `peek` while keeping float open underneath.
+        os.write(fd, b"\x0f")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [
             {"action": "peek", "hc_id": "t1"},
-        ], f"expected native peek action: {acts!r}"
+        ], f"expected native peek action from Activity: {acts!r}"
 
-        # Re-show Hub via Hidden + shown=True snapshot, then Escape emits `back`.
-        os.write(fd, encode_hub_hidden_dcs())
-        time.sleep(0.03)
-        os.write(
-            fd,
-            encode_hub_snapshot_dcs(
-                snap_json, shown=True, view="inbox", current_session="dev"
-            ),
-        )
-        rendered = read_until_bytes(fd, b"Approve?", timeout=1.5)
-        wait_for_action(rendered, {"action": "inspect", "window_id": 10})
+        # Pressing Escape on empty Activity filter emits `back` cleanly (no inspect target in compact mode).
         os.write(fd, b"\x1b[27u")
-        _, acts = read_osc_actions(fd, wait_count=2)
+        _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [
-            {"action": "inspect", "window_id": None},
             {"action": "back"},
-        ], f"expected inspect clear + back on Escape: {acts!r}"
+        ], f"expected back on Escape from Activity: {acts!r}"
 
-        # Re-show Hub directly in Quick Search (`view="search"`), type `claude`, press Enter -> focuses window 10.
+        # Re-show directly in compact Session Switcher (`view="search"`), type `claude`, press Enter -> focuses window 10.
         time.sleep(0.03)
         os.write(
             fd,
@@ -442,14 +438,36 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="search", current_session="dev"
             ),
         )
-        rendered_search = read_until_bytes(fd, b"ctrl+o", timeout=1.5)
-        wait_for_action(rendered_search, {"action": "inspect", "window_id": 10})
+        rendered_search = read_until_bytes(fd, b"alt+h", timeout=1.5)
+        assert (
+            b"sessions" in rendered_search
+            and b"new random session" in rendered_search
+            and b"alt+n" in rendered_search
+            and b"alt+h" in rendered_search
+        ), f"expected compact session switcher chrome: {rendered_search!r}"
         os.write(fd, b"claude\x1b[13u")
-        _, acts = read_osc_actions(fd, wait_count=2)
+        _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [
-            {"action": "inspect", "window_id": None},
             {"action": "focus", "window_id": 10},
-        ], f"expected inspect clear + focus window 10 from Quick Search: {acts!r}"
+        ], f"expected focus window 10 from Session Switcher: {acts!r}"
+
+        # Re-show in compact Session Switcher, type a new name `gpu-run` + Enter -> emits `create` with `open: True`.
+        time.sleep(0.03)
+        os.write(
+            fd,
+            encode_hub_snapshot_dcs(
+                snap_json, shown=True, view="search", current_session="dev"
+            ),
+        )
+        _ = read_until_bytes(fd, b"new random session", timeout=1.5)
+        os.write(fd, b"gpu-run\x1b[13u")
+        _, acts = read_osc_actions(fd, wait_count=1)
+        assert (
+            len(acts) == 1
+            and acts[0]["action"] == "create"
+            and acts[0]["session"] == "gpu-run"
+            and acts[0].get("open") is True
+        ), f"expected create+open for gpu-run from Session Switcher: {acts!r}"
 
         # Clean exit on SIGTERM.
         proc.send_signal(signal.SIGTERM)

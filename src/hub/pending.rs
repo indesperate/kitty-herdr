@@ -83,7 +83,7 @@ impl PendingChanges {
 
 pub(super) fn resulting_session(action: &HubAction) -> Option<String> {
     match action {
-        HubAction::Create { session } => Some(session.clone()),
+        HubAction::Create { session, .. } => Some(session.clone()),
         HubAction::Rename { session, new_name } => {
             Some(display_session(split_session_display(session).0, new_name))
         }
@@ -100,7 +100,7 @@ fn apply_patch(snapshot: &mut StatusSnapshot, action: &HubAction) -> bool {
             snapshot.session_tabs.remove(session);
             true
         }
-        HubAction::Create { session } if !session.is_empty() => {
+        HubAction::Create { session, .. } if !session.is_empty() => {
             if !snapshot
                 .entries
                 .iter()
@@ -169,7 +169,9 @@ fn apply_patch(snapshot: &mut StatusSnapshot, action: &HubAction) -> bool {
         HubAction::SetHidden { session, hidden } if !session.is_empty() => {
             let mut changed = false;
             for entry in &mut snapshot.entries {
-                if entry.section == "session" && entry.session == *session && entry.hidden != *hidden
+                if entry.section == "session"
+                    && entry.session == *session
+                    && entry.hidden != *hidden
                 {
                     entry.hidden = *hidden;
                     changed = true;

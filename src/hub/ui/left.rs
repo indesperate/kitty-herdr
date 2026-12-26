@@ -4,14 +4,12 @@ use super::{
         StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
         draw_rounded_card, push_session_attach_icon,
     },
-    format_elapsed, scroll_indicator_spans,
+    scroll_indicator_spans,
 };
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit,
-    HitMap, LeftRow, other_left_pane, resolve_pane_program_icon, session_highest_status,
-    tucked_hidden_count,
+    HitMap, LeftRow, session_highest_status, tucked_hidden_count,
 };
-use crate::protocol::HUB_VIEW_SESSIONS;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{
@@ -20,30 +18,6 @@ use ratatui::{
     style::Color,
     text::Span,
 };
-
-fn icon_rule_spans(
-    width: usize,
-    icon: &'static str,
-    icon_col: Color,
-    icon_bold: bool,
-    rule_col: Color,
-) -> Vec<Span<'static>> {
-    let extra = usize::from(!icon.ends_with(' '));
-    let iw = T::display_width(icon);
-    if width < 2 + iw + extra {
-        return vec![T::span_fg("─".repeat(width), rule_col)];
-    }
-    let mut segs = vec![
-        T::span_fg("─ ", rule_col),
-        T::span_styled(icon, Some(icon_col), None, icon_bold),
-    ];
-    if extra > 0 {
-        segs.push(Span::raw(" "));
-    }
-    let fill = width.saturating_sub(T::spans_width(&segs));
-    segs.push(T::span_fg("─".repeat(fill), rule_col));
-    segs
-}
 
 fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
     let Some(last) = spans.last_mut() else {
@@ -96,517 +70,197 @@ fn append_card_close_slot(
     true
 }
 
-/// Split vertical inner height `avail` between the top (primary) and bottom (secondary) left boxes:
-/// - When Top is empty and Bottom has items (or holds focus when both are empty, e.g. `ctrl+.`
-///   with an all-clear Inbox), Top hugs 1 compact slot and Bottom gets the remaining height.
-/// - Otherwise, when everything fits, Bottom hugs its content (growing bottom-to-top) and Top
-///   absorbs spare height so the primary focused box never looks cramped.
-/// - On overflow, Top gets priority while Bottom keeps at least 2 cards (6 rows when `avail >= 12`),
-///   or grows further upward if Top does not need all remaining height (snapped to 3-row cards).
-pub(super) fn split_left_heights(
-    avail: usize,
-    top_count: usize,
-    bot_count: usize,
-    use_caps: bool,
-    top_empty_yields: bool,
-) -> (usize, usize) {
-    if avail <= 1 {
-        return (avail, 0);
-    }
-    let unit = if use_caps { 3 } else { 1 };
-    if top_count == 0 && (bot_count > 0 || top_empty_yields) {
-        let top_cap = unit.min(avail.saturating_sub(unit)).max(1);
-        return (top_cap, avail.saturating_sub(top_cap));
-    }
-    let top_want = top_count.max(1) * unit;
-    let bot_want = bot_count.max(1) * unit;
-    if top_want + bot_want <= avail {
-        return (avail - bot_want, bot_want);
-    }
-    let floor = if use_caps {
-        if avail >= 12 { 6 } else { 3 }
-    } else if avail >= 4 {
-        2
-    } else {
-        1
-    };
-    let top_reserve = top_want.max(floor);
-    let bot_room = avail.saturating_sub(top_reserve);
-    let raw_bot = bot_want.min(bot_room.max(floor));
-    let bot_cap = if use_caps {
-        ((raw_bot / 3) * 3).clamp(3, avail.saturating_sub(3).max(3))
-    } else {
-        raw_bot.clamp(1, avail - 1)
-    };
-    (avail.saturating_sub(bot_cap), bot_cap)
-}
-
-struct Card<'a> {
-    prefix: Vec<Span<'static>>,
-    label: &'a str,
-    fg: Color,
-    bold: bool,
-    badge: Vec<Span<'static>>,
-    bg: Color,
-    min_label: usize,
-}
-
-impl Card<'_> {
-    fn draw(self, buf: &mut Buffer, area: Rect) {
-        let width = area.width.saturating_sub(2);
-        let inner_w = usize::from(width).max(4);
-        let badge_w = T::spans_width(&self.badge);
-        let budget = inner_w
-            .saturating_sub(T::spans_width(&self.prefix) + badge_w + 1)
-            .max(self.min_label);
-        let mut content = self.prefix;
-        content.push(T::span_styled(
-            T::truncate(self.label, budget),
-            Some(self.fg),
-            Some(self.bg),
-            self.bold,
-        ));
-        draw_rounded_card(buf, area, content, self.badge, self.bg);
-    }
-}
-
-fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit_map: &mut HitMap) {
+fn draw_session_row(
+    buf: &mut Buffer,
+    area: Rect,
+    r: &LeftRow,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
     let ctrl = view.ctrl;
     let cw = area.width.saturating_sub(2) as usize;
-    let in_sessions = ctrl.focused_pane == HUB_VIEW_SESSIONS;
     let left_active = ctrl.focus_col == FocusCol::Left;
     let e = &r.entry;
     let is_sel = r.key == ctrl.selected_key;
     let row_hovered = r.key == ctrl.hover.left;
     let is_hov = row_hovered && !is_sel;
-    let can_delete = r.is_session() || !e.hc_id.is_empty();
-    let del_hovered = can_delete
-        && matches!(
-            ctrl.hover.delete.as_ref(),
-            Some(DeleteTarget::LeftRow(k)) if k == &r.key
-        );
+    let del_hovered = matches!(
+        ctrl.hover.delete.as_ref(),
+        Some(DeleteTarget::LeftRow(k)) if k == &r.key
+    );
 
-    let mut card = if r.is_session() {
-        let is_open = e.is_open();
-        let is_tucked = e.is_tucked_hidden();
-        let sess_st = session_highest_status(e);
-        let bg = card_surface_bg(
-            sess_st,
-            is_tucked,
-            is_sel,
-            left_active,
-            is_hov,
-            ctrl.anim_frame,
-        );
-        let mut prefix = T::card_gutter_dim(
-            r.digit,
-            is_sel,
-            is_hov,
-            left_active && in_sessions,
-            bg,
-            T::VG_GUTTER_BAR,
-            is_tucked,
-        );
-        let has_unseen = view.unseen_sessions.contains(e.session.as_str());
-        let badge = build_status_badge(StatusBadgeSpec {
-            raw_st: sess_st,
-            is_tucked,
-            show_unseen: has_unseen && (area.width as usize) >= 22,
-            unseen: has_unseen,
-            elapsed: None,
-            bg,
-            anim_frame: ctrl.anim_frame,
-        });
-        let (_, short) = split_session_display(&e.session);
-        push_session_attach_icon(&mut prefix, is_open, e.hidden, is_sel, bg);
-        let fg = if is_open {
-            T::TEXT
-        } else if is_tucked {
-            if is_sel { T::SUB1 } else { T::SURFACE2 }
-        } else if is_sel {
-            T::TEXT
-        } else {
-            T::OV1
-        };
-
-        Card {
-            prefix,
-            label: short,
-            fg,
-            bold: is_open || is_sel,
-            badge,
-            bg,
-            min_label: 2,
-        }
+    let is_open = e.is_open();
+    let is_tucked = e.is_tucked_hidden();
+    let sess_st = session_highest_status(e);
+    let bg = card_surface_bg(
+        sess_st,
+        is_tucked,
+        is_sel,
+        left_active,
+        is_hov,
+        ctrl.anim_frame,
+    );
+    let mut prefix = T::card_gutter_dim(
+        r.digit,
+        is_sel,
+        is_hov,
+        left_active,
+        bg,
+        T::VG_GUTTER_BAR,
+        is_tucked,
+    );
+    let has_unseen = view.unseen_sessions.contains(e.session.as_str());
+    let mut badge = build_status_badge(StatusBadgeSpec {
+        raw_st: sess_st,
+        is_tucked,
+        show_unseen: has_unseen && (area.width as usize) >= 22,
+        unseen: has_unseen,
+        elapsed: None,
+        bg,
+        anim_frame: ctrl.anim_frame,
+    });
+    let (_, short) = split_session_display(&e.session);
+    push_session_attach_icon(&mut prefix, is_open, e.hidden, is_sel, bg);
+    let fg = if is_open {
+        T::TEXT
+    } else if is_tucked {
+        if is_sel { T::SUB1 } else { T::SURFACE2 }
+    } else if is_sel {
+        T::TEXT
     } else {
-        let bg = T::surface_bg(&e.state, ctrl.anim_frame, is_sel, left_active, is_hov);
-        let gutter = T::card_gutter(
-            r.digit,
-            is_sel,
-            is_hov,
-            left_active && !in_sessions,
-            bg,
-            T::VG_GUTTER_BAR,
-        );
-        let (g, gc) = T::state_glyph_with_progress(&e.state, e.progress, ctrl.anim_frame);
-        let unseen = e.is_unseen_attention();
-        let elapsed = T::is_program_status(&e.state)
-            .then(|| format_elapsed(e.status_since_ms, view.now_ms))
-            .flatten();
-        let (pi, pc) = resolve_pane_program_icon(None, Some(e));
-        let label = if !e.app.is_empty() {
-            e.app.as_str()
-        } else if !e.title.is_empty() {
-            e.title.as_str()
-        } else {
-            e.hc_id.as_str()
-        };
-        let mut prefix = gutter;
-        prefix.push(T::span_styled(
-            format!("{g}{}", T::icon_gap(&g)),
-            Some(gc),
-            Some(bg),
-            unseen,
-        ));
-        prefix.push(T::span_styled(
-            format!("{pi}{}", T::icon_gap(pi)),
-            Some(pc),
-            Some(bg),
-            false,
-        ));
-
-        let inner_w = cw.max(4);
-        let close_extra = if can_delete && (cw >= DELETE_RESERVE_W || row_hovered) {
-            2
-        } else {
-            0
-        };
-        let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1 + close_extra);
-        let want_label = T::display_width(label).min(6);
-        let dot_col = T::pulse_color(&e.state, ctrl.anim_frame);
-        let badge = match (unseen, elapsed.as_deref()) {
-            (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
-                T::span_styled("● ", Some(dot_col), Some(bg), true),
-                T::span_styled(format!("{dur} "), Some(T::SUB0), Some(bg), false),
-            ],
-            (true, _) if rem >= want_label.min(4) + 2 => {
-                vec![T::span_styled("● ", Some(dot_col), Some(bg), true)]
-            }
-            (false, Some(dur)) if rem >= want_label + 1 + dur.len() => {
-                vec![T::span_styled(
-                    format!("{dur} "),
-                    Some(T::OV1),
-                    Some(bg),
-                    false,
-                )]
-            }
-            _ => Vec::new(),
-        };
-
-        let emph = is_sel || unseen || T::is_pulsing_state(&e.state);
-        let label_fg = if emph {
-            T::TEXT
-        } else if e.is_open() {
-            T::SUB1
-        } else {
-            T::OV1
-        };
-
-        Card {
-            prefix,
-            label,
-            fg: label_fg,
-            bold: emph,
-            badge,
-            bg,
-            min_label: 1,
-        }
+        T::OV1
     };
-    if can_delete && append_card_close_slot(&mut card.badge, cw, row_hovered, del_hovered, card.bg)
-    {
+
+    if append_card_close_slot(&mut badge, cw, row_hovered, del_hovered, bg) {
         hit_map.delete_hits.push(Hit {
             rect: Rect::new(area.right() - 4, area.y + area.height / 2, 3, 1),
             target: DeleteTarget::LeftRow(r.key.clone()),
         });
     }
-    card.draw(buf, area);
+
+    let inner_w = cw.max(4);
+    let badge_w = T::spans_width(&badge);
+    let budget = inner_w
+        .saturating_sub(T::spans_width(&prefix) + badge_w + 1)
+        .max(2);
+    prefix.push(T::span_styled(
+        T::truncate(short, budget),
+        Some(fg),
+        Some(bg),
+        is_open || is_sel,
+    ));
+    draw_rounded_card(buf, area, prefix, badge, bg);
     hit_map.left_rows.push(Hit {
         rect: area,
         target: r.key.clone(),
     });
 }
 
-struct Section<'a> {
-    sessions: bool,
-    rows: &'a [LeftRow],
-    card_h: usize,
-    visible: usize,
-    scroll: usize,
-    focused: bool,
-    selected: bool,
-    tucked_hidden: usize,
-    show_hidden: bool,
-}
-
-impl<'a> Section<'a> {
-    fn new(
-        view: &FrameView<'a>,
-        pane: &str,
-        rows: &'a [LeftRow],
-        height: usize,
-        caps: bool,
-    ) -> Self {
-        let ctrl = view.ctrl;
-        let sessions = pane == HUB_VIEW_SESSIONS;
-        let (card_h, visible) = card_layout(height, caps);
-        let selected = pane == ctrl.focused_pane;
-        let reveal = if ctrl.reveal_selection && selected {
-            rows.iter().position(|r| r.key == ctrl.selected_key)
-        } else {
-            None
-        };
-        let scroll = if sessions {
-            ctrl.sessions_scroll
-        } else {
-            ctrl.inbox_scroll
-        };
-        let focused = if sessions {
-            view.colors.f_sessions
-        } else {
-            view.colors.f_inbox
-        };
-        let (tucked_hidden, show_hidden) = if sessions {
-            (
-                tucked_hidden_count(&ctrl.snapshot, &ctrl.active_machine),
-                ctrl.snapshot.show_hidden,
-            )
-        } else {
-            (0, false)
-        };
-        Self {
-            sessions,
-            rows,
-            card_h,
-            visible,
-            focused,
-            selected,
-            scroll: clamp_scroll(reveal, scroll, rows.len(), visible),
-            tucked_hidden,
-            show_hidden,
-        }
-    }
-
-    fn icon(&self) -> &'static str {
-        if self.sessions {
-            T::ICON_SESSIONS
-        } else {
-            T::ICON_INBOX
-        }
-    }
-
-    fn icon_color(&self) -> Color {
-        if self.focused {
-            T::CYAN
-        } else if self.selected {
-            T::TEXT
-        } else {
-            T::SURFACE2
-        }
-    }
-
-    fn frame(&self, buf: &mut Buffer, area: Rect, focused: bool, hit_map: &mut HitMap) {
-        let left_spans = vec![T::span_styled(
-            self.icon(),
-            Some(self.icon_color()),
-            None,
-            self.selected,
-        )];
-        let scroll_hint = scroll_indicator_spans(
-            self.scroll > 0,
-            self.scroll + self.visible < self.rows.len(),
-            self.focused,
-        );
-        let mut right_spans = Vec::new();
-        let mut ghost_w = 0usize;
-        if self.sessions && (self.tucked_hidden > 0 || self.show_hidden) {
-            let (col, bold) = if self.show_hidden {
-                (T::CYAN, true)
-            } else {
-                (T::OV0, false)
-            };
-            let ghost = vec![T::span_styled(
-                format!(
-                    "{}{}{}",
-                    T::ICON_GHOST,
-                    T::icon_gap(T::ICON_GHOST),
-                    self.tucked_hidden
-                ),
-                Some(col),
-                None,
-                bold,
-            )];
-            ghost_w = T::spans_width(&ghost);
-            right_spans.extend(ghost);
-        }
-        if !scroll_hint.is_empty() {
-            if !right_spans.is_empty() {
-                right_spans.push(Span::raw(" "));
-            }
-            right_spans.extend(scroll_hint);
-        }
-        if ghost_w > 0 && area.width >= 2 && area.height >= 2 {
-            let inner = (area.width - 2) as usize;
-            let lw = T::spans_width(&left_spans);
-            let rw = T::spans_width(&right_spans);
-            let left_need = if lw > 0 && inner >= lw + 3 {
-                2 + lw + 1
-            } else {
-                0
-            };
-            if rw > 0 && inner >= left_need + rw + 3 {
-                let rx = area.right() - 3 - rw as u16;
-                hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
-            }
-        }
-        T::draw_glass_frame(
-            buf,
-            area,
-            if focused { T::CYAN } else { T::BORDER },
-            left_spans,
-            right_spans,
-            None,
-        );
-    }
-
-    fn draw(&self, buf: &mut Buffer, area: Rect, view: &FrameView<'_>, hit_map: &mut HitMap) {
-        let max_scroll = self.rows.len().saturating_sub(self.visible);
-        if self.sessions {
-            hit_map.sessions_max_scroll = max_scroll;
-        } else {
-            hit_map.inbox_max_scroll = max_scroll;
-        }
-        if area.is_empty() {
-            return;
-        }
-        if self.rows.is_empty() {
-            let hint = if self.sessions && self.tucked_hidden > 0 {
-                vec![
-                    T::span_styled("  a", Some(T::PEACH), None, true),
-                    T::span_fg(" new · ", T::OV1),
-                    T::span_styled(".", Some(T::CYAN), None, true),
-                    T::span_fg(format!(" {} hidden", self.tucked_hidden), T::OV1),
-                ]
-            } else if self.sessions {
-                vec![
-                    T::span_styled("  a", Some(T::PEACH), None, true),
-                    T::span_fg("  new session", T::OV1),
-                ]
-            } else {
-                vec![
-                    Span::raw("  "),
-                    T::span_fg(T::ICON_CHECK, T::GREEN),
-                    T::span_fg(" all clear", T::OV1),
-                ]
-            };
-            let y = area.y + u16::from(self.card_h == 3);
-            T::render_spans(buf, area.x, y, area.width, hint, None);
-            return;
-        }
-        let height = self.card_h as u16;
-        for (i, row) in self
-            .rows
-            .iter()
-            .skip(self.scroll)
-            .take(self.visible)
-            .enumerate()
-        {
-            let y = area.y + i as u16 * height;
-            if y + height > area.bottom() {
-                break;
-            }
-            let card = Rect::new(area.x, y, area.width, height);
-            draw_row(buf, card, row, view, hit_map);
-        }
-    }
-}
-
+/// Render the full-height Sessions column (`100%` height, 3-row rounded cards).
 pub(super) fn render_left_pane(
     buf: &mut Buffer,
     area: Rect,
     view: &FrameView<'_>,
     hit_map: &mut HitMap,
-) -> (usize, usize) {
+) -> usize {
     let ctrl = view.ctrl;
-    // build_left_rows keeps each section contiguous in entry order.
-    let split = ctrl.rows.partition_point(|r| r.pane == ctrl.top_pane);
-    let (top_rows, bottom_rows) = ctrl.rows.split_at(split);
-    let stacked = area.height >= 6;
-    let available = area
-        .height
-        .saturating_sub(if stacked { 4 } else { 3 })
-        .max(1) as usize;
-    let caps = stacked && available >= 6;
-    let (top_h, bottom_h) = split_left_heights(
-        available,
-        top_rows.len(),
-        bottom_rows.len(),
-        caps,
-        ctrl.focused_pane != ctrl.top_pane,
-    );
-    let top = Section::new(view, ctrl.top_pane, top_rows, top_h, caps);
-    let bottom = Section::new(
-        view,
-        other_left_pane(ctrl.top_pane),
-        bottom_rows,
-        bottom_h,
-        caps,
-    );
-    let margin = Margin::new(1, 1);
-    let (top_area, bottom_area) = if stacked {
-        let top_box = Rect {
-            height: top_h as u16 + 2,
-            ..area
+    let body = area.inner(Margin::new(1, 1));
+    let height = body.height as usize;
+    let allow_caps = height >= 6;
+    let (card_h, visible) = card_layout(height, allow_caps);
+    let focused = view.colors.f_sessions;
+    let reveal = ctrl
+        .reveal_selection
+        .then(|| ctrl.rows.iter().position(|r| r.key == ctrl.selected_key))
+        .flatten();
+    let scroll = clamp_scroll(reveal, ctrl.sessions_scroll, ctrl.rows.len(), visible);
+    let tucked_hidden = tucked_hidden_count(&ctrl.snapshot, &ctrl.active_machine);
+    let show_hidden = ctrl.snapshot.show_hidden;
+
+    let left_spans = vec![T::span_styled(
+        T::ICON_SESSIONS,
+        Some(if focused { T::CYAN } else { T::SUB1 }),
+        None,
+        focused,
+    )];
+    let scroll_hint =
+        scroll_indicator_spans(scroll > 0, scroll + visible < ctrl.rows.len(), focused);
+    let mut right_spans = Vec::new();
+    let mut ghost_w = 0usize;
+    if tucked_hidden > 0 || show_hidden {
+        let (col, bold) = if show_hidden {
+            (T::CYAN, true)
+        } else {
+            (T::OV0, false)
         };
-        let bottom_box = Rect {
-            y: top_box.bottom(),
-            height: area.height - top_box.height,
-            ..area
-        };
-        top.frame(buf, top_box, top.focused, hit_map);
-        bottom.frame(buf, bottom_box, bottom.focused, hit_map);
-        hit_map.left_div_y = Some(bottom_box.y);
-        (top_box.inner(margin), bottom_box.inner(margin))
-    } else {
-        top.frame(buf, area, top.focused || bottom.focused, hit_map);
-        let body = area.inner(margin);
-        let top_area = Rect {
-            height: (top_h as u16).min(body.height),
-            ..body
-        };
-        let div = top_area.bottom();
-        if div < body.bottom() {
-            hit_map.left_div_y = Some(div);
-            let rule = icon_rule_spans(
-                body.width as usize,
-                bottom.icon(),
-                bottom.icon_color(),
-                bottom.selected,
-                T::DIVIDER,
-            );
-            T::render_spans(buf, body.x, div, body.width, rule, None);
-        }
-        let bottom_area = Rect {
-            y: div + 1,
-            height: body.bottom().saturating_sub(div + 1),
-            ..body
-        };
-        (top_area, bottom_area)
-    };
-    top.draw(buf, top_area, view, hit_map);
-    bottom.draw(buf, bottom_area, view, hit_map);
-    if top.sessions {
-        (top.scroll, bottom.scroll)
-    } else {
-        (bottom.scroll, top.scroll)
+        let ghost = vec![T::span_styled(
+            format!(
+                "{}{}{}",
+                T::ICON_GHOST,
+                T::icon_gap(T::ICON_GHOST),
+                tucked_hidden
+            ),
+            Some(col),
+            None,
+            bold,
+        )];
+        ghost_w = T::spans_width(&ghost);
+        right_spans.extend(ghost);
     }
+    if !scroll_hint.is_empty() {
+        if !right_spans.is_empty() {
+            right_spans.push(Span::raw(" "));
+        }
+        right_spans.extend(scroll_hint);
+    }
+    if ghost_w > 0 && area.width >= 2 && area.height >= 2 {
+        let inner = (area.width - 2) as usize;
+        let lw = T::spans_width(&left_spans);
+        let rw = T::spans_width(&right_spans);
+        let left_need = if lw > 0 && inner >= lw + 3 {
+            2 + lw + 1
+        } else {
+            0
+        };
+        if rw > 0 && inner >= left_need + rw + 3 {
+            let rx = area.right() - 3 - rw as u16;
+            hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
+        }
+    }
+
+    T::draw_glass_frame(buf, area, view.colors.left, left_spans, right_spans, None);
+
+    hit_map.sessions_max_scroll = ctrl.rows.len().saturating_sub(visible);
+    if body.is_empty() {
+        return scroll;
+    }
+    if ctrl.rows.is_empty() {
+        let hint = if tucked_hidden > 0 {
+            vec![
+                T::span_styled("  a", Some(T::PEACH), None, true),
+                T::span_fg(" new · ", T::OV1),
+                T::span_styled(".", Some(T::CYAN), None, true),
+                T::span_fg(format!(" {tucked_hidden} hidden"), T::OV1),
+            ]
+        } else {
+            vec![
+                T::span_styled("  a", Some(T::PEACH), None, true),
+                T::span_fg("  new session", T::OV1),
+            ]
+        };
+        let y = body.y + u16::from(card_h == 3);
+        T::render_spans(buf, body.x, y, body.width, hint, None);
+        return scroll;
+    }
+
+    let row_h = card_h as u16;
+    for (i, row) in ctrl.rows.iter().skip(scroll).take(visible).enumerate() {
+        let y = body.y + i as u16 * row_h;
+        if y + row_h > body.bottom() {
+            break;
+        }
+        let card = Rect::new(body.x, y, body.width, row_h);
+        draw_session_row(buf, card, row, view, hit_map);
+    }
+    scroll
 }

@@ -34,10 +34,10 @@ struct Cli {
 enum Command {
     /// Run the 2-row top os-window-dock status and tab bar.
     Bar,
-    /// Run the floating Hub overlay (sessions, inbox, pane tiles, live peek).
+    /// Run the floating Hub, Session Switcher, or Activity overlay.
     Hub {
-        /// Initial focused section or mode in Hub.
-        #[arg(long, value_enum, default_value_t = HubView::Inbox)]
+        /// Initial floating surface to show.
+        #[arg(long, value_enum, default_value_t = HubView::Sessions)]
         view: HubView,
     },
     /// Run the compact floating attention toast notification overlay.
@@ -73,7 +73,8 @@ enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum HubView {
-    Inbox,
+    #[value(alias = "inbox")]
+    Activity,
     Sessions,
     Search,
 }
@@ -84,7 +85,7 @@ fn main() -> io::Result<()> {
         Command::Bar => bar::run(),
         Command::Hub { view } => {
             let v = match view {
-                HubView::Inbox => protocol::HUB_VIEW_INBOX,
+                HubView::Activity => protocol::HUB_VIEW_ACTIVITY,
                 HubView::Sessions => protocol::HUB_VIEW_SESSIONS,
                 HubView::Search => protocol::HUB_VIEW_SEARCH,
             };

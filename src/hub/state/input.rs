@@ -130,6 +130,7 @@ impl HubController {
             PromptKind::New => (
                 HubAction::Create {
                     session: full.clone(),
+                    open: false,
                 },
                 format!("created {full}"),
             ),
@@ -185,6 +186,9 @@ impl HubController {
         if matches!(self.mode, Mode::Search(_)) {
             return self.exit_search();
         }
+        if matches!(self.mode, Mode::Activity(_)) {
+            return self.exit_activity();
+        }
         if !matches!(self.mode, Mode::Normal) {
             return self.cancel_mode();
         }
@@ -202,6 +206,12 @@ impl HubController {
             }
             return self.exit_search();
         }
+        if let Mode::Activity(a) = &self.mode {
+            if !a.input.value().is_empty() {
+                return self.edit_activity(InputRequest::DeleteNextChar);
+            }
+            return self.exit_activity();
+        }
         self.run_action(HubAction::Back, "");
         false
     }
@@ -212,6 +222,9 @@ impl HubController {
         }
         if matches!(self.mode, Mode::Search(_)) {
             return self.handle_search_key(ev);
+        }
+        if matches!(self.mode, Mode::Activity(_)) {
+            return self.handle_activity_key(ev);
         }
         if matches!(self.mode, Mode::Prompt(_)) {
             return self.handle_prompt_key(ev);
@@ -226,13 +239,28 @@ impl HubController {
                 self.run_action(HubAction::Back, "");
                 false
             }
-            KeyCode::Tab | KeyCode::BackTab => self.toggle_section(),
             _ if !self.has_snapshot => false,
             KeyCode::Enter => self.trigger_action("↵"),
             KeyCode::Left => self.handle_char('h'),
             KeyCode::Down => self.handle_char('j'),
             KeyCode::Up => self.handle_char('k'),
             KeyCode::Right => self.handle_char('l'),
+            KeyCode::Char('n' | 'N' | 'j' | 'J') if ev.mods.ctrl && !ev.mods.alt => {
+                if self.focus_col == FocusCol::Panes && !self.hit_map.tiles.is_empty() {
+                    let next = (self.detail_sel_idx + 1).min(self.hit_map.tiles.len() - 1);
+                    next != self.detail_sel_idx && self.select_tile(next, true)
+                } else {
+                    self.handle_char('j')
+                }
+            }
+            KeyCode::Char('p' | 'P' | 'k' | 'K') if ev.mods.ctrl && !ev.mods.alt => {
+                if self.focus_col == FocusCol::Panes && !self.hit_map.tiles.is_empty() {
+                    let prev = self.detail_sel_idx.saturating_sub(1);
+                    prev != self.detail_sel_idx && self.select_tile(prev, true)
+                } else {
+                    self.handle_char('k')
+                }
+            }
             KeyCode::PageUp if self.focus_col == FocusCol::Peek => {
                 self.step_peek_scroll(true, self.hit_map.peek_page_step.max(1))
             }
@@ -261,6 +289,11 @@ impl HubController {
                 && ch != '\x7f'
                 && self.edit_search(InputRequest::InsertChar(ch));
         }
+        if matches!(self.mode, Mode::Activity(_)) {
+            return (ch as u32) >= 0x20
+                && ch != '\x7f'
+                && self.edit_activity(InputRequest::InsertChar(ch));
+        }
         if matches!(self.mode, Mode::ConfirmRm(_)) {
             return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
         }
@@ -270,9 +303,6 @@ impl HubController {
         }
         if !self.has_snapshot {
             return false;
-        }
-        if ch == '/' {
-            return self.open_search(true);
         }
         if ch == '[' {
             return self.move_machine(-1);
@@ -361,12 +391,7 @@ impl HubController {
                 'k' => self.move_left(-1),
                 '1'..='9' => {
                     let digit = (ch as usize) - ('0' as usize);
-                    if let Some(m) = self
-                        .rows
-                        .iter()
-                        .find(|r| r.pane == self.focused_pane && r.digit == Some(digit))
-                        .cloned()
-                    {
+                    if let Some(m) = self.rows.iter().find(|r| r.digit == Some(digit)).cloned() {
                         if m.key == self.selected_key {
                             return self.trigger_action("↵");
                         }
@@ -377,7 +402,6 @@ impl HubController {
                 'a' => self.trigger_action("a"),
                 'H' => self.trigger_action("H"),
                 '.' => self.trigger_action("."),
-                'p' => self.trigger_action("p"),
                 'r' => self.trigger_action("r"),
                 'x' => self.trigger_action("x"),
                 _ => false,
@@ -407,6 +431,12 @@ impl HubController {
                     self.refresh_search_results(true);
                     return true;
                 }
+                Mode::Activity(activity) => {
+                    insert_clean_paste(&mut activity.input, &clean);
+                    self.clear_hover();
+                    self.refresh_activity_items(true);
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -421,6 +451,13 @@ impl HubController {
                     '\r' | '\n' => self.activate_search_selection(),
                     '\x1b' => self.exit_search(),
                     c if !c.is_control() => self.edit_search(InputRequest::InsertChar(c)),
+                    _ => false,
+                };
+            } else if matches!(self.mode, Mode::Activity(_)) {
+                dirty |= match ch {
+                    '\r' | '\n' => self.activate_activity_selection(),
+                    '\x1b' => self.exit_activity(),
+                    c if !c.is_control() => self.edit_activity(InputRequest::InsertChar(c)),
                     _ => false,
                 };
             } else if matches!(self.mode, Mode::Prompt(_)) {

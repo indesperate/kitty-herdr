@@ -1,6 +1,9 @@
-use crate::hub::model::{PrimaryOscIndex, inspector_pane_rank, session_highest_status};
+use crate::hub::model::{
+    MACHINE_LOCAL, MachineItem, PrimaryOscIndex, entry_machine, inspector_pane_rank,
+    session_highest_status,
+};
 use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws};
-use crate::session::split_session_display;
+use crate::session::{display_session, split_session_display, validate_session_name};
 use crate::theme as T;
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
@@ -12,6 +15,23 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_SEARCH_RESULTS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSpec {
+    pub machine: Option<String>,
+    pub name: String,
+    pub explicit_host: bool,
+}
+
+impl CreateSpec {
+    pub fn full_session(&self) -> String {
+        display_session(self.machine.as_deref(), &self.name)
+    }
+
+    pub fn machine_key(&self) -> &str {
+        self.machine.as_deref().unwrap_or(MACHINE_LOCAL)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchTarget {
     Session {
         session: String,
@@ -20,6 +40,7 @@ pub enum SearchTarget {
         session: String,
         pane: Box<StatusEntry>,
     },
+    Create(CreateSpec),
 }
 
 #[derive(Debug, Clone)]
@@ -35,13 +56,91 @@ impl SearchItem {
     pub fn session_name(&self) -> &str {
         match &self.target {
             SearchTarget::Session { session } | SearchTarget::Pane { session, .. } => session,
+            SearchTarget::Create(spec) => &spec.name,
         }
+    }
+
+    pub fn is_create(&self) -> bool {
+        matches!(self.target, SearchTarget::Create(_))
     }
 
     #[cfg(test)]
     pub fn is_deep_pane(&self) -> bool {
         matches!(self.target, SearchTarget::Pane { .. })
     }
+}
+
+/// Parse an inline create-by-typing specification from `raw_query`.
+///
+/// Supports either explicit `host:name` (locking the host when `host` matches `local` or any
+/// connected machine) or plain `name` (targeting `target_machine`). Returns `None` when empty,
+/// negative filter syntax (`!...`), invalid name, offline target machine, or exact duplicate.
+pub fn parse_create_spec(
+    raw_query: &str,
+    target_machine: &str,
+    machines: &[MachineItem],
+    snapshot: &StatusSnapshot,
+) -> Option<CreateSpec> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let (machine, raw_name, explicit_host) =
+        if let Some((host_raw, name_raw)) = trimmed.split_once(':') {
+            let host_tok = host_raw.trim();
+            let name_tok = name_raw.trim();
+            if host_tok.is_empty() || name_tok.is_empty() || name_tok.contains(':') {
+                return None;
+            }
+            let matched = machines.iter().find(|m| {
+                m.state == "connected"
+                    && (m.label.eq_ignore_ascii_case(host_tok)
+                        || (!m.key.is_empty() && m.key.eq_ignore_ascii_case(host_tok)))
+            })?;
+            let mach = (!matched.key.is_empty()).then(|| matched.key.clone());
+            (mach, name_tok, true)
+        } else {
+            let online = machines
+                .iter()
+                .find(|m| m.key == target_machine && m.state == "connected")
+                .or_else(|| machines.iter().find(|m| m.state == "connected"));
+            let mach = online
+                .and_then(|m| (!m.key.is_empty()).then(|| m.key.clone()))
+                .or_else(|| {
+                    (!target_machine.is_empty()
+                        && !snapshot
+                            .machines
+                            .iter()
+                            .any(|(n, st)| n == target_machine && st != "connected"))
+                    .then(|| target_machine.to_owned())
+                });
+            if let Some(ref m) = mach
+                && snapshot
+                    .machines
+                    .iter()
+                    .any(|(n, st)| n == m && st != "connected")
+            {
+                return None;
+            }
+            (mach, trimmed, false)
+        };
+
+    let valid_name = validate_session_name(raw_name).ok()?;
+    let full = display_session(machine.as_deref(), &valid_name);
+    let duplicate = snapshot
+        .entries
+        .iter()
+        .any(|e| e.section == "session" && e.session.eq_ignore_ascii_case(&full));
+    if duplicate {
+        return None;
+    }
+
+    Some(CreateSpec {
+        machine,
+        name: valid_name,
+        explicit_host,
+    })
 }
 
 pub struct SearchEngine {
@@ -372,6 +471,71 @@ impl SearchEngine {
         items.truncate(MAX_SEARCH_RESULTS);
         items
     }
+
+    pub fn has_positive_atoms(&self, raw_query: &str) -> bool {
+        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        pattern.atoms.iter().any(|a| !a.negative)
+    }
+
+    pub fn eval_query_on_fields(
+        &mut self,
+        raw_query: &str,
+        fields: &[(i64, &str, bool)],
+    ) -> Option<i64> {
+        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        if pattern.atoms.is_empty() {
+            return Some(0);
+        }
+        self.eval_atoms_on_fields(&pattern.atoms, fields)
+    }
+
+    /// Machine-grouped search results (`local`, then connected remote hosts) followed by an
+    /// optional inline `SearchTarget::Create` row when `raw_query` names a non-existent session.
+    pub fn search_grouped(
+        &mut self,
+        raw_query: &str,
+        target_machine: &str,
+        machines: &[MachineItem],
+        snapshot: &StatusSnapshot,
+    ) -> (Vec<SearchItem>, Option<CreateSpec>) {
+        let raw_items = self.search(raw_query, snapshot);
+        let machine_order: HashMap<&str, usize> = machines
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.key.as_str(), i))
+            .collect();
+
+        let mut grouped = raw_items;
+        grouped.sort_by(|a, b| {
+            let ma = machine_order
+                .get(entry_machine(&a.session_entry))
+                .copied()
+                .unwrap_or(usize::MAX);
+            let mb = machine_order
+                .get(entry_machine(&b.session_entry))
+                .copied()
+                .unwrap_or(usize::MAX);
+            let ta = u8::from(a.session_entry.is_tucked_hidden());
+            let tb = u8::from(b.session_entry.is_tucked_hidden());
+            ma.cmp(&mb)
+                .then_with(|| ta.cmp(&tb))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.session_name().cmp(b.session_name()))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        let create_spec = parse_create_spec(raw_query, target_machine, machines, snapshot);
+        if let Some(ref spec) = create_spec {
+            grouped.push(SearchItem {
+                key: format!("create:{}", spec.full_session()),
+                target: SearchTarget::Create(spec.clone()),
+                session_entry: StatusEntry::default(),
+                preview_pane: None,
+                score: i64::MIN,
+            });
+        }
+        (grouped, create_spec)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,19 +574,12 @@ impl SearchEngine {
         spans_from_hit_indices(text, &self.idx_buf, style)
     }
 
-    /// Highlight `(optional host + ":")` and `session` together so both multi-token (`"vps api"`, `"^api"`)
-    /// and single-slug (`"vapi"`, `"vps:api"`) queries highlight every matched character accurately.
-    pub fn highlight_host_and_session(
+    fn host_and_session_hit_indices(
         &mut self,
         raw_query: &str,
-        host: Option<(&str, Color, bool)>,
-        colon_fg: Color,
+        host_txt: &str,
         sess: &str,
-        sess_style: HighlightStyle,
-    ) -> Vec<Span<'static>> {
-        let Some((host_txt, host_fg, host_bold)) = host else {
-            return self.highlight_spans(raw_query, sess, false, sess_style);
-        };
+    ) -> (Vec<u32>, bool, Vec<u32>) {
         let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
         self.matcher.config = Config::DEFAULT;
         let host_chars = host_txt.chars().count() as u32;
@@ -474,7 +631,37 @@ impl SearchEngine {
         host_hits.dedup();
         sess_hits.sort_unstable();
         sess_hits.dedup();
+        (host_hits, colon_hit, sess_hits)
+    }
 
+    /// Highlight `sess` displayed underneath a separate machine section header (`host_txt`) so
+    /// single-slug queries spanning `host:session` (e.g. `"vapi"` on `vps:api`) still highlight `api`.
+    pub fn highlight_session_under_host(
+        &mut self,
+        raw_query: &str,
+        host_txt: &str,
+        sess: &str,
+        sess_style: HighlightStyle,
+    ) -> Vec<Span<'static>> {
+        let (_, _, sess_hits) = self.host_and_session_hit_indices(raw_query, host_txt, sess);
+        spans_from_hit_indices(sess, &sess_hits, sess_style)
+    }
+
+    /// Highlight `(optional host + ":")` and `session` together so both multi-token (`"vps api"`, `"^api"`)
+    /// and single-slug (`"vapi"`, `"vps:api"`) queries highlight every matched character accurately.
+    pub fn highlight_host_and_session(
+        &mut self,
+        raw_query: &str,
+        host: Option<(&str, Color, bool)>,
+        colon_fg: Color,
+        sess: &str,
+        sess_style: HighlightStyle,
+    ) -> Vec<Span<'static>> {
+        let Some((host_txt, host_fg, host_bold)) = host else {
+            return self.highlight_spans(raw_query, sess, false, sess_style);
+        };
+        let (host_hits, colon_hit, sess_hits) =
+            self.host_and_session_hit_indices(raw_query, host_txt, sess);
         let host_style = HighlightStyle {
             normal_fg: host_fg,
             match_fg: sess_style.match_fg,
@@ -861,5 +1048,70 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(highlighted, "kh");
+    }
+
+    #[test]
+    fn parse_create_spec_handles_plain_explicit_host_duplicates_offline_and_negation() {
+        let mut snap = sample_multi_machine_snapshot();
+        snap.machines.push(("down".into(), "disconnected".into()));
+        let machines = crate::hub::model::build_machine_items(&snap);
+
+        // Plain valid name uses the active target machine and leaves host cycling unlocked.
+        let spec = parse_create_spec("gpu-run", MACHINE_LOCAL, &machines, &snap)
+            .expect("plain name should offer create");
+        assert_eq!(spec.machine, None);
+        assert_eq!(spec.name, "gpu-run");
+        assert!(!spec.explicit_host);
+        assert_eq!(spec.full_session(), "gpu-run");
+
+        // Explicit `host:name` locks target machine to `vps`.
+        let remote = parse_create_spec("vps:gpu-run", MACHINE_LOCAL, &machines, &snap)
+            .expect("remote host:name should offer create");
+        assert_eq!(remote.machine.as_deref(), Some("vps"));
+        assert_eq!(remote.name, "gpu-run");
+        assert!(remote.explicit_host);
+        assert_eq!(remote.full_session(), "vps:gpu-run");
+
+        // Explicit `local:name` locks target machine to local even when target_machine is `vps`.
+        let local_explicit = parse_create_spec("local:scratch", "vps", &machines, &snap)
+            .expect("local:name should lock to local");
+        assert_eq!(local_explicit.machine, None);
+        assert_eq!(local_explicit.name, "scratch");
+        assert!(local_explicit.explicit_host);
+
+        // Duplicate name on target machine, offline host, unknown host, negation, whitespace, or empty -> None.
+        assert!(parse_create_spec("kitty-herdr", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("vps:api", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("down:job", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("ghosthost:job", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("!deploy", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("two words", MACHINE_LOCAL, &machines, &snap).is_none());
+        assert!(parse_create_spec("   ", MACHINE_LOCAL, &machines, &snap).is_none());
+    }
+
+    #[test]
+    fn search_grouped_orders_by_machine_and_appends_inline_create_row() {
+        let snap = sample_multi_machine_snapshot();
+        let machines = crate::hub::model::build_machine_items(&snap);
+        let mut engine = SearchEngine::default();
+
+        // Empty query groups local sessions first, then remote `vps` sessions, without a create row.
+        let (items, create_spec) = engine.search_grouped("", MACHINE_LOCAL, &machines, &snap);
+        assert!(create_spec.is_none());
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["sess:kitty-herdr", "sess:vps:api", "sess:vps:deploy"]
+        );
+
+        // Non-existent query returns a single inline SearchTarget::Create row!
+        let (items2, spec2) = engine.search_grouped("vps:new-job", MACHINE_LOCAL, &machines, &snap);
+        assert!(spec2.is_some());
+        assert_eq!(items2.len(), 1);
+        assert!(matches!(
+            &items2[0].target,
+            SearchTarget::Create(s)
+                if s.machine.as_deref() == Some("vps") && s.name == "new-job" && s.explicit_host
+        ));
     }
 }

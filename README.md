@@ -6,7 +6,7 @@ Kitty terminal integration and native Rust Hub / Dock Bar / Toast TUI for [`herd
 
 - **Native Rust binary (`src/`, `kitty-herdr`)** — single compiled binary built on `ratatui`, `crossterm`, `vte`, `tui-input`, and `nucleo-matcher`, embedding the full Kitty config (`kitty.conf`, `conf.d/*.conf`) and Boss adapter so one install keeps everything in lockstep.
   - `kitty-herdr bar` — 2-row `os-window-dock` session, tab, and status bar (browser-style attached tabs via custom `fmt=vg` vector caps, 3-dot running wave indicators, unified donut progress rings, and split-map glyphs).
-  - `kitty-herdr hub [--view inbox|sessions|search]` — floating 3-column Hub overlay of independent rounded glass boxes (row-0 Host Bar, entry-ordered stacked Sessions + Inbox, scrollable split-pane tiles, live ANSI Peek, centered floating prompt/confirm modals, and 2-pane Cross-Machine Quick Search) with native Kitty `--type=overlay` Peek (`p` or `ctrl+o` in Search attaches directly over the Hub).
+  - `kitty-herdr hub [--view sessions|search|activity]` — three floating surfaces sharing a single pre-warmed Kitty `float-os-window`: compact `66×22` **Session Switcher** (`alt+k`, machine-grouped fuzzy jump + inline `host:name` session creation + `alt+h` hidden toggle), compact `66×22` **Activity** (`alt+.`, status-grouped alerts across all machines), and full 3-pane **Sessions Hub** (`ctrl+.`, Host Bar tabs, full-height Sessions cards, scrollable 2D split-pane tiles, live ANSI Peek, and centered floating prompt/confirm modals), all supporting native Kitty `--type=overlay` Peek (`p` in Hub, `ctrl+o` or right-click in compact floats).
   - `kitty-herdr toast` — bottom-right floating attention toast card (`blocked` / `error` / `done`) that never steals focus, auto-hides, and supports click-to-jump / right-click-to-dismiss at 0% idle CPU.
   - `kitty-herdr transfer` — transient cursor/click-anchored per-pane `--type=float-window` progress card for remote file/folder uploads and downloads (streaming over SSH for arbitrary-size files & folders, keeping clipboard images in staging, quiet for fast/small drops, static green completion state, clickable `×` to cancel — see [`docs/TRANSFER.md`](docs/TRANSFER.md)).
   - `kitty-herdr remote-file` — transient focusable click-anchored per-pane `--type=float-window` action card & Tab-completing save-path prompt replacing Kitty's built-in `remote_file` kitten (`Open`/`Save` for remote files, `Save` for remote folders, zero OS dialogs).
@@ -25,16 +25,16 @@ The daemon's NDJSON and the UI's DCS/OSC messages are private to the embedded ad
 ### UI code map
 
 - **Bar:** `kitty/herdr/bar/bridge.py` reads Kitty layout groups, OSC 7501 records, and progress. Split leaves use **group IDs**, not window IDs. `src/bar/tab.rs` prepares each tab once, `src/bar/ui.rs` fits it to the strip and records hit regions, and `src/bar/mod.rs` handles input and drag reconciliation.
-- **Hub:** `src/hub/state/` (`mod.rs`, `input.rs`, `search.rs`, `mouse.rs`) owns selection, keyboard/mouse input, and Search mode transitions. `pending.rs` reconciles optimistic changes with snapshots and replies. `search.rs` implements multi-token field-scoped fuzzy matching (`nucleo-matcher`) with smart session vs deep-pane deduplication (see [`docs/SEARCH.md`](docs/SEARCH.md)). `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` composes the host bar and columns; `ui/` (`card.rs`, `left.rs`, `search.rs`, `inspector.rs`, `overlays.rs`) renders shared 3-row rounded card chrome, left cards, 2-pane Quick Search, Peek inspector, and modals (see [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md)).
+- **Hub:** `src/hub/state/` (`mod.rs`, `input.rs`, `search.rs`, `activity.rs`, `mouse.rs`) owns selection, keyboard/mouse input, and tri-surface transitions. `pending.rs` reconciles optimistic changes with snapshots and replies. `search.rs` implements machine-grouped multi-token field-scoped fuzzy matching (`nucleo-matcher`) with inline `host:name` creation and smart session vs deep-pane deduplication; `activity.rs` builds status-grouped activity feeds (see [`docs/SEARCH.md`](docs/SEARCH.md)). `tiles.rs` plans pane geometry and scroll stops for drawing, navigation, and inspection. `ui.rs` dispatches the three surfaces; `ui/` (`card.rs`, `left.rs`, `search.rs`, `activity.rs`, `inspector.rs`, `overlays.rs`) renders shared 3-row rounded card chrome, full-height Sessions, compact Session Switcher, compact Activity float, Peek inspector, and modals (see [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md)).
 
 ## Keybindings (`conf.d/herdr.conf`)
 
-- `ctrl+.` — toggle floating Hub (Inbox section)
-- `ctrl+a>s` — toggle floating Hub (Sessions section)
-- `ctrl+a>w` — toggle floating Hub directly in 2-pane Cross-Machine Quick Search (`/` enters Quick Search from inside Hub)
+- `alt+k` — toggle compact floating **Session Switcher** (fuzzy jump, inline `host:name` create, `alt+h` hidden toggle, `ctrl+o` peek)
+- `alt+.` — toggle compact floating **Activity** feed (status-grouped alerts across all machines, live filter, `ctrl+o` peek)
+- `ctrl+.` — toggle full 3-pane **Sessions Hub** (Host Bar, Sessions, 2D split Panes, live ANSI Peek)
 - `ctrl+a>o` / `ctrl+;` — jump to highest-priority unseen attention terminal
 - `ctrl+a>d` — detach current session OS window (terminals keep running in `herdr-core`)
-- `ctrl+\` — close overlay Peek window and return to Hub (when focused on Peek)
+- `ctrl+\` — close overlay Peek window and return to Hub / float (when focused on Peek)
 
 ## Requirements
 

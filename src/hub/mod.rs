@@ -1,3 +1,4 @@
+mod activity;
 mod ansi;
 mod model;
 mod pending;
@@ -101,7 +102,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                     bracketed_paste,
                 } => ctrl.handle_text(&text, bracketed_paste),
                 TermEvent::MouseMove { x, y } => ctrl.handle_mouse_move(x, y),
-                TermEvent::MouseLeave => ctrl.clear_hover(),
+                TermEvent::MouseLeave => ctrl.handle_mouse_leave(),
                 TermEvent::MouseWheel { x, y, up } => ctrl.handle_mouse_wheel(x, y, up),
                 TermEvent::MouseClick { x, y, btn } => {
                     matches!(btn, MouseBtn::Left | MouseBtn::Right)

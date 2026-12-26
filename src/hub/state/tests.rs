@@ -130,7 +130,7 @@ fn render_and_commit(ctrl: &mut HubController, cols: u16, rows: u16) -> Option<(
 
 #[test]
 fn renders_all_widths_and_navigates_columns_and_hosts() {
-    let mut ctrl = HubController::new("inbox");
+    let mut ctrl = HubController::new("sessions");
     render_and_commit(&mut ctrl, 100, 24);
     assert!(ctrl.needs_animation());
 
@@ -574,6 +574,7 @@ fn prompt_editing_validation_and_confirm_flow() {
         acts[0].action,
         HubAction::Create {
             session: "feature-x".into(),
+            open: false,
         }
     );
     let req_id = acts[0].id.unwrap();
@@ -603,7 +604,7 @@ fn prompt_editing_validation_and_confirm_flow() {
 }
 
 #[test]
-fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
+fn hover_and_click_delete_buttons_across_session_and_pane() {
     use crate::theme as T;
     use ratatui::style::Modifier;
 
@@ -619,7 +620,7 @@ fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
     };
 
     let buf = render_buf(&mut ctrl);
-    // Session `dev`, inbox `osc:10:`, and pane tiles expose hover delete targets.
+    // Session `dev` and pane tiles expose hover delete targets.
     let sess_hit = ctrl
         .hit_map
         .delete_hits
@@ -627,13 +628,6 @@ fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
         .find(|h| h.target == DeleteTarget::LeftRow("session:dev".to_owned()))
         .cloned()
         .expect("expected delete hit on session dev");
-    let inbox_hit = ctrl
-        .hit_map
-        .delete_hits
-        .iter()
-        .find(|h| h.target == DeleteTarget::LeftRow("osc:10:".to_owned()))
-        .cloned()
-        .expect("expected delete hit on inbox agent");
     let tile_hit = ctrl
         .hit_map
         .delete_hits
@@ -643,7 +637,7 @@ fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
         .expect("expected delete hit on pane tile t2");
 
     // Unhovered cards do not render the '×' glyph.
-    for h in [&sess_hit, &inbox_hit, &tile_hit] {
+    for h in [&sess_hit, &tile_hit] {
         assert_ne!(buf[(h.rect.x + 1, h.rect.y)].symbol(), "\u{00d7}");
     }
 
@@ -685,21 +679,16 @@ fn hover_and_click_delete_buttons_across_session_inbox_and_pane() {
         }
     );
     assert!(ctrl.confirm_delete(false));
-
-    // 3. Clicking '×' on inbox entry opens delete-terminal confirmation.
-    render_buf(&mut ctrl);
-    assert!(ctrl.handle_click(inbox_hit.rect.x + 1, inbox_hit.rect.y, false));
-    assert!(matches!(ctrl.mode, Mode::ConfirmRm(_)));
-    assert_eq!(
-        confirmation(&ctrl).action,
-        HubAction::RmTerminal { hc_id: "t1".into() }
-    );
-    assert!(ctrl.confirm_delete(false));
 }
 
 #[test]
 fn pending_changes_survive_reopen_and_view_switches() {
-    for (shown, view) in [(true, None), (false, Some("inbox")), (true, Some("inbox"))] {
+    for (shown, view) in [
+        (true, None),
+        (false, Some("activity")),
+        (true, Some("activity")),
+        (true, Some("search")),
+    ] {
         let mut ctrl = HubController::new("sessions");
         ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
         ctrl.run_action(
@@ -733,12 +722,14 @@ fn replay_preserves_authoritative_rename_and_layout_in_any_reply_order() {
         ctrl.run_action(
             HubAction::Create {
                 session: "vps:slow".into(),
+                open: false,
             },
             "slow",
         );
         ctrl.run_action(
             HubAction::Create {
                 session: "draft".into(),
+                open: false,
             },
             "created",
         );
@@ -798,6 +789,7 @@ fn new_pane_waits_for_a_reply_without_retaining_completed_patches() {
     ctrl.run_action(
         HubAction::Create {
             session: "temporary".into(),
+            open: false,
         },
         "created",
     );
@@ -823,6 +815,7 @@ fn out_of_order_replies_only_rollback_the_failed_request() {
             ctrl.run_action(
                 HubAction::Create {
                     session: name.into(),
+                    open: false,
                 },
                 format!("created {name}"),
             );
@@ -865,6 +858,7 @@ fn snapshot_replay_does_not_reselect_a_pending_session() {
     ctrl.run_action(
         HubAction::Create {
             session: "one".into(),
+            open: false,
         },
         "created one",
     );
@@ -886,6 +880,7 @@ fn optimistic_create_delete_rename_and_error_rollback() {
     ctrl.run_action(
         HubAction::Create {
             session: "fresh".into(),
+            open: false,
         },
         "created fresh",
     );
@@ -940,8 +935,8 @@ fn optimistic_create_delete_rename_and_error_rollback() {
 
 #[test]
 fn peek_preserves_hub_state_and_emits_peek_action() {
-    let mut ctrl = HubController::new("inbox");
-    assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("inbox"))));
+    let mut ctrl = HubController::new("sessions");
+    assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
     render_and_commit(&mut ctrl, 100, 20);
     let init_acts = ctrl.take_actions();
     assert!(init_acts.iter().any(|a| {
@@ -951,21 +946,7 @@ fn peek_preserves_hub_state_and_emits_peek_action() {
             }
     }));
 
-    // Press `p` on inbox entry `osc:10:` (hc_id = "t1") -> emits `peek` while keeping Hub state.
-    let prev_sel = ctrl.selected_key.clone();
-    assert!(!ctrl.handle_char('p'));
-    assert!(!ctrl.hiding);
-    assert_eq!(ctrl.selected_key, prev_sel);
-    assert!(matches!(ctrl.mode, Mode::Normal));
-    let acts = ctrl.take_actions();
-    assert_eq!(
-        acts.iter().map(|a| &a.action).collect::<Vec<_>>(),
-        vec![&HubAction::Peek { hc_id: "t1".into() }]
-    );
-
-    // In sessions view, right-clicking a pane tile emits `peek` without hiding or moving selection.
-    assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
-    render_and_commit(&mut ctrl, 100, 20);
+    // Right-clicking a pane tile emits `peek` without hiding or moving selection.
     assert!(ctrl.handle_char('l'));
     assert!(ctrl.handle_char('l'));
     assert_eq!(ctrl.focus_col, FocusCol::Panes);
@@ -1157,48 +1138,38 @@ fn clicking_anywhere_in_column_switches_focus_col() {
     assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
     render_and_commit(&mut ctrl, 130, 28);
     assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
 
     let left_x = ctrl.hit_map.left.x + 2;
     let panes_x = ctrl.hit_map.panes.x + 2;
     let peek_x = ctrl.hit_map.panes.right() + 4;
-    let panes_empty_y = ctrl.hit_map.left.bottom() - 2;
-    let left_div_y = ctrl.hit_map.left_div_y.expect("expected left divider");
-    let top_empty_y = left_div_y - 2;
+    let empty_y = ctrl.hit_map.left.bottom() - 2;
     let header_y = ctrl.hit_map.left.y - 1;
 
     // 1. Clicking empty space inside the Panes box focuses Panes.
-    assert!(ctrl.handle_click(panes_x, panes_empty_y, false));
+    assert!(ctrl.handle_click(panes_x, empty_y, false));
     assert_eq!(ctrl.focus_col, FocusCol::Panes);
 
-    // 2. Clicking empty space inside the spacious Top box (Sessions) focuses Left + Sessions.
+    // 2. Clicking empty space inside the full-height Sessions box focuses Left.
     assert!(
         !ctrl
             .hit_map
             .left_rows
             .iter()
-            .any(|h| h.rect.contains(Position::new(left_x, top_empty_y)))
+            .any(|h| h.rect.contains(Position::new(left_x, empty_y)))
     );
-    assert!(ctrl.handle_click(left_x, top_empty_y, false));
+    assert!(ctrl.handle_click(left_x, empty_y, false));
     assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
 
-    // 3. Clicking the Bottom box header/divider switches to Inbox in Left.
-    assert!(ctrl.handle_click(left_x + 8, left_div_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
+    // 3. Clicking inside the 3rd Peek box focuses FocusCol::Peek, then Left header returns to Left.
+    assert!(ctrl.handle_click(peek_x, empty_y, false));
+    assert_eq!(ctrl.focus_col, FocusCol::Peek);
+    assert!(!ctrl.handle_click(peek_x, empty_y, false));
 
-    // 4. Clicking Left column top header row switches back to Sessions.
     assert!(ctrl.handle_click(left_x, header_y, false));
     assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
 
-    // 5. Clicking inside the 3rd Peek box focuses FocusCol::Peek.
-    assert!(ctrl.handle_click(peek_x, panes_empty_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Peek);
-    assert!(!ctrl.handle_click(peek_x, panes_empty_y, false));
-
-    // 6. Clicking empty space on the bottom action bar does NOT change focus_col.
+    // 4. Clicking empty space on the bottom action bar does NOT change focus_col.
+    assert!(ctrl.handle_click(peek_x, empty_y, false));
     let bar_y = ctrl.hit_map.left.bottom() + 1;
     let bar_empty_x = ctrl.hit_map.panes.right().saturating_sub(4);
     assert!(!ctrl.handle_click(bar_empty_x, bar_y, false));
@@ -1206,101 +1177,29 @@ fn clicking_anywhere_in_column_switches_focus_col() {
 }
 
 #[test]
-fn empty_host_focuses_sessions_and_skips_empty_inbox_and_panes() {
-    let mut snap = sample_snapshot(true, Some("inbox"));
+fn empty_host_focuses_sessions_and_skips_empty_panes() {
+    let mut snap = sample_snapshot(true, Some("sessions"));
     snap.snapshot
         .machines
         .push(("empty".into(), "connected".into()));
 
-    let mut ctrl = HubController::new("inbox");
+    let mut ctrl = HubController::new("sessions");
     assert!(ctrl.apply_snapshot(snap));
-    assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
     render_and_commit(&mut ctrl, 120, 24);
 
-    // Switching to a remote machine with 0 sessions and 0 inbox items focuses Sessions
-    // (`a  new session`) instead of leaving focus on empty Inbox.
+    // Switching to a remote machine with 0 sessions keeps focus on Left (`a  new session`).
     assert!(ctrl.select_machine("empty"));
     assert_eq!(ctrl.active_machine, "empty");
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
     assert_eq!(ctrl.focus_col, FocusCol::Left);
     assert!(ctrl.selected_key.is_empty());
     render_and_commit(&mut ctrl, 120, 24);
 
-    // Empty Inbox and empty Panes remain unfocusable; `a` creates a session on `empty`.
-    assert!(!ctrl.toggle_section());
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+    // Empty Panes remains unfocusable; `a` creates a session on `empty`.
     assert!(!ctrl.handle_char('l'));
     assert_eq!(ctrl.focus_col, FocusCol::Left);
     assert!(ctrl.handle_char('a'));
     assert!(matches!(ctrl.mode, Mode::Prompt(_)));
     assert_eq!(prompt(&ctrl).machine.as_deref(), Some("empty"));
-}
-
-#[test]
-fn inbox_focus_survives_switching_to_no_agents_machine_and_back() {
-    let mut snap = sample_snapshot(true, Some("inbox"));
-    // Give `vps` a second session (still 0 agents) and add a completely empty host.
-    snap.snapshot.entries.push(StatusEntry {
-        key: "session:vps:ops".into(),
-        section: "session".into(),
-        state: "detached".into(),
-        title: "vps:ops".into(),
-        session: "vps:ops".into(),
-        ..Default::default()
-    });
-    snap.snapshot
-        .machines
-        .push(("empty".into(), "connected".into()));
-
-    let mut ctrl = HubController::new("inbox");
-    assert!(ctrl.apply_snapshot(snap.clone()));
-    assert_eq!(ctrl.active_machine, "");
-    assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl.selected_key, "osc:10:");
-
-    // 1. Switch to `vps` (has sessions, 0 agents) -> falls back to Sessions.
-    //    Browsing `vps` sessions with `j` must NOT overwrite the `ctrl+.` Inbox preference.
-    assert!(ctrl.select_machine("vps"));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-    assert_eq!(ctrl.selected_key, "session:vps:prod");
-    assert!(ctrl.handle_char('j'));
-    assert_eq!(ctrl.selected_key, "session:vps:ops");
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-
-    // 2. Switch back to `local` (has agents) -> must restore focus to Agents (Inbox)!
-    assert!(ctrl.select_machine(""));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl.selected_key, "osc:10:");
-
-    // 3. Switch to `empty` (0 sessions, 0 agents) and back -> must also restore Agents (Inbox)!
-    assert!(ctrl.select_machine("empty"));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-    assert!(ctrl.select_machine(""));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl.selected_key, "osc:10:");
-
-    // 4. Explicit switch to Sessions on `local` (`Tab`) IS preserved across machine switches.
-    assert!(ctrl.toggle_section());
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-    assert!(ctrl.select_machine("vps"));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-    assert!(ctrl.select_machine(""));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-    assert_eq!(ctrl.selected_key, "session:dev");
-
-    // 5. Opening `ctrl+.` directly on a no-agents host (`vps`) falls back to Sessions on `vps`,
-    //    then switching to `local` (which has agents) focuses Agents (Inbox).
-    let mut snap_vps = snap;
-    snap_vps.snapshot.current_session = "vps:prod".into();
-    let mut ctrl2 = HubController::new("inbox");
-    assert!(ctrl2.apply_snapshot(snap_vps));
-    assert_eq!(ctrl2.active_machine, "vps");
-    assert_eq!(ctrl2.focused_pane, HUB_VIEW_SESSIONS);
-    assert!(ctrl2.select_machine(""));
-    assert_eq!(ctrl2.focused_pane, HUB_VIEW_INBOX);
-    assert_eq!(ctrl2.selected_key, "osc:10:");
 }
 
 #[test]
@@ -1329,12 +1228,7 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
     render_and_commit(&mut ctrl, 120, 24);
 
     // 1. When show_hidden == false, open hidden `logs` stays visible while detached `worker` is tucked.
-    let session_names: Vec<&str> = ctrl
-        .rows
-        .iter()
-        .filter(|r| r.is_session())
-        .map(|r| r.entry.session.as_str())
-        .collect();
+    let session_names: Vec<&str> = ctrl.rows.iter().map(|r| r.entry.session.as_str()).collect();
     assert_eq!(session_names, vec!["dev", "logs"]);
 
     // 2. Pressing `H` on open session `dev` is Tag Only: emits SetHidden(true), keeps `dev` open & visible.
@@ -1393,15 +1287,8 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
     assert!(ctrl.rows.iter().any(|r| r.key == "session:worker"));
     render_and_commit(&mut ctrl, 120, 24);
 
-    // 5. `.` is strictly scoped to Left + Sessions: no-op in Inbox, Panes, and Peek.
-    assert!(ctrl.focus_section(HUB_VIEW_INBOX));
-    ctrl.take_actions();
-    assert!(!ctrl.handle_char('.'));
-    assert!(ctrl.take_actions().is_empty());
-
-    assert!(ctrl.focus_section(HUB_VIEW_SESSIONS));
+    // 4. `.` is strictly scoped to Left Sessions: no-op in Panes and Peek.
     assert_eq!(ctrl.selected_key, "session:dev");
-    render_and_commit(&mut ctrl, 120, 24);
     ctrl.take_actions();
     assert!(ctrl.handle_char('l'));
     assert_eq!(ctrl.focus_col, FocusCol::Panes);
@@ -1412,14 +1299,13 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
     assert!(!ctrl.handle_char('.'));
     assert!(ctrl.take_actions().is_empty());
 
-    // 6. Clicking the Sessions top-border `[👻 N]` indicator focuses Sessions and toggles show_hidden.
+    // 5. Clicking the Sessions top-border `[👻 N]` indicator focuses Sessions and toggles show_hidden.
     let toggle_rect = ctrl
         .hit_map
         .hidden_toggle
         .expect("expected top-border hidden_toggle rect");
     assert!(ctrl.handle_click(toggle_rect.x, toggle_rect.y, false));
     assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
     assert!(!ctrl.snapshot.show_hidden);
     let toggle_acts = ctrl.take_actions();
     let last_act = toggle_acts.last().unwrap();
@@ -1432,7 +1318,7 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
         error: None,
     });
 
-    // 7. All-hidden host (0 visible sessions, 0 inbox items): Sessions keeps focus and `.` reveals them!
+    // 6. All-hidden host (0 visible sessions): Sessions keeps focus and `.` reveals them!
     let all_hidden = SnapshotMessage {
         snapshot: StatusSnapshot {
             entries: vec![StatusEntry {
@@ -1450,7 +1336,7 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
         view: Some("sessions".into()),
     };
     assert!(ctrl.apply_snapshot(all_hidden));
-    assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
+    assert_eq!(ctrl.focus_col, FocusCol::Left);
     assert!(ctrl.rows.is_empty());
     ctrl.take_actions();
     assert!(ctrl.handle_char('.'));
@@ -1460,9 +1346,8 @@ fn hidden_sessions_tag_only_yazi_dot_scope_and_daemon_show_hidden() {
 }
 
 #[test]
-fn quick_search_ctrl_a_w_vs_slash_navigation_deep_pane_jump_and_live_refresh() {
-    let mut snap = sample_snapshot(true, Some("sessions"));
-    // Add 2 panes on detached remote `vps:prod` + a tucked hidden daemon `redis`.
+fn session_switcher_grouped_inline_create_host_cycle_alt_n_alt_h_peek_and_esc() {
+    let mut snap = sample_snapshot(true, Some("search"));
     snap.snapshot.session_panes.insert(
         "vps:prod".into(),
         vec![
@@ -1500,148 +1385,137 @@ fn quick_search_ctrl_a_w_vs_slash_navigation_deep_pane_jump_and_live_refresh() {
         ..Default::default()
     });
 
-    // 1. Inside 3-pane Hub: `/` enters Mode::Search (`return_to_hub = true`) & emits SetView("search").
-    let mut ctrl = HubController::new("sessions");
-    assert!(ctrl.apply_snapshot(snap.clone()));
-    render_and_commit(&mut ctrl, 120, 24);
-    ctrl.take_actions();
-
-    assert!(ctrl.handle_char('/'));
-    assert!(matches!(ctrl.mode, Mode::Search(ref s) if s.return_to_hub));
-    let acts = ctrl.take_actions();
-    assert_eq!(acts.len(), 1);
-    assert_eq!(
-        acts[0].action,
-        HubAction::SetView {
-            view: HUB_VIEW_SEARCH
-        }
+    // 1. Opens in Mode::Search with target_machine defaulted to current OS window's machine (`local`).
+    //    Compact float never emits Inspect(Some(_)) or allows Hub `/` inside Mode::Normal.
+    let mut hub = HubController::new("sessions");
+    hub.apply_snapshot(sample_snapshot(true, Some("sessions")));
+    assert!(
+        !hub.handle_char('/'),
+        "embedded `/` search inside Hub was removed"
     );
 
-    // Typing `/` Search and pressing `Esc` returns to 3-pane Mode::Normal (never hides Hub!).
-    assert!(ctrl.handle_text("vps prod", false));
-    match &ctrl.mode {
-        Mode::Search(s) => {
-            assert_eq!(s.results.len(), 1);
-            assert_eq!(s.results[0].key, "sess:vps:prod");
-        }
-        _ => panic!("expected Mode::Search"),
-    }
-    render_and_commit(&mut ctrl, 120, 24);
-
-    // Click clear `×` button in search input bar resets query and restores full session list.
-    let clear_rect = ctrl
-        .hit_map
-        .search_clear
-        .expect("expected search_clear hit");
-    assert!(ctrl.handle_click(clear_rect.x + 1, clear_rect.y, false));
-    match &ctrl.mode {
-        Mode::Search(s) => {
-            assert_eq!(s.input.value(), "");
-            assert!(s.results.len() >= 2);
-        }
-        _ => panic!("expected Mode::Search"),
-    }
-
-    // Background snapshot update (`shown: false, view: None`) preserves query & selected item key.
-    assert!(ctrl.handle_text("vp", false));
-    let mut bg_snap = snap.clone();
-    bg_snap.shown = false;
-    bg_snap.view = None;
-    assert!(ctrl.apply_snapshot(bg_snap));
-    match &ctrl.mode {
-        Mode::Search(s) => {
-            assert_eq!(s.input.value(), "vp");
-            assert_eq!(s.results[0].key, "sess:vps:prod");
-        }
-        _ => panic!("expected Mode::Search"),
-    }
-
-    // `Ctrl+O` opens interactive Peek overlay without hiding Hub.
+    let mut ctrl = HubController::new("search");
+    assert!(ctrl.apply_snapshot(snap.clone()));
+    render_and_commit(&mut ctrl, 66, 22);
+    assert_eq!(ctrl.inspected_window_id, None);
     ctrl.take_actions();
+
+    // Machine-grouped order: local `dev` first, remote `vps:prod` second (`redis` tucked).
+    match &ctrl.mode {
+        Mode::Search(s) => {
+            assert_eq!(s.target_machine, "");
+            assert_eq!(
+                s.results.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+                vec!["sess:dev", "sess:vps:prod"]
+            );
+        }
+        _ => panic!("expected Mode::Search"),
+    }
+
+    // 2. Typing a non-existent name shows inline create row; `Tab` cycles target host pill;
+    //    `Enter` emits `Create { session: "vps:gpu-run", open: true }` and hides float!
+    assert!(ctrl.handle_text("gpu-run", false));
+    assert!(ctrl.handle_key(KeyEvent {
+        code: KeyCode::Tab,
+        mods: Modifiers::default(),
+    }));
+    match &ctrl.mode {
+        Mode::Search(s) => {
+            assert_eq!(s.target_machine, "vps");
+            assert_eq!(s.results.len(), 1);
+            assert_eq!(s.results[0].key, "create:vps:gpu-run");
+        }
+        _ => panic!("expected Mode::Search"),
+    }
     assert!(!ctrl.handle_key(KeyEvent {
+        code: KeyCode::Enter,
+        mods: Modifiers::default(),
+    }));
+    assert!(ctrl.hiding);
+    assert!(ctrl.take_actions().iter().any(|a| {
+        a.action
+            == HubAction::Create {
+                session: "vps:gpu-run".into(),
+                open: true,
+            }
+    }));
+
+    // 3. Explicit `vps:job` locks host pill (Tab is no-op), and `Esc` clears query first then hides.
+    let mut c2 = HubController::new("search");
+    c2.apply_snapshot(snap.clone());
+    c2.take_actions();
+    assert!(c2.handle_text("vps:job", false));
+    assert!(!c2.handle_key(KeyEvent {
+        code: KeyCode::Tab,
+        mods: Modifiers::default(),
+    }));
+    // First Esc clears query without hiding.
+    assert!(c2.handle_key(KeyEvent {
+        code: KeyCode::Escape,
+        mods: Modifiers::default(),
+    }));
+    assert!(!c2.hiding);
+    assert!(matches!(&c2.mode, Mode::Search(s) if s.input.value().is_empty()));
+    // Second Esc hides float via HubAction::Back.
+    assert!(!c2.handle_key(KeyEvent {
+        code: KeyCode::Escape,
+        mods: Modifiers::default(),
+    }));
+    assert!(c2.hiding);
+    assert!(
+        c2.take_actions()
+            .iter()
+            .any(|a| a.action == HubAction::Back)
+    );
+
+    // 4. `Alt+H` toggles hidden daemons (`redis` appears immediately), `Ctrl+O` peeks without hiding,
+    //    and `Alt+N` creates a random session with `open: true`.
+    let mut c3 = HubController::new("search");
+    c3.apply_snapshot(snap.clone());
+    c3.take_actions();
+    assert!(c3.handle_key(KeyEvent {
+        code: KeyCode::Char('h'),
+        mods: Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    }));
+    assert!(c3.snapshot.show_hidden);
+    assert!(matches!(
+        &c3.mode,
+        Mode::Search(s) if s.results.iter().any(|r| r.key == "sess:redis")
+    ));
+    assert!(
+        c3.take_actions()
+            .iter()
+            .any(|a| { a.action == HubAction::SetShowHidden { show_hidden: true } })
+    );
+
+    // `Ctrl+O` on `vps:prod` emits `Peek { hc_id: "vps/t1" }` without hiding.
+    assert!(c3.handle_text("vps prod", false));
+    assert!(!c3.handle_key(KeyEvent {
         code: KeyCode::Char('o'),
         mods: Modifiers {
             ctrl: true,
             ..Default::default()
         },
     }));
-    assert!(!ctrl.hiding);
-    let peek_acts = ctrl.take_actions();
-    assert_eq!(peek_acts.len(), 1);
+    assert!(!c3.hiding);
     assert_eq!(
-        peek_acts[0].action,
+        c3.take_actions().last().unwrap().action,
         HubAction::Peek {
             hc_id: "vps/t1".into()
         }
     );
 
-    // `Esc` from `/` returns to 3-pane Mode::Normal and emits SetView("sessions").
-    assert!(ctrl.handle_key(KeyEvent {
-        code: KeyCode::Escape,
-        mods: Modifiers::default(),
-    }));
-    assert!(matches!(ctrl.mode, Mode::Normal));
-    assert!(!ctrl.hiding);
-    assert_eq!(
-        ctrl.take_actions()[0].action,
-        HubAction::SetView {
-            view: HUB_VIEW_SESSIONS
-        }
-    );
-
-    // 2. Direct `ctrl+a>w` (`--view search`): `Esc` closes Hub straight back to terminal (`HubAction::Back`).
-    let mut direct_snap = snap.clone();
-    direct_snap.view = Some("search".into());
-    let mut direct = HubController::new("search");
-    assert!(direct.apply_snapshot(direct_snap.clone()));
-    assert!(matches!(direct.mode, Mode::Search(ref s) if !s.return_to_hub));
-    // Must not emit any stray SetView("sessions") on startup!
-    assert!(
-        direct
-            .take_actions()
-            .iter()
-            .all(|a| !matches!(a.action, HubAction::SetView { .. }))
-    );
-
-    assert!(!direct.handle_key(KeyEvent {
-        code: KeyCode::Escape,
-        mods: Modifiers::default(),
-    }));
-    assert!(direct.hiding);
-    assert!(
-        direct
-            .take_actions()
-            .iter()
-            .any(|a| a.action == HubAction::Back)
-    );
-
-    // 3. Session jump (`Enter` on collapsed `"vps prod"`) vs Deep-Pane jump (`"vps prod btop"`).
-    let mut jump_sess = HubController::new("search");
-    jump_sess.apply_snapshot(direct_snap.clone());
-    jump_sess.take_actions();
-    assert!(jump_sess.handle_text("vps prod", false));
-    assert!(!jump_sess.handle_key(KeyEvent {
+    // Deep-pane jump: `vps prod btop` + Enter attaches pane `vps/t2`.
+    assert!(c3.handle_text(" btop", false));
+    assert!(!c3.handle_key(KeyEvent {
         code: KeyCode::Enter,
         mods: Modifiers::default(),
     }));
-    assert!(jump_sess.hiding);
-    assert!(jump_sess.take_actions().iter().any(|a| {
-        a.action
-            == HubAction::Open {
-                session: "vps:prod".into(),
-            }
-    }));
-
-    let mut jump_pane = HubController::new("search");
-    jump_pane.apply_snapshot(direct_snap.clone());
-    jump_pane.take_actions();
-    assert!(jump_pane.handle_text("vps prod btop", false));
-    assert!(!jump_pane.handle_key(KeyEvent {
-        code: KeyCode::Enter,
-        mods: Modifiers::default(),
-    }));
-    assert!(jump_pane.hiding);
-    assert!(jump_pane.take_actions().iter().any(|a| {
+    assert!(c3.hiding);
+    assert!(c3.take_actions().iter().any(|a| {
         a.action
             == HubAction::Attach {
                 hc_id: "vps/t2".into(),
@@ -1651,41 +1525,266 @@ fn quick_search_ctrl_a_w_vs_slash_navigation_deep_pane_jump_and_live_refresh() {
             }
     }));
 
-    // 4. `Ctrl+J` / `Ctrl+K` navigation and `Alt+2` instant jump, plus hidden `👻` surfacing.
-    let mut nav = HubController::new("search");
-    nav.apply_snapshot(direct_snap);
-    nav.take_actions();
-    assert!(nav.handle_key(KeyEvent {
-        code: KeyCode::Char('j'),
-        mods: Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
-    }));
-    assert!(matches!(nav.mode, Mode::Search(ref s) if s.sel_idx == 1));
-    assert!(nav.handle_key(KeyEvent {
-        code: KeyCode::Char('k'),
-        mods: Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
-    }));
-    assert!(matches!(nav.mode, Mode::Search(ref s) if s.sel_idx == 0));
-
-    // Typing `"redis"` surfaces tucked hidden daemon `redis` and `Alt+1` jumps to it!
-    assert!(nav.handle_text("redis", false));
-    assert!(!nav.handle_key(KeyEvent {
-        code: KeyCode::Char('1'),
+    // `Alt+N` with empty query emits `Create { session: <random>, open: true }` and hides.
+    let mut c4 = HubController::new("search");
+    c4.apply_snapshot(snap);
+    c4.take_actions();
+    assert!(!c4.handle_key(KeyEvent {
+        code: KeyCode::Char('n'),
         mods: Modifiers {
             alt: true,
             ..Default::default()
         },
     }));
-    assert!(nav.hiding);
-    assert!(nav.take_actions().iter().any(|a| {
+    assert!(c4.hiding);
+    assert!(c4.take_actions().iter().any(|a| matches!(
+        &a.action,
+        HubAction::Create { session, open: true } if !session.is_empty()
+    )));
+}
+
+#[test]
+fn activity_float_groups_filters_jumps_peeks_and_esc_clears_then_hides() {
+    let mut snap = sample_snapshot(true, Some("activity"));
+    snap.snapshot.entries.push(StatusEntry {
+        key: "osc:vps/t9:".into(),
+        section: "osc".into(),
+        state: "error".into(),
+        app: "cargo".into(),
+        title: "cargo test".into(),
+        msg: "exit 101".into(),
+        session: "vps:prod".into(),
+        cwd: "/srv/app".into(),
+        hc_id: "vps/t9".into(),
+        unseen: true,
+        ..Default::default()
+    });
+
+    let mut ctrl = HubController::new("activity");
+    assert!(ctrl.apply_snapshot(snap.clone()));
+    render_and_commit(&mut ctrl, 66, 22);
+    assert_eq!(ctrl.inspected_window_id, None);
+    ctrl.take_actions();
+
+    // Error (`osc:vps/t9:`) ranks before Blocked (`osc:10:`).
+    match &ctrl.mode {
+        Mode::Activity(a) => {
+            assert_eq!(
+                a.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(),
+                vec!["osc:vps/t9:", "osc:10:"]
+            );
+        }
+        _ => panic!("expected Mode::Activity"),
+    }
+
+    // `Ctrl+O` peeks `vps/t9` without hiding.
+    assert!(!ctrl.handle_key(KeyEvent {
+        code: KeyCode::Char('o'),
+        mods: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }));
+    assert!(!ctrl.hiding);
+    assert_eq!(
+        ctrl.take_actions().last().unwrap().action,
+        HubAction::Peek {
+            hc_id: "vps/t9".into()
+        }
+    );
+
+    // Filter to `claude`, press Enter -> Focus window 10 and hide.
+    assert!(ctrl.handle_text("claude", false));
+    assert!(matches!(&ctrl.mode, Mode::Activity(a) if a.items.len() == 1));
+    assert!(!ctrl.handle_key(KeyEvent {
+        code: KeyCode::Enter,
+        mods: Modifiers::default(),
+    }));
+    assert!(ctrl.hiding);
+    assert!(
+        ctrl.take_actions()
+            .iter()
+            .any(|a| { a.action == HubAction::Focus { window_id: 10 } })
+    );
+
+    // Detached activity item (`vps/t9`, window_id = None) emits Attach on Enter.
+    let mut c2 = HubController::new("activity");
+    c2.apply_snapshot(snap.clone());
+    c2.take_actions();
+    assert!(!c2.handle_key(KeyEvent {
+        code: KeyCode::Enter,
+        mods: Modifiers::default(),
+    }));
+    assert!(c2.hiding);
+    assert!(c2.take_actions().iter().any(|a| {
         a.action
-            == HubAction::Open {
-                session: "redis".into(),
+            == HubAction::Attach {
+                hc_id: "vps/t9".into(),
+                session: "vps:prod".into(),
+                cwd: "/srv/app".into(),
+                title: "cargo test".into(),
             }
     }));
+
+    // Esc clears filter first, second Esc emits Back and hides.
+    let mut c3 = HubController::new("activity");
+    c3.apply_snapshot(snap);
+    c3.take_actions();
+    assert!(c3.handle_text("cargo", false));
+    assert!(c3.handle_key(KeyEvent {
+        code: KeyCode::Escape,
+        mods: Modifiers::default(),
+    }));
+    assert!(!c3.hiding);
+    assert!(matches!(&c3.mode, Mode::Activity(a) if a.input.value().is_empty()));
+    assert!(!c3.handle_key(KeyEvent {
+        code: KeyCode::Escape,
+        mods: Modifiers::default(),
+    }));
+    assert!(c3.hiding);
+    assert!(
+        c3.take_actions()
+            .iter()
+            .any(|a| a.action == HubAction::Back)
+    );
+}
+
+#[test]
+fn ctrl_n_and_ctrl_p_navigate_silently_across_all_three_surfaces() {
+    let ctrl_key = |ch| KeyEvent {
+        code: KeyCode::Char(ch),
+        mods: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    };
+
+    // 1. Hub Sessions & Hub Panes.
+    let mut snap = sample_snapshot(true, Some("sessions"));
+    snap.snapshot.entries.push(StatusEntry {
+        key: "session:ops".into(),
+        section: "session".into(),
+        state: "detached".into(),
+        session: "ops".into(),
+        ..Default::default()
+    });
+    let mut hub = HubController::new("sessions");
+    hub.apply_snapshot(snap.clone());
+    render_and_commit(&mut hub, 120, 24);
+    assert_eq!(hub.selected_key, "session:dev");
+    assert!(hub.handle_key(ctrl_key('n')));
+    assert_eq!(hub.selected_key, "session:ops");
+    assert!(hub.handle_key(ctrl_key('p')));
+    assert_eq!(hub.selected_key, "session:dev");
+
+    // In Hub Panes column too.
+    assert!(hub.handle_char('l'));
+    assert_eq!(hub.focus_col, FocusCol::Panes);
+    assert_eq!(hub.detail_sel_idx, 0);
+    assert!(hub.handle_key(ctrl_key('n')));
+    assert_eq!(hub.detail_sel_idx, 1);
+    assert!(hub.handle_key(ctrl_key('p')));
+    assert_eq!(hub.detail_sel_idx, 0);
+
+    // 2. Session Switcher (`Alt+K`).
+    let mut search = HubController::new("search");
+    let mut s_snap = snap.clone();
+    s_snap.view = Some("search".into());
+    search.apply_snapshot(s_snap);
+    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 0));
+    assert!(search.handle_key(ctrl_key('n')));
+    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 1));
+    assert!(search.handle_key(ctrl_key('p')));
+    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 0));
+
+    // 3. Activity float (`Alt+.`).
+    let mut act_snap = snap;
+    act_snap.view = Some("activity".into());
+    act_snap.snapshot.entries.push(StatusEntry {
+        key: "osc:11:".into(),
+        section: "osc".into(),
+        state: "done".into(),
+        app: "cargo".into(),
+        title: "cargo".into(),
+        session: "dev".into(),
+        window_id: Some(11),
+        hc_id: "t2".into(),
+        ..Default::default()
+    });
+    let mut act = HubController::new("activity");
+    act.apply_snapshot(act_snap);
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
+    assert!(act.handle_key(ctrl_key('n')));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
+    assert!(act.handle_key(ctrl_key('p')));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
+}
+
+#[test]
+fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
+    let mut snap = sample_snapshot(true, Some("search"));
+    snap.snapshot.entries.push(StatusEntry {
+        key: "osc:11:".into(),
+        section: "osc".into(),
+        state: "done".into(),
+        app: "cargo".into(),
+        title: "cargo".into(),
+        session: "dev".into(),
+        window_id: Some(11),
+        hc_id: "t2".into(),
+        ..Default::default()
+    });
+
+    // 1. Session Switcher (`Alt+K`):
+    let mut ctrl = HubController::new("search");
+    ctrl.apply_snapshot(snap.clone());
+    render_and_commit(&mut ctrl, 66, 22);
+    assert!(ctrl.hit_map.search_rows.len() >= 2);
+    let r0 = ctrl.hit_map.search_rows[0].rect;
+    let r1 = ctrl.hit_map.search_rows[1].rect;
+
+    // Moving pointer onto row 1 directly moves selection to row 1.
+    assert!(ctrl.handle_mouse_move(r1.x + 2, r1.y));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.sel_idx == 1));
+
+    // Keyboard `Ctrl+P` moves selection back to row 0.
+    assert!(ctrl.handle_key(KeyEvent {
+        code: KeyCode::Char('p'),
+        mods: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.sel_idx == 0));
+
+    // Stationary/duplicate MouseMove at the same coordinates on row 1 MUST NOT steal focus!
+    assert!(!ctrl.handle_mouse_move(r1.x + 2, r1.y));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.sel_idx == 0));
+
+    // Moving pointer to a new cell on row 1 takes focus again, and MouseLeave resets pointer memory.
+    assert!(ctrl.handle_mouse_move(r1.x + 3, r1.y));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.sel_idx == 1));
+    assert!(ctrl.handle_mouse_leave());
+    assert!(ctrl.handle_mouse_move(r0.x + 2, r0.y));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.sel_idx == 0));
+
+    // 2. Activity float (`Alt+.`): identical last-input-wins behavior.
+    let mut act_snap = snap;
+    act_snap.view = Some("activity".into());
+    let mut act = HubController::new("activity");
+    act.apply_snapshot(act_snap);
+    render_and_commit(&mut act, 66, 22);
+    assert_eq!(act.hit_map.activity_rows.len(), 2);
+    let a1 = act.hit_map.activity_rows[1].rect;
+    assert!(act.handle_mouse_move(a1.x + 2, a1.y));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
+    assert!(act.handle_key(KeyEvent {
+        code: KeyCode::Up,
+        mods: Modifiers::default(),
+    }));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
+    assert!(!act.handle_mouse_move(a1.x + 2, a1.y));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
+    assert!(act.handle_mouse_move(a1.x + 4, a1.y));
+    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
 }

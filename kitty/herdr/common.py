@@ -13,7 +13,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 HOME = os.path.expanduser("~")
-HUB_VIEW_INBOX = "inbox"
+HUB_VIEW_ACTIVITY = "activity"
+HUB_VIEW_INBOX = HUB_VIEW_ACTIVITY
 HUB_VIEW_SESSIONS = "sessions"
 HUB_VIEW_SEARCH = "search"
 
@@ -224,7 +225,9 @@ def addr_machine(address: str) -> str | None:
 def normalize_hub_view(raw: str | None) -> str:
     if raw == HUB_VIEW_SEARCH:
         return HUB_VIEW_SEARCH
-    return HUB_VIEW_SESSIONS if raw == HUB_VIEW_SESSIONS else HUB_VIEW_INBOX
+    if raw in (HUB_VIEW_ACTIVITY, "inbox"):
+        return HUB_VIEW_ACTIVITY
+    return HUB_VIEW_SESSIONS
 
 
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")

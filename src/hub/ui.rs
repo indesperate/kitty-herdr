@@ -1,3 +1,4 @@
+mod activity;
 mod card;
 mod inspector;
 mod left;
@@ -6,15 +7,17 @@ mod search;
 
 use crate::hub::model::{
     DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, Hit, HitMap, LeftRow,
-    MACHINE_LOCAL, MachineItem, Mode, PrimaryOscIndex, actions_for, counts_from_primary,
-    entry_machine, frame_colors, host_visual, right_actions_for, search_actions_for,
+    MACHINE_LOCAL, MachineItem, Mode, PrimaryOscIndex, actions_for, activity_actions, frame_colors,
+    host_visual, right_actions_for, search_left_actions, search_right_actions,
     tabs_and_panes_for_row,
 };
+use crate::hub::search::SearchTarget;
 use crate::hub::state::HubController;
 use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
-use crate::protocol::{HUB_VIEW_SESSIONS, StatusEntry, StatusSnapshot, now_epoch_ms};
+use crate::protocol::{StatusEntry, StatusSnapshot, now_epoch_ms};
 use crate::theme as T;
-use inspector::{InspectedPane, render_inspector, resolve_inspected_pane};
+use activity::render_activity_pane;
+use inspector::{render_inspector, resolve_inspected_pane};
 use left::render_left_pane;
 use overlays::{render_confirm_modal, render_prompt_modal, render_toast};
 use ratatui::{
@@ -27,7 +30,7 @@ use search::render_search_pane;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Snapshot lookups shared by the visible cards and inspector in a single frame.
+/// Snapshot lookups shared by the visible cards, compact floats, and inspector in a single frame.
 struct FrameView<'a> {
     ctrl: &'a HubController,
     colors: FrameColors,
@@ -68,18 +71,6 @@ pub(crate) fn elapsed_refresh_interval(snapshot: &StatusSnapshot) -> Option<Dura
         Some(s) if s < 60 => Some(Duration::from_secs(1)),
         Some(_) => Some(Duration::from_secs(15)),
     }
-}
-
-fn global_status_spans(
-    counts: T::StatusCounts,
-    frame: usize,
-    bg: Option<Color>,
-) -> Vec<Span<'static>> {
-    let mut spans = counts.spans(frame, bg, false);
-    if spans.is_empty() {
-        spans.push(T::span_styled(T::ICON_CHECK, Some(T::GREEN), bg, false));
-    }
-    spans
 }
 
 fn summary_icon_span(status: &str, bg: Color, frame: usize) -> Option<Span<'static>> {
@@ -148,7 +139,6 @@ fn render_host_bar(
     buf: &mut Buffer,
     area: Rect,
     machines: &[MachineItem],
-    counts: T::StatusCounts,
     ctrl: &HubController,
     hit_map: &mut HitMap,
 ) {
@@ -163,37 +153,11 @@ fn render_host_bar(
         return;
     }
 
-    let active_host_key: &str = match &ctrl.mode {
-        Mode::Search(s) => s
-            .selected()
-            .map(|it| entry_machine(&it.session_entry))
-            .unwrap_or(ctrl.active_machine.as_str()),
-        _ => ctrl.active_machine.as_str(),
-    };
+    let active_host_key = ctrl.active_machine.as_str();
     let sel_idx = machines
         .iter()
         .position(|m| m.key == active_host_key)
         .unwrap_or(0);
-
-    let attached = host_bar_h >= 2;
-    let status = if attached {
-        let mut s = vec![T::pill_left(T::TILE_BG)];
-        s.extend(global_status_spans(
-            counts,
-            ctrl.anim_frame,
-            Some(T::TILE_BG),
-        ));
-        s.push(T::pill_right(T::TILE_BG));
-        s
-    } else {
-        global_status_spans(counts, ctrl.anim_frame, None)
-    };
-    let status_w = T::spans_width(&status);
-    let right_reserve = if status_w > 0 && status_w + 4 < total_w {
-        status_w + 3
-    } else {
-        0
-    };
 
     let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
         .iter()
@@ -206,7 +170,7 @@ fn render_host_bar(
         })
         .collect();
 
-    let pill_budget = total_w.saturating_sub(2 + right_reserve);
+    let pill_budget = total_w.saturating_sub(2);
     let mut start = sel_idx;
     let mut end = sel_idx + 1;
     let mut used = all_pills[sel_idx].2;
@@ -248,18 +212,9 @@ fn render_host_bar(
     }
 
     let left_used = T::spans_width(&segs);
-    if right_reserve > 0 && left_used + status_w + 2 <= total_w {
-        let gap = total_w.saturating_sub(left_used + status_w + 1);
-        if gap > 0 {
-            segs.push(Span::raw(" ".repeat(gap)));
-        }
-        segs.extend(status);
-        segs.push(Span::raw(" "));
-    } else {
-        let tail = total_w.saturating_sub(left_used);
-        if tail > 0 {
-            segs.push(Span::raw(" ".repeat(tail)));
-        }
+    let tail = total_w.saturating_sub(left_used);
+    if tail > 0 {
+        segs.push(Span::raw(" ".repeat(tail)));
     }
     T::render_attached_tab_bar(buf, area, segs);
 }
@@ -278,7 +233,6 @@ fn render_right_details(
     buf: &mut Buffer,
     panes_box: Rect,
     peek_box: Rect,
-    peek_status: Vec<Span<'static>>,
     view: &FrameView<'_>,
     row: Option<&LeftRow>,
     hit_map: &mut HitMap,
@@ -304,7 +258,7 @@ fn render_right_details(
 
     let Some(row) = row else {
         draw_panes_frame(buf, Vec::new());
-        render_inspector(buf, peek_box, None, view, peek_status, hit_map);
+        render_inspector(buf, peek_box, None, view, hit_map);
         let peek_area = peek_box.inner(Margin::new(1, 1));
         let msg = vec![
             T::span_fg("Press ", T::OV0),
@@ -362,7 +316,6 @@ fn render_right_details(
         peek_box,
         inspected.as_ref().map(|ins| (row, ins)),
         view,
-        peek_status,
         hit_map,
     );
     if let Some(ins) = inspected {
@@ -398,6 +351,9 @@ fn render_buttons(
     compact: bool,
     hit_map: &mut HitMap,
 ) {
+    if buttons.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
     let build = |compact| {
         buttons
             .iter()
@@ -431,6 +387,58 @@ fn render_buttons(
         });
         T::render_spans(buf, x, area.y, w as u16, spans, None);
         x = end.saturating_add(1);
+    }
+}
+
+fn render_split_action_bar(
+    buf: &mut Buffer,
+    bar_area: Rect,
+    left_btns: &[T::ActionBtn],
+    right_btns: &[T::ActionBtn],
+    hovered: &str,
+    hit_map: &mut HitMap,
+) {
+    let measure = |btns: &[T::ActionBtn], compact: bool| -> usize {
+        btns.iter()
+            .map(|&b| T::spans_width(&T::button_spans(b, false, compact)))
+            .sum::<usize>()
+            + btns.len().saturating_sub(1)
+    };
+    let bw = bar_area.width as usize;
+    let lw_full = measure(left_btns, false);
+    let rw_full = measure(right_btns, false);
+    let rw_compact = measure(right_btns, true);
+    let (right_compact, right_w) = if lw_full + 2 + rw_full <= bw {
+        (false, rw_full)
+    } else {
+        (true, rw_compact)
+    };
+    let show_right = !right_btns.is_empty() && bw >= right_w + 14;
+    let left_w = if show_right {
+        bw.saturating_sub(right_w + 2) as u16
+    } else {
+        bar_area.width
+    };
+    render_buttons(
+        buf,
+        Rect::new(bar_area.x, bar_area.y, left_w, 1),
+        left_btns,
+        hovered,
+        false,
+        false,
+        hit_map,
+    );
+    if show_right {
+        let rx = bar_area.right() - right_w as u16;
+        render_buttons(
+            buf,
+            Rect::new(rx, bar_area.y, right_w as u16, 1),
+            right_btns,
+            hovered,
+            true,
+            right_compact,
+            hit_map,
+        );
     }
 }
 
@@ -474,6 +482,98 @@ fn render_frame_at(
 ) -> FrameLayout {
     let cols = area.width.max(7);
     let term_rows = area.height.max(HUB_MIN_ROWS);
+    let bar_y = term_rows.saturating_sub(1);
+    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
+
+    let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
+    let view = FrameView {
+        ctrl,
+        colors: frame_colors(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal)),
+        now_ms,
+        osc_by_hc: primary_osc.by_hc,
+        unseen_sessions: primary_osc.unseen_sessions,
+    };
+
+    if let Mode::Search(search_state) = &ctrl.mode {
+        let mut hit_map = HitMap::default();
+        let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
+        let (search_scroll, cursor_xy) =
+            render_search_pane(buf, frame_rect, search_state, &view, &mut hit_map);
+
+        let can_cycle_host = ctrl
+            .machines
+            .iter()
+            .filter(|m| m.state == "connected")
+            .count()
+            > 1;
+        let (is_create_unlocked, has_hc) = match search_state.selected() {
+            Some(it) => match &it.target {
+                SearchTarget::Create(spec) => (can_cycle_host && !spec.explicit_host, false),
+                SearchTarget::Session { .. } | SearchTarget::Pane { .. } => (
+                    false,
+                    it.preview_pane
+                        .as_ref()
+                        .is_some_and(|p| !p.hc_id.is_empty()),
+                ),
+            },
+            None => (false, false),
+        };
+        let left_btns = search_left_actions(is_create_unlocked, has_hc);
+        let right_btns = search_right_actions(ctrl.snapshot.show_hidden);
+        render_split_action_bar(
+            buf,
+            bar_area,
+            left_btns,
+            right_btns,
+            ctrl.hover.button,
+            &mut hit_map,
+        );
+        render_toast(buf, hit_map.search_box, ctrl, now, &mut hit_map);
+
+        return FrameLayout {
+            hit_map,
+            sessions_scroll: ctrl.sessions_scroll,
+            search_scroll,
+            activity_scroll: 0,
+            panes_scroll: ctrl.panes_scroll,
+            peek_scroll: ctrl.peek_scroll,
+            cursor_xy,
+            inspected_window_id: None,
+        };
+    }
+
+    if let Mode::Activity(activity_state) = &ctrl.mode {
+        let mut hit_map = HitMap::default();
+        let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
+        let (activity_scroll, cursor_xy) =
+            render_activity_pane(buf, frame_rect, activity_state, &view, &mut hit_map);
+
+        let has_hc = activity_state
+            .selected()
+            .is_some_and(|it| !it.entry.hc_id.is_empty());
+        let left_btns = activity_actions(has_hc);
+        render_buttons(
+            buf,
+            bar_area,
+            left_btns,
+            ctrl.hover.button,
+            false,
+            false,
+            &mut hit_map,
+        );
+        render_toast(buf, hit_map.activity_box, ctrl, now, &mut hit_map);
+
+        return FrameLayout {
+            hit_map,
+            sessions_scroll: ctrl.sessions_scroll,
+            search_scroll: 0,
+            activity_scroll,
+            panes_scroll: ctrl.panes_scroll,
+            peek_scroll: ctrl.peek_scroll,
+            cursor_xy,
+            inspected_window_id: None,
+        };
+    }
 
     let machines = &ctrl.machines;
     let has_host_bar = machines.len() > 1 && term_rows >= 7;
@@ -483,12 +583,9 @@ fn render_frame_at(
         0
     };
     let box_y0: u16 = host_bar_h;
-    let bar_y = term_rows.saturating_sub(1);
     let box_h = bar_y.saturating_sub(box_y0).max(3);
-    let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
-    let counts = counts_from_primary(&primary_osc.entries);
 
-    // Independent rounded glass boxes (stacked Sessions/Inbox on left + Panes + Peek) with a 1-col gap.
+    // Independent rounded glass boxes (Sessions + Panes + Peek) with a 1-col gap.
     let gap: u16 = if cols >= 64 { 1 } else { 0 };
     let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
     let left_w = ((avail * 20) / 100).clamp(1, 28) as u16;
@@ -507,169 +604,31 @@ fn render_frame_at(
         ..Default::default()
     };
 
-    let view = FrameView {
-        ctrl,
-        colors: frame_colors(
-            ctrl.focus_col,
-            ctrl.focused_pane,
-            matches!(ctrl.mode, Mode::Normal),
-        ),
-        now_ms,
-        osc_by_hc: primary_osc.by_hc,
-        unseen_sessions: primary_osc.unseen_sessions,
-    };
-
     if has_host_bar {
         render_host_bar(
             buf,
             Rect::new(0, 0, cols, host_bar_h),
             machines,
-            counts,
             ctrl,
             &mut hit_map,
         );
     }
 
-    let peek_status = if has_host_bar {
-        Vec::new()
-    } else {
-        global_status_spans(counts, ctrl.anim_frame, None)
-    };
-
-    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
-
-    if let Mode::Search(search_state) = &ctrl.mode {
-        // 2-pane Quick Search: merge `left_box ∪ gap ∪ panes_box` into `search_box`
-        // while keeping `peek_box` at the exact same Rect (`0`-cell movement).
-        let search_box = Rect::new(0, box_y0, panes_box.right(), box_h);
-        hit_map.left = Rect::default();
-        hit_map.panes = Rect::default();
-
-        let (search_scroll, cursor_xy) =
-            render_search_pane(buf, search_box, search_state, &view, &mut hit_map);
-
-        let (inspected_window_id, peek_scroll) = if let Some(item) = search_state.selected() {
-            let temp_row = LeftRow {
-                key: item.session_entry.key.clone(),
-                pane: HUB_VIEW_SESSIONS,
-                entry: item.session_entry.clone(),
-                digit: None,
-            };
-            if let Some(ref pane) = item.preview_pane {
-                let hc_id = pane.hc_id.as_str();
-                let osc = view.osc_by_hc.get(hc_id).copied();
-                let ins = InspectedPane {
-                    hc_id,
-                    osc,
-                    pane: Some(pane),
-                };
-                let wid = ins.window_id();
-                let p_scroll = render_inspector(
-                    buf,
-                    peek_box,
-                    Some((&temp_row, &ins)),
-                    &view,
-                    peek_status,
-                    &mut hit_map,
-                );
-                hit_map.inspected_entry = ins.pane.or(ins.osc).cloned();
-                hit_map.inspected_session = item.session_name().to_owned();
-                (wid, p_scroll)
-            } else {
-                let p_scroll =
-                    render_inspector(buf, peek_box, None, &view, peek_status, &mut hit_map);
-                (None, p_scroll)
-            }
-        } else {
-            let p_scroll = render_inspector(buf, peek_box, None, &view, peek_status, &mut hit_map);
-            (None, p_scroll)
-        };
-
-        let has_sel = search_state.selected().is_some();
-        let has_hc = search_state
-            .selected()
-            .and_then(|it| it.preview_pane.as_ref())
-            .is_some_and(|p| !p.hc_id.is_empty());
-        let btns = search_actions_for(has_sel, has_hc, search_state.return_to_hub);
-        render_buttons(
-            buf,
-            bar_area,
-            btns,
-            ctrl.hover.button,
-            false,
-            false,
-            &mut hit_map,
-        );
-        render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
-
-        return FrameLayout {
-            hit_map,
-            sessions_scroll: ctrl.sessions_scroll,
-            inbox_scroll: ctrl.inbox_scroll,
-            search_scroll,
-            panes_scroll: ctrl.panes_scroll,
-            peek_scroll,
-            cursor_xy,
-            inspected_window_id,
-        };
-    }
-
-    let (sessions_scroll, inbox_scroll) = render_left_pane(buf, left_box, &view, &mut hit_map);
+    let sessions_scroll = render_left_pane(buf, left_box, &view, &mut hit_map);
     let cur = ctrl.current_row();
-    let (inspected_window_id, panes_scroll, peek_scroll) = render_right_details(
-        buf,
-        panes_box,
-        peek_box,
-        peek_status,
-        &view,
-        cur,
-        &mut hit_map,
-    );
+    let (inspected_window_id, panes_scroll, peek_scroll) =
+        render_right_details(buf, panes_box, peek_box, &view, cur, &mut hit_map);
 
     let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
-    let right_btns = right_actions_for(ctrl.focus_col, ctrl.focused_pane, &ctrl.snapshot);
-    let measure = |btns: &[T::ActionBtn], compact: bool| -> usize {
-        btns.iter()
-            .map(|&b| T::spans_width(&T::button_spans(b, false, compact)))
-            .sum::<usize>()
-            + btns.len().saturating_sub(1)
-    };
-    let bw = bar_area.width as usize;
-    let lw_full = measure(left_btns, false);
-    let rw_full = measure(right_btns, false);
-    let rw_compact = measure(right_btns, true);
-    let (right_compact, right_w) = if lw_full + 2 + rw_full <= bw {
-        (false, rw_full)
-    } else {
-        (true, rw_compact)
-    };
-    let show_right = bw >= right_w + 14;
-    let left_w = if show_right {
-        bw.saturating_sub(right_w + 2) as u16
-    } else {
-        bar_area.width
-    };
-    render_buttons(
+    let right_btns = right_actions_for(ctrl.focus_col, &ctrl.snapshot);
+    render_split_action_bar(
         buf,
-        Rect::new(bar_area.x, bar_area.y, left_w, 1),
+        bar_area,
         left_btns,
+        right_btns,
         ctrl.hover.button,
-        false,
-        false,
         &mut hit_map,
     );
-    if show_right {
-        let rx = bar_area.right() - right_w as u16;
-        render_buttons(
-            buf,
-            Rect::new(rx, bar_area.y, right_w as u16, 1),
-            right_btns,
-            ctrl.hover.button,
-            true,
-            right_compact,
-            &mut hit_map,
-        );
-    }
 
     let cursor_xy = match &ctrl.mode {
         Mode::Prompt(prompt) => render_prompt_modal(buf, area, ctrl, prompt, &mut hit_map),
@@ -677,7 +636,7 @@ fn render_frame_at(
             render_confirm_modal(buf, area, ctrl, confirm, &mut hit_map);
             None
         }
-        Mode::Normal | Mode::Search(_) => {
+        Mode::Normal | Mode::Search(_) | Mode::Activity(_) => {
             render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
             None
         }
@@ -686,8 +645,8 @@ fn render_frame_at(
     FrameLayout {
         hit_map,
         sessions_scroll,
-        inbox_scroll,
         search_scroll: 0,
+        activity_scroll: 0,
         panes_scroll,
         peek_scroll,
         cursor_xy,
@@ -698,9 +657,10 @@ fn render_frame_at(
 #[cfg(test)]
 mod tests {
     use super::inspector::build_inspector_header;
-    use super::left::split_left_heights;
     use super::*;
-    use crate::protocol::{HUB_VIEW_INBOX, HUB_VIEW_SESSIONS, SnapshotMessage, TabInfo};
+    use crate::protocol::{
+        HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, SnapshotMessage, TabInfo,
+    };
     use ratatui::style::Modifier;
     use std::collections::HashMap;
 
@@ -729,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_elapsed_and_unseen_indicators_in_inbox_and_detail() {
+    fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         let now_ms = 1_700_000_000_000u64;
         let mut session_panes = HashMap::new();
         session_panes.insert(
@@ -818,28 +778,24 @@ mod tests {
             current_session: "dev".into(),
             ..Default::default()
         };
-        let snap = SnapshotMessage {
-            snapshot,
+
+        // 1. Sessions Hub renders primary 3m + sub-agent 12s + bold green unseen dot in Peek.
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: snapshot.clone(),
             shown: true,
-            view: Some(HUB_VIEW_INBOX.into()),
-        };
-
-        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
-        ctrl.apply_snapshot(snap);
-
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
         let area = Rect::new(0, 0, 140, 26);
         let mut buf = Buffer::empty(area);
         let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
-
         let text = buf_text(&buf, area);
         assert!(text.contains("3m"), "expected 3m elapsed in:\n{text}");
         assert!(
             text.contains("12s"),
             "expected 12s sub-agent elapsed in:\n{text}"
         );
-        assert!(text.contains("1h"), "expected 1h elapsed in:\n{text}");
 
-        // Verify the unseen green dot renders bold in the detail pane for the selected done entry.
         let mut found_green_unseen_dot = false;
         for y in 1..area.height - 2 {
             for x in layout.hit_map.left.right() + 1..area.width - 1 {
@@ -857,6 +813,26 @@ mod tests {
             "expected bold green unseen dot in detail pane:\n{text}"
         );
 
+        // 2. Activity float renders 1h (error) and 3m (done) elapsed + unseen indicators.
+        let mut act = HubController::new(HUB_VIEW_ACTIVITY);
+        act.apply_snapshot(SnapshotMessage {
+            snapshot,
+            shown: true,
+            view: Some(HUB_VIEW_ACTIVITY.into()),
+        });
+        let act_area = Rect::new(0, 0, 66, 22);
+        let mut act_buf = Buffer::empty(act_area);
+        let _ = render_frame_at(&mut act_buf, act_area, &act, now_ms, Instant::now());
+        let act_text = buf_text(&act_buf, act_area);
+        assert!(
+            act_text.contains("1h"),
+            "expected 1h in activity:\n{act_text}"
+        );
+        assert!(
+            act_text.contains("3m"),
+            "expected 3m in activity:\n{act_text}"
+        );
+
         // Narrow viewport degrades gracefully without panicking.
         let narrow = Rect::new(0, 0, 38, 16);
         let mut narrow_buf = Buffer::empty(narrow);
@@ -866,10 +842,12 @@ mod tests {
     #[test]
     fn idle_entry_suppresses_elapsed_and_unseen_dot() {
         let now_ms = 1_700_000_000_000u64;
-        let snapshot = StatusSnapshot {
-            entries: vec![StatusEntry {
-                key: "osc:t9:".into(),
-                section: "osc".into(),
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "dev".to_owned(),
+            vec![StatusEntry {
+                key: "pane:t9".into(),
+                section: "pane".into(),
                 state: "idle".into(),
                 app: "bash".into(),
                 title: "bash".into(),
@@ -880,40 +858,61 @@ mod tests {
                 unseen: true,
                 ..Default::default()
             }],
-            session_panes: HashMap::new(),
-            session_tabs: HashMap::new(),
+        );
+        let mut session_tabs = HashMap::new();
+        session_tabs.insert(
+            "dev".to_owned(),
+            vec![TabInfo {
+                panes: vec!["t9".into()],
+                active_hc_id: "t9".into(),
+                splits: None,
+            }],
+        );
+        let snapshot = StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "session:dev".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    title: "dev".into(),
+                    session: "dev".into(),
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t9:".into(),
+                    section: "osc".into(),
+                    state: "idle".into(),
+                    app: "bash".into(),
+                    title: "bash".into(),
+                    session: "dev".into(),
+                    window_id: Some(9),
+                    hc_id: "t9".into(),
+                    status_since_ms: now_ms - 45_000,
+                    unseen: true,
+                    ..Default::default()
+                },
+            ],
+            session_panes,
+            session_tabs,
             machines: Vec::new(),
             error: String::new(),
             current_session: "dev".into(),
             ..Default::default()
         };
-        let snap = SnapshotMessage {
+        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        ctrl.apply_snapshot(SnapshotMessage {
             snapshot,
             shown: true,
-            view: Some(HUB_VIEW_INBOX.into()),
-        };
-        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
-        ctrl.apply_snapshot(snap);
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
 
         let area = Rect::new(0, 0, 100, 20);
         let mut buf = Buffer::empty(area);
-        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        let _ = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
         let text = buf_text(&buf, area);
         assert!(
             !text.contains("45s"),
             "idle entry must not show elapsed:\n{text}"
-        );
-        // Check both the inbox card in the left column and the detail status line.
-        let left_area = Rect::new(
-            layout.hit_map.left.x,
-            1,
-            layout.hit_map.left.width,
-            area.height - 4,
-        );
-        let left_text = buf_text(&buf, left_area);
-        assert!(
-            !left_text.contains('●'),
-            "idle inbox card must not show unseen dot:\n{left_text}"
         );
         let idle_line = text
             .lines()
@@ -1413,22 +1412,6 @@ mod tests {
             "pane tile should not duplicate running wave alongside 75% donut: {tile_row:?}"
         );
 
-        let inbox_hit = layout
-            .hit_map
-            .left_rows
-            .iter()
-            .find(|h| h.target == "osc:t1")
-            .expect("osc:t1 inbox card hit");
-        let inbox_txt = buf_text(&buf, inbox_hit.rect);
-        assert!(
-            inbox_txt.contains(T::donut_char(75)),
-            "inbox card should display 75% radial donut: {inbox_txt:?}"
-        );
-        assert!(
-            !inbox_txt.contains(T::spinner_char(2)),
-            "inbox card should not duplicate running wave alongside 75% donut: {inbox_txt:?}"
-        );
-
         let right_area = Rect::new(
             layout.hit_map.panes.right(),
             layout.hit_map.left.y,
@@ -1474,204 +1457,6 @@ mod tests {
             })
             .expect("WORKING label in Peek");
         assert_eq!(buf[working_pos].bg, T::TILE_BG);
-    }
-
-    #[test]
-    fn stacked_left_boxes_and_distinct_3row_inbox_cards() {
-        let now_ms = 2_000_000_000u64;
-        let snapshot = StatusSnapshot {
-            entries: vec![
-                StatusEntry {
-                    key: "sess:alpha".into(),
-                    section: "session".into(),
-                    state: "open".into(),
-                    title: "alpha".into(),
-                    session: "alpha".into(),
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "sess:beta".into(),
-                    section: "session".into(),
-                    state: "detached".into(),
-                    title: "beta".into(),
-                    session: "beta".into(),
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "osc:p1:".into(),
-                    section: "osc".into(),
-                    state: "blocked".into(),
-                    app: "claude".into(),
-                    title: "claude".into(),
-                    session: "alpha".into(),
-                    window_id: Some(11),
-                    hc_id: "p1".into(),
-                    status_since_ms: now_ms - 60_000,
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "osc:p2:".into(),
-                    section: "osc".into(),
-                    state: "done".into(),
-                    app: "pi".into(),
-                    title: "pi".into(),
-                    session: "alpha".into(),
-                    window_id: Some(12),
-                    hc_id: "p2".into(),
-                    status_since_ms: now_ms - 120_000,
-                    ..Default::default()
-                },
-            ],
-            session_panes: HashMap::new(),
-            session_tabs: HashMap::new(),
-            machines: Vec::new(),
-            error: String::new(),
-            current_session: "alpha".into(),
-            ..Default::default()
-        };
-
-        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
-        ctrl.apply_snapshot(SnapshotMessage {
-            snapshot,
-            shown: true,
-            view: Some(HUB_VIEW_SESSIONS.into()),
-        });
-
-        let area = Rect::new(0, 0, 120, 24);
-        let mut buf_sess = Buffer::empty(area);
-        let layout = render_frame_at(&mut buf_sess, area, &ctrl, now_ms, Instant::now());
-        let left_right_x = layout.hit_map.left.right();
-        let inbox_top_y = layout
-            .hit_map
-            .left_div_y
-            .expect("expected stacked inbox box");
-
-        // Two stacked rounded glass boxes on Left: sessions bottom at inbox_top_y - 1, inbox top at inbox_top_y.
-        assert_eq!(
-            buf_sess[(0, inbox_top_y - 1)].symbol(),
-            T::VG_FRAME_BL.to_string()
-        );
-        assert_eq!(
-            buf_sess[(left_right_x, inbox_top_y - 1)].symbol(),
-            T::VG_FRAME_BR.to_string()
-        );
-        assert_eq!(
-            buf_sess[(0, inbox_top_y)].symbol(),
-            T::VG_FRAME_TL.to_string()
-        );
-        assert_eq!(
-            buf_sess[(left_right_x, inbox_top_y)].symbol(),
-            T::VG_FRAME_TR.to_string()
-        );
-
-        // Focus in Sessions -> sessions_box CYAN, inbox_box BORDER.
-        assert_eq!(buf_sess[(0, 0)].fg, T::CYAN);
-        assert_eq!(buf_sess[(0, inbox_top_y)].fg, T::BORDER);
-
-        // Both Sessions and Inbox share uniform TILE_BG, exclusive CYAN selection rail, and visible shortcut digits.
-        let card_x0 = layout.hit_map.left.x + 1;
-        let sess1_mid_y = layout.hit_map.left.y + 1;
-        assert_eq!(
-            buf_sess[(card_x0, sess1_mid_y)].symbol(),
-            T::VG_GUTTER_BAR.to_string()
-        );
-        assert_eq!(buf_sess[(card_x0, sess1_mid_y)].fg, T::CYAN);
-        assert_eq!(buf_sess[(card_x0 + 1, sess1_mid_y)].symbol(), "1");
-        assert_eq!(buf_sess[(card_x0 + 1, sess1_mid_y)].fg, T::CYAN);
-        assert_eq!(
-            buf_sess[(card_x0 + 3, sess1_mid_y)].symbol(),
-            T::VG_ATTACHED.to_string()
-        );
-        assert_eq!(buf_sess[(card_x0 + 3, sess1_mid_y)].fg, T::GREEN);
-
-        let sess2_mid_y = layout.hit_map.left.y + 4;
-        assert_eq!(buf_sess[(card_x0, sess2_mid_y)].symbol(), " ");
-        assert_eq!(buf_sess[(card_x0 + 1, sess2_mid_y)].symbol(), "2");
-        assert_eq!(buf_sess[(card_x0 + 1, sess2_mid_y)].bg, T::TILE_BG);
-        assert_eq!(
-            buf_sess[(card_x0 + 1, sess2_mid_y)].fg,
-            T::blend(T::MAUVE, 0.72)
-        );
-        assert_eq!(
-            buf_sess[(card_x0 + 3, sess2_mid_y)].symbol(),
-            T::VG_DETACHED.to_string()
-        );
-        assert_eq!(buf_sess[(card_x0 + 3, sess2_mid_y)].fg, T::OV1);
-
-        let inbox1_top = inbox_top_y + 1;
-        let inbox1_mid = inbox1_top + 1;
-        let inbox1_bot = inbox1_top + 2;
-        assert_eq!(
-            buf_sess[(card_x0, inbox1_top)].symbol(),
-            T::VG_CAP_TL.to_string()
-        );
-        assert_eq!(
-            buf_sess[(card_x0, inbox1_bot)].symbol(),
-            T::VG_CAP_BL.to_string()
-        );
-        // Unselected blocked Inbox card has NO col-0 rail (rail marks selection only) + muted MAUVE digit '1'.
-        assert_eq!(buf_sess[(card_x0, inbox1_mid)].symbol(), " ");
-        assert_eq!(buf_sess[(card_x0 + 1, inbox1_mid)].symbol(), "1");
-        assert_eq!(
-            buf_sess[(card_x0 + 1, inbox1_mid)].fg,
-            T::blend(T::MAUVE, 0.44)
-        );
-        let row1_bars = (card_x0..left_right_x)
-            .filter(|&x| buf_sess[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
-            .count();
-        assert_eq!(row1_bars, 0);
-
-        let inbox2_top = inbox1_top + 3;
-        let inbox2_mid = inbox2_top + 1;
-        let inbox2_bot = inbox2_top + 2;
-        assert_eq!(
-            buf_sess[(card_x0, inbox2_top)].symbol(),
-            T::VG_CAP_TL.to_string()
-        );
-        assert_eq!(
-            buf_sess[(card_x0, inbox2_bot)].symbol(),
-            T::VG_CAP_BL.to_string()
-        );
-        // Calm unselected done Inbox card shares TILE_BG with unboxed MAUVE digit '2' and no rail.
-        assert_eq!(buf_sess[(card_x0, inbox2_mid)].symbol(), " ");
-        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].symbol(), "2");
-        assert_eq!(buf_sess[(card_x0 + 1, inbox2_mid)].bg, T::TILE_BG);
-        assert_eq!(
-            buf_sess[(card_x0 + 1, inbox2_mid)].fg,
-            T::blend(T::MAUVE, 0.44)
-        );
-
-        // Switch focus to Inbox -> sessions_box dims to BORDER, inbox_box glows CYAN, selected blocked card gets CYAN rail + CYAN digit.
-        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
-        let mut buf_inbox = Buffer::empty(area);
-        let _ = render_frame_at(&mut buf_inbox, area, &ctrl, now_ms, Instant::now());
-        assert_eq!(buf_inbox[(0, 0)].fg, T::BORDER);
-        assert_eq!(buf_inbox[(0, inbox_top_y)].fg, T::CYAN);
-        assert_eq!(buf_inbox[(card_x0, sess1_mid_y)].symbol(), " ");
-        assert_eq!(
-            buf_inbox[(card_x0 + 1, sess2_mid_y)].fg,
-            T::blend(T::MAUVE, 0.44)
-        );
-        assert_eq!(
-            buf_inbox[(card_x0, inbox1_mid)].symbol(),
-            T::VG_GUTTER_BAR.to_string()
-        );
-        assert_eq!(buf_inbox[(card_x0, inbox1_mid)].fg, T::CYAN);
-        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].symbol(), "1");
-        assert_eq!(buf_inbox[(card_x0 + 1, inbox1_mid)].fg, T::CYAN);
-        let sel_row_bars = (card_x0..left_right_x)
-            .filter(|&x| buf_inbox[(x, inbox1_mid)].symbol() == T::VG_GUTTER_BAR.to_string())
-            .count();
-        assert_eq!(sel_row_bars, 1);
-        assert_eq!(
-            buf_inbox[(card_x0 + 1, inbox2_mid)].fg,
-            T::blend(T::MAUVE, 0.72)
-        );
-
-        // Ultra-cramped fallback (height = 5) degrades cleanly without panicking.
-        let tiny = Rect::new(0, 0, 80, 5);
-        let mut tiny_buf = Buffer::empty(tiny);
-        let _ = render_frame_at(&mut tiny_buf, tiny, &ctrl, now_ms, Instant::now());
     }
 
     #[test]
@@ -1934,234 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn left_split_grows_bottom_up_and_caps_bottom_at_two_cards_on_overflow() {
-        // Spacious height avail=20 (3-row cards, floor=6 = 2 cards):
-        // 1. Few items: Bottom hugs content (grows bottom-to-top), Top gets all spare height.
-        assert_eq!(split_left_heights(20, 1, 1, true, false), (17, 3));
-        assert_eq!(split_left_heights(20, 1, 2, true, false), (14, 6));
-        assert_eq!(split_left_heights(20, 1, 3, true, false), (11, 9));
-        assert_eq!(split_left_heights(20, 1, 4, true, false), (8, 12));
-
-        // 2. Bottom overflows while Top has 1 item: Top keeps >= 2-card floor (8), Bottom gets 4 cards (12).
-        assert_eq!(split_left_heights(20, 1, 10, true, false), (8, 12));
-        //    Empty Top yields to 1 compact slot (3) whenever Bottom has items (few or many)
-        //    or holds focus when both boxes are empty (`ctrl+.` on an empty host).
-        assert_eq!(split_left_heights(20, 0, 1, true, true), (3, 17));
-        assert_eq!(split_left_heights(20, 0, 2, true, true), (3, 17));
-        assert_eq!(split_left_heights(20, 0, 10, true, true), (3, 17));
-        assert_eq!(split_left_heights(20, 0, 0, true, true), (3, 17));
-        assert_eq!(split_left_heights(20, 0, 0, true, false), (17, 3));
-
-        // 3. Both overflow: Top gets priority (14 = 4 cards), Bottom floored at 2 cards (6).
-        assert_eq!(split_left_heights(20, 10, 10, true, false), (14, 6));
-        assert_eq!(split_left_heights(20, 4, 10, true, false), (14, 6));
-
-        // 4. Top overflows while Bottom has 1 item or is empty: Bottom takes only 3 rows, Top gets 17 (5 cards).
-        assert_eq!(split_left_heights(20, 10, 1, true, false), (17, 3));
-        assert_eq!(split_left_heights(20, 10, 0, true, false), (17, 3));
-
-        // 5. Tight heights still preserve 3-row cards without shrinking to 1 line.
-        assert_eq!(split_left_heights(12, 10, 10, true, false), (6, 6));
-        assert_eq!(split_left_heights(9, 10, 10, true, false), (6, 3));
-        assert_eq!(split_left_heights(6, 10, 10, true, false), (3, 3));
-        assert_eq!(split_left_heights(6, 0, 2, true, true), (3, 3));
-        assert_eq!(split_left_heights(5, 0, 2, false, true), (1, 4));
-    }
-
-    #[test]
-    fn ctrl_dot_with_empty_inbox_keeps_top_compact_and_focuses_sessions() {
-        let now_ms = 2_000_000_000u64;
-        let area = Rect::new(0, 0, 120, 24);
-
-        // 1. Empty Inbox + 2 Sessions: `ctrl+.` keeps Inbox compact on top (`✓ all clear`, 5 rows
-        //    total) and gives spare height + CYAN focus to Sessions below.
-        let snap_sessions = StatusSnapshot {
-            entries: vec![
-                StatusEntry {
-                    key: "session:alpha".into(),
-                    section: "session".into(),
-                    state: "open".into(),
-                    title: "alpha".into(),
-                    session: "alpha".into(),
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "session:beta".into(),
-                    section: "session".into(),
-                    state: "detached".into(),
-                    title: "beta".into(),
-                    session: "beta".into(),
-                    ..Default::default()
-                },
-            ],
-            session_panes: HashMap::new(),
-            session_tabs: HashMap::new(),
-            machines: Vec::new(),
-            error: String::new(),
-            current_session: "alpha".into(),
-            ..Default::default()
-        };
-        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
-        ctrl.apply_snapshot(SnapshotMessage {
-            snapshot: snap_sessions,
-            shown: true,
-            view: Some(HUB_VIEW_INBOX.into()),
-        });
-        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-        assert_eq!(ctrl.selected_key, "session:alpha");
-
-        let mut buf = Buffer::empty(area);
-        let l1 = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
-        let div1 = l1.hit_map.left_div_y.expect("stacked left boxes");
-        // Compact empty top Inbox = 3 inner rows + 2 border rows = 5 rows -> bottom Sessions starts at y=5!
-        assert_eq!(div1, 5);
-        assert_eq!(
-            buf[(0, 0)].fg,
-            T::BORDER,
-            "empty top Inbox must stay unfocused"
-        );
-        assert_eq!(
-            buf[(0, div1)].fg,
-            T::CYAN,
-            "bottom Sessions must carry CYAN focus"
-        );
-        let top_txt = buf_text(&buf, Rect::new(0, 0, l1.hit_map.left.right(), div1));
-        assert!(
-            top_txt.contains("all clear"),
-            "expected all clear in compact top box: {top_txt:?}"
-        );
-
-        // 2. Completely empty host (0 Sessions, 0 Inbox): `ctrl+.` still keeps Inbox compact on top
-        //    and focuses bottom Sessions (`a  new session`) with CYAN border.
-        let snap_empty = StatusSnapshot::default();
-        ctrl.apply_snapshot(SnapshotMessage {
-            snapshot: snap_empty,
-            shown: true,
-            view: Some(HUB_VIEW_INBOX.into()),
-        });
-        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-        assert!(ctrl.selected_key.is_empty());
-
-        let mut buf_empty = Buffer::empty(area);
-        let l2 = render_frame_at(&mut buf_empty, area, &ctrl, now_ms, Instant::now());
-        let div2 = l2.hit_map.left_div_y.expect("stacked left boxes");
-        assert_eq!(div2, 5);
-        assert_eq!(buf_empty[(0, 0)].fg, T::BORDER);
-        assert_eq!(buf_empty[(0, div2)].fg, T::CYAN);
-        let bot_txt = buf_text(&buf_empty, Rect::new(0, div2, l2.hit_map.left.right(), 5));
-        assert!(
-            bot_txt.contains("new session"),
-            "expected new session hint in focused bottom box: {bot_txt:?}"
-        );
-    }
-
-    #[test]
-    fn ctrl_dot_puts_inbox_on_top_ctrl_a_s_puts_sessions_on_top_and_order_stays_fixed() {
-        let now_ms = 2_000_000_000u64;
-        let snapshot = StatusSnapshot {
-            entries: vec![
-                StatusEntry {
-                    key: "session:alpha".into(),
-                    section: "session".into(),
-                    state: "open".into(),
-                    title: "alpha".into(),
-                    session: "alpha".into(),
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "osc:p1:".into(),
-                    section: "osc".into(),
-                    state: "blocked".into(),
-                    app: "claude".into(),
-                    title: "claude".into(),
-                    session: "alpha".into(),
-                    window_id: Some(11),
-                    hc_id: "p1".into(),
-                    status_since_ms: now_ms - 60_000,
-                    ..Default::default()
-                },
-            ],
-            session_panes: HashMap::new(),
-            session_tabs: HashMap::new(),
-            machines: Vec::new(),
-            error: String::new(),
-            current_session: "alpha".into(),
-            ..Default::default()
-        };
-
-        // 1. Opening via ctrl+. (`view = inbox`) puts Inbox on TOP (spacious) and Sessions on BOTTOM (hugging).
-        let mut ctrl = HubController::new(HUB_VIEW_INBOX);
-        ctrl.apply_snapshot(SnapshotMessage {
-            snapshot: snapshot.clone(),
-            shown: true,
-            view: Some(HUB_VIEW_INBOX.into()),
-        });
-        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_INBOX);
-        assert_eq!(ctrl.rows[0].pane, HUB_VIEW_INBOX);
-        assert_eq!(ctrl.rows[1].pane, HUB_VIEW_SESSIONS);
-
-        let area = Rect::new(0, 0, 120, 24);
-        let mut buf_inbox_top = Buffer::empty(area);
-        let l1 = render_frame_at(&mut buf_inbox_top, area, &ctrl, now_ms, Instant::now());
-        let div1 = l1.hit_map.left_div_y.expect("stacked left boxes");
-        // Bottom box (Sessions, 1 item = 3 inner rows + 2 borders = 5 rows) hugs the bottom (bar_y=23 -> div1=18).
-        assert_eq!(div1, 18);
-        let top_hdr: String = (0..l1.hit_map.left.right())
-            .map(|x| buf_inbox_top[(x, 0)].symbol())
-            .collect();
-        let bot_hdr: String = (0..l1.hit_map.left.right())
-            .map(|x| buf_inbox_top[(x, div1)].symbol())
-            .collect();
-        assert!(
-            top_hdr.contains(T::ICON_INBOX.trim()),
-            "expected Inbox icon on top: {top_hdr:?}"
-        );
-        assert!(
-            bot_hdr.contains(T::ICON_SESSIONS.trim()),
-            "expected Sessions icon on bottom: {bot_hdr:?}"
-        );
-        assert_eq!(buf_inbox_top[(0, 0)].fg, T::CYAN);
-        assert_eq!(buf_inbox_top[(0, div1)].fg, T::BORDER);
-
-        // 2. Pressing Tab or j moves focus into bottom Sessions WITHOUT swapping boxes or changing split height.
-        ctrl.commit_render(l1);
-        assert!(ctrl.handle_char('j'));
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-        assert_eq!(ctrl.top_pane, HUB_VIEW_INBOX);
-        let mut buf_tabbed = Buffer::empty(area);
-        let l2 = render_frame_at(&mut buf_tabbed, area, &ctrl, now_ms, Instant::now());
-        assert_eq!(l2.hit_map.left_div_y, Some(div1));
-        assert_eq!(buf_tabbed[(0, 0)].fg, T::BORDER);
-        assert_eq!(buf_tabbed[(0, div1)].fg, T::CYAN);
-
-        // 3. Reopening via ctrl+a>s (`view = sessions`) puts Sessions on TOP and Inbox on BOTTOM.
-        ctrl.apply_snapshot(SnapshotMessage {
-            snapshot,
-            shown: true,
-            view: Some(HUB_VIEW_SESSIONS.into()),
-        });
-        assert_eq!(ctrl.top_pane, HUB_VIEW_SESSIONS);
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-        assert_eq!(ctrl.rows[0].pane, HUB_VIEW_SESSIONS);
-        assert_eq!(ctrl.rows[1].pane, HUB_VIEW_INBOX);
-        let mut buf_sess_top = Buffer::empty(area);
-        let l3 = render_frame_at(&mut buf_sess_top, area, &ctrl, now_ms, Instant::now());
-        let div3 = l3.hit_map.left_div_y.expect("stacked left boxes");
-        let top_hdr3: String = (0..l3.hit_map.left.right())
-            .map(|x| buf_sess_top[(x, 0)].symbol())
-            .collect();
-        let bot_hdr3: String = (0..l3.hit_map.left.right())
-            .map(|x| buf_sess_top[(x, div3)].symbol())
-            .collect();
-        assert!(top_hdr3.contains(T::ICON_SESSIONS.trim()));
-        assert!(bot_hdr3.contains(T::ICON_INBOX.trim()));
-    }
-
-    #[test]
-    fn item_bound_digits_and_scroll_indicators_across_sessions_inbox_and_panes() {
+    fn item_bound_digits_and_scroll_indicators_across_sessions_and_panes() {
         let now_ms = 2_000_000_000u64;
         let mut entries = Vec::new();
         for i in 1..=12 {
@@ -2171,20 +1729,6 @@ mod tests {
                 state: "open".into(),
                 title: format!("s{i:02}"),
                 session: format!("s{i:02}"),
-                ..Default::default()
-            });
-        }
-        for i in 1..=12 {
-            entries.push(StatusEntry {
-                key: format!("osc:a{i:02}:"),
-                section: "osc".into(),
-                state: "working".into(),
-                app: format!("agent{i:02}"),
-                title: format!("agent{i:02}"),
-                session: "s01".into(),
-                window_id: Some(100 + i as i64),
-                hc_id: format!("a{i:02}"),
-                status_since_ms: now_ms - 10_000,
                 ..Default::default()
             });
         }
@@ -2238,67 +1782,43 @@ mod tests {
             buf
         };
 
-        // 1. Top Sessions gets priority (4 visible 3-row cards), Bottom Inbox gets 2 visible 3-row cards,
-        //    Panes keeps 3-row cards and shows ↓ scroll indicators on all 3 overflowing frames.
+        // 1. Full-height Sessions gets 21 inner rows -> 7 visible 3-row cards (`sessions_max_scroll = 5`),
+        //    and overflowing Sessions + Panes show ↓ scroll indicators on their top borders.
         let buf0 = render(&mut ctrl);
-        assert_eq!(ctrl.hit_map.sessions_max_scroll, 8);
-        assert_eq!(ctrl.hit_map.inbox_max_scroll, 10);
-        let div_y = ctrl.hit_map.left_div_y.unwrap();
+        assert_eq!(ctrl.hit_map.sessions_max_scroll, 5);
         let top_row: String = (0..area.width).map(|x| buf0[(x, 0)].symbol()).collect();
-        let bot_row: String = (0..ctrl.hit_map.left.right())
-            .map(|x| buf0[(x, div_y)].symbol())
-            .collect();
         assert!(
             top_row.contains('↓'),
             "expected ↓ indicator on top boxes: {top_row:?}"
-        );
-        assert!(
-            bot_row.contains('↓'),
-            "expected ↓ indicator on bottom box: {bot_row:?}"
         );
 
         // Pressing '9' jumps straight to hidden item #9 (`s09`) and scrolls it into view!
         assert!(ctrl.handle_char('9'));
         assert_eq!(ctrl.selected_key, "session:s09");
         let buf_9 = render(&mut ctrl);
-        let top_txt = buf_text(&buf_9, Rect::new(0, 0, ctrl.hit_map.left.right(), div_y));
-        assert!(top_txt.contains("s09") && !top_txt.contains("s01"));
+        let left_txt = buf_text(&buf_9, ctrl.hit_map.left);
+        assert!(left_txt.contains("s09") && !left_txt.contains("s01"));
 
-        // 2. Scroll Sessions to item 12 -> shown items are s09..=s12; s09 keeps item digit '9'
-        //    while items 10..=12 show blank gutter, and pressing '1' jumps back to s01!
+        // 2. Scroll Sessions to item 12 -> shown items are s06..=s12; s06 keeps item digit '6',
+        //    s09 keeps '9', items 10..=12 show blank gutter, and pressing '1' jumps back to s01!
         for _ in 0..3 {
             assert!(ctrl.handle_char('j'));
         }
         assert_eq!(ctrl.selected_key, "session:s12");
         let buf_s = render(&mut ctrl);
-        assert_eq!(ctrl.sessions_scroll, 8);
+        assert_eq!(ctrl.sessions_scroll, 5);
         let card_x0 = ctrl.hit_map.left.x + 1;
         let first_mid_y = ctrl.hit_map.left.y + 1;
-        let second_mid_y = first_mid_y + 3;
-        assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "9");
-        assert_eq!(buf_s[(card_x0 + 1, second_mid_y)].symbol(), " ");
+        let fourth_mid_y = first_mid_y + 9;
+        let fifth_mid_y = first_mid_y + 12;
+        assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "6");
+        assert_eq!(buf_s[(card_x0 + 1, fourth_mid_y)].symbol(), "9");
+        assert_eq!(buf_s[(card_x0 + 1, fifth_mid_y)].symbol(), " ");
         assert!(ctrl.handle_char('1'));
         assert_eq!(ctrl.selected_key, "session:s01");
 
-        // 3. Switch to Inbox (2 visible cards): pressing '3' jumps straight to hidden a03,
-        //    and scrolling to a12 leaves items 11..=12 without digits while '1' jumps back to a01.
-        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
-        assert!(ctrl.handle_char('3'));
-        assert_eq!(ctrl.selected_key, "osc:a03:");
-        for _ in 0..9 {
-            assert!(ctrl.handle_char('j'));
-        }
-        assert_eq!(ctrl.selected_key, "osc:a12:");
-        let buf_i = render(&mut ctrl);
-        assert_eq!(ctrl.inbox_scroll, 10);
-        let inbox1_mid = div_y + 2;
-        assert_eq!(buf_i[(card_x0 + 1, inbox1_mid)].symbol(), " ");
-        assert!(ctrl.handle_char('1'));
-        assert_eq!(ctrl.selected_key, "osc:a01:");
-
-        // 4. Select s01 and scroll Panes via mouse wheel (even while Left is focused!);
+        // 3. Select s01 and scroll Panes via mouse wheel (even while Left is focused!);
         //    item-bound digits stay fixed to tiles 1..=9 (idx 0..9), tile 10 has None, and '9' jumps to idx 8.
-        assert!(ctrl.select_row_key("session:s01"));
         render(&mut ctrl);
         let panes_cx = ctrl.hit_map.panes.x + 2;
         let panes_cy = ctrl.hit_map.left.y + 2;
@@ -2335,7 +1855,7 @@ mod tests {
         use crate::protocol::{HubAction, PreviewMessage};
 
         let now_ms = 2_000_000_000u64;
-        // Part A: Non-full Hub (2 sessions, 1 inbox item, 2 tiles in 1 tab, 3 preview lines).
+        // Part A: Non-full Hub (2 sessions, 2 tiles in 1 tab, 3 preview lines).
         // Mouse wheel anywhere must be a pure no-op and NEVER move focus or selection.
         let mut small_panes = HashMap::new();
         small_panes.insert(
@@ -2426,17 +1946,14 @@ mod tests {
 
         let left_cx = ctrl.hit_map.left.x + 2;
         let sess_cy = ctrl.hit_map.left.y + 1;
-        let inbox_cy = ctrl.hit_map.left_div_y.unwrap() + 1;
         let panes_cx = ctrl.hit_map.panes.x + 2;
         let panes_cy = ctrl.hit_map.left.y + 1;
         let peek_cx = ctrl.hit_map.peek.x + 2;
         let peek_cy = ctrl.hit_map.left.y + 2;
 
-        // Wheel over focused Sessions (not full) must NOT move selection to `ops` or switch to Inbox!
+        // Wheel over focused Sessions (not full) must NOT move selection to `ops`!
         assert!(!ctrl.handle_mouse_wheel(left_cx, sess_cy, false));
         assert_eq!(ctrl.selected_key, "session:dev");
-        assert_eq!(ctrl.focused_pane, HUB_VIEW_SESSIONS);
-        assert!(!ctrl.handle_mouse_wheel(left_cx, inbox_cy, false));
         assert!(!ctrl.handle_mouse_wheel(panes_cx, panes_cy, false));
 
         // Focus Panes (tile 0 -> `t1`), wheel over focused Panes (not full) must NOT change tile!
@@ -2601,6 +2118,29 @@ mod tests {
     fn hidden_sessions_render_ghost_icons_top_border_toggle_and_far_right_dot_button() {
         let now_ms = 2_000_000_000u64;
         let area = Rect::new(0, 0, 128, 22);
+        let mut session_panes = HashMap::new();
+        session_panes.insert(
+            "open_daemon".to_owned(),
+            vec![StatusEntry {
+                key: "pane:t1".into(),
+                section: "pane".into(),
+                state: "blocked".into(),
+                app: "claude".into(),
+                title: "claude".into(),
+                session: "open_daemon".into(),
+                hc_id: "t1".into(),
+                ..Default::default()
+            }],
+        );
+        let mut session_tabs = HashMap::new();
+        session_tabs.insert(
+            "open_daemon".to_owned(),
+            vec![TabInfo {
+                panes: vec!["t1".into()],
+                active_hc_id: "t1".into(),
+                splits: None,
+            }],
+        );
         let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
         ctrl.apply_snapshot(SnapshotMessage {
             snapshot: StatusSnapshot {
@@ -2622,17 +2162,9 @@ mod tests {
                         status_counts: vec![("working".into(), 1)],
                         ..Default::default()
                     },
-                    StatusEntry {
-                        key: "osc:p1:".into(),
-                        section: "osc".into(),
-                        state: "blocked".into(),
-                        app: "claude".into(),
-                        title: "claude".into(),
-                        session: "open_daemon".into(),
-                        hc_id: "t1".into(),
-                        ..Default::default()
-                    },
                 ],
+                session_panes,
+                session_tabs,
                 current_session: "open_daemon".into(),
                 show_hidden: false,
                 ..Default::default()
@@ -2704,19 +2236,85 @@ mod tests {
         assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].fg, T::SURFACE2);
         assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].bg, T::TILE_BG);
 
-        // 3. Switch focus to Inbox -> far-right `. hidden` button disappears!
-        assert!(ctrl.focus_section(HUB_VIEW_INBOX));
+        // 3. Switch focus to Panes -> far-right `. hidden` button disappears!
+        assert!(ctrl.handle_char('l'));
+        assert_eq!(ctrl.focus_col, FocusCol::Panes);
         render(&mut ctrl);
         assert!(
             ctrl.hit_map.buttons.iter().all(|b| b.target != "."),
-            ". hidden button must only appear in Sessions"
+            ". hidden button must only appear in Left Sessions"
         );
     }
 
     #[test]
-    fn quick_search_renders_2pane_rounded_cards_cyan_highlights_and_zero_movement_peek_box() {
+    fn hub_omits_duplicated_global_status_from_host_bar_and_single_host_peek() {
         let now_ms = 2_000_000_000u64;
-        let area = Rect::new(0, 0, 128, 26);
+        let make_snap = |machines: Vec<(String, String)>| StatusSnapshot {
+            entries: vec![
+                StatusEntry {
+                    key: "session:dev".into(),
+                    section: "session".into(),
+                    state: "open".into(),
+                    session: "dev".into(),
+                    status_counts: vec![("error".into(), 1)],
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t1:".into(),
+                    section: "osc".into(),
+                    state: "error".into(),
+                    app: "cargo".into(),
+                    title: "cargo".into(),
+                    msg: "failed".into(),
+                    session: "dev".into(),
+                    hc_id: "t1".into(),
+                    ..Default::default()
+                },
+            ],
+            machines,
+            current_session: "dev".into(),
+            ..Default::default()
+        };
+
+        // 1. Multi-host Hub: right side of Host Bar has no duplicated global error count pill.
+        let mut multi = HubController::new(HUB_VIEW_SESSIONS);
+        multi.apply_snapshot(SnapshotMessage {
+            snapshot: make_snap(vec![("vps".into(), "connected".into())]),
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+        let area = Rect::new(0, 0, 120, 24);
+        let mut buf_m = Buffer::empty(area);
+        let _ = render_frame_at(&mut buf_m, area, &multi, now_ms, Instant::now());
+        let right_host_bar = buf_text(&buf_m, Rect::new(80, 0, 40, 2));
+        assert!(
+            !right_host_bar.contains('1') && !right_host_bar.contains(T::ICON_ERR.trim()),
+            "multi-host Hub must not duplicate global status on right side of host bar:\n{right_host_bar}"
+        );
+
+        // 2. Single-host Hub: Peek top border also omits duplicated global status counts.
+        let mut single = HubController::new(HUB_VIEW_SESSIONS);
+        single.apply_snapshot(SnapshotMessage {
+            snapshot: make_snap(Vec::new()),
+            shown: true,
+            view: Some(HUB_VIEW_SESSIONS.into()),
+        });
+        let mut buf_s = Buffer::empty(area);
+        let layout_s = render_frame_at(&mut buf_s, area, &single, now_ms, Instant::now());
+        let peek_border = buf_text(
+            &buf_s,
+            Rect::new(layout_s.hit_map.peek.x, 0, layout_s.hit_map.peek.width, 1),
+        );
+        assert!(
+            !peek_border.contains('1') && !peek_border.contains(T::ICON_ERR.trim()),
+            "single-host Hub Peek border must not duplicate global status:\n{peek_border}"
+        );
+    }
+
+    #[test]
+    fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar() {
+        let now_ms = 2_000_000_000u64;
+        let area = Rect::new(0, 0, 66, 22);
         let mut session_panes = HashMap::new();
         session_panes.insert(
             "vps:api".to_owned(),
@@ -2733,7 +2331,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+        let mut ctrl = HubController::new(HUB_VIEW_SEARCH);
         ctrl.apply_snapshot(SnapshotMessage {
             snapshot: StatusSnapshot {
                 entries: vec![
@@ -2754,6 +2352,14 @@ mod tests {
                         status_counts: vec![("blocked".into(), 1)],
                         ..Default::default()
                     },
+                    StatusEntry {
+                        key: "session:bg-daemon".into(),
+                        section: "session".into(),
+                        state: "detached".into(),
+                        session: "bg-daemon".into(),
+                        hidden: true,
+                        ..Default::default()
+                    },
                 ],
                 session_panes,
                 machines: vec![("vps".into(), "connected".into())],
@@ -2761,63 +2367,183 @@ mod tests {
                 ..Default::default()
             },
             shown: true,
-            view: Some(HUB_VIEW_SESSIONS.into()),
+            view: Some(HUB_VIEW_SEARCH.into()),
         });
 
-        let mut buf_3pane = Buffer::empty(area);
-        let layout_3pane = render_frame_at(&mut buf_3pane, area, &ctrl, now_ms, Instant::now());
-        let peek_rect_3pane = layout_3pane.hit_map.peek;
+        // 1. Default compact float: single frame, no Peek inspect target, machine headers, footer, minimal bar.
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(layout.inspected_window_id, None);
+        assert!(layout.cursor_xy.is_some());
+        assert!(layout.hit_map.hidden_toggle.is_some());
+        assert!(layout.hit_map.search_footer_create.is_some());
+        assert!(!layout.hit_map.search_host_pills.is_empty());
+
+        let text = buf_text(&buf, area);
         assert!(
-            layout_3pane.hit_map.buttons.iter().any(|b| b.target == "/"),
-            "3-pane Hub must expose clickable `/ search` button"
+            text.contains("sessions"),
+            "header missing sessions:\n{text}"
         );
-        ctrl.commit_render(layout_3pane);
+        assert!(
+            text.contains("local"),
+            "missing local machine header:\n{text}"
+        );
+        assert!(
+            text.contains("vps"),
+            "missing remote machine header:\n{text}"
+        );
+        assert!(
+            text.contains("new random session"),
+            "missing footer random session row:\n{text}"
+        );
+        let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
+        assert!(
+            bar.contains("alt+n") && bar.contains("alt+h"),
+            "bar: {bar:?}"
+        );
+        assert!(
+            !bar.contains("jump") && !bar.contains("esc") && !bar.contains("delete"),
+            "compact session bar must omit jump/esc/delete: {bar:?}"
+        );
 
-        // Press `/` -> switch to 2-pane Quick Search.
-        assert!(ctrl.handle_char('/'));
+        // 2. Typing a non-existent session name renders inline `+ create "<name>"` + `[tab host]`.
+        ctrl.commit_render(layout);
+        assert!(ctrl.handle_text("gpu-run", false));
+        let mut buf_create = Buffer::empty(area);
+        let layout_create = render_frame_at(&mut buf_create, area, &ctrl, now_ms, Instant::now());
+        let txt_create = buf_text(&buf_create, area);
+        assert!(
+            txt_create.contains("create \"gpu-run\""),
+            "expected inline create row:\n{txt_create}"
+        );
+        let bar_create = buf_text(&buf_create, Rect::new(0, area.height - 1, area.width, 1));
+        assert!(
+            bar_create.contains("tab") && bar_create.contains("host"),
+            "expected [tab host] on unlocked create row: {bar_create:?}"
+        );
+        assert_eq!(layout_create.hit_map.search_rows.len(), 1);
+
+        // 3. Typing `vapi` highlights matched grapheme `a` in bold CYAN and offers `ctrl+o peek`.
+        ctrl.commit_render(layout_create);
+        assert!(ctrl.exit_search()); // clears query
         assert!(ctrl.handle_text("vapi", false));
-
-        let mut buf_search = Buffer::empty(area);
-        let layout_search = render_frame_at(&mut buf_search, area, &ctrl, now_ms, Instant::now());
-        let peek_rect_search = layout_search.hit_map.peek;
-
-        // 1. Zero-movement Peek invariant: peek inner Rect is identical in 3-pane and 2-pane Search!
+        let mut buf_match = Buffer::empty(area);
+        let layout_match = render_frame_at(&mut buf_match, area, &ctrl, now_ms, Instant::now());
+        let row_rect = layout_match.hit_map.search_rows[0].rect;
         assert_eq!(
-            peek_rect_search, peek_rect_3pane,
-            "Peek column must move by 0 cells when switching between 3-pane Hub and 2-pane Search"
+            row_rect.height, 1,
+            "compact session rows must be 1-row dense"
         );
-        assert!(layout_search.cursor_xy.is_some());
-        assert_eq!(layout_search.hit_map.search_rows.len(), 1);
-        let card_rect = layout_search.hit_map.search_rows[0].rect;
-        assert_eq!(
-            card_rect.height, 3,
-            "Quick Search must render standard 3-row rounded Hub cards"
-        );
-        assert_eq!(
-            buf_search[(card_rect.x + 1, card_rect.y)].symbol(),
-            T::VG_CAP_TL.to_string()
-        );
-        assert_eq!(
-            buf_search[(card_rect.x + 1, card_rect.y + 2)].symbol(),
-            T::VG_CAP_BL.to_string()
-        );
-
-        // 2. Matched graphemes in `vps:api` are highlighted in bold CYAN on the card row.
-        let card_mid_y = card_rect.y + 1;
-        let has_cyan_bold = (card_rect.x..card_rect.right()).any(|x| {
-            let cell = &buf_search[(x, card_mid_y)];
+        let has_cyan_bold = (row_rect.x..row_rect.right()).any(|x| {
+            let cell = &buf_match[(x, row_rect.y)];
             cell.fg == T::CYAN && cell.modifier.contains(Modifier::BOLD) && cell.symbol() == "a"
         });
         assert!(
             has_cyan_bold,
-            "matched character 'a' in vps:api must be highlighted in bold CYAN"
+            "matched char 'a' must highlight in bold CYAN"
+        );
+        let bar_match = buf_text(&buf_match, Rect::new(0, area.height - 1, area.width, 1));
+        assert!(
+            bar_match.contains("ctrl+o"),
+            "expected ctrl+o peek: {bar_match:?}"
+        );
+    }
+
+    #[test]
+    fn activity_float_renders_status_groups_icons_current_badge_and_empty_state() {
+        let now_ms = 2_000_000_000u64;
+        let area = Rect::new(0, 0, 66, 22);
+        let mut ctrl = HubController::new(HUB_VIEW_ACTIVITY);
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: StatusSnapshot {
+                entries: vec![
+                    StatusEntry {
+                        key: "osc:t1:".into(),
+                        section: "osc".into(),
+                        state: "error".into(),
+                        app: "cargo".into(),
+                        title: "cargo test".into(),
+                        msg: "2 tests failed".into(),
+                        session: "dev".into(),
+                        window_id: Some(10),
+                        hc_id: "t1".into(),
+                        status_since_ms: now_ms - 40_000,
+                        unseen: true,
+                        ..Default::default()
+                    },
+                    StatusEntry {
+                        key: "osc:vps/t2:".into(),
+                        section: "osc".into(),
+                        state: "working".into(),
+                        app: "claude".into(),
+                        title: "claude".into(),
+                        msg: "refactoring".into(),
+                        progress: Some(75),
+                        session: "vps:api".into(),
+                        hc_id: "vps/t2".into(),
+                        status_since_ms: now_ms - 120_000,
+                        ..Default::default()
+                    },
+                ],
+                machines: vec![("vps".into(), "connected".into())],
+                current_session: "dev".into(),
+                ..Default::default()
+            },
+            shown: true,
+            view: Some(HUB_VIEW_ACTIVITY.into()),
+        });
+
+        let mut buf = Buffer::empty(area);
+        let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+        assert_eq!(layout.inspected_window_id, None);
+        assert!(layout.cursor_xy.is_some());
+        assert_eq!(layout.hit_map.activity_rows.len(), 2);
+
+        let text = buf_text(&buf, area);
+        assert!(text.contains("activity"), "missing activity title:\n{text}");
+        assert!(
+            text.contains("Error") && text.contains(T::ICON_ERR.trim()),
+            "missing Error section header with icon:\n{text}"
+        );
+        assert!(
+            text.contains("Working"),
+            "missing Working section header:\n{text}"
+        );
+        assert!(
+            text.contains(crate::icons::ICON_PROG_CARGO.trim())
+                && text.contains(crate::icons::ICON_PROG_CLAUDE.trim()),
+            "activity rows must render full-color program icons:\n{text}"
+        );
+        assert!(
+            text.contains("current") && text.contains("vps:api") && text.contains("75%"),
+            "activity rows must show current pill, remote host:session, and progress %:\n{text}"
+        );
+        let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
+        assert!(
+            bar.contains("ctrl+o") && bar.contains("peek"),
+            "bar: {bar:?}"
+        );
+        assert!(
+            !bar.contains("jump")
+                && !bar.contains("esc")
+                && !bar.contains("alt+n")
+                && !bar.contains("alt+h"),
+            "activity bar must ONLY show ctrl+o peek: {bar:?}"
         );
 
-        // 3. Detached Peek pane shows `ctrl+o` hint in Search mode (instead of `p`).
-        let peek_txt = buf_text(&buf_search, peek_rect_search);
+        // Empty activity renders centered `All quiet` and hides `ctrl+o` button while keeping 1-row bar height.
+        ctrl.apply_snapshot(SnapshotMessage {
+            snapshot: StatusSnapshot::default(),
+            shown: true,
+            view: Some(HUB_VIEW_ACTIVITY.into()),
+        });
+        let mut buf_empty = Buffer::empty(area);
+        let layout_empty = render_frame_at(&mut buf_empty, area, &ctrl, now_ms, Instant::now());
+        assert!(layout_empty.hit_map.buttons.is_empty());
+        let empty_txt = buf_text(&buf_empty, area);
         assert!(
-            peek_txt.contains("ctrl+o"),
-            "detached Peek in Search mode must advertise ctrl+o: {peek_txt:?}"
+            empty_txt.contains("All quiet") && empty_txt.contains("quiet"),
+            "empty activity must show All quiet:\n{empty_txt}"
         );
     }
 }

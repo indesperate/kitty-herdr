@@ -438,10 +438,10 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(hasattr(bridge, "show_hidden"))
         self.assertFalse(hasattr(bridge, "_show_hidden"))
 
-    def test_toggle_hub_switches_live_to_search_and_hides_when_already_in_search(
+    def test_toggle_hub_switches_live_between_surfaces_and_hides_on_repeat(
         self,
     ) -> None:
-        from herdr.common import HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS
+        from herdr.common import HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS
         from herdr.hub_bridge import HubBridge
 
         tm = SimpleNamespace(os_window_id=5)
@@ -476,22 +476,79 @@ class PreviewTests(unittest.TestCase):
         bridge._ready_hub_wids.add(88)
         bridge._hub_last_snapshot = '{"entries":[]}'
 
-        # 1. Hub already open in `sessions`: `ctrl+a>w` (`toggle=True, view="search"`)
-        #    switches Hub live to `search` instead of hiding it!
+        # 1. Hub already open in `sessions`: `alt+k` (`view="search"`) switches live to `search`!
         bridge.toggle_hub(toggle=True, view=HUB_VIEW_SEARCH)
         hub.hide_in_os_window.assert_not_called()
-        hub.show_in_tm.assert_called_once_with(tm, view=HUB_VIEW_SEARCH)
+        hub.show_in_tm.assert_called_with(tm, view=HUB_VIEW_SEARCH)
         written = windows.boss.child_monitor.needs_write.call_args.args[1]
         self.assertIn(b'"view":"search"', written)
 
-        # 2. Pressing `ctrl+a>w` again while already in `search` hides Hub.
-        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SEARCH)
+        # 2. Pressing `alt+.` (`view="activity"`) switches live from `search` to `activity`!
+        bridge.toggle_hub(toggle=True, view=HUB_VIEW_ACTIVITY)
+        hub.hide_in_os_window.assert_not_called()
+        hub.show_in_tm.assert_called_with(tm, view=HUB_VIEW_ACTIVITY)
+        written = windows.boss.child_monitor.needs_write.call_args.args[1]
+        self.assertIn(b'"view":"activity"', written)
+
+        # 3. Pressing `alt+.` again while already in `activity` hides the float.
+        bridge.toggle_hub(toggle=True, view=HUB_VIEW_ACTIVITY)
         hub.hide_in_os_window.assert_called_once_with(5)
+
+    def test_hub_create_with_open_flag_hides_float_and_chains_open_session(
+        self,
+    ) -> None:
+        from herdr.hub_bridge import HubBridge
+
+        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
+        windows.boss.window_id_map = {99: SimpleNamespace(id=99, os_window_id=7)}
+        windows.boss.child_monitor.needs_write.return_value = True
+
+        bridge = HubBridge(
+            windows,
+            hub,
+            client,
+            sessions,
+            on_bar_dirty=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+        bridge.sync_kitty_state = Mock()  # type: ignore[method-assign]
+
+        captured_on_done: list[Any] = []
+
+        def fake_create(key: SessionKey, *, on_done: Any, on_error: Any) -> None:
+            self.assertEqual(key, SessionKey("vps", "gpu-run"))
+            captured_on_done.append(on_done)
+
+        sessions.create_session_async.side_effect = fake_create
+
+        handled = bridge._start_async_hub_mutation(
+            99,
+            12,
+            {"action": "create", "session": "vps:gpu-run", "open": True},
+        )
+        self.assertTrue(handled)
+        hub.hide_all_floats.assert_called_once()
+        sessions.create_session_async.assert_called_once()
+        sessions.open_session_async.assert_not_called()
+
+        # Once creation succeeds, Boss chains open_session_async for the new session.
+        captured_on_done[0]("vps/t1")
+        sessions.open_session_async.assert_called_once()
+        self.assertEqual(
+            sessions.open_session_async.call_args.args[0],
+            SessionKey("vps", "gpu-run"),
+        )
 
     def test_peek_overlays_visible_hub_and_restores_float_spec_on_close(self) -> None:
         from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine
-        from herdr.hub.manager import _FLOAT_SPEC, _PEEK_FLOAT_SPEC, HubWindowManager
+        from herdr.hub.manager import (
+            _FLOAT_SPEC,
+            _PALETTE_FLOAT_SPEC,
+            _PEEK_FLOAT_SPEC,
+            HubWindowManager,
+        )
         from herdr.windows import WindowRegistry
 
         class FakeSpec:
@@ -572,13 +629,25 @@ class PreviewTests(unittest.TestCase):
             )
             self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _PEEK_FLOAT_SPEC)
 
-            # Closing Peek overlay restores Hub's borderless spec while keeping hidden=False.
+            # Closing Peek overlay restores Hub's full _FLOAT_SPEC when view is `sessions`.
             engine = HerdrEngine.__new__(HerdrEngine)
             engine.hub = hub
             engine.on_close(peek_win, {})
             restored = tab.set_float_spec.call_args.args[1]
             self.assertEqual(restored.raw, _FLOAT_SPEC)
             self.assertFalse(restored.hidden)
+
+            # Opening & closing Peek from compact `search` or `activity` restores _PALETTE_FLOAT_SPEC!
+            for compact_view in ("search", "activity"):
+                hub.set_view_for_os_window(7, compact_view)
+                hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
+                tab.set_float_spec.reset_mock()
+                engine.on_close(peek_win, {})
+                restored_compact = tab.set_float_spec.call_args.args[1]
+                self.assertEqual(restored_compact.raw, _PALETTE_FLOAT_SPEC)
+                self.assertFalse(restored_compact.hidden)
+
+            hub.set_view_for_os_window(7, "sessions")
 
             # Hiding Hub while a Peek overlay is mounted closes the Peek overlay and restores _FLOAT_SPEC.
             hub_grp.append(peek_win)
@@ -597,14 +666,14 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(restored_hidden.raw, _FLOAT_SPEC)
             self.assertTrue(restored_hidden.hidden)
 
-            # Forgetting an OS window prunes its stored Hub view state.
+            # Forgetting an OS window prunes its stored Hub view state back to default `sessions`.
             hub.set_view_for_os_window(7, "search")
             self.assertEqual(hub.view_for_os_window(7), "search")
             registry = WindowRegistry(boss, hub, Mock())
             registry.note_last_session_os_window(7)
             registry.forget_os_window(7)
             self.assertIsNone(registry.last_session_os_wid)
-            self.assertEqual(hub.view_for_os_window(7), "inbox")
+            self.assertEqual(hub.view_for_os_window(7), "sessions")
 
 
 def bar_window(wid: int, title: str, record: Any = None) -> Any:

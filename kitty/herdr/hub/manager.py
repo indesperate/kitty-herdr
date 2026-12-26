@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..common import (
     HOME,
-    HUB_VIEW_INBOX,
+    HUB_VIEW_ACTIVITY,
+    HUB_VIEW_SEARCH,
+    HUB_VIEW_SESSIONS,
     RECOVERABLE_ERRORS,
     USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
@@ -27,12 +29,17 @@ if TYPE_CHECKING:
 
 _HUB_WIDTH_PCT = 80
 _HUB_HEIGHT_PCT = 65
+_PALETTE_WIDTH = 66
+_PALETTE_HEIGHT = 22
 _GLASS_FLOAT_CHROME = (
     "opacity=0.95 border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
 _FLOAT_SPEC = (
     f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
+)
+_PALETTE_FLOAT_SPEC = (
+    f"size={_PALETTE_WIDTH}x{_PALETTE_HEIGHT} anchor=center {_GLASS_FLOAT_CHROME}"
 )
 _PEEK_FLOAT_SPEC = (
     f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center "
@@ -455,6 +462,13 @@ class HubWindowManager:
         with suppress(*RECOVERABLE_ERRORS, AttributeError):
             self.boss.mark_window_for_close(float_win)
 
+    @staticmethod
+    def _float_spec_for_view(view: str) -> str:
+        norm = normalize_hub_view(view)
+        if norm in (HUB_VIEW_SEARCH, HUB_VIEW_ACTIVITY):
+            return _PALETTE_FLOAT_SPEC
+        return _FLOAT_SPEC
+
     def _set_hub_float_spec(self, hub_win: Any, spec_str: str) -> None:
         tab, grp = self._synced_float_tab(hub_win)
         if tab is None or grp is None or grp.floating is None:
@@ -468,7 +482,8 @@ class HubWindowManager:
     def restore_hub_float_spec(self, os_wid: int) -> None:
         tm = self.boss.os_window_map.get(os_wid)
         if (hub_win := self.find_float_in_tm(tm)) is not None:
-            self._set_hub_float_spec(hub_win, _FLOAT_SPEC)
+            spec = self._float_spec_for_view(self.view_for_os_window(os_wid))
+            self._set_hub_float_spec(hub_win, spec)
 
     def open_peek_in_tm(self, tm: Any, hc_id: str) -> Any:
         if tm is None or not hc_id:
@@ -502,7 +517,7 @@ class HubWindowManager:
         if win is not None:
             self.boss.focus_os_window(os_wid)
             return win
-        self._set_hub_float_spec(hub_win, _FLOAT_SPEC)
+        self.restore_hub_float_spec(os_wid)
         return None
 
     def close_peek_in_os_window(self, os_wid: int) -> bool:
@@ -566,7 +581,7 @@ class HubWindowManager:
         return False
 
     def view_for_os_window(self, os_wid: int) -> str:
-        return self._os_window_views.get(os_wid, HUB_VIEW_INBOX)
+        return self._os_window_views.get(os_wid, HUB_VIEW_SESSIONS)
 
     def set_view_for_os_window(self, os_wid: int, view: str) -> None:
         self._os_window_views[os_wid] = normalize_hub_view(view)
@@ -588,9 +603,12 @@ class HubWindowManager:
             and tm.active_window is hub_win
         )
 
-    def show_in_tm(self, tm: Any, *, view: str = HUB_VIEW_INBOX) -> tuple[Any, bool]:
+    def show_in_tm(
+        self, tm: Any, *, view: str = HUB_VIEW_SESSIONS
+    ) -> tuple[Any, bool]:
         os_wid = int(tm.os_window_id)
         target_view = normalize_hub_view(view)
+        target_spec = self._float_spec_for_view(target_view)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
         self.close_peek_in_os_window(os_wid)
@@ -599,6 +617,7 @@ class HubWindowManager:
         if hub_win is not None:
             tab, grp = self._synced_float_tab(hub_win)
             was_visible = self._group_is_visible(grp)
+            self._set_hub_float_spec(hub_win, target_spec)
             if tab is not None and grp is not None and grp.floating is not None:
                 tab.set_float_hidden(hub_win, False)
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
@@ -613,7 +632,7 @@ class HubWindowManager:
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=float-os-window",
-                f"--float-spec={_FLOAT_SPEC}",
+                f"--float-spec={target_spec}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
             ]

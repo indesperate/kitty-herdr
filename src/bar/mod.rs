@@ -2,7 +2,7 @@ mod tab;
 mod ui;
 
 use crate::protocol::{
-    BarAction, BarState, BarTab, BossMessage, HUB_VIEW_INBOX, HUB_VIEW_SESSIONS,
+    BarAction, BarState, BarTab, BossMessage, HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS,
 };
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use crate::theme::{ANIM_CYCLE, ANIM_INTERVAL};
@@ -321,7 +321,7 @@ impl BarController {
                 self.clear_drag();
                 match btn {
                     MouseBtn::Right => self.outgoing.push(BarAction::ToggleHub {
-                        view: HUB_VIEW_INBOX,
+                        view: HUB_VIEW_SEARCH,
                     }),
                     MouseBtn::Left => self.outgoing.push(BarAction::ToggleHub {
                         view: HUB_VIEW_SESSIONS,
@@ -333,7 +333,7 @@ impl BarController {
                 self.clear_drag();
                 if matches!(btn, MouseBtn::Left | MouseBtn::Right) {
                     self.outgoing.push(BarAction::ToggleHub {
-                        view: HUB_VIEW_INBOX,
+                        view: HUB_VIEW_ACTIVITY,
                     });
                 }
             }

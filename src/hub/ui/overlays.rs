@@ -310,7 +310,7 @@ pub(super) fn render_toast(
     now: Instant,
     hit_map: &mut HitMap,
 ) {
-    let (raw_text, is_error, slide_p) = if let Some(t) = ctrl.toast.as_ref() {
+    let (raw_text, is_error, slide_p) = if let Some(t) = ctrl.active_toast(now) {
         (t.text.as_str(), t.is_error, t.slide_progress(now))
     } else if !ctrl.snapshot.error.is_empty() {
         (ctrl.snapshot.error.as_str(), true, 1.0)

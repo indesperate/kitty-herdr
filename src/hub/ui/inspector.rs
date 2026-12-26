@@ -73,7 +73,7 @@ struct InspectorView {
 /// Use exactly the pane order that navigation and mouse hits use. Tied
 /// urgency goes to the first pane in layout order.
 pub(super) fn resolve_inspected_pane<'a>(
-    row: &'a LeftRow,
+    _row: &'a LeftRow,
     view: &FrameView<'a>,
     tiles: &'a [Tile],
 ) -> Option<InspectedPane<'a>> {
@@ -96,17 +96,6 @@ pub(super) fn resolve_inspected_pane<'a>(
     {
         return Some(inspect(tile));
     }
-    if !row.is_session() {
-        let hc_id = row.entry.hc_id.as_str();
-        return Some(InspectedPane {
-            hc_id,
-            osc: Some(&row.entry),
-            pane: tiles
-                .iter()
-                .find(|t| t.entry.hc_id == hc_id)
-                .map(|t| &t.entry),
-        });
-    }
     tiles
         .iter()
         .map(|tile| (tile, inspect(tile)))
@@ -117,8 +106,10 @@ pub(super) fn resolve_inspected_pane<'a>(
 }
 
 fn has_active_toast(ctrl: &HubController) -> bool {
-    matches!(ctrl.mode, Mode::Normal | Mode::Search(_))
-        && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
+    matches!(
+        ctrl.mode,
+        Mode::Normal | Mode::Search(_) | Mode::Activity(_)
+    ) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
 }
 
 fn resolve_inspector_prog(
@@ -785,7 +776,6 @@ pub(super) fn render_inspector(
     peek_box: Rect,
     target: Option<(&LeftRow, &InspectedPane<'_>)>,
     view: &FrameView<'_>,
-    status: Vec<Span<'static>>,
     hit_map: &mut HitMap,
 ) -> usize {
     let layout = PeekLayout::new(peek_box.inner(ratatui::layout::Margin::new(1, 1)));
@@ -796,11 +786,7 @@ pub(super) fn render_inspector(
     hit_map.peek_page_step = meta.page_step;
     hit_map.peek_bottom_anchored = meta.bottom_anchored;
     let focused = view.colors.f_peek;
-    let mut hints = scroll_indicator_spans(meta.has_above, meta.has_below, focused);
-    if !hints.is_empty() && !status.is_empty() {
-        hints.push(Span::raw(" "));
-    }
-    hints.extend(status);
+    let hints = scroll_indicator_spans(meta.has_above, meta.has_below, focused);
     let fg = if focused { T::CYAN } else { T::SUB1 };
     T::draw_glass_frame(
         buf,

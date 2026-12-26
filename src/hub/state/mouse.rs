@@ -1,17 +1,10 @@
 use super::HubController;
-use crate::hub::model::{FocusCol, HitMap, Mode, other_left_pane};
+use crate::hub::model::{FocusCol, HitMap, Mode};
 use crate::hub::tiles::Tile;
-use crate::protocol::{HUB_VIEW_SESSIONS, HubAction};
+use crate::protocol::HubAction;
 use ratatui::layout::Position;
 
 impl HubController {
-    fn left_pane_at_y(&self, cy: u16) -> &'static str {
-        match self.hit_map.left_div_y {
-            Some(div_y) if cy >= div_y => other_left_pane(self.top_pane),
-            _ => self.top_pane,
-        }
-    }
-
     fn step_panes_scroll(&mut self, up: bool) -> bool {
         let snaps = &self.hit_map.panes_snap_ys;
         if snaps.len() <= 1 {
@@ -34,19 +27,15 @@ impl HubController {
         false
     }
 
-    fn step_left_pane_scroll(&mut self, pane: &str, up: bool) -> bool {
-        let (scroll, max_s) = if pane == HUB_VIEW_SESSIONS {
-            (&mut self.sessions_scroll, self.hit_map.sessions_max_scroll)
-        } else {
-            (&mut self.inbox_scroll, self.hit_map.inbox_max_scroll)
-        };
+    fn step_sessions_scroll(&mut self, up: bool) -> bool {
+        let max_s = self.hit_map.sessions_max_scroll;
         let next = if up {
-            scroll.saturating_sub(1)
+            self.sessions_scroll.saturating_sub(1)
         } else {
-            scroll.saturating_add(1).min(max_s)
+            self.sessions_scroll.saturating_add(1).min(max_s)
         };
-        if next != *scroll {
-            *scroll = next;
+        if next != self.sessions_scroll {
+            self.sessions_scroll = next;
             return true;
         }
         false
@@ -100,10 +89,15 @@ impl HubController {
         }
         let pos = Position::new(cx, cy);
         if matches!(self.mode, Mode::Search(_)) {
-            if HitMap::box_contains(self.hit_map.peek, pos) {
-                return self.step_peek_scroll(up, 3);
-            }
             if HitMap::box_contains(self.hit_map.search_box, pos) && self.step_search_scroll(up) {
+                self.clear_hover();
+                return true;
+            }
+            return false;
+        }
+        if matches!(self.mode, Mode::Activity(_)) {
+            if HitMap::box_contains(self.hit_map.activity_box, pos) && self.step_activity_scroll(up)
+            {
                 self.clear_hover();
                 return true;
             }
@@ -114,7 +108,7 @@ impl HubController {
         }
         match self.hit_map.column_at(pos) {
             Some(FocusCol::Left) => {
-                if self.step_left_pane_scroll(self.left_pane_at_y(cy), up) {
+                if self.step_sessions_scroll(up) {
                     self.clear_hover();
                     return true;
                 }
@@ -171,11 +165,44 @@ impl HubController {
         if self.hiding || !self.has_snapshot {
             return false;
         }
+        // Last-input-wins: ignore duplicate reports from a parked cursor so keyboard
+        // navigation in compact floats is never hijacked until the pointer physically moves.
+        if self.last_mouse_pos == Some((cx, cy)) {
+            return false;
+        }
+        self.last_mouse_pos = Some((cx, cy));
+
         let hover = self.hit_map.hover_at(Position::new(cx, cy));
         let hover_changed = self.hover != hover;
         self.hover = hover;
+
+        let mut sel_changed = false;
+        if let Mode::Search(s) = &mut self.mode
+            && !self.hover.search_row.is_empty()
+            && let Some(idx) = s
+                .results
+                .iter()
+                .position(|it| it.key == self.hover.search_row)
+            && s.sel_idx != idx
+        {
+            s.sel_idx = idx;
+            s.reveal_selection = false;
+            sel_changed = true;
+        } else if let Mode::Activity(a) = &mut self.mode
+            && !self.hover.activity_row.is_empty()
+            && let Some(idx) = a
+                .items
+                .iter()
+                .position(|it| it.key == self.hover.activity_row)
+            && a.sel_idx != idx
+        {
+            a.sel_idx = idx;
+            a.reveal_selection = false;
+            sel_changed = true;
+        }
+
         let peek_changed = self.update_hover_peek();
-        hover_changed || peek_changed
+        hover_changed || sel_changed || peek_changed
     }
 
     pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
@@ -185,6 +212,9 @@ impl HubController {
         let pos = Position::new(cx, cy);
         if matches!(self.mode, Mode::Search(_)) {
             return self.handle_search_click(pos, right);
+        }
+        if matches!(self.mode, Mode::Activity(_)) {
+            return self.handle_activity_click(pos, right);
         }
         if !matches!(self.mode, Mode::Normal) {
             // Ignore the previous frame's actions until the dialog is drawn.
@@ -214,12 +244,6 @@ impl HubController {
             }
             if self.hit_map.hidden_toggle.is_some_and(|r| r.contains(pos)) {
                 self.focus_col = FocusCol::Left;
-                if self.focused_pane != HUB_VIEW_SESSIONS {
-                    self.focused_pane = HUB_VIEW_SESSIONS;
-                    self.emit_action(HubAction::SetView {
-                        view: HUB_VIEW_SESSIONS,
-                    });
-                }
                 let next = !self.snapshot.show_hidden;
                 self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
                 return true;
@@ -259,7 +283,13 @@ impl HubController {
         }
 
         match (self.hit_map.column_at(pos), right) {
-            (Some(FocusCol::Left), false) => self.focus_section(self.left_pane_at_y(cy)),
+            (Some(FocusCol::Left), false) if self.focus_col != FocusCol::Left => {
+                self.focus_col = FocusCol::Left;
+                self.tile_selected = false;
+                self.peek_tile_key.clear();
+                self.clear_hover();
+                true
+            }
             (Some(FocusCol::Panes), false) if self.focus_col != FocusCol::Panes => {
                 let idx = if self
                     .hit_map

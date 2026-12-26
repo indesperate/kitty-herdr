@@ -1,22 +1,22 @@
+mod activity;
 mod input;
 mod mouse;
 mod search;
 #[cfg(test)]
 mod tests;
 
+use crate::hub::activity::ActivityState;
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
     MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_left_rows,
-    build_machine_items, has_animated_entries, other_left_pane, right_actions_for,
-    tucked_hidden_count,
+    build_machine_items, has_animated_entries, right_actions_for,
 };
 use crate::hub::pending::{PendingChanges, resulting_session};
 use crate::hub::search::SearchEngine;
 use crate::hub::tiles::{Dir, Tile, spatial_move};
 use crate::protocol::{
-    HUB_VIEW_INBOX, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, HubAction, HubOutgoing, PreviewMessage,
-    ReplyMessage, SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
-    normalize_left_pane,
+    HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HubAction, HubOutgoing, PreviewMessage, ReplyMessage,
+    SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
 };
 use crate::session::split_session_display;
 use std::cell::RefCell;
@@ -46,10 +46,6 @@ impl ToastState {
 }
 
 pub struct HubController {
-    pub focused_pane: &'static str,
-    pub top_pane: &'static str,
-    preferred_pane: &'static str,
-    pane_last_key: HashMap<&'static str, String>,
     pub snapshot: StatusSnapshot,
     pub machines: Vec<MachineItem>,
     pub active_machine: String,
@@ -61,10 +57,10 @@ pub struct HubController {
     pub detail_sel_idx: usize,
     pub nav_x: f64,
     pub sessions_scroll: usize,
-    pub inbox_scroll: usize,
     pub panes_scroll: u16,
     pub peek_scroll: usize,
     pub hover: Hover,
+    pub last_mouse_pos: Option<(u16, u16)>,
     pub peek_tile_key: String,
     pub hit_map: HitMap,
     pending_tile_key: String,
@@ -85,17 +81,12 @@ pub struct HubController {
 impl HubController {
     pub fn new(initial_view: &str) -> Self {
         let view = normalize_hub_view(initial_view);
-        let left_pane = normalize_left_pane(initial_view);
-        let mode = if view == HUB_VIEW_SEARCH {
-            Mode::Search(SearchState::new(false))
-        } else {
-            Mode::Normal
+        let mode = match view {
+            HUB_VIEW_SEARCH => Mode::Search(SearchState::new(MACHINE_LOCAL.to_owned())),
+            HUB_VIEW_ACTIVITY => Mode::Activity(ActivityState::new()),
+            _ => Mode::Normal,
         };
         Self {
-            focused_pane: left_pane,
-            top_pane: left_pane,
-            preferred_pane: left_pane,
-            pane_last_key: HashMap::new(),
             snapshot: StatusSnapshot::default(),
             machines: Vec::new(),
             active_machine: MACHINE_LOCAL.to_owned(),
@@ -107,10 +98,10 @@ impl HubController {
             detail_sel_idx: 0,
             nav_x: 0.0,
             sessions_scroll: 0,
-            inbox_scroll: 0,
             panes_scroll: 0,
             peek_scroll: 0,
             hover: Hover::default(),
+            last_mouse_pos: None,
             peek_tile_key: String::new(),
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
@@ -138,21 +129,6 @@ impl HubController {
 
     pub fn preview_lines(&self, window_id: i64) -> Option<&[String]> {
         self.preview_cache.get(&window_id).map(Vec::as_slice)
-    }
-
-    fn prune_preview_cache(&mut self) {
-        self.preview_cache.retain(|&wid, _| {
-            self.snapshot
-                .entries
-                .iter()
-                .any(|e| e.window_id == Some(wid))
-                || self
-                    .snapshot
-                    .session_panes
-                    .values()
-                    .flatten()
-                    .any(|p| p.window_id == Some(wid))
-        });
     }
 
     pub fn apply_preview(&mut self, msg: PreviewMessage) -> bool {
@@ -198,34 +174,72 @@ impl HubController {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn toast_text(&self) -> &str {
-        self.toast.as_ref().map_or("", |t| t.text.as_str())
+    fn prune_preview_cache(&mut self) {
+        if self.preview_cache.is_empty() {
+            return;
+        }
+        let mut live = std::collections::HashSet::new();
+        for panes in self.snapshot.session_panes.values() {
+            for p in panes {
+                if let Some(wid) = p.window_id {
+                    live.insert(wid);
+                }
+            }
+        }
+        for e in &self.snapshot.entries {
+            if let Some(wid) = e.window_id {
+                live.insert(wid);
+            }
+        }
+        self.preview_cache.retain(|wid, _| live.contains(wid));
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.set_toast_at(text, is_error, Instant::now());
+    }
+
+    pub fn set_toast_at(&mut self, text: impl Into<String>, is_error: bool, now: Instant) {
         let text = text.into();
         if text.is_empty() {
             self.toast = None;
             return;
         }
-        let ttl_ms = if is_error {
+        let ttl = if is_error {
             TOAST_ERR_TTL_MS
         } else if text.ends_with('…') {
             TOAST_PENDING_TTL_MS
         } else {
             TOAST_OK_TTL_MS
         };
+        let created_at = match &self.toast {
+            Some(prev)
+                if now.saturating_duration_since(prev.created_at)
+                    >= Duration::from_millis(TOAST_SLIDE_MS) =>
+            {
+                now - Duration::from_millis(TOAST_SLIDE_MS)
+            }
+            _ => now,
+        };
         self.toast = Some(ToastState {
             text,
             is_error,
-            created_at: Instant::now(),
-            duration: Duration::from_millis(ttl_ms),
+            created_at,
+            duration: Duration::from_millis(ttl),
         });
     }
 
     pub fn clear_toast(&mut self) {
         self.toast = None;
+    }
+
+    pub fn active_toast(&self, now: Instant) -> Option<&ToastState> {
+        let t = self.toast.as_ref()?;
+        (now.saturating_duration_since(t.created_at) < t.duration).then_some(t)
+    }
+
+    #[cfg(test)]
+    pub fn toast_text(&self) -> &str {
+        self.toast.as_ref().map_or("", |t| t.text.as_str())
     }
 
     pub fn tick_toast(&mut self, now: Instant) -> bool {
@@ -258,6 +272,17 @@ impl HubController {
         self.outgoing.push(HubOutgoing::from(action));
     }
 
+    pub(super) fn current_os_machine(&self) -> String {
+        if self.snapshot.current_session.is_empty() {
+            MACHINE_LOCAL.to_owned()
+        } else {
+            split_session_display(&self.snapshot.current_session)
+                .0
+                .unwrap_or(MACHINE_LOCAL)
+                .to_owned()
+        }
+    }
+
     pub fn current_row(&self) -> Option<&LeftRow> {
         self.rows.iter().find(|r| r.key == self.selected_key)
     }
@@ -282,7 +307,10 @@ impl HubController {
         if !self.has_snapshot {
             return true;
         }
-        matches!(self.mode, Mode::Normal | Mode::Search(_)) && has_animated_entries(&self.snapshot)
+        matches!(
+            self.mode,
+            Mode::Normal | Mode::Search(_) | Mode::Activity(_)
+        ) && has_animated_entries(&self.snapshot)
     }
 
     pub fn advance_anim(&mut self) {
@@ -291,7 +319,7 @@ impl HubController {
 
     pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
         let key = std::mem::take(&mut self.pending_tile_key);
-        if matches!(self.mode, Mode::Search(_)) || !self.has_tile_selection() {
+        if matches!(self.mode, Mode::Search(_) | Mode::Activity(_)) || !self.has_tile_selection() {
             return false;
         }
         if hit_map.tiles.is_empty() {
@@ -324,14 +352,20 @@ impl HubController {
         {
             self.peek_tile_key.clear();
         }
-        if let Mode::Search(s) = &mut self.mode {
-            s.scroll = layout.search_scroll;
-            s.reveal_selection = false;
-        } else {
-            self.sessions_scroll = layout.sessions_scroll;
-            self.inbox_scroll = layout.inbox_scroll;
-            self.panes_scroll = layout.panes_scroll;
-            self.reveal_selection = false;
+        match &mut self.mode {
+            Mode::Search(s) => {
+                s.scroll = layout.search_scroll;
+                s.reveal_selection = false;
+            }
+            Mode::Activity(a) => {
+                a.scroll = layout.activity_scroll;
+                a.reveal_selection = false;
+            }
+            _ => {
+                self.sessions_scroll = layout.sessions_scroll;
+                self.panes_scroll = layout.panes_scroll;
+                self.reveal_selection = false;
+            }
         }
         self.peek_scroll = layout.peek_scroll;
         if !self.hiding && self.inspected_window_id != layout.inspected_window_id {
@@ -344,30 +378,20 @@ impl HubController {
         layout.cursor_xy
     }
 
-    fn sync_focused_pane(&mut self) {
-        let Some(row) = self.current_row() else {
-            return;
-        };
-        let pane = row.pane;
-        self.pane_last_key.insert(pane, row.key.clone());
-        if pane != self.focused_pane {
-            self.focused_pane = pane;
-            if !matches!(self.mode, Mode::Search(_)) {
-                self.emit_action(HubAction::SetView {
-                    view: self.focused_pane,
-                });
-            }
-        }
-    }
-
     pub fn clear_hover(&mut self) -> bool {
         std::mem::take(&mut self.hover) != Hover::default()
+    }
+
+    pub fn handle_mouse_leave(&mut self) -> bool {
+        self.last_mouse_pos = None;
+        self.clear_hover()
     }
 
     pub fn begin_hide(&mut self) {
         self.hiding = true;
         self.preview_cache.clear();
         self.peek_tile_key.clear();
+        self.last_mouse_pos = None;
         if self.inspected_window_id.take().is_some() {
             self.emit_action(HubAction::Inspect { window_id: None });
         }
@@ -387,6 +411,7 @@ impl HubController {
                 | HubAction::Focus { .. }
                 | HubAction::Open { .. }
                 | HubAction::Attach { .. }
+                | HubAction::Create { open: true, .. }
         ) {
             self.begin_hide();
             self.emit_action(action);
@@ -403,6 +428,11 @@ impl HubController {
         {
             let select = resulting_session(&action).map(|name| format!("session:{name}"));
             self.rebuild_rows(false, false, select);
+            if matches!(self.mode, Mode::Search(_)) {
+                self.refresh_search_results(false);
+            } else if matches!(self.mode, Mode::Activity(_)) {
+                self.refresh_activity_items(false);
+            }
         }
         self.outgoing.push(HubOutgoing {
             id: Some(id),
@@ -414,7 +444,7 @@ impl HubController {
         match action {
             HubAction::RmTerminal { .. } => Some("deleting…".to_owned()),
             HubAction::Rm { session } => Some(format!("deleting {session}…")),
-            HubAction::Create { session } => Some(format!("creating {session}…")),
+            HubAction::Create { session, .. } => Some(format!("creating {session}…")),
             HubAction::Rename { new_name, .. } => Some(format!("renaming to {new_name}…")),
             HubAction::NewPane { location, .. } => match *location {
                 "vsplit" => Some("splitting right…".to_owned()),
@@ -423,18 +453,6 @@ impl HubController {
             },
             _ => None,
         }
-    }
-
-    fn default_row(&self, pane: &'static str) -> Option<&LeftRow> {
-        if let Some(found) = self.rows.iter().find(|r| r.pane == pane) {
-            return Some(found);
-        }
-        if pane == HUB_VIEW_SESSIONS
-            && tucked_hidden_count(&self.snapshot, &self.active_machine) > 0
-        {
-            return None;
-        }
-        self.rows.first()
     }
 
     fn reset_detail(&mut self) {
@@ -457,7 +475,6 @@ impl HubController {
         }
         self.active_machine = machine_key.to_owned();
         self.sessions_scroll = 0;
-        self.inbox_scroll = 0;
         self.clear_hover();
         self.refresh_selection(false, true, None);
         true
@@ -499,12 +516,6 @@ impl HubController {
         if self.hover.left != key {
             self.clear_hover();
         }
-        if let Some(pane) = self.current_row().map(|r| r.pane)
-            && pane != self.focused_pane
-        {
-            self.preferred_pane = pane;
-        }
-        self.sync_focused_pane();
         changed
     }
 
@@ -534,45 +545,6 @@ impl HubController {
         true
     }
 
-    pub fn focus_section(&mut self, target_pane: &str) -> bool {
-        let norm = normalize_left_pane(target_pane);
-        let mut rows = self.rows.iter().filter(|r| r.pane == norm);
-        let Some(first) = rows.next() else {
-            if norm == HUB_VIEW_SESSIONS
-                && tucked_hidden_count(&self.snapshot, &self.active_machine) > 0
-            {
-                let changed = self.focused_pane != norm
-                    || self.focus_col != FocusCol::Left
-                    || !self.selected_key.is_empty()
-                    || !self.peek_tile_key.is_empty();
-                self.reset_detail();
-                self.selected_key.clear();
-                if self.focused_pane != norm {
-                    self.focused_pane = norm;
-                    self.emit_action(HubAction::SetView { view: norm });
-                }
-                self.clear_hover();
-                return changed;
-            }
-            if self.focus_col == FocusCol::Left && self.peek_tile_key.is_empty() {
-                return false;
-            }
-            self.focus_col = FocusCol::Left;
-            self.tile_selected = false;
-            self.peek_tile_key.clear();
-            self.clear_hover();
-            return true;
-        };
-        let target = self
-            .pane_last_key
-            .get(norm)
-            .and_then(|saved| rows.find(|r| &r.key == saved))
-            .unwrap_or(first)
-            .key
-            .clone();
-        self.select_row_key(&target)
-    }
-
     pub fn move_left(&mut self, delta: isize) -> bool {
         if self.rows.is_empty() || self.selected_key.is_empty() {
             return false;
@@ -598,42 +570,27 @@ impl HubController {
         self.select_tile(nxt, matches!(dir, Dir::Left | Dir::Right))
     }
 
-    pub fn toggle_section(&mut self) -> bool {
-        self.focus_section(other_left_pane(self.focused_pane))
-    }
-
-    fn rebuild_rows(&mut self, shown: bool, pane_changed: bool, select: Option<String>) {
+    fn rebuild_rows(&mut self, shown: bool, view_changed: bool, select: Option<String>) {
         self.machines = build_machine_items(&self.snapshot);
         if shown && !self.snapshot.current_session.is_empty() {
-            self.active_machine = split_session_display(&self.snapshot.current_session)
-                .0
-                .unwrap_or(MACHINE_LOCAL)
-                .to_owned();
+            self.active_machine = self.current_os_machine();
         }
         if !self.machines.iter().any(|m| m.key == self.active_machine) {
             self.active_machine.clear();
         }
-        self.refresh_selection(shown, pane_changed, select);
+        self.refresh_selection(shown, view_changed, select);
     }
 
-    fn refresh_selection(&mut self, shown: bool, pane_changed: bool, select: Option<String>) {
-        self.rows = build_left_rows(&self.snapshot, &self.active_machine, self.top_pane);
+    fn refresh_selection(&mut self, shown: bool, view_changed: bool, select: Option<String>) {
+        self.rows = build_left_rows(&self.snapshot, &self.active_machine);
         if self.rows.is_empty() {
             self.reset_detail();
             self.selected_key.clear();
-            if self.focused_pane != HUB_VIEW_SESSIONS {
-                self.focused_pane = HUB_VIEW_SESSIONS;
-                if !matches!(self.mode, Mode::Search(_)) {
-                    self.emit_action(HubAction::SetView {
-                        view: HUB_VIEW_SESSIONS,
-                    });
-                }
-            }
             return;
         }
 
         // Background snapshots must not undo wheel scrolling or keyboard focus.
-        if !shown && !pane_changed && select.is_none() && self.current_row().is_some() {
+        if !shown && !view_changed && select.is_none() && self.current_row().is_some() {
             if let Some(tile) = self.current_tile() {
                 self.pending_tile_key = tile.key.clone();
             }
@@ -641,29 +598,18 @@ impl HubController {
         }
 
         self.reset_detail();
-        let target_pane = if shown || pane_changed {
-            self.preferred_pane
-        } else {
-            self.focused_pane
-        };
         let current = &self.snapshot.current_session;
         let chosen = if shown && !current.is_empty() {
-            self.rows
-                .iter()
-                .find(|r| r.pane == target_pane && &r.entry.session == current)
+            self.rows.iter().find(|r| &r.entry.session == current)
         } else {
             select
                 .as_ref()
                 .and_then(|key| self.rows.iter().find(|r| &r.key == key))
         };
         let chosen = chosen
-            .or_else(|| {
-                self.current_row()
-                    .filter(|r| !pane_changed && r.pane == target_pane)
-            })
-            .or_else(|| self.default_row(target_pane));
+            .or_else(|| self.current_row().filter(|_| !view_changed))
+            .or_else(|| self.rows.first());
         self.selected_key = chosen.map(|r| r.key.clone()).unwrap_or_default();
-        self.sync_focused_pane();
     }
 
     pub fn apply_snapshot(&mut self, msg: SnapshotMessage) -> bool {
@@ -678,41 +624,39 @@ impl HubController {
         self.snapshot = snapshot;
 
         let norm_view = view.as_deref().map(normalize_hub_view);
-        let (pane_changed, refresh_search_reset) = if norm_view == Some(HUB_VIEW_SEARCH) {
+        enum RefreshKind {
+            Hub(bool),
+            Search(bool),
+            Activity(bool),
+        }
+
+        let refresh = if norm_view == Some(HUB_VIEW_SEARCH)
+            || (view.is_none() && matches!(self.mode, Mode::Search(_)))
+        {
             let enter_fresh = shown || !matches!(self.mode, Mode::Search(_));
             if enter_fresh {
                 self.reset_for_fresh_search();
             }
-            (false, Some(enter_fresh))
-        } else if view.is_none() && matches!(self.mode, Mode::Search(_)) {
-            if shown {
-                self.reset_for_fresh_search();
+            RefreshKind::Search(enter_fresh)
+        } else if norm_view == Some(HUB_VIEW_ACTIVITY)
+            || (view.is_none() && matches!(self.mode, Mode::Activity(_)))
+        {
+            let enter_fresh = shown || !matches!(self.mode, Mode::Activity(_));
+            if enter_fresh {
+                self.reset_for_fresh_activity();
             }
-            (false, Some(shown))
+            RefreshKind::Activity(enter_fresh)
         } else {
-            let mut pane_changed = false;
-            if let Some(raw_view) = view {
-                let target = normalize_left_pane(&raw_view);
-                pane_changed = matches!(self.mode, Mode::Search(_))
-                    || target != self.focused_pane
-                    || target != self.top_pane
-                    || target != self.preferred_pane;
-                self.focused_pane = target;
-                self.top_pane = target;
-                self.preferred_pane = target;
-            } else if shown {
-                self.top_pane = self.focused_pane;
-                self.preferred_pane = self.focused_pane;
-            }
-            if shown || pane_changed {
+            let view_changed = matches!(self.mode, Mode::Search(_) | Mode::Activity(_));
+            if shown || view_changed {
                 self.hiding = false;
                 self.anim_frame = 0;
                 self.sessions_scroll = 0;
-                self.inbox_scroll = 0;
+                self.last_mouse_pos = None;
                 self.cancel_mode();
                 self.clear_toast();
             }
-            (pane_changed, None)
+            RefreshKind::Hub(view_changed)
         };
 
         self.pending.rebase(&mut self.snapshot);
@@ -721,9 +665,12 @@ impl HubController {
             let err = self.snapshot.error.clone();
             self.set_toast(err, true);
         }
-        self.rebuild_rows(shown, pane_changed, None);
-        if let Some(reset_sel) = refresh_search_reset {
-            self.refresh_search_results(reset_sel);
+        let hub_changed = matches!(refresh, RefreshKind::Hub(true));
+        self.rebuild_rows(shown, hub_changed, None);
+        match refresh {
+            RefreshKind::Search(reset_sel) => self.refresh_search_results(reset_sel),
+            RefreshKind::Activity(reset_sel) => self.refresh_activity_items(reset_sel),
+            RefreshKind::Hub(_) => {}
         }
         !self.hiding
     }
@@ -739,6 +686,8 @@ impl HubController {
             self.rebuild_rows(false, false, None);
             if matches!(self.mode, Mode::Search(_)) {
                 self.refresh_search_results(false);
+            } else if matches!(self.mode, Mode::Activity(_)) {
+                self.refresh_activity_items(false);
             }
         }
         self.set_toast(error.unwrap_or(note), failed);
@@ -746,9 +695,6 @@ impl HubController {
     }
 
     fn delete_row(&mut self, row: &LeftRow) -> bool {
-        if !row.is_session() {
-            return self.delete_terminal(&row.entry);
-        }
         let session = &row.entry.session;
         self.open_confirm(ConfirmState {
             target_name: session.clone(),
@@ -838,15 +784,11 @@ impl HubController {
             || actions_for(row.as_ref(), self.focus_col, &self.snapshot)
                 .iter()
                 .any(|a| a.key == key)
-            || right_actions_for(self.focus_col, self.focused_pane, &self.snapshot)
+            || right_actions_for(self.focus_col, &self.snapshot)
                 .iter()
                 .any(|a| a.key == key);
         if !allowed {
             return false;
-        }
-
-        if key == "/" {
-            return self.open_search(true);
         }
 
         if key == "." {
@@ -887,15 +829,13 @@ impl HubController {
                     self.activate_pane(&entry, &sess);
                 } else if let Some(t) = tile {
                     self.activate_pane(&t.entry, &t.session);
-                } else if row.is_session() {
+                } else {
                     self.run_action(
                         HubAction::Open {
                             session: row.entry.session,
                         },
                         "",
                     );
-                } else {
-                    self.activate_pane(&row.entry, "");
                 }
                 false
             }
@@ -906,8 +846,6 @@ impl HubController {
                     self.peek_terminal(entry.hc_id)
                 } else if let Some(t) = tile {
                     self.peek_terminal(t.entry.hc_id)
-                } else if row.pane == HUB_VIEW_INBOX {
-                    self.peek_terminal(row.entry.hc_id)
                 } else {
                     false
                 }
@@ -933,37 +871,31 @@ impl HubController {
                 true
             }
             "H" => {
-                if row.is_session() {
-                    let next = !row.entry.hidden;
-                    let (_, short) = split_session_display(&row.entry.session);
-                    let note = if next {
-                        format!("hid {short}")
-                    } else {
-                        format!("unhid {short}")
-                    };
-                    self.run_action(
-                        HubAction::SetHidden {
-                            session: row.entry.session,
-                            hidden: next,
-                        },
-                        note,
-                    );
-                    return true;
-                }
-                false
+                let next = !row.entry.hidden;
+                let (_, short) = split_session_display(&row.entry.session);
+                let note = if next {
+                    format!("hid {short}")
+                } else {
+                    format!("unhid {short}")
+                };
+                self.run_action(
+                    HubAction::SetHidden {
+                        session: row.entry.session,
+                        hidden: next,
+                    },
+                    note,
+                );
+                true
             }
             "r" => {
-                if row.is_session() {
-                    let (sess_m, short) = split_session_display(&row.entry.session);
-                    return self.open_prompt(PromptState {
-                        kind: PromptKind::Rename,
-                        input: Input::new(short.to_owned()),
-                        machine: sess_m.map(str::to_owned),
-                        session_key: row.entry.session.clone(),
-                        error: String::new(),
-                    });
-                }
-                false
+                let (sess_m, short) = split_session_display(&row.entry.session);
+                self.open_prompt(PromptState {
+                    kind: PromptKind::Rename,
+                    input: Input::new(short.to_owned()),
+                    machine: sess_m.map(str::to_owned),
+                    session_key: row.entry.session.clone(),
+                    error: String::new(),
+                })
             }
             "x" => {
                 if let Some(t) = tile {

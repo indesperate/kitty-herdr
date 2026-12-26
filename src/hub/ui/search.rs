@@ -1,18 +1,14 @@
 use super::{
     FrameView,
-    card::{
-        StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
-        draw_rounded_card, push_session_attach_icon,
-    },
-    format_elapsed,
+    card::{card_surface_bg, push_session_attach_icon},
     overlays::render_text_input_field,
     scroll_indicator_spans,
 };
 use crate::hub::model::{
-    CLOSE_SLOT, Hit, HitMap, SearchState, host_visual, resolve_pane_program_icon,
-    session_highest_status,
+    CLOSE_SLOT, Hit, HitMap, MACHINE_LOCAL, SearchState, entry_machine, host_visual,
+    resolve_pane_program_icon, session_highest_status, tucked_hidden_total,
 };
-use crate::hub::search::{HighlightStyle, SearchItem, SearchTarget};
+use crate::hub::search::{CreateSpec, HighlightStyle, SearchItem, SearchTarget};
 use crate::hub::tiles::format_pane_tile_label;
 use crate::session::split_session_display;
 use crate::theme as T;
@@ -23,45 +19,32 @@ use ratatui::{
     text::Span,
 };
 
-const SEARCH_PLACEHOLDER: &str = "host, session, app, title, cwd…";
+const SEARCH_PLACEHOLDER: &str = "filter or create (host:name)…";
 
-fn render_input_bar(
+enum VisualLine<'a> {
+    HostHeader {
+        machine_key: &'a str,
+        label: &'a str,
+        is_current: bool,
+    },
+    Item {
+        abs_idx: usize,
+        item: &'a SearchItem,
+    },
+}
+
+pub(super) fn render_compact_input_bar(
     buf: &mut Buffer,
     area: Rect,
-    search: &SearchState,
+    input: &tui_input::Input,
+    placeholder: &str,
     clear_hovered: bool,
-    hit_map: &mut HitMap,
+    clear_hit: &mut Option<Rect>,
 ) -> Option<(u16, u16)> {
-    if area.width < 4 || area.height == 0 {
-        return None;
-    }
-    let card_x = area.x + 1;
-    let card_w = area.width.saturating_sub(2);
-    if card_w < 4 {
+    if area.width < 6 || area.height == 0 {
         return None;
     }
     let bg = T::SURFACE0;
-    let use_caps = area.height >= 3;
-    let input_y = if use_caps { area.y + 1 } else { area.y };
-    if use_caps {
-        T::render_spans(
-            buf,
-            card_x,
-            area.y,
-            card_w,
-            vec![T::card_cap_top(card_w as usize, bg)],
-            None,
-        );
-        T::render_spans(
-            buf,
-            card_x,
-            area.y + 2,
-            card_w,
-            vec![T::card_cap_bot(card_w as usize, bg)],
-            None,
-        );
-    }
-
     let prefix = vec![
         T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true),
         T::span_styled(" ", None, Some(bg), false),
@@ -74,20 +57,19 @@ fn render_input_bar(
         T::span_styled(" ", None, Some(bg), false),
     ];
     let prefix_w = T::spans_width(&prefix);
-    let query = search.input.value();
-    let has_clear = !query.is_empty() && (card_w as usize) >= prefix_w + 8;
+    let query = input.value();
+    let has_clear = !query.is_empty() && (area.width as usize) >= prefix_w + 8;
     let right_w = if has_clear { 3 } else { 1 };
 
-    // Paint uniform input card surface + left prefix.
-    T::render_spans(buf, card_x, input_y, card_w, prefix, Some(bg));
+    T::render_spans(buf, area.x, area.y, area.width, prefix, Some(bg));
 
     if has_clear {
-        let clear_x = card_x + card_w - 3;
+        let clear_x = area.right() - 3;
         let clear_fg = if clear_hovered { T::RED } else { T::OV1 };
         T::render_spans(
             buf,
             clear_x,
-            input_y,
+            area.y,
             3,
             vec![T::span_styled(
                 CLOSE_SLOT,
@@ -97,121 +79,268 @@ fn render_input_bar(
             )],
             Some(bg),
         );
-        hit_map.search_clear = Some(Rect::new(clear_x, input_y, 3, 1));
+        *clear_hit = Some(Rect::new(clear_x, area.y, 3, 1));
     }
 
-    let field_w = (card_w as usize).saturating_sub(prefix_w + right_w).max(1) as u16;
-    let text_x = card_x + prefix_w as u16;
+    let field_w = (area.width as usize)
+        .saturating_sub(prefix_w + right_w)
+        .max(1) as u16;
+    let text_x = area.x + prefix_w as u16;
     let cursor = render_text_input_field(
         buf,
-        Rect::new(text_x, input_y, field_w, 1),
-        &search.input,
-        SEARCH_PLACEHOLDER,
+        Rect::new(text_x, area.y, field_w, 1),
+        input,
+        placeholder,
         bg,
     );
-
     let cx = text_x + cursor as u16;
-    (cx < area.right().saturating_sub(1) && input_y < buf.area.bottom()).then_some((cx, input_y))
+    (cx < area.right() && area.y < buf.area.bottom()).then_some((cx, area.y))
 }
 
-fn draw_search_card(
+fn build_host_target_pill(
+    machine_key: &str,
+    locked: bool,
+    hovered: bool,
+) -> (Vec<Span<'static>>, usize) {
+    let is_local = machine_key.is_empty();
+    let label = if is_local { "local" } else { machine_key };
+    let (icon, col) = host_visual(is_local, false);
+    let bg = if hovered && !locked {
+        T::blend(col, 0.30)
+    } else {
+        T::blend(col, 0.18)
+    };
+    let mut spans = vec![
+        T::pill_left(bg),
+        T::span_styled(
+            format!("{icon}{}", T::icon_gap(icon)),
+            Some(col),
+            Some(bg),
+            false,
+        ),
+        T::span_styled(T::truncate(label, 12), Some(col), Some(bg), true),
+    ];
+    if !locked {
+        spans.push(T::span_styled(" ⇄", Some(T::OV1), Some(bg), false));
+    }
+    spans.push(T::pill_right(bg));
+    let w = T::spans_width(&spans);
+    (spans, w)
+}
+
+fn draw_host_header(
     buf: &mut Buffer,
     area: Rect,
-    item: &SearchItem,
-    abs_idx: usize,
-    search: &SearchState,
+    machine_key: &str,
+    label: &str,
+    is_current: bool,
+    query: &str,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
 ) {
-    let digit = (abs_idx < 9).then_some(abs_idx + 1);
-    let is_sel = abs_idx == search.sel_idx;
-    let query = search.input.value();
-    let ctrl = view.ctrl;
-    let width = area.width.saturating_sub(2);
-    let inner_w = usize::from(width).max(4);
-    let sess = &item.session_entry;
-    let is_open = sess.is_open();
-    let is_tucked = sess.is_tucked_hidden();
-    let is_hov = !is_sel && ctrl.hover.search_row == item.key;
-
-    let (raw_st, unseen, elapsed) = match &item.target {
-        SearchTarget::Session { .. } => {
-            let st = session_highest_status(sess);
-            let u = view.unseen_sessions.contains(sess.session.as_str());
-            (st, u, None)
-        }
-        SearchTarget::Pane { pane, .. } => {
-            let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-            let (st, u, since_ms) = match osc {
-                Some(o) => (o.state.as_str(), o.is_unseen_attention(), o.status_since_ms),
-                None => (pane.state.as_str(), pane.unseen, pane.status_since_ms),
-            };
-            let norm_st = if T::is_program_status(st) { st } else { "" };
-            let dur = (!norm_st.is_empty())
-                .then(|| format_elapsed(since_ms, view.now_ms))
-                .flatten();
-            (norm_st, u, dur)
-        }
+    let is_local = machine_key.is_empty();
+    let (icon, col) = host_visual(is_local, false);
+    let mut spans = vec![
+        Span::raw(" "),
+        T::span_styled(
+            format!("{icon}{}", T::icon_gap(icon)),
+            Some(col),
+            None,
+            false,
+        ),
+    ];
+    let style = HighlightStyle {
+        normal_fg: if is_local { T::SUB0 } else { T::MAUVE },
+        match_fg: T::CYAN,
+        bg: None,
+        base_bold: true,
     };
+    spans.extend(
+        view.ctrl
+            .search_engine
+            .borrow_mut()
+            .highlight_spans(query, label, false, style),
+    );
+    if is_current {
+        spans.push(T::span_fg(" · current", T::OV0));
+    }
+    T::render_spans(buf, area.x, area.y, area.width, spans, None);
+}
 
-    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, is_hov, ctrl.anim_frame);
-    let mut content =
-        T::card_gutter_dim(digit, is_sel, is_hov, true, bg, T::VG_GUTTER_BAR, is_tucked);
-    push_session_attach_icon(&mut content, is_open, sess.hidden, is_sel, bg);
-
-    // Build right-aligned status badge first so we know exact remaining width.
-    let badge = build_status_badge(StatusBadgeSpec {
-        raw_st,
-        is_tucked,
-        show_unseen: unseen && inner_w >= 24,
-        unseen,
-        elapsed: elapsed.as_deref().filter(|_| inner_w >= 38),
-        bg,
-        anim_frame: ctrl.anim_frame,
-    });
-    let badge_w = T::spans_width(&badge);
-
-    let (machine_opt, short_sess) = split_session_display(&sess.session);
-    let is_local = machine_opt.is_none();
-    let host_label = machine_opt.unwrap_or("local");
-
-    let mut engine = ctrl.search_engine.borrow_mut();
-
-    // Host prefix (`💻 local:` or `󰒋 vps:`) + session name with combined CYAN match highlights.
-    let show_host = inner_w >= 26 || !is_local;
-    let host_part = if show_host {
-        let (h_icon, h_col) = host_visual(is_local, false);
-        if inner_w >= 26 {
-            content.push(T::span_styled(
-                format!("{h_icon}{}", T::icon_gap(h_icon)),
-                Some(h_col),
+fn build_state_right_spans(
+    raw_st: &str,
+    progress: Option<i64>,
+    is_tucked: bool,
+    is_current_session: bool,
+    bg: Color,
+    frame: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if T::is_program_status(raw_st) {
+        let (glyph, mut col) = T::state_glyph_with_progress(raw_st, progress, frame);
+        if is_tucked && raw_st == "working" {
+            col = T::SURFACE2;
+        }
+        let bold = matches!(raw_st, "error" | "blocked");
+        spans.push(T::span_styled(
+            format!(" {glyph}"),
+            Some(col),
+            Some(bg),
+            bold,
+        ));
+        if raw_st == "working"
+            && let Some(pct) = progress
+        {
+            spans.push(T::span_styled(
+                format!("{pct}%"),
+                Some(T::SUB0),
                 Some(bg),
                 false,
             ));
         }
-        let host_fg = if is_local {
-            if is_sel { T::SUB1 } else { T::OV1 }
+    }
+    if is_current_session {
+        spans.push(T::span_styled(
+            format!(" {}", T::ICON_CHECK),
+            Some(T::GREEN),
+            Some(bg),
+            true,
+        ));
+    }
+    if !spans.is_empty() {
+        spans.push(T::span_styled(" ", None, Some(bg), false));
+    }
+    spans
+}
+
+fn draw_search_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    is_sel: bool,
+    search: &SearchState,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
+    let ctrl = view.ctrl;
+    let query = search.input.value();
+    let tw = area.width as usize;
+
+    if let SearchTarget::Create(spec) = &item.target {
+        let bg = if is_sel {
+            T::blend(T::GREEN, 0.22)
         } else {
-            T::MAUVE
+            T::TILE_BG
         };
-        let host_max = if inner_w >= 44 { 14 } else { 8 };
-        Some((
-            T::truncate(host_label, host_max),
-            host_fg,
-            !is_local && is_sel,
-        ))
-    } else {
-        None
+        let mut left = vec![
+            if is_sel {
+                T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), Some(bg), true)
+            } else {
+                T::span_styled(" ", None, Some(bg), false)
+            },
+            T::span_styled(" + ", Some(T::GREEN), Some(bg), true),
+            T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
+        ];
+        let (pill, pill_w) = build_host_target_pill(
+            spec.machine_key(),
+            spec.explicit_host,
+            ctrl.hover.search_host_pill,
+        );
+        let name_budget = tw.saturating_sub(T::spans_width(&left) + pill_w + 4).max(2);
+        left.push(T::span_styled(
+            format!("\"{}\"", T::truncate(&spec.name, name_budget)),
+            Some(T::GREEN),
+            Some(bg),
+            true,
+        ));
+        let gap = tw.saturating_sub(T::spans_width(&left) + pill_w + 1);
+        if gap > 0 {
+            left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+        }
+        let pill_x = area.x + T::spans_width(&left) as u16;
+        left.extend(pill);
+        left.push(T::span_styled(" ", None, Some(bg), false));
+        T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
+        if !spec.explicit_host && pill_x < area.right() {
+            hit_map.search_host_pills.push(Hit {
+                rect: Rect::new(
+                    pill_x,
+                    area.y,
+                    (pill_w as u16).min(area.right() - pill_x),
+                    1,
+                ),
+                target: (),
+            });
+        }
+        hit_map.search_rows.push(Hit {
+            rect: area,
+            target: item.key.clone(),
+        });
+        return;
+    }
+
+    let sess = &item.session_entry;
+    let is_open = sess.is_open();
+    let is_tucked = sess.is_tucked_hidden();
+    let is_current_session =
+        !ctrl.snapshot.current_session.is_empty() && sess.session == ctrl.snapshot.current_session;
+
+    let (raw_st, progress, urgent_msg) = match &item.target {
+        SearchTarget::Session { .. } => {
+            let st = session_highest_status(sess);
+            let osc = item
+                .preview_pane
+                .as_ref()
+                .and_then(|p| view.osc_by_hc.get(p.hc_id.as_str()).copied());
+            let prog = osc
+                .and_then(|o| o.progress)
+                .or_else(|| item.preview_pane.as_ref().and_then(|p| p.progress));
+            let msg = if matches!(st, "error" | "blocked") {
+                osc.map(|o| {
+                    if !o.msg.is_empty() {
+                        o.msg.as_str()
+                    } else {
+                        o.title.as_str()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            (st, prog, msg)
+        }
+        SearchTarget::Pane { pane, .. } => {
+            let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
+            let (st, prog) = match osc {
+                Some(o) => (o.state.as_str(), o.progress.or(pane.progress)),
+                None => (pane.state.as_str(), pane.progress),
+            };
+            (if T::is_program_status(st) { st } else { "" }, prog, None)
+        }
+        SearchTarget::Create(_) => unreachable!(),
     };
 
-    let host_extra_w = host_part
-        .as_ref()
-        .map_or(0, |(h, _, _)| T::display_width(h) + 1);
-    let used_before_sess = T::spans_width(&content) + host_extra_w;
-    let sess_budget = inner_w
-        .saturating_sub(used_before_sess + badge_w + 1)
-        .clamp(2, 22);
-    let sess_trunc = T::truncate(short_sess, sess_budget);
+    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
+    let mut left = vec![
+        if is_sel {
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
+        } else {
+            T::span_styled(" ", None, Some(bg), false)
+        },
+        T::span_styled(" ", None, Some(bg), false),
+    ];
+    push_session_attach_icon(&mut left, is_open, sess.hidden, is_sel, bg);
+
+    let right = build_state_right_spans(
+        raw_st,
+        progress,
+        is_tucked,
+        matches!(item.target, SearchTarget::Session { .. }) && is_current_session,
+        bg,
+        ctrl.anim_frame,
+    );
+    let right_w = T::spans_width(&right);
+
+    let (machine_opt, short_sess) = split_session_display(&sess.session);
     let sess_fg = if is_open || is_sel {
         T::TEXT
     } else if is_tucked {
@@ -225,205 +354,358 @@ fn draw_search_card(
         bg: Some(bg),
         base_bold,
     };
-    content.extend(
-        engine.highlight_host_and_session(
-            query,
-            host_part
-                .as_ref()
-                .map(|(h, fg, bold)| (h.as_str(), *fg, *bold)),
-            T::SURFACE2,
-            &sess_trunc,
-            hl(sess_fg, is_open || is_sel),
-        ),
-    );
 
-    // Detail tail: deep-pane ` › <icon> <pane label>  <cwd>` or session ` · <icon> <default pane>`.
-    let rem = inner_w.saturating_sub(T::spans_width(&content) + badge_w + 1);
+    let mut engine = ctrl.search_engine.borrow_mut();
     match &item.target {
-        SearchTarget::Pane { pane, .. } if rem >= 8 => {
-            let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-            let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
-            content.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
-            content.push(T::span_styled(
-                format!("{pi}{}", T::icon_gap(pi)),
-                Some(pc),
-                Some(bg),
-                false,
+        SearchTarget::Session { .. } => {
+            let sess_budget = tw
+                .saturating_sub(T::spans_width(&left) + right_w + 1)
+                .max(2);
+            let truncated = T::truncate(short_sess, sess_budget);
+            left.extend(engine.highlight_session_under_host(
+                query,
+                machine_opt.unwrap_or("local"),
+                &truncated,
+                hl(sess_fg, (is_open || is_sel) && !is_tucked),
             ));
-            let after_icon_rem = inner_w.saturating_sub(T::spans_width(&content) + badge_w + 1);
-            if after_icon_rem >= 3 {
-                let raw_label = format_pane_tile_label(pane, !is_local, after_icon_rem);
-                // Reserve space for short_cwd when query or width benefits and label doesn't already include it.
-                let cwd_src = osc
-                    .map(|o| o.cwd.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(pane.cwd.as_str());
-                let want_cwd = !cwd_src.is_empty() && after_icon_rem >= 24;
-                let short_cwd = if want_cwd {
-                    T::short_cwd(cwd_src, (after_icon_rem / 3).clamp(8, 20), !is_local)
-                } else {
-                    String::new()
-                };
-                let show_cwd = !short_cwd.is_empty() && !raw_label.contains(&short_cwd);
-                let cwd_reserve = if show_cwd {
-                    2 + T::display_width(&short_cwd)
-                } else {
-                    0
-                };
-                let lbl_budget = after_icon_rem.saturating_sub(cwd_reserve).max(3);
-                let lbl_trunc = T::truncate(&raw_label, lbl_budget);
-                let pane_fg = if is_sel { T::TEXT } else { T::SUB1 };
-                content.extend(engine.highlight_spans(
-                    query,
-                    &lbl_trunc,
-                    false,
-                    hl(pane_fg, is_sel),
-                ));
-                if show_cwd {
-                    let left_for_cwd =
-                        inner_w.saturating_sub(T::spans_width(&content) + badge_w + 1);
-                    if left_for_cwd >= 6 {
-                        content.push(T::span_styled("  ", None, Some(bg), false));
-                        let cwd_fit = T::truncate(&short_cwd, left_for_cwd - 2);
-                        content.extend(engine.highlight_spans(
-                            query,
-                            &cwd_fit,
-                            true,
-                            hl(T::OV1, false),
-                        ));
-                    }
+            if let Some(msg) = urgent_msg {
+                let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 4);
+                if rem >= 6 {
+                    let msg_col = if raw_st == "error" { T::RED } else { T::YELLOW };
+                    left.push(T::span_styled(" · ", Some(msg_col), Some(bg), false));
+                    left.push(T::span_styled(
+                        T::truncate(msg, rem),
+                        Some(msg_col),
+                        Some(bg),
+                        false,
+                    ));
                 }
             }
         }
-        SearchTarget::Session { .. } if rem >= 10 => {
-            if let Some(ref pane) = item.preview_pane {
+        SearchTarget::Pane { pane, .. } => {
+            let sess_budget = tw
+                .saturating_sub(T::spans_width(&left) + right_w + 1)
+                .clamp(2, 18);
+            let truncated = T::truncate(short_sess, sess_budget);
+            left.extend(engine.highlight_spans(query, &truncated, false, hl(sess_fg, true)));
+            let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+            if rem >= 8 {
                 let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
                 let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
-                content.push(T::span_styled(" · ", Some(T::SURFACE2), Some(bg), false));
-                content.push(T::span_styled(
+                left.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
+                left.push(T::span_styled(
                     format!("{pi}{}", T::icon_gap(pi)),
                     Some(pc),
                     Some(bg),
                     false,
                 ));
-                let after_icon_rem = inner_w.saturating_sub(T::spans_width(&content) + badge_w + 1);
-                if after_icon_rem >= 3 {
-                    let raw_label = format_pane_tile_label(pane, !is_local, after_icon_rem);
-                    let lbl_trunc = T::truncate(&raw_label, after_icon_rem);
-                    let sub_fg = if is_sel { T::SUB0 } else { T::OV1 };
-                    content.extend(engine.highlight_spans(
+                let label_budget = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+                if label_budget >= 3 {
+                    let raw_label =
+                        format_pane_tile_label(pane, machine_opt.is_some(), label_budget);
+                    let label = T::truncate(&raw_label, label_budget);
+                    left.extend(engine.highlight_spans(
                         query,
-                        &lbl_trunc,
+                        &label,
                         false,
-                        hl(sub_fg, false),
+                        hl(if is_sel { T::SUB1 } else { T::SUB0 }, false),
                     ));
-                }
-            } else if !sess.cwd.is_empty() {
-                content.push(T::span_styled(" · ", Some(T::SURFACE2), Some(bg), false));
-                let cwd_rem = inner_w.saturating_sub(T::spans_width(&content) + badge_w + 1);
-                if cwd_rem >= 4 {
-                    let short = T::short_cwd(&sess.cwd, cwd_rem, !is_local);
-                    content.extend(engine.highlight_spans(query, &short, true, hl(T::OV1, false)));
                 }
             }
         }
-        _ => {}
+        SearchTarget::Create(_) => unreachable!(),
     }
     drop(engine);
 
-    draw_rounded_card(buf, area, content, badge, bg);
-
+    let gap = tw.saturating_sub(T::spans_width(&left) + right_w);
+    if gap > 0 {
+        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+    }
+    left.extend(right);
+    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
     hit_map.search_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
     });
 }
 
+fn draw_footer(
+    buf: &mut Buffer,
+    area: Rect,
+    search: &SearchState,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
+    let ctrl = view.ctrl;
+    let tw = area.width as usize;
+    let (target_key, label_txt): (&str, String) = match &search.create_spec {
+        Some(CreateSpec { machine, name, .. }) => (
+            machine.as_deref().unwrap_or(MACHINE_LOCAL),
+            format!("create \"{name}\""),
+        ),
+        None => (
+            search.target_machine.as_str(),
+            "new random session".to_owned(),
+        ),
+    };
+
+    let (pill, pill_w) = build_host_target_pill(target_key, false, ctrl.hover.search_host_pill);
+    let label_fg = if ctrl.hover.search_footer_create {
+        T::GREEN
+    } else {
+        T::TEXT
+    };
+    let mut spans = vec![
+        T::span_styled(" + ", Some(T::GREEN), None, true),
+        T::span_styled(
+            T::truncate(&label_txt, tw.saturating_sub(pill_w + 5).max(4)),
+            Some(label_fg),
+            None,
+            ctrl.hover.search_footer_create,
+        ),
+    ];
+    let left_w = T::spans_width(&spans);
+    hit_map.search_footer_create = Some(Rect::new(
+        area.x,
+        area.y,
+        (left_w as u16).min(area.width),
+        1,
+    ));
+
+    let gap = tw.saturating_sub(left_w + pill_w + 1);
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    let pill_x = area.x + T::spans_width(&spans) as u16;
+    spans.extend(pill);
+    T::render_spans(buf, area.x, area.y, area.width, spans, None);
+    if pill_x < area.right() {
+        hit_map.search_host_pills.push(Hit {
+            rect: Rect::new(
+                pill_x,
+                area.y,
+                (pill_w as u16).min(area.right() - pill_x),
+                1,
+            ),
+            target: (),
+        });
+    }
+}
+
+/// Render the compact single-column `Alt+K` Session Switcher float (no side Peek pane).
 pub(super) fn render_search_pane(
     buf: &mut Buffer,
-    search_box: Rect,
+    area: Rect,
     search: &SearchState,
     view: &FrameView<'_>,
     hit_map: &mut HitMap,
 ) -> (usize, Option<(u16, u16)>) {
-    let inner = search_box.inner(Margin::new(1, 1));
-    hit_map.search_box = inner;
+    let ctrl = view.ctrl;
+    let body = area.inner(Margin::new(1, 1));
+    hit_map.search_box = body;
 
-    let input_h: u16 = if inner.height >= 7 {
-        3
+    let cur_machine = if ctrl.snapshot.current_session.is_empty() {
+        MACHINE_LOCAL
     } else {
-        1.min(inner.height)
+        split_session_display(&ctrl.snapshot.current_session)
+            .0
+            .unwrap_or(MACHINE_LOCAL)
     };
-    let list_y = inner.y + input_h;
-    let list_h = inner.bottom().saturating_sub(list_y) as usize;
-    let use_caps = list_h >= 3 && inner.width >= 8;
-    let (card_h, visible) = card_layout(list_h, use_caps);
 
-    let total = search.results.len();
-    let reveal = (search.reveal_selection && total > 0).then_some(search.sel_idx.min(total - 1));
-    let scroll = clamp_scroll(reveal, search.scroll, total, visible);
-    hit_map.search_max_scroll = total.saturating_sub(visible);
-    hit_map.search_page_step = visible.max(1);
-
-    let left_spans = vec![T::span_styled(T::ICON_SEARCH, Some(T::CYAN), None, true)];
-    let mut right_spans = Vec::new();
-    if total > 0 {
-        right_spans.push(T::span_fg(
-            format!("{}/{total}", search.sel_idx.min(total - 1) + 1),
-            T::SUB0,
-        ));
-    } else if !search.input.value().is_empty() {
-        right_spans.push(T::span_fg("0", T::OV0));
-    }
-    let scroll_hint = scroll_indicator_spans(scroll > 0, scroll + visible < total, true);
-    if !scroll_hint.is_empty() {
-        if !right_spans.is_empty() {
-            right_spans.push(Span::raw(" "));
+    // Build visual lines: machine headers + 1-row session/pane items + optional inline create row.
+    let mut lines: Vec<VisualLine<'_>> = Vec::with_capacity(search.results.len() + 4);
+    let mut last_host: Option<&str> = None;
+    let mut sel_line_idx: Option<usize> = None;
+    for (idx, item) in search.results.iter().enumerate() {
+        if item.is_create() {
+            if idx == search.sel_idx {
+                sel_line_idx = Some(lines.len());
+            }
+            lines.push(VisualLine::Item { abs_idx: idx, item });
+            continue;
         }
-        right_spans.extend(scroll_hint);
+        let m_key = entry_machine(&item.session_entry);
+        if last_host != Some(m_key) {
+            let label = if m_key.is_empty() { "local" } else { m_key };
+            lines.push(VisualLine::HostHeader {
+                machine_key: m_key,
+                label,
+                is_current: m_key == cur_machine,
+            });
+            last_host = Some(m_key);
+        }
+        if idx == search.sel_idx {
+            sel_line_idx = Some(lines.len());
+        }
+        lines.push(VisualLine::Item { abs_idx: idx, item });
     }
 
-    T::draw_glass_frame(buf, search_box, T::CYAN, left_spans, right_spans, None);
+    let show_footer = body.height >= 6;
+    let footer_rows: u16 = if show_footer { 2 } else { 0 };
+    let input_rows: u16 = if body.height >= 2 { 2 } else { 1 };
+    let list_y = body.y + input_rows;
+    let list_h = body.height.saturating_sub(input_rows + footer_rows) as usize;
 
-    let input_rect = Rect::new(inner.x, inner.y, inner.width, input_h);
-    let cursor_xy = render_input_bar(
+    let max_scroll = lines.len().saturating_sub(list_h);
+    let mut scroll = search.scroll.min(max_scroll);
+    if search.reveal_selection
+        && let Some(sel_line) = sel_line_idx
+        && list_h > 0
+    {
+        if sel_line < scroll {
+            scroll = sel_line;
+            if scroll > 0 && matches!(lines[scroll - 1], VisualLine::HostHeader { .. }) {
+                scroll -= 1;
+            }
+        } else if sel_line >= scroll + list_h {
+            scroll = sel_line + 1 - list_h;
+        }
+    }
+    scroll = scroll.min(max_scroll);
+    hit_map.search_max_scroll = max_scroll;
+    hit_map.search_page_step = list_h.saturating_sub(1).max(1);
+
+    // Top glass border: `ICON_SEARCH sessions` on left, `N/M` + clickable `👻 K` + scroll arrows on right.
+    let left_hdr = vec![
+        T::span_styled(T::ICON_SEARCH, Some(T::CYAN), None, true),
+        T::span_styled("sessions", Some(T::CYAN), None, true),
+    ];
+    let mut right_hdr = Vec::new();
+    let count_txt = if search.results.is_empty() {
+        "0".to_owned()
+    } else {
+        format!("{}/{}", search.sel_idx + 1, search.results.len())
+    };
+    right_hdr.push(T::span_fg(
+        count_txt,
+        if search.results.is_empty() {
+            T::OV0
+        } else {
+            T::SUB0
+        },
+    ));
+
+    let tucked = tucked_hidden_total(&ctrl.snapshot);
+    let show_hidden = ctrl.snapshot.show_hidden;
+    let mut ghost_offset_from_right_start = 0usize;
+    let mut ghost_w = 0usize;
+    if tucked > 0 || show_hidden {
+        right_hdr.push(Span::raw(" "));
+        ghost_offset_from_right_start = T::spans_width(&right_hdr);
+        let (col, bold) = if show_hidden {
+            (T::CYAN, true)
+        } else {
+            (T::OV0, false)
+        };
+        let ghost = T::span_styled(
+            format!("{}{}{}", T::ICON_GHOST, T::icon_gap(T::ICON_GHOST), tucked),
+            Some(col),
+            None,
+            bold,
+        );
+        ghost_w = T::display_width(ghost.content.as_ref());
+        right_hdr.push(ghost);
+    }
+    let scroll_hint = scroll_indicator_spans(scroll > 0, scroll < max_scroll, true);
+    if !scroll_hint.is_empty() {
+        right_hdr.push(Span::raw(" "));
+        right_hdr.extend(scroll_hint);
+    }
+    if ghost_w > 0 && area.width >= 4 {
+        let inner = (area.width - 2) as usize;
+        let lw = T::spans_width(&left_hdr);
+        let rw = T::spans_width(&right_hdr);
+        if inner >= 2 + lw + 1 + rw + 3 {
+            let rx = area.right() - 3 - rw as u16 + ghost_offset_from_right_start as u16;
+            hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
+        }
+    }
+
+    T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);
+
+    if body.is_empty() {
+        return (scroll, None);
+    }
+
+    let cursor_xy = render_compact_input_bar(
         buf,
-        input_rect,
-        search,
-        view.ctrl.hover.search_clear,
-        hit_map,
+        Rect::new(body.x, body.y, body.width, 1),
+        &search.input,
+        SEARCH_PLACEHOLDER,
+        ctrl.hover.search_clear,
+        &mut hit_map.search_clear,
     );
 
-    if list_h == 0 {
-        return (scroll, cursor_xy);
-    }
-
-    let query = search.input.value();
-    if search.results.is_empty() {
-        let hint_y = list_y + u16::from(use_caps);
-        let hint = if !query.is_empty() {
-            let max_q = (inner.width as usize).saturating_sub(22).max(4);
-            vec![
-                Span::raw("  "),
-                T::span_fg("No matches for ", T::OV1),
-                T::span_styled(T::truncate(query, max_q), Some(T::TEXT), None, true),
-            ]
+    if list_h > 0 {
+        if lines.is_empty() {
+            let msg = if search.input.value().trim().is_empty() {
+                "No sessions — type a name or press Alt+N"
+            } else {
+                "No matching sessions"
+            };
+            let msg_w = T::display_width(msg);
+            let pad = (body.width as usize).saturating_sub(msg_w) / 2;
+            T::render_spans(
+                buf,
+                body.x,
+                list_y + (list_h as u16) / 3,
+                body.width,
+                vec![Span::raw(" ".repeat(pad)), T::span_fg(msg, T::OV1)],
+                None,
+            );
         } else {
-            vec![Span::raw("  "), T::span_fg("No active sessions", T::OV1)]
-        };
-        T::render_spans(buf, inner.x, hint_y, inner.width, hint, None);
-        return (0, cursor_xy);
+            let query = search.input.value();
+            for (vi, line) in lines.iter().skip(scroll).take(list_h).enumerate() {
+                let row_rect = Rect::new(body.x, list_y + vi as u16, body.width, 1);
+                match line {
+                    VisualLine::HostHeader {
+                        machine_key,
+                        label,
+                        is_current,
+                    } => {
+                        draw_host_header(
+                            buf,
+                            row_rect,
+                            machine_key,
+                            label,
+                            *is_current,
+                            query,
+                            view,
+                        );
+                    }
+                    VisualLine::Item { abs_idx, item } => {
+                        draw_search_row(
+                            buf,
+                            row_rect,
+                            item,
+                            *abs_idx == search.sel_idx,
+                            search,
+                            view,
+                            hit_map,
+                        );
+                    }
+                }
+            }
+        }
     }
 
-    let ch = card_h as u16;
-    for (i, item) in search.results.iter().enumerate().skip(scroll).take(visible) {
-        let vis_slot = i - scroll;
-        let y = list_y + vis_slot as u16 * ch;
-        if y + ch > inner.bottom() {
-            break;
-        }
-        let card_rect = Rect::new(inner.x, y, inner.width, ch);
-        draw_search_card(buf, card_rect, item, i, search, view, hit_map);
+    if show_footer {
+        let div_y = body.bottom() - 2;
+        T::render_spans(
+            buf,
+            body.x,
+            div_y,
+            body.width,
+            vec![T::span_fg("─".repeat(body.width as usize), T::DIVIDER)],
+            None,
+        );
+        draw_footer(
+            buf,
+            Rect::new(body.x, body.bottom() - 1, body.width, 1),
+            search,
+            view,
+            hit_map,
+        );
     }
 
     (scroll, cursor_xy)

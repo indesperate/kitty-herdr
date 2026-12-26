@@ -12,23 +12,15 @@ where
 }
 
 pub const USER_VAR_HC_ACTION: &str = "hc_act";
-pub const HUB_VIEW_INBOX: &str = "inbox";
+pub const HUB_VIEW_ACTIVITY: &str = "activity";
 pub const HUB_VIEW_SESSIONS: &str = "sessions";
 pub const HUB_VIEW_SEARCH: &str = "search";
 
-pub fn normalize_left_pane(raw: &str) -> &'static str {
-    if raw == HUB_VIEW_SESSIONS {
-        HUB_VIEW_SESSIONS
-    } else {
-        HUB_VIEW_INBOX
-    }
-}
-
 pub fn normalize_hub_view(raw: &str) -> &'static str {
-    if raw == HUB_VIEW_SEARCH {
-        HUB_VIEW_SEARCH
-    } else {
-        normalize_left_pane(raw)
+    match raw {
+        HUB_VIEW_SEARCH => HUB_VIEW_SEARCH,
+        HUB_VIEW_ACTIVITY | "inbox" => HUB_VIEW_ACTIVITY,
+        _ => HUB_VIEW_SESSIONS,
     }
 }
 
@@ -97,9 +89,6 @@ pub enum RemoteFileAction {
 pub enum HubAction {
     Ready,
     Back,
-    SetView {
-        view: &'static str,
-    },
     Inspect {
         window_id: Option<i64>,
     },
@@ -120,6 +109,8 @@ pub enum HubAction {
     },
     Create {
         session: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open: bool,
     },
     Rename {
         session: String,
@@ -642,6 +633,7 @@ mod tests {
             id: Some(7),
             action: HubAction::Create {
                 session: "vps:dev".into(),
+                open: false,
             },
         });
         let b64 = &hub_osc["\x1b]1337;SetUserVar=hc_act=".len()..hub_osc.len() - 1];
@@ -649,6 +641,20 @@ mod tests {
         assert_eq!(
             decoded,
             json!({"id": 7, "action": "create", "session": "vps:dev"})
+        );
+
+        let open_osc = encode_hub_osc(&HubOutgoing {
+            id: None,
+            action: HubAction::Create {
+                session: "vps:dev".into(),
+                open: true,
+            },
+        });
+        let b64 = &open_osc["\x1b]1337;SetUserVar=hc_act=".len()..open_osc.len() - 1];
+        let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            json!({"action": "create", "session": "vps:dev", "open": true})
         );
     }
 
@@ -676,8 +682,9 @@ mod tests {
                 assert_eq!(s.view.as_deref(), Some("sessions"));
                 assert_eq!(normalize_hub_view("sessions"), HUB_VIEW_SESSIONS);
                 assert_eq!(normalize_hub_view("search"), HUB_VIEW_SEARCH);
-                assert_eq!(normalize_left_pane("search"), HUB_VIEW_INBOX);
-                assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_INBOX);
+                assert_eq!(normalize_hub_view("activity"), HUB_VIEW_ACTIVITY);
+                assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_ACTIVITY);
+                assert_eq!(normalize_hub_view("unknown"), HUB_VIEW_SESSIONS);
                 assert_eq!(s.snapshot.current_session, "s");
                 assert_eq!(s.snapshot.session_tabs["s"][0].panes, vec!["t1", "t2"]);
                 assert!(matches!(

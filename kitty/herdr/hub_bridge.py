@@ -472,11 +472,33 @@ class HubBridge:
             )
             return True
         if action == "create" and payload.get("session"):
-            sessions.create_session_async(
-                parse_session_spec(str(payload["session"])),
-                on_done=lambda _addr: self._finish_async_hub_action(hub_wid, req_id),
-                on_error=on_err,
-            )
+            key = parse_session_spec(str(payload["session"]))
+            if payload.get("open"):
+                self._hub.hide_all_floats()
+                self.sync_kitty_state()
+
+                def _open_created(_addr: str) -> None:
+                    if self._is_shutting_down():
+                        return
+                    sessions.open_session_async(
+                        key,
+                        on_done=lambda _os_wid: self.sync_kitty_state(),
+                        on_error=on_err,
+                    )
+
+                sessions.create_session_async(
+                    key,
+                    on_done=_open_created,
+                    on_error=on_err,
+                )
+            else:
+                sessions.create_session_async(
+                    key,
+                    on_done=lambda _addr: self._finish_async_hub_action(
+                        hub_wid, req_id
+                    ),
+                    on_error=on_err,
+                )
             return True
         if action == "rm" and payload.get("session"):
             sessions.delete_session_async(
