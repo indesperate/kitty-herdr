@@ -4,28 +4,11 @@ use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, text::Span};
 
-pub fn is_animated(state: &BarState) -> bool {
+pub(super) fn is_animated(state: &BarState) -> bool {
     state.errors > 0
         || state.working > 0
         || state.blocked > 0
         || state.tabs.iter().any(|t| T::is_pulsing_state(&t.status))
-}
-
-fn build_notice_pill(notice: &str, max_w: usize) -> Vec<Span<'static>> {
-    let cleaned = crate::protocol::collapse_ws(notice);
-    if cleaned.is_empty() || max_w < 4 {
-        return Vec::new();
-    }
-    let text = T::truncate(&cleaned, max_w.saturating_sub(2).max(1));
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let bg = T::blend(T::BLUE, 0.22);
-    vec![
-        T::pill_left(bg),
-        T::span_styled(text, Some(T::BLUE), Some(bg), true),
-        T::pill_right(bg),
-    ]
 }
 
 fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span<'static>> {
@@ -324,28 +307,19 @@ fn layout_bar(
         alerts.clear();
         alerts_w = 0;
     }
-    let notice_budget = right_budget.saturating_sub(alerts_w + usize::from(alerts_w > 0));
-    let notice = build_notice_pill(&state.status_notice, notice_budget.min(28));
-    let notice_w = T::spans_width(&notice);
-    let right_w = notice_w + alerts_w + usize::from(notice_w > 0 && alerts_w > 0);
-    let right_start = cols - 1 - right_w;
-    let end = right_start - if right_w > 0 { 2 } else { 0 };
+    let right_start = cols - 1 - alerts_w;
+    let end = right_start - if alerts_w > 0 { 2 } else { 0 };
     let center = center_strip(state, cols, end - line.col, hover, dragging, frame);
     line.append_centered(center, cols, end);
 
-    if notice_w > 0 {
-        line.pad_to(right_start);
-        line.spans.extend(notice);
-        line.col += notice_w;
-    }
     if alerts_w > 0 {
-        line.pad_to(cols - 1 - alerts_w);
+        line.pad_to(right_start);
         line.push(alerts, HitKind::Alerts, 0, false);
     }
     line
 }
 
-pub fn render_bar(
+pub(super) fn render_bar(
     buf: &mut Buffer,
     area: Rect,
     state: &BarState,
@@ -395,7 +369,6 @@ mod tests {
             working: 1,
             done: 2,
             hub_open: false,
-            status_notice: String::new(),
         }
     }
 
@@ -408,7 +381,6 @@ mod tests {
     #[test]
     fn crowded_strip_keeps_active_tab_and_hits_within_bounds() {
         let mut state = sample_bar_state();
-        state.status_notice = "Uploading 進行中".into();
         for id in 3..=36 {
             state.tabs.push(BarTab {
                 tab_id: id,
@@ -531,29 +503,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_status_notice_pill_next_to_alerts() {
-        let mut state = sample_bar_state();
-        state.status_notice = "↑ Sending file…".into();
-        let area = Rect::new(0, 0, 120, 1);
-        let mut buf = Buffer::empty(area);
-        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
-
-        let line = row_text(&buf, area);
-        assert!(line.contains("↑ Sending file…"), "bar line was: {line:?}");
-
-        let alerts_hit = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
-        let notice_col = (0..area.width)
-            .find(|&x| buf[(x, 0)].symbol() == "↑")
-            .expect("notice arrow rendered");
-        // Notice pill sits immediately to the left of the Alerts hit box, not inside it.
-        assert!(notice_col < alerts_hit.x0);
-        let notice_cell = &buf[(notice_col, 0)];
-        assert_eq!(notice_cell.fg, T::BLUE);
-        assert_eq!(notice_cell.bg, T::blend(T::BLUE, 0.22));
-        assert!(notice_cell.modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
     fn refined_pills_show_unseen_done_and_collapse_when_all_zero() {
         let mut state = BarState {
             session: "dev".into(),
@@ -578,7 +527,6 @@ mod tests {
             working: 0,
             done: 4,
             hub_open: false,
-            status_notice: String::new(),
         };
         let area = Rect::new(0, 0, 100, 1);
         let mut buf = Buffer::empty(area);
@@ -688,7 +636,6 @@ mod tests {
                 working,
                 done,
                 hub_open: false,
-                status_notice: String::new(),
             };
 
         // Done and idle stay calm (0 FPS); inactive done tab uses zero-width green top bar + green digit
@@ -892,7 +839,6 @@ mod tests {
             working: 2,
             done: 0,
             hub_open: false,
-            status_notice: String::new(),
         };
         let area = Rect::new(0, 0, 140, 1);
         let mut buf = Buffer::empty(area);
@@ -909,7 +855,7 @@ mod tests {
         // Tab 1: claude icon + unified 50% radial donut (replaces running wave in-place) + count "2" + 3l split map.
         let t1 = tab_text(1);
         assert!(
-            t1.contains(crate::icons::ICON_PROG_CLAUDE.trim()),
+            t1.contains(T::program_icon("claude").0.trim()),
             "t1 missing claude icon: {t1:?}"
         );
         assert!(
@@ -933,7 +879,7 @@ mod tests {
         // Tab 2: codex icon + blocked sonar beacon + 2h split map.
         let t2 = tab_text(2);
         assert!(
-            t2.contains(crate::icons::ICON_PROG_CODEX.trim()),
+            t2.contains(T::program_icon("codex").0.trim()),
             "t2 missing codex icon: {t2:?}"
         );
         assert!(
@@ -1069,14 +1015,14 @@ mod tests {
 
         let t1 = tab_text(1);
         assert!(
-            t1.contains(crate::icons::ICON_PROG_CLAUDE.trim()),
+            t1.contains(T::program_icon("claude").0.trim()),
             "t1: {t1:?}"
         );
         assert!(t1.contains("Fix push"), "t1: {t1:?}");
 
         let t2 = tab_text(2);
         assert!(
-            t2.contains(crate::icons::ICON_PROG_BTOP.trim()),
+            t2.contains(T::program_icon("btop").0.trim()),
             "t2: {t2:?}"
         );
         assert!(t2.contains("btop"), "t2: {t2:?}");
@@ -1087,14 +1033,14 @@ mod tests {
 
         let t3 = tab_text(3);
         assert!(
-            t3.contains(crate::icons::ICON_PROG_GIT.trim()),
+            t3.contains(T::program_icon("git").0.trim()),
             "t3: {t3:?}"
         );
         assert!(t3.contains("gitui"), "t3: {t3:?}");
 
         let t4 = tab_text(4);
         assert!(
-            t4.contains(crate::icons::ICON_PROG_CODEX.trim()),
+            t4.contains(T::program_icon("codex").0.trim()),
             "t4: {t4:?}"
         );
         assert!(t4.contains("ops"), "t4: {t4:?}");
@@ -1102,11 +1048,11 @@ mod tests {
 
         let t5 = tab_text(5);
         assert!(
-            t5.contains(crate::icons::ICON_PROG_FISH.trim()),
+            t5.contains(T::program_icon("fish").0.trim()),
             "t5: {t5:?}"
         );
         assert!(
-            !t5.contains(crate::icons::ICON_PROG_GO.trim()),
+            !t5.contains(T::program_icon("go").0.trim()),
             "t5 must not false-match Go: {t5:?}"
         );
         assert!(t5.contains("/srv/go"), "idle shell should show cwd: {t5:?}");
@@ -1120,7 +1066,7 @@ mod tests {
 
         let t7 = tab_text(7);
         assert!(
-            t7.contains(crate::icons::ICON_PROG_BTOP.trim()),
+            t7.contains(T::program_icon("btop").0.trim()),
             "t7: {t7:?}"
         );
         assert!(
@@ -1130,7 +1076,7 @@ mod tests {
 
         let t8 = tab_text(8);
         assert!(
-            t8.contains(crate::icons::ICON_PROG_FISH.trim()),
+            t8.contains(T::program_icon("fish").0.trim()),
             "t8: {t8:?}"
         );
         assert!(
@@ -1142,7 +1088,6 @@ mod tests {
     #[test]
     fn two_row_attached_tabs_render_caps_cyan_accent_rule_and_invariant_hits() {
         let mut st = sample_bar_state();
-        st.status_notice = "↑ Sending file…".into();
         st.tabs[0].title = "中文title".into();
         let cols = 120u16;
 
@@ -1213,10 +1158,6 @@ mod tests {
         assert!(
             row1_str.contains("中 文 title"),
             "CJK title missing on Row 1: {row1_str:?}"
-        );
-        assert!(
-            row1_str.contains("↑ Sending file…"),
-            "notice missing on Row 1: {row1_str:?}"
         );
 
         // Inactive tab 2 uses standard glass-rim caps (no CYAN top rail) and unified TILE_BG.

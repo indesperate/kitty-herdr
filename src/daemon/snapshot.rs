@@ -145,6 +145,7 @@ fn resolve_app(rid: &str, app_by_id: &HashMap<&str, &str>) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
 struct OscGroupCtx<'a> {
     key_prefix: &'a str,
     session: &'a str,
@@ -708,7 +709,7 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
     let mut working = 0usize;
     let mut done = 0usize;
 
-    for e in crate::protocol::primary_inbox_entries(&snapshot.entries) {
+    for e in crate::protocol::primary_osc_entries(&snapshot.entries) {
         match e.state.as_str() {
             "error" => errors += 1,
             "blocked" => blocked += 1,
@@ -723,7 +724,7 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
 /// Extract per-pane `[app, osc_title, cwd]` hints keyed by `hc_id` so Boss Top Bar
 /// never has to parse `snapshot_json` or scan `/proc`.
 pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String; 3]> {
-    let primary_osc = crate::protocol::primary_inbox_entries(&snapshot.entries);
+    let primary_osc = crate::protocol::primary_osc_entries(&snapshot.entries);
     let osc_hcs: HashSet<&str> = primary_osc
         .iter()
         .map(|e| e.hc_id.as_str())

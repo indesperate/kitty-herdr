@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 
 HOME = os.path.expanduser("~")
 HUB_VIEW_ACTIVITY = "activity"
-HUB_VIEW_INBOX = HUB_VIEW_ACTIVITY
 HUB_VIEW_SESSIONS = "sessions"
 HUB_VIEW_SEARCH = "search"
 
@@ -225,7 +224,7 @@ def addr_machine(address: str) -> str | None:
 def normalize_hub_view(raw: str | None) -> str:
     if raw == HUB_VIEW_SEARCH:
         return HUB_VIEW_SEARCH
-    if raw in (HUB_VIEW_ACTIVITY, "inbox"):
+    if raw == HUB_VIEW_ACTIVITY:
         return HUB_VIEW_ACTIVITY
     return HUB_VIEW_SESSIONS
 

@@ -54,45 +54,15 @@ pub fn transfer_percent(state: &TransferMessage) -> Option<i64> {
     }
 }
 
-fn truncate_left_path(path: &str, max_w: usize) -> String {
-    if max_w == 0 {
-        return String::new();
-    }
-    if T::display_width(path) <= max_w {
-        return path.to_owned();
-    }
-    if max_w <= 1 {
-        return "…".to_owned();
-    }
-    let budget = max_w - 1;
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for ch in path.chars().rev() {
-        let w = T::display_width(&ch.to_string());
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        kept.push(ch);
-    }
-    kept.reverse();
-    let mut out = String::with_capacity(kept.len() + 3);
-    out.push('…');
-    for ch in kept {
-        out.push(ch);
-    }
-    out
-}
-
 #[derive(Debug, Default)]
-pub struct TransferController {
-    pub state: TransferMessage,
-    pub hovered: bool,
-    pub cancel_hovered: bool,
-    pub pointer_hand: bool,
-    pub cancel_range: Option<(u16, u16)>,
-    pub dirty: bool,
-    pub anim_frame: usize,
+struct TransferController {
+    state: TransferMessage,
+    hovered: bool,
+    cancel_hovered: bool,
+    pointer_hand: bool,
+    cancel_range: Option<(u16, u16)>,
+    dirty: bool,
+    anim_frame: usize,
     pressed: Option<(MouseBtn, bool)>,
     outgoing: Vec<TransferAction>,
 }
@@ -219,12 +189,8 @@ fn build_header_spans(
     icon: &str,
     icon_col: Color,
     cancel_hovered: bool,
-) -> (Vec<Span<'static>>, Vec<Span<'static>>, bool) {
-    let route_tag = match state.route.as_str() {
-        "ssh" => Some(("SSH", T::CYAN)),
-        "hc" => Some(("hc", T::MAUVE)),
-        _ => None,
-    };
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let route_tag = T::route_badge(&state.route);
 
     let mut right = Vec::new();
     if let Some((tag, col)) = route_tag
@@ -239,7 +205,7 @@ fn build_header_spans(
     let right_reserve = right_w + 4;
     let left_budget = inner_w.saturating_sub(3 + right_reserve);
     if left_budget == 0 {
-        return (Vec::new(), right, true);
+        return (Vec::new(), right);
     }
 
     let mut left = Vec::new();
@@ -286,8 +252,7 @@ fn build_header_spans(
         }
     }
 
-    let has_right = inner_w >= (2 + T::spans_width(&left) + 1) + right_w + 3;
-    (left, right, has_right)
+    (left, right)
 }
 
 fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
@@ -457,7 +422,10 @@ fn build_body_spans(
                 } else {
                     let dest = collapse_ws(&state.dest);
                     if !dest.is_empty() {
-                        format!("→ {}", truncate_left_path(&dest, content_w.saturating_sub(2)))
+                        format!(
+                            "→ {}",
+                            T::truncate_left_path(&dest, content_w.saturating_sub(2))
+                        )
                     } else if state.phase == "downloading" {
                         "Downloading…".to_owned()
                     } else {
@@ -476,7 +444,7 @@ fn build_body_spans(
 }
 
 /// Render the 3-row floating transfer glass card and return the Row-0 clickable `×` range.
-pub fn render_transfer(
+fn render_transfer(
     buf: &mut Buffer,
     area: Rect,
     state: &TransferMessage,
@@ -514,8 +482,11 @@ pub fn render_transfer(
     };
     let inner_bg = hovered.then(|| T::blend(accent, 0.14));
     let inner_w = area.width.saturating_sub(2) as usize;
-    let (header_left, header_right, has_right) =
+    let (header_left, header_right) =
         build_header_spans(state, inner_w, &icon, icon_col, cancel_hovered);
+    let left_w = T::spans_width(&header_left);
+    let right_w = T::spans_width(&header_right);
+    let right_x = T::frame_header_right_x(area, left_w, right_w);
 
     T::draw_glass_frame(buf, area, border_col, header_left, header_right, inner_bg);
 
@@ -525,11 +496,10 @@ pub fn render_transfer(
     let body_spans = build_body_spans(state, content_w as usize, inner_bg, frame);
     T::render_spans(buf, content_x, body_y, content_w, body_spans, inner_bg);
 
-    has_right.then(|| {
-        // `×` is the last cell of `header_right`, placed at `area.right() - 4`.
-        let x0 = area.right().saturating_sub(5);
-        let x1 = area.right().saturating_sub(2);
-        (x0, x1)
+    right_x.map(|rx| {
+        // `×` is the last cell of `header_right` at `rx + right_w - 1`; pad by 1 cell on each side.
+        let x_col = rx + (right_w as u16).saturating_sub(1);
+        (x_col.saturating_sub(1), (x_col + 2).min(area.right()))
     })
 }
 
@@ -617,7 +587,6 @@ mod tests {
             files_done: 0,
             files_total: 1,
             message: String::new(),
-            duration_ms: 0,
         }
     }
 
@@ -723,7 +692,6 @@ mod tests {
         // Transition to done -> static color change (0 FPS immediately) and left-click dismisses.
         let mut done = sample_uploading();
         done.phase = "done".into();
-        done.duration_ms = 1200;
         ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Transfer(done))));
         assert!(!ctrl.is_animating(), "settled done state stays at 0 FPS");
 

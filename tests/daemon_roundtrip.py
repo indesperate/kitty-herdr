@@ -646,7 +646,9 @@ class MockHerdrCore:
         )
 
 
-def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
+def _verify_hub_consumes_snapshot_dcs(
+    activity_dcs: bytes, sessions_dcs: bytes
+) -> None:
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(
         slave_fd,
@@ -654,7 +656,7 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
         struct.pack("HHHH", 40, 120, 960, 800),
     )
     proc = subprocess.Popen(
-        [str(BIN), "hub", "--view", "inbox"],
+        [str(BIN), "hub", "--view", "activity"],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=subprocess.DEVNULL,
@@ -671,17 +673,30 @@ def _verify_hub_consumes_snapshot_dcs(dcs_bytes: bytes) -> None:
                 out.extend(os.read(master_fd, 65536))
         assert ready_needle in out, f"Hub never emitted ready OSC: {out!r}"
 
+        # 1. Compact Activity view renders the blocked OSC alert message.
         out.clear()
-        os.write(master_fd, dcs_bytes)
+        os.write(master_fd, activity_dcs)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             r, _, _ = select.select([master_fd], [], [], 0.05)
             if r:
                 out.extend(os.read(master_fd, 65536))
-            if b"Run cargo test?" in out and b"vps" in out:
+            if b"Run cargo test?" in out:
                 break
-        os.write(master_fd, b"q")
-        assert b"Run cargo test?" in out, f"Hub failed to render daemon snapshot: {out!r}"
+        assert b"Run cargo test?" in out, (
+            f"Hub failed to render daemon activity snapshot: {out!r}"
+        )
+
+        # 2. Switching live to Full Hub `sessions` view renders the `vps` Host Bar.
+        out.clear()
+        os.write(master_fd, sessions_dcs)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master_fd], [], [], 0.05)
+            if r:
+                out.extend(os.read(master_fd, 65536))
+            if b"vps" in out:
+                break
         assert b"vps" in out, f"Hub failed to render machine rail: {out!r}"
     finally:
         proc.terminate()
@@ -1041,10 +1056,19 @@ def main() -> None:
             assert osc_t1["status_since_ms"] == 1700001000000
             assert osc_t1["unseen"] is True
 
-            dcs = encode_hub_snapshot_dcs(
-                snap_res["snapshot_json"], shown=True, view="inbox", current_session="dev"
+            activity_dcs = encode_hub_snapshot_dcs(
+                snap_res["snapshot_json"],
+                shown=True,
+                view="activity",
+                current_session="dev",
             )
-            _verify_hub_consumes_snapshot_dcs(dcs)
+            sessions_dcs = encode_hub_snapshot_dcs(
+                snap_res["snapshot_json"],
+                shown=True,
+                view="sessions",
+                current_session="dev",
+            )
+            _verify_hub_consumes_snapshot_dcs(activity_dcs, sessions_dcs)
 
             # 5. Attention events (blocked/error/done + (state, status_since_ms) dedupe),
             #    next_attention priority (blocked > error > done, newest first, exclude_addr),

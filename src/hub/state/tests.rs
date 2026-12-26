@@ -1788,3 +1788,133 @@ fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
     assert!(act.handle_mouse_move(a1.x + 4, a1.y));
     assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
 }
+
+#[test]
+fn full_hub_session_right_click_peeks_default_pane_and_wheel_clears_last_mouse_pos() {
+    let mut panes = HashMap::new();
+    panes.insert(
+        "dev".into(),
+        vec![
+            StatusEntry {
+                key: "pane:t1".into(),
+                section: "pane".into(),
+                state: "open".into(),
+                title: "fish".into(),
+                session: "dev".into(),
+                window_id: Some(10),
+                hc_id: "t1".into(),
+                ..Default::default()
+            },
+            StatusEntry {
+                key: "pane:t2".into(),
+                section: "pane".into(),
+                state: "blocked".into(),
+                app: "claude".into(),
+                session: "dev".into(),
+                window_id: Some(11),
+                hc_id: "t2".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let mut entries = vec![
+        StatusEntry {
+            key: "sess:dev".into(),
+            section: "session".into(),
+            state: "open".into(),
+            session: "dev".into(),
+            window_id: Some(10),
+            status_counts: vec![("blocked".into(), 1)],
+            ..Default::default()
+        },
+        StatusEntry {
+            key: "osc:t2".into(),
+            section: "osc".into(),
+            state: "blocked".into(),
+            app: "claude".into(),
+            session: "dev".into(),
+            window_id: Some(11),
+            hc_id: "t2".into(),
+            ..Default::default()
+        },
+    ];
+    for i in 0..8 {
+        entries.push(StatusEntry {
+            key: format!("sess:extra-{i}"),
+            section: "session".into(),
+            state: "detached".into(),
+            session: format!("extra-{i}"),
+            ..Default::default()
+        });
+    }
+    let snap = SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries,
+            session_panes: panes,
+            machines: vec![("".into(), "connected".into())],
+            ..Default::default()
+        },
+        shown: true,
+        view: Some("sessions".into()),
+    };
+
+    let mut ctrl = HubController::new("sessions");
+    ctrl.apply_snapshot(snap);
+    render_and_commit(&mut ctrl, 120, 14);
+
+    // Right-clicking the `dev` Session card Peeks its highest-priority pane (`t2`).
+    let dev_rect = ctrl
+        .hit_map
+        .left_rows
+        .iter()
+        .find(|h| h.target == "sess:dev")
+        .unwrap()
+        .rect;
+    assert!(!ctrl.handle_click(dev_rect.x + 2, dev_rect.y + 1, true));
+    assert!(ctrl.take_actions().iter().any(|o| matches!(
+        &o.action,
+        HubAction::Peek { hc_id } if hc_id == "t2"
+    )));
+
+    // Hovering at a cell, then wheel-scrolling the Sessions list clears `last_mouse_pos`
+    // so re-reporting the same cell re-evaluates hover over the newly scrolled-in row.
+    let hx = dev_rect.x + 2;
+    let hy = dev_rect.y + 1;
+    let _ = ctrl.handle_mouse_move(hx, hy);
+    assert_eq!(ctrl.last_mouse_pos, Some((hx, hy)));
+    assert!(ctrl.handle_mouse_wheel(hx, hy, false));
+    assert_eq!(ctrl.last_mouse_pos, None);
+    render_and_commit(&mut ctrl, 120, 14);
+    assert!(ctrl.handle_mouse_move(hx, hy));
+    assert_ne!(ctrl.hover.left, "sess:dev");
+
+    // Tucked-hidden `working` OSC entries must not force 30 FPS animations when show_hidden is false.
+    let tucked_snap = StatusSnapshot {
+        entries: vec![
+            StatusEntry {
+                key: "sess:bg".into(),
+                section: "session".into(),
+                state: "detached".into(),
+                session: "bg".into(),
+                hidden: true,
+                status_counts: vec![("working".into(), 1)],
+                ..Default::default()
+            },
+            StatusEntry {
+                key: "osc:bg1".into(),
+                section: "osc".into(),
+                state: "working".into(),
+                app: "cargo".into(),
+                session: "bg".into(),
+                hc_id: "bg1".into(),
+                ..Default::default()
+            },
+        ],
+        show_hidden: false,
+        ..Default::default()
+    };
+    assert!(!crate::hub::model::has_animated_entries(&tucked_snap));
+    let mut tucked_shown = tucked_snap;
+    tucked_shown.show_hidden = true;
+    assert!(crate::hub::model::has_animated_entries(&tucked_shown));
+}

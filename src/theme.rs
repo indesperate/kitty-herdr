@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 pub const ANIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
@@ -114,7 +115,7 @@ pub fn span_full(
     Span::styled(text.into(), mk_style(fg, bg, bold, ul_color))
 }
 
-pub fn is_glyph_protocol_cp(c: char) -> bool {
+fn is_glyph_protocol_cp(c: char) -> bool {
     matches!(c as u32, 0x100000..=0x1003FF)
 }
 
@@ -128,7 +129,7 @@ pub fn is_vg_wide_icon(c: char) -> bool {
 }
 
 /// 2-cell cap-height vector icon + color for attached (`open`) vs. detached state.
-pub fn attach_icon(is_open: bool) -> (&'static str, Color) {
+fn attach_icon(is_open: bool) -> (&'static str, Color) {
     if is_open {
         (ICON_ATTACHED, GREEN)
     } else {
@@ -253,6 +254,47 @@ pub fn truncate(text: &str, max_cols: usize) -> String {
     }
     let trimmed = safe_rstrip(&safe[..cut_byte]);
     format!("{trimmed}…")
+}
+
+/// Left-truncate a path/string to at most `max_cols` display cells using whole Unicode graphemes,
+/// prefixing `"…"` when clipped so the trailing path components stay visible.
+pub fn truncate_left_path(path: &str, max_cols: usize) -> String {
+    if max_cols == 0 || path.is_empty() {
+        return String::new();
+    }
+    if display_width(path) <= max_cols {
+        return path.to_owned();
+    }
+    if max_cols <= 1 {
+        return "…".to_owned();
+    }
+    let budget = max_cols - 1;
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for g in path.graphemes(true).rev() {
+        let w = display_width(g);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        kept.push(g);
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(kept.iter().map(|g| g.len()).sum::<usize>() + 3);
+    out.push('…');
+    for g in kept {
+        out.push_str(g);
+    }
+    out
+}
+
+/// Compact transport route pill label + accent color shared by Transfer and RemoteFile floats.
+pub fn route_badge(route: &str) -> Option<(&'static str, Color)> {
+    match route {
+        "ssh" => Some(("SSH", CYAN)),
+        "hc" => Some(("hc", MAUVE)),
+        _ => None,
+    }
 }
 
 /// Render a list of styled spans into `buf` at `(x, y)` clipped to `width`,
@@ -472,9 +514,24 @@ fn build_frame_rule(
     rule
 }
 
+/// Compute the starting column of `header_right` inside a `draw_glass_frame*` top border,
+/// matching `build_frame_rule` so hitboxes and rendered border rules share one source of truth.
+pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option<u16> {
+    if rect.width < 3 || right_w == 0 {
+        return None;
+    }
+    let inner = rect.width.saturating_sub(2) as usize;
+    let has_left = left_w > 0 && inner >= left_w + 3;
+    let left_need = if has_left { 2 + left_w + 1 } else { 0 };
+    if inner < left_need + right_w + 3 {
+        return None;
+    }
+    Some(rect.right().saturating_sub(3 + right_w as u16))
+}
+
 /// Build the bottom border row of a precision glass frame with an optional sub-cell hairline
 /// countdown bar (`remaining_frac` in `0.0..=1.0`, rendered via `VG_TOAST_BAR_BASE..+8`).
-pub fn frame_bottom_countdown_row(
+fn frame_bottom_countdown_row(
     inner: usize,
     border_col: Color,
     remaining_frac: Option<f64>,
@@ -636,7 +693,7 @@ pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
 }
 
 /// Smooth 0.0..=1.0 cosine breathing wave for 30 FPS continuous animations.
-pub fn pulse_wave(frame: usize, period: usize) -> f64 {
+fn pulse_wave(frame: usize, period: usize) -> f64 {
     let p = period.max(2) as f64;
     let phase = (frame % period.max(2)) as f64 / p;
     0.5 - 0.5 * (phase * std::f64::consts::TAU).cos()
@@ -681,7 +738,7 @@ pub fn donut_glyph(progress: i64) -> String {
 }
 
 /// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (`None` for single-pane tabs).
-pub fn split_map_char(kind: &str) -> Option<char> {
+fn split_map_char(kind: &str) -> Option<char> {
     match kind {
         "2h" => Some(VG_SPLIT_2H),
         "2v" => Some(VG_SPLIT_2V),
@@ -857,7 +914,7 @@ pub fn status_card_bg(state: &str, frame: usize) -> Color {
     })
 }
 
-/// Card/row background for Hub Sessions, Inbox, and Pane tiles (`TILE_BG` resting surface).
+/// Card/row background for Hub Sessions, Activity, and Pane tiles (`TILE_BG` resting surface).
 pub fn surface_bg(
     state: &str,
     frame: usize,
@@ -898,7 +955,7 @@ pub fn surface_bg(
     TILE_BG
 }
 
-/// Exclusive flush col-0 cursor rail color and bold flag for Hub cards & tiles (Sessions, Inbox, Panes).
+/// Exclusive flush col-0 cursor rail color and bold flag for Hub cards & tiles (Sessions, Activity, Panes).
 /// Only the selected card renders a col-0 rail (`CYAN` when focused, `OV1` when unfocused),
 /// keeping cursor selection unambiguous next to pulsing warning/error cards.
 pub fn card_rail_color(is_sel: bool, section_focused: bool) -> Option<(Color, bool)> {

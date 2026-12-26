@@ -27,6 +27,7 @@ from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
 from .toast import ToastController
+from .transfer_float import TransferFloatManager
 from .transport import DaemonTransport
 from .windows import WindowRegistry
 
@@ -72,10 +73,17 @@ class HerdrEngine:
             self.client,
             on_window_bound=self._on_window_bound,
         )
+        self._transfers = TransferFloatManager(
+            self.windows,
+            self.hub,
+            self.client,
+            is_shutting_down=lambda: self._shutting_down,
+        )
         self._remote_file = RemoteFileController(
             self.windows,
             self.hub,
             self.client,
+            transfers=self._transfers,
             is_shutting_down=lambda: self._shutting_down,
         )
         self.windows.set_open_url_handler(self._remote_file.handle_open_url)
@@ -114,7 +122,7 @@ class HerdrEngine:
             self.windows,
             self.hub,
             self.client,
-            set_status_notice=self._bar_bridge.set_status_notice,
+            transfers=self._transfers,
             is_shutting_down=lambda: self._shutting_down,
         )
         self.windows.set_drop_handler(self._drop.handle_window_drop)
@@ -141,14 +149,10 @@ class HerdrEngine:
             on_ui_dirty=self._on_ui_dirty,
             on_hub_snapshot=self._hub_bridge.on_daemon_snapshot,
             on_bar_meta=self._bar_bridge.on_daemon_bar_meta,
-            on_transfer_progress=self._on_transfer_progress,
+            on_transfer_progress=self._transfers.on_transfer_progress,
         )
 
     # --- Internal wiring callbacks ---
-
-    def _on_transfer_progress(self, msg: dict[str, Any]) -> None:
-        self._drop.on_transfer_progress(msg)
-        self._remote_file.on_transfer_progress(msg)
 
     def _schedule_bar_push(self, tm: Any) -> None:
         self._bar_bridge.schedule_push(tm)
@@ -188,6 +192,7 @@ class HerdrEngine:
         view: str | None = None,
         source_window_id: int | None = None,
     ) -> None:
+        self._remote_file.close_all_prompts()
         self._toast.hide_all()
         self._hub_bridge.toggle_hub(
             toggle=toggle, view=view, source_window_id=source_window_id
@@ -200,6 +205,7 @@ class HerdrEngine:
     ) -> None:
         if self._shutting_down:
             return
+        self._remote_file.close_all_prompts()
         self._toast.hide_all()
         self.hub.hide_all_floats()
         self.windows.flush_pending_tags()
@@ -423,8 +429,7 @@ class HerdrEngine:
         elif is_remote_file:
             self._remote_file.handle_remote_file_osc(window, payload)
         elif is_transfer:
-            if not self._remote_file.handle_transfer_osc(window, payload):
-                self._drop.handle_transfer_osc(window, payload)
+            self._transfers.handle_transfer_osc(window, payload)
         else:
             self._hub_bridge.handle_hub_osc(window, payload)
 
@@ -441,14 +446,13 @@ class HerdrEngine:
             self._remote_file.on_remote_file_float_closed(int(window.id))
             return
         if self.hub.is_transfer_window(window):
-            self._drop.on_transfer_float_closed(int(window.id))
-            self._remote_file.on_transfer_float_closed(int(window.id))
+            self._transfers.on_transfer_float_closed(int(window.id))
             return
         if self.hub.is_peek_window(window):
             self.hub.restore_hub_float_spec(int(window.os_window_id))
             return
         wid = int(window.id)
-        self._drop.on_target_window_closed(wid)
+        self._transfers.on_target_window_closed(wid)
         self._remote_file.on_target_window_closed(wid)
         win_key, hc_id = self.windows.ensure_bound(window)
         self.windows.forget_window(wid)
@@ -543,6 +547,7 @@ class HerdrEngine:
         self._shutting_down = True
         self._remote_file.shutdown()
         self._drop.shutdown()
+        self._transfers.shutdown()
         self._toast.shutdown()
         self.windows.shutdown()
         self._recovery.shutdown()

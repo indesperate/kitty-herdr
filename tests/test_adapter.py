@@ -105,10 +105,9 @@ class PasteTests(unittest.TestCase):
             windows,
             hub,
             client,
-            set_status_notice=Mock(),
             is_shutting_down=lambda: False,
         )
-        with patch("herdr.drop.schedule_kitty_timer", return_value=None):
+        with patch("herdr.transfer_float.schedule_kitty_timer", return_value=None):
             controller.handle_window_drop(
                 win, {"text/uri-list": b"file:///tmp/source.png"}, Mock()
             )
@@ -120,6 +119,57 @@ class PasteTests(unittest.TestCase):
         reply = call_kwargs["on_reply"]
         reply({"paths": ["/remote/it's here.png"], "refused": []})
         win.paste_text.assert_called_once_with("'/remote/it'\\''s here.png' ")
+
+    def test_clipboard_hook_delegates_when_paste_events_enabled(self) -> None:
+        orig_paste = Mock()
+        clipboard = Mock()
+        clipboard.get_available_mime_types_for_paste.return_value = ("image/png",)
+        win = SimpleNamespace(
+            id=5,
+            os_window_id=7,
+            destroyed=False,
+            screen=SimpleNamespace(paste_events=True),
+        )
+        windows, hub, client = Mock(), Mock(), Mock()
+        windows.boss = SimpleNamespace(
+            paste_from_clipboard=orig_paste,
+            window_for_dispatch=win,
+            active_window=win,
+            clipboard=clipboard,
+        )
+        hub.is_float_window.return_value = False
+
+        controller = RemoteDropController(
+            windows, hub, client, is_shutting_down=lambda: False
+        )
+        controller.install_clipboard_hook()
+        windows.boss.paste_from_clipboard()
+
+        orig_paste.assert_called_once()
+        clipboard.get_available_mime_types_for_paste.assert_not_called()
+
+    def test_local_clipboard_image_registers_atexit_unlink(self) -> None:
+        unlink_mock = Mock()
+        win = SimpleNamespace(id=5, os_window_id=7, paste_text=Mock())
+        windows, hub, client = Mock(), Mock(), Mock()
+        windows.boss = SimpleNamespace(
+            atexit=SimpleNamespace(unlink=unlink_mock),
+            show_error=Mock(),
+        )
+        windows.ensure_bound.return_value = (None, None)
+        hub.is_float_window.return_value = False
+
+        controller = RemoteDropController(
+            windows, hub, client, is_shutting_down=lambda: False
+        )
+        with patch(
+            "herdr.drop._write_temp_image", return_value="/tmp/herdr-drop-local.png"
+        ):
+            controller.handle_window_drop(win, {"image/png": b"\x89PNGdata"}, Mock())
+
+        unlink_mock.assert_called_once_with("/tmp/herdr-drop-local.png")
+        win.paste_text.assert_called_once_with("/tmp/herdr-drop-local.png ")
+        client.put_files_async.assert_not_called()
 
     def test_transfer_float_positions_under_cursor_and_flips_near_bottom(self) -> None:
         from herdr.hub.manager import compute_transfer_float_spec
@@ -180,14 +230,15 @@ class PasteTests(unittest.TestCase):
             client,
             is_shutting_down=lambda: False,
         )
+        transfers = controller.transfers
 
         # 1. Small file (<= 1 MiB) stays silent before 0.5s timer and finishes with zero float spawn.
         client.put_files_async.return_value = 20
-        with patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer):
+        with patch("herdr.transfer_float.schedule_kitty_timer", side_effect=_fake_timer):
             controller.handle_window_drop(
                 win, {"text/uri-list": b"file:///tmp/tiny.txt"}, Mock()
             )
-            controller.on_transfer_progress(
+            transfers.on_transfer_progress(
                 {
                     "req_id": 20,
                     "phase": "uploading",
@@ -206,7 +257,7 @@ class PasteTests(unittest.TestCase):
         # 2. Clipboard image sends stage_only=True, cwd=None, unlink_after=True and stays silent.
         client.put_files_async.return_value = 22
         with (
-            patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer),
+            patch("herdr.transfer_float.schedule_kitty_timer", side_effect=_fake_timer),
             patch("herdr.drop._write_temp_image", return_value="/tmp/herdr-drop-1.png"),
         ):
             controller.handle_window_drop(win, {"image/png": b"\x89PNGdata"}, Mock())
@@ -214,7 +265,7 @@ class PasteTests(unittest.TestCase):
             self.assertIsNone(img_kwargs["cwd"])
             self.assertTrue(img_kwargs["stage_only"])
             self.assertTrue(img_kwargs["unlink_after"])
-            controller.on_transfer_progress(
+            transfers.on_transfer_progress(
                 {
                     "req_id": 22,
                     "phase": "uploading",
@@ -230,11 +281,11 @@ class PasteTests(unittest.TestCase):
         # 3. Large real file (> 1 MiB) opens transfer float immediately, pushes DCS on ready, and supports cancel.
         client.put_files_async.return_value = 21
         timers.clear()
-        with patch("herdr.drop.schedule_kitty_timer", side_effect=_fake_timer):
+        with patch("herdr.transfer_float.schedule_kitty_timer", side_effect=_fake_timer):
             controller.handle_window_drop(
                 win, {"text/uri-list": b"file:///tmp/big.tar.gz"}, Mock()
             )
-            controller.on_transfer_progress(
+            transfers.on_transfer_progress(
                 {
                     "req_id": 21,
                     "phase": "uploading",
@@ -247,18 +298,20 @@ class PasteTests(unittest.TestCase):
                 }
             )
             hub.open_transfer_float_for_window.assert_called_once_with(win, 21)
-            controller.handle_transfer_osc(float_win, {"action": "transfer_ready"})
+            transfers.handle_transfer_osc(float_win, {"action": "transfer_ready"})
             self.assertTrue(windows.boss.child_monitor.needs_write.called)
+            sent_dcs = windows.boss.child_monitor.needs_write.call_args.args[1]
+            self.assertNotIn(b'"duration_ms"', sent_dcs)
 
             # Clicking `×` cancels daemon transfer and arms auto-close timer.
-            controller.handle_transfer_osc(
+            transfers.handle_transfer_osc(
                 float_win, {"action": "cancel_transfer", "req_id": 21}
             )
             client.transport.cancel.assert_called_with(21)
             # Trigger auto-close timer -> closes float cleanly.
             self.assertTrue(timers)
             timers[-1][1]()
-            hub.close_transfer_float.assert_called_once_with(float_win)
+            hub.close_pane_float.assert_called_once_with(float_win)
 
 
 class PreviewTests(unittest.TestCase):
@@ -593,6 +646,7 @@ class PreviewTests(unittest.TestCase):
             os_window_map={7: tm},
             all_tab_managers=[tm],
             focus_os_window=Mock(),
+            set_active_window=Mock(),
             mark_window_for_close=Mock(),
         )
         hub = HubWindowManager(boss)
@@ -620,6 +674,7 @@ class PreviewTests(unittest.TestCase):
         ):
             win = hub.open_peek_in_tm(tm, "t1")
             self.assertIs(win, peek_win)
+            self.assertTrue(getattr(peek_win, "is_kitty_popup", False))
             tab.set_float_hidden.assert_not_called()
             self.assertIn(
                 "--type=overlay", fake_launch.parse_launch_args.call_args.args[0]
@@ -639,7 +694,7 @@ class PreviewTests(unittest.TestCase):
 
             # Opening & closing Peek from compact `search` or `activity` restores _PALETTE_FLOAT_SPEC!
             for compact_view in ("search", "activity"):
-                hub.set_view_for_os_window(7, compact_view)
+                hub.show_in_tm(tm, view=compact_view)
                 hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
                 tab.set_float_spec.reset_mock()
                 engine.on_close(peek_win, {})
@@ -647,12 +702,13 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(restored_compact.raw, _PALETTE_FLOAT_SPEC)
                 self.assertFalse(restored_compact.hidden)
 
-            hub.set_view_for_os_window(7, "sessions")
+            hub.show_in_tm(tm, view="sessions")
 
             # Hiding Hub while a Peek overlay is mounted closes the Peek overlay and restores _FLOAT_SPEC.
             hub_grp.append(peek_win)
             hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
             tab.set_float_spec.reset_mock()
+            tab.set_float_hidden.reset_mock()
             self.assertTrue(hub.hide_in_os_window(7))
             boss.mark_window_for_close.assert_called_once_with(peek_win)
             self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _FLOAT_SPEC)
@@ -667,13 +723,84 @@ class PreviewTests(unittest.TestCase):
             self.assertTrue(restored_hidden.hidden)
 
             # Forgetting an OS window prunes its stored Hub view state back to default `sessions`.
-            hub.set_view_for_os_window(7, "search")
+            hub.show_in_tm(tm, view="search")
             self.assertEqual(hub.view_for_os_window(7), "search")
             registry = WindowRegistry(boss, hub, Mock())
             registry.note_last_session_os_window(7)
             registry.forget_os_window(7)
             self.assertIsNone(registry.last_session_os_wid)
             self.assertEqual(hub.view_for_os_window(7), "sessions")
+
+    def test_hub_window_manager_marks_internal_ui_windows_as_popups(self) -> None:
+        import importlib
+
+        from herdr.hub.manager import HubWindowManager
+
+        launched: list[SimpleNamespace] = []
+
+        def _fake_launch(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            win = SimpleNamespace(
+                id=100 + len(launched),
+                os_window_id=7,
+                effective_border=lambda: 1,
+                user_vars={},
+            )
+            launched.append(win)
+            return win
+
+        tab = SimpleNamespace(relayout=Mock())
+        target_win = SimpleNamespace(
+            id=10,
+            os_window_id=7,
+            destroyed=False,
+            tabref=lambda: tab,
+            screen=SimpleNamespace(
+                columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2)
+            ),
+        )
+        tm = SimpleNamespace(
+            os_window_id=7,
+            tabs=[tab],
+            active_tab=tab,
+            os_window_docks=[],
+            os_window_floats=[],
+        )
+        boss = SimpleNamespace(
+            os_window_map={7: tm},
+            all_tab_managers=[tm],
+            focus_os_window=Mock(),
+        )
+        hub = HubWindowManager(boss)
+        fake_launch = SimpleNamespace(
+            parse_launch_args=Mock(return_value=("opts", [])),
+            launch=Mock(side_effect=_fake_launch),
+        )
+        real_import = importlib.import_module
+
+        def _fake_import(name: str, package: str | None = None) -> Any:
+            if name == "kitty.launch":
+                return fake_launch
+            return real_import(name, package)
+
+        with (
+            patch("herdr.hub.manager.find_ui_binary", return_value="kitty-herdr"),
+            patch(
+                "herdr.hub.manager.importlib.import_module", side_effect=_fake_import
+            ),
+        ):
+            bar_win = hub.ensure_bar_in_tm(tm)
+            toast_win = hub.ensure_toast_in_tm(tm)
+            hub_win, _ = hub.show_in_tm(tm, view="sessions")
+            transfer_win = hub.open_transfer_float_for_window(target_win, 1)
+            rf_win = hub.open_remote_file_float_for_window(target_win, 2)
+
+        for ui_win in (bar_win, toast_win, hub_win, transfer_win, rf_win):
+            self.assertIsNotNone(ui_win)
+            self.assertTrue(getattr(ui_win, "is_kitty_popup", False))
+
+        # Frozen objects without writable attributes are safely tolerated.
+        frozen = object()
+        self.assertIs(hub._mark_internal_popup(frozen), frozen)
 
 
 def bar_window(wid: int, title: str, record: Any = None) -> Any:
@@ -1321,8 +1448,10 @@ class RemoteFileControllerTests(unittest.TestCase):
                     return len(timers)
 
                 with (
-                    patch("herdr.remote_file.schedule_kitty_timer", side_effect=_sched),
-                    patch("herdr.remote_file.cancel_kitty_timer"),
+                    patch(
+                        "herdr.transfer_float.schedule_kitty_timer", side_effect=_sched
+                    ),
+                    patch("herdr.transfer_float.cancel_kitty_timer"),
                 ):
                     # 1. Click relative file URL -> opens prompt float at click cell (12, 8) + probes.
                     handled = ctrl.handle_open_url(
@@ -1335,8 +1464,10 @@ class RemoteFileControllerTests(unittest.TestCase):
                     self.assertEqual(stat_cbs["machine"], "vps")
                     self.assertEqual(stat_cbs["path"], "/srv/work/report.pdf")
 
-                    # Float becomes ready & stat arrives -> DCS pushed with probed file metadata.
-                    ctrl.handle_remote_file_osc(prompt_win, {"action": "remote_file_ready"})
+                    # Float becomes ready & stat arrives -> DCS pushed with probed file metadata (no hostname).
+                    ctrl.handle_remote_file_osc(
+                        prompt_win, {"action": "remote_file_ready"}
+                    )
                     stat_cbs["on_reply"](
                         {
                             "kind": "file",
@@ -1346,15 +1477,15 @@ class RemoteFileControllerTests(unittest.TestCase):
                             "refusal": "",
                         }
                     )
-                    self.assertTrue(
-                        any(b'"kind":"file"' in data for wid, data in written if wid == 501)
-                    )
+                    prompt_writes = [data for wid, data in written if wid == 501]
+                    self.assertTrue(any(b'"kind":"file"' in data for data in prompt_writes))
+                    self.assertTrue(all(b'"hostname"' not in data for data in prompt_writes))
 
                     # Choosing Open closes prompt, restores focus, starts get_file(open_temp=True).
                     ctrl.handle_remote_file_osc(
                         prompt_win, {"action": "remote_file_open", "req_id": 1}
                     )
-                    hub.close_remote_file_float.assert_called_once_with(prompt_win)
+                    hub.close_pane_float.assert_called_once_with(prompt_win)
                     boss.set_active_window.assert_called_with(
                         50, switch_os_window_if_needed=False
                     )
@@ -1386,7 +1517,9 @@ class RemoteFileControllerTests(unittest.TestCase):
                     ctrl.handle_open_url(
                         boss, target_win, "file://vps.lan/srv/work/logs", 1
                     )
-                    ctrl.handle_remote_file_osc(prompt_win, {"action": "remote_file_ready"})
+                    ctrl.handle_remote_file_osc(
+                        prompt_win, {"action": "remote_file_ready"}
+                    )
                     stat_cbs["on_reply"](
                         {
                             "kind": "dir",
@@ -1406,7 +1539,9 @@ class RemoteFileControllerTests(unittest.TestCase):
                     hub.open_transfer_float_for_window.assert_called_once_with(
                         target_win, 800, anchor_cell=(12, 8)
                     )
-                    ctrl.handle_transfer_osc(progress_win, {"action": "transfer_ready"})
+                    ctrl.transfers.handle_transfer_osc(
+                        progress_win, {"action": "transfer_ready"}
+                    )
                     get_cbs["on_reply"](
                         {
                             "path": save_dest,
@@ -1416,13 +1551,17 @@ class RemoteFileControllerTests(unittest.TestCase):
                             "route": "ssh",
                         }
                     )
+                    progress_writes = [data for wid, data in written if wid == 601]
                     self.assertTrue(
-                        any(b'"phase":"done"' in data for wid, data in written if wid == 601)
+                        any(b'"phase":"done"' in data for data in progress_writes)
+                    )
+                    self.assertTrue(
+                        all(b'"duration_ms"' not in data for data in progress_writes)
                     )
                     # Firing auto-close timer closes progress float cleanly.
                     self.assertTrue(timers)
                     timers[-1][1]()
-                    hub.close_transfer_float.assert_called_once_with(progress_win)
+                    hub.close_pane_float.assert_called_with(progress_win)
 
                     # 3. Focus loss after initial focus auto-closes prompt and cancels pending probe.
                     hub.reset_mock()
@@ -1431,16 +1570,212 @@ class RemoteFileControllerTests(unittest.TestCase):
                         boss, target_win, "file://vps.lan/srv/work/slow.bin", 1
                     )
                     ctrl.on_remote_file_focus_change(prompt_win, False)
-                    hub.close_remote_file_float.assert_not_called()
+                    hub.close_pane_float.assert_not_called()
                     ctrl.on_remote_file_focus_change(prompt_win, True)
                     ctrl.on_remote_file_focus_change(prompt_win, False)
-                    hub.close_remote_file_float.assert_called_once_with(prompt_win)
+                    hub.close_pane_float.assert_called_once_with(prompt_win)
                     client.transport.cancel.assert_called_once_with(700)
             finally:
                 if prev_xdg is None:
                     os.environ.pop("XDG_CACHE_HOME", None)
                 else:
                     os.environ["XDG_CACHE_HOME"] = prev_xdg
+
+    def test_remote_file_prompt_survives_os_window_blur_and_closes_on_hub_or_jump(
+        self,
+    ) -> None:
+        from herdr.engine import HerdrEngine
+        from herdr.remote_file import RemoteFileController
+
+        target_win = SimpleNamespace(
+            id=50,
+            os_window_id=1,
+            destroyed=False,
+            current_mouse_position=lambda: {"cell_x": 10, "cell_y": 5},
+        )
+        prompt_win = SimpleNamespace(id=501, os_window_id=1, destroyed=False, user_vars={})
+        tm = SimpleNamespace(os_window_id=1, active_window=prompt_win)
+        boss = SimpleNamespace(
+            window_id_map={50: target_win, 501: prompt_win},
+            child_monitor=SimpleNamespace(needs_write=lambda _w, _d: True),
+            set_active_window=Mock(),
+            show_error=Mock(),
+        )
+        windows, hub, client = Mock(), Mock(), Mock()
+        windows.boss = boss
+        windows.ensure_bound.return_value = (SessionKey("vps", "work"), "vps/t1")
+        windows.window_tm.return_value = tm
+        hub.open_remote_file_float_for_window.return_value = prompt_win
+        hub.remote_file_req_id.return_value = None
+        client.lookup_machine.return_value = {
+            "name": "vps",
+            "target": "alice@vps.lan",
+            "via": False,
+            "network": False,
+        }
+        client.stat_remote_async.return_value = 701
+
+        ctrl = RemoteFileController(windows, hub, client)
+        self.assertTrue(
+            ctrl.handle_open_url(boss, target_win, "file://vps/srv/file.log", 1)
+        )
+        ctrl.on_remote_file_focus_change(prompt_win, True)
+
+        # Alt-Tab / OS-window blur keeps tm.active_window == prompt_win -> prompt stays open.
+        ctrl.on_remote_file_focus_change(prompt_win, False)
+        hub.close_pane_float.assert_not_called()
+        client.transport.cancel.assert_not_called()
+
+        # Clicking onto another Kitty pane updates tm.active_window -> prompt closes cleanly.
+        tm.active_window = target_win
+        ctrl.on_remote_file_focus_change(prompt_win, False)
+        hub.close_pane_float.assert_called_once_with(prompt_win)
+        client.transport.cancel.assert_called_once_with(701)
+
+        # HerdrEngine.toggle_hub and jump_to_attention explicitly close any open remote-file prompts.
+        engine = HerdrEngine.__new__(HerdrEngine)
+        engine._shutting_down = False
+        engine._remote_file = Mock()
+        engine._toast = Mock()
+        engine._hub_bridge = Mock()
+        engine.hub = Mock()
+        engine.windows = Mock()
+        engine.windows.resolve_source.return_value = (None, None)
+        engine.client = Mock()
+        engine.client.next_attention.return_value = None
+
+        engine.toggle_hub(toggle=True, view="search")
+        engine._remote_file.close_all_prompts.assert_called_once()
+
+        engine.jump_to_attention()
+        self.assertEqual(engine._remote_file.close_all_prompts.call_count, 2)
+
+    def test_shared_transfer_float_cross_dismisses_and_preserves_batch_label(
+        self,
+    ) -> None:
+        from herdr.remote_file import RemoteFileController
+        from herdr.transfer_float import TransferFloatManager
+
+        written: list[tuple[int, bytes]] = []
+        timers: list[tuple[float, Any]] = []
+        target_win = SimpleNamespace(
+            id=50,
+            os_window_id=1,
+            destroyed=False,
+            paste_text=Mock(),
+            current_mouse_position=lambda: {"cell_x": 4, "cell_y": 4},
+        )
+        upload_float = SimpleNamespace(id=601, destroyed=False, user_vars={})
+        download_float = SimpleNamespace(id=602, destroyed=False, user_vars={})
+        prompt_win = SimpleNamespace(id=501, destroyed=False, user_vars={})
+        boss = SimpleNamespace(
+            window_id_map={
+                50: target_win,
+                501: prompt_win,
+                601: upload_float,
+                602: download_float,
+            },
+            child_monitor=SimpleNamespace(
+                needs_write=lambda wid, data: (written.append((wid, data)), True)[1]
+            ),
+            set_active_window=Mock(),
+            show_error=Mock(),
+        )
+        windows, hub, client = Mock(), Mock(), Mock()
+        windows.boss = boss
+        windows.ensure_bound.return_value = (SessionKey("vps", "work"), "vps/t1")
+        windows.resolve_cwd.return_value = "/srv/work"
+        hub.is_float_window.return_value = False
+        hub.open_transfer_float_for_window.side_effect = [upload_float, download_float]
+        hub.open_remote_file_float_for_window.return_value = prompt_win
+        hub.transfer_req_id.return_value = None
+        hub.remote_file_req_id.return_value = None
+        client.lookup_machine.return_value = {
+            "name": "vps",
+            "target": "alice@vps.lan",
+            "via": False,
+            "network": False,
+        }
+        client.put_files_async.return_value = 31
+        client.stat_remote_async.return_value = 32
+        client.get_file_async.return_value = 33
+
+        transfers = TransferFloatManager(
+            windows, hub, client, is_shutting_down=lambda: False
+        )
+        drop_ctrl = RemoteDropController(
+            windows, hub, client, transfers=transfers, is_shutting_down=lambda: False
+        )
+        rf_ctrl = RemoteFileController(
+            windows, hub, client, transfers=transfers, is_shutting_down=lambda: False
+        )
+
+        def _sched(delay: float, cb: Any, **_kw: Any) -> int:
+            timers.append((delay, cb))
+            return len(timers)
+
+        with (
+            patch("herdr.transfer_float.schedule_kitty_timer", side_effect=_sched),
+            patch("herdr.transfer_float.cancel_kitty_timer"),
+            patch("herdr.remote_file.save_last_download_dir"),
+        ):
+            # 1. Start a 2-file upload -> initial batch label is "file1.txt +1".
+            drop_ctrl.handle_window_drop(
+                target_win,
+                {"text/uri-list": b"file:///tmp/file1.txt\r\nfile:///tmp/file2.txt\r\n"},
+                Mock(),
+            )
+            # Progress mutates payload label to the last item ("file2.txt") and opens upload_float.
+            transfers.on_transfer_progress(
+                {
+                    "req_id": 31,
+                    "phase": "uploading",
+                    "label": "file2.txt",
+                    "route": "ssh",
+                    "bytes_sent": 5 * 1024 * 1024,
+                    "bytes_total": 5 * 1024 * 1024,
+                    "files_done": 1,
+                    "files_total": 2,
+                }
+            )
+            transfers.handle_transfer_osc(upload_float, {"action": "transfer_ready"})
+            written.clear()
+
+            # Settling the multi-file upload restores the batch summary label "file1.txt +1".
+            upload_reply = client.put_files_async.call_args.kwargs["on_reply"]
+            upload_reply(
+                {"paths": ["/srv/work/file1.txt", "/srv/work/file2.txt"], "refused": []}
+            )
+            settled_writes = [data for wid, data in written if wid == 601]
+            self.assertTrue(settled_writes)
+            self.assertIn(b'"phase":"done"', settled_writes[-1])
+            self.assertIn(b'"label":"file1.txt +1"', settled_writes[-1])
+            self.assertNotIn(b'"duration_ms"', settled_writes[-1])
+
+            # 2. Starting a download on the same target_wid dismisses the settled upload float first.
+            rf_ctrl.handle_open_url(
+                boss, target_win, "file://vps/srv/work/report.pdf", 1
+            )
+            stat_reply = client.stat_remote_async.call_args.kwargs["on_reply"]
+            stat_reply(
+                {
+                    "kind": "file",
+                    "size": 1024,
+                    "route": "ssh",
+                    "can_download": True,
+                    "refusal": "",
+                }
+            )
+            hub.close_pane_float.reset_mock()
+            rf_ctrl.handle_remote_file_osc(
+                prompt_win,
+                {"action": "remote_file_save", "req_id": 1, "dest": "/tmp/report.pdf"},
+            )
+            # Both prompt_win and the settled upload_float are closed; download_float opens cleanly.
+            closed_wins = [c.args[0] for c in hub.close_pane_float.call_args_list]
+            self.assertIn(prompt_win, closed_wins)
+            self.assertIn(upload_float, closed_wins)
+            self.assertEqual(hub.open_transfer_float_for_window.call_count, 2)
 
 
 if __name__ == "__main__":

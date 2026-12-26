@@ -16,31 +16,31 @@ fn default_duration_ms(state: &str) -> u64 {
 }
 
 #[derive(Debug, Default)]
-pub struct ToastController {
-    pub state: ToastMessage,
-    pub hovered: bool,
-    pub pointer_hand: bool,
-    pub dirty: bool,
-    pub shown_at: Option<Instant>,
-    pub duration: Duration,
-    pub anim_frame: usize,
+struct ToastController {
+    state: ToastMessage,
+    hovered: bool,
+    pointer_hand: bool,
+    dirty: bool,
+    shown_at: Option<Instant>,
+    duration: Duration,
+    anim_frame: usize,
     pressed: Option<MouseBtn>,
     outgoing: Vec<ToastAction>,
 }
 
 impl ToastController {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             dirty: true,
             ..Self::default()
         }
     }
 
-    pub fn take_actions(&mut self) -> Vec<ToastAction> {
+    fn take_actions(&mut self) -> Vec<ToastAction> {
         std::mem::take(&mut self.outgoing)
     }
 
-    pub fn remaining_frac(&self, now: Instant) -> Option<f64> {
+    fn remaining_frac(&self, now: Instant) -> Option<f64> {
         let shown = self.shown_at?;
         let total = self.duration.as_secs_f64();
         if total <= 0.0 {
@@ -50,16 +50,16 @@ impl ToastController {
         Some((1.0 - elapsed / total).clamp(0.0, 1.0))
     }
 
-    pub fn is_animating(&self, now: Instant) -> bool {
+    fn is_animating(&self, now: Instant) -> bool {
         self.remaining_frac(now).is_some_and(|f| f > 0.0)
     }
 
-    pub fn advance_anim(&mut self) {
+    fn advance_anim(&mut self) {
         self.anim_frame = (self.anim_frame + 1) % ANIM_CYCLE;
     }
 
     /// Process a single terminal event at `now`; returns `true` if the toast loop should exit.
-    pub fn handle_event_at(&mut self, ev: TermEvent, now: Instant) -> bool {
+    fn handle_event_at(&mut self, ev: TermEvent, now: Instant) -> bool {
         match ev {
             TermEvent::Quit | TermEvent::Interrupt | TermEvent::Eot => return true,
             TermEvent::Resize => self.dirty = true,
@@ -304,7 +304,7 @@ fn build_body_spans(
     spans
 }
 
-pub fn render_toast(
+fn render_toast(
     buf: &mut Buffer,
     area: Rect,
     state: &ToastMessage,

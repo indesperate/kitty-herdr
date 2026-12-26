@@ -1,4 +1,9 @@
-use super::{FrameView, format_elapsed, scroll_indicator_spans, search::render_compact_input_bar};
+use super::{
+    FrameView,
+    chrome::scroll_indicator_spans,
+    format_elapsed,
+    palette::{clamp_grouped_scroll, render_compact_input_bar},
+};
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
 use crate::hub::model::{
     Hit, HitMap, MACHINE_LOCAL, counts_from_primary, resolve_pane_program_icon,
@@ -244,22 +249,14 @@ pub(super) fn render_activity_pane(
     let list_y = body.y + input_rows;
     let list_h = body.height.saturating_sub(input_rows) as usize;
 
-    let max_scroll = lines.len().saturating_sub(list_h);
-    let mut scroll = activity.scroll.min(max_scroll);
-    if activity.reveal_selection
-        && let Some(sel_line) = sel_line_idx
-        && list_h > 0
-    {
-        if sel_line < scroll {
-            scroll = sel_line;
-            if scroll > 0 && matches!(lines[scroll - 1], ActivityLine::SectionHeader(_)) {
-                scroll -= 1;
-            }
-        } else if sel_line >= scroll + list_h {
-            scroll = sel_line + 1 - list_h;
-        }
-    }
-    scroll = scroll.min(max_scroll);
+    let (scroll, max_scroll) = clamp_grouped_scroll(
+        &lines,
+        list_h,
+        activity.scroll,
+        activity.reveal_selection,
+        sel_line_idx,
+        |l| matches!(l, ActivityLine::SectionHeader(_)),
+    );
     hit_map.activity_max_scroll = max_scroll;
     hit_map.activity_page_step = list_h.saturating_sub(1).max(1);
 

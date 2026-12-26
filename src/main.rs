@@ -6,6 +6,7 @@ mod hub;
 mod icons;
 mod install;
 mod launch_pane;
+mod path_util;
 mod protocol;
 mod remote_file;
 mod session;
@@ -73,7 +74,6 @@ enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum HubView {
-    #[value(alias = "inbox")]
     Activity,
     Sessions,
     Search,

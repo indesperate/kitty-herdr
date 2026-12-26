@@ -118,7 +118,7 @@ def test_bar(bin_path: str) -> None:
         )
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
-        # Push Boss Bar state with 3 tabs + upload status_notice via real encode_bar_state_dcs.
+        # Push Boss Bar state with 3 tabs via real encode_bar_state_dcs.
         dcs = encode_bar_state_dcs(
             {
                 "session": "vps:dev",
@@ -162,13 +162,12 @@ def test_bar(bin_path: str) -> None:
                 "working": 1,
                 "done": 2,
                 "hub_open": False,
-                "status_notice": "↑ Sending file…",
             }
         )
         os.write(fd, dcs)
-        rendered = read_until_bytes(fd, b"Sending file", timeout=1.5)
-        assert b"Sending file" in rendered, (
-            f"expected status_notice pill in bar output: {rendered!r}"
+        rendered = read_until_bytes(fd, b"logs", timeout=1.5)
+        assert b"logs" in rendered, (
+            f"expected 3rd tab label in bar output: {rendered!r}"
         )
         assert b"\x1b]66;" not in rendered, (
             f"unexpected OSC 66 in pure fmt=vg 2-row attached tab bar: {rendered!r}"
@@ -206,11 +205,11 @@ def test_bar(bin_path: str) -> None:
             f"missing cycle_tab: {acts!r}"
         )
 
-        # Tab bar drag-to-reorder on Row 1 (py = 30): press tab 7 (col 24, px=245), drag right across tab 8 midpoint
+        # Tab bar drag-to-reorder on Row 1 (py = 30): press tab 7 (col 26, px=265), drag right across tab 8 midpoint
         # into Kitty's negative top padding (py = -3), release there, and leave into negative top padding (py = -4).
-        os.write(fd, b"\x1b[<0;245;30M")
+        os.write(fd, b"\x1b[<0;265;30M")
         time.sleep(0.03)
-        os.write(fd, b"\x1b[<32;315;30M\x1b[<32;405;-3M\x1b[<0;405;-3m\x1b[<288;35;-4M")
+        os.write(fd, b"\x1b[<32;385;30M\x1b[<32;525;-3M\x1b[<0;525;-3m\x1b[<288;35;-4M")
         _, acts = read_osc_actions(fd, wait_count=2)
         assert {"action": "focus_tab", "tab_id": 7} in acts, (
             f"missing focus_tab on row-1 drag press: {acts!r}"
@@ -222,7 +221,7 @@ def test_bar(bin_path: str) -> None:
             for a in acts
         ), f"missing move_tab during row-1 drag: {acts!r}"
 
-        # Clear temporary status_notice so full 2-cell 50% donut and 3l split map fit cleanly.
+        # Push 2-tab state so full 2-cell 50% donut, 3l split map, and brand icons fit cleanly.
         os.write(
             fd,
             encode_bar_state_dcs(
@@ -260,7 +259,6 @@ def test_bar(bin_path: str) -> None:
                     "working": 1,
                     "done": 0,
                     "hub_open": False,
-                    "status_notice": "",
                 }
             ),
         )
@@ -268,14 +266,15 @@ def test_bar(bin_path: str) -> None:
         vg_donut_50 = "\U00100030".encode()
         vg_prog_nvim = "\U00100078".encode()
         vg_prog_fish = "\U0010007A".encode()
-        full_bar = read_until_bytes(fd, vg_split_3l, timeout=1.5)
-        assert vg_split_3l in full_bar, (
+        full_bar = read_until_bytes(fd, vg_prog_fish, timeout=1.5)
+        bar_frames = rendered + full_bar
+        assert vg_split_3l in bar_frames, (
             f"expected 3l split-layout map in bar output: {full_bar!r}"
         )
-        assert vg_donut_50 in full_bar, (
+        assert vg_donut_50 in bar_frames, (
             f"expected 50% radial progress donut in bar output: {full_bar!r}"
         )
-        assert vg_prog_nvim in full_bar, (
+        assert vg_prog_nvim in bar_frames, (
             f"expected Neovim full-color icon in bar output: {full_bar!r}"
         )
         assert vg_prog_fish in full_bar, (
@@ -611,7 +610,6 @@ def test_transfer(bin_path: str) -> None:
                     "files_done": 0,
                     "files_total": 1,
                     "message": "",
-                    "duration_ms": 0,
                 }
             ),
         )
@@ -643,7 +641,6 @@ def test_transfer(bin_path: str) -> None:
                     "files_done": 1,
                     "files_total": 1,
                     "message": "/srv/work/bundle.zip",
-                    "duration_ms": 1200,
                 }
             ),
         )
@@ -697,7 +694,6 @@ def test_remote_file(bin_path: str) -> None:
                 {
                     "req_id": 21,
                     "machine": "vps",
-                    "hostname": "vps.lan",
                     "remote_path": "/srv/work/budget.pdf",
                     "name": "budget.pdf",
                     "kind": "file",
@@ -726,7 +722,6 @@ def test_remote_file(bin_path: str) -> None:
                 {
                     "req_id": 22,
                     "machine": "vps",
-                    "hostname": "vps.lan",
                     "remote_path": "/srv/work/builds",
                     "name": "builds",
                     "kind": "dir",
@@ -765,7 +760,7 @@ def main() -> None:
     bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
     test_bar(bin_path)
-    print("  bar PTY roundtrip (clicks + status_notice + tab drag): OK")
+    print("  bar PTY roundtrip (clicks + tab drag): OK")
     test_hub(bin_path)
     print("  hub PTY roundtrip (snapshot + live ANSI preview + top host bar + native Peek): OK")
     test_toast(bin_path)

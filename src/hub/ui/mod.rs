@@ -1,0 +1,427 @@
+mod activity;
+mod card;
+mod chrome;
+mod inspector;
+mod left;
+mod overlays;
+mod palette;
+mod search;
+#[cfg(test)]
+mod tests;
+
+use crate::hub::activity::ActivityState;
+use crate::hub::model::{
+    DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, HitMap, LeftRow, Mode,
+    PrimaryOscIndex, SearchState, actions_for, activity_actions, frame_colors, right_actions_for,
+    search_left_actions, search_right_actions, tabs_and_panes_for_row,
+};
+use crate::hub::search::SearchTarget;
+use crate::hub::state::HubController;
+use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
+use crate::protocol::{StatusEntry, StatusSnapshot, now_epoch_ms};
+use crate::theme as T;
+use activity::render_activity_pane;
+use chrome::{render_buttons, render_host_bar, render_split_action_bar, scroll_indicator_spans};
+use inspector::{render_inspector, resolve_inspected_pane};
+use left::render_left_pane;
+use overlays::{render_confirm_modal, render_prompt_modal, render_toast};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Margin, Rect},
+    text::Span,
+};
+use search::render_search_pane;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Snapshot lookups shared by the visible cards, compact floats, and inspector in a single frame.
+struct FrameView<'a> {
+    ctrl: &'a HubController,
+    colors: FrameColors,
+    now_ms: u64,
+    osc_by_hc: HashMap<&'a str, &'a StatusEntry>,
+    unseen_sessions: HashSet<&'a str>,
+}
+
+/// Format elapsed time since `status_since_ms` as compact `"12s"`, `"3m"`, `"1h"`, `"2d"`.
+pub(super) fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String> {
+    if status_since_ms == 0 {
+        return None;
+    }
+    let secs = now_ms.saturating_sub(status_since_ms) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else if secs < 86_400 {
+        Some(format!("{}h", secs / 3600))
+    } else {
+        Some(format!("{}d", secs / 86_400))
+    }
+}
+
+/// Suggest a gentle redraw interval when Hub is visible with active elapsed timestamps.
+pub(super) fn elapsed_refresh_interval(snapshot: &StatusSnapshot) -> Option<Duration> {
+    let now_ms = now_epoch_ms();
+    let mut min_secs: Option<u64> = None;
+    for e in &snapshot.entries {
+        if e.status_since_ms > 0 && T::is_program_status(&e.state) {
+            let secs = now_ms.saturating_sub(e.status_since_ms) / 1000;
+            min_secs = Some(min_secs.map_or(secs, |cur| cur.min(secs)));
+        }
+    }
+    match min_secs {
+        None => None,
+        Some(s) if s < 60 => Some(Duration::from_secs(1)),
+        Some(_) => Some(Duration::from_secs(15)),
+    }
+}
+
+fn render_right_details(
+    buf: &mut Buffer,
+    panes_box: Rect,
+    peek_box: Rect,
+    view: &FrameView<'_>,
+    row: Option<&LeftRow>,
+    hit_map: &mut HitMap,
+) -> (Option<i64>, u16, usize) {
+    let ctrl = view.ctrl;
+    let fc = view.colors;
+    let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
+    let draw_panes_frame = |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>| {
+        T::draw_glass_frame(
+            buf,
+            panes_box,
+            fc.panes,
+            vec![T::span_styled(
+                T::ICON_TAB,
+                Some(panes_col),
+                None,
+                fc.f_panes,
+            )],
+            scroll_hint,
+            None,
+        );
+    };
+
+    let Some(row) = row else {
+        draw_panes_frame(buf, Vec::new());
+        render_inspector(buf, peek_box, None, view, hit_map);
+        let peek_area = peek_box.inner(Margin::new(1, 1));
+        let msg = vec![
+            T::span_fg("Press ", T::OV0),
+            T::span_styled("a", Some(T::TEXT), None, true),
+            T::span_fg(" or click ", T::OV0),
+            T::span_styled("new", Some(T::GREEN), None, true),
+            T::span_fg(" below to create a session", T::OV0),
+        ];
+        let pad = (peek_area.width as usize).saturating_sub(T::spans_width(&msg)) / 2;
+        let mut line = vec![Span::raw(" ".repeat(pad))];
+        line.extend(msg);
+        T::render_spans(
+            buf,
+            peek_area.x,
+            peek_area.y + peek_area.height / 2,
+            peek_area.width,
+            line,
+            None,
+        );
+        return (None, 0, 0);
+    };
+
+    let (tabs, panes_by_hc) = tabs_and_panes_for_row(row, &ctrl.snapshot);
+    let detail_focus = ctrl.focus_col == FocusCol::Panes;
+    let hover_delete_key = match ctrl.hover.delete.as_ref() {
+        Some(DeleteTarget::Tile(k)) => Some(k.as_str()),
+        _ => None,
+    };
+    let mut params = TileRenderParams {
+        tabs: &tabs,
+        panes_by_hc: &panes_by_hc,
+        session: &row.entry.session,
+        detail_focus,
+        reveal_focus: detail_focus && ctrl.reveal_selection,
+        focus_idx: ctrl.detail_sel_idx,
+        scroll_y: ctrl.panes_scroll,
+        hover_key: &ctrl.hover.tile,
+        hover_delete_key,
+        highlight_hc_id: "",
+        frame: ctrl.anim_frame,
+    };
+    let area = panes_box.inner(Margin::new(2, 1));
+    // A collapsed Panes column still supplies a Peek target, but no hits.
+    let expanded = area.width >= MIN_TILE_W;
+    let plan_area = if expanded {
+        area
+    } else {
+        Rect::new(0, 0, MIN_TILE_W, peek_box.height)
+    };
+    let plan = plan_tabs_tiles(plan_area, &params);
+    let inspected = resolve_inspected_pane(view, &plan.tiles);
+    let inspected_wid = inspected.as_ref().and_then(|ins| ins.window_id());
+    let peek_scroll = render_inspector(
+        buf,
+        peek_box,
+        inspected.as_ref().map(|ins| (row, ins)),
+        view,
+        hit_map,
+    );
+    if let Some(ins) = inspected {
+        params.highlight_hc_id = ins.hc_id;
+        hit_map.inspected_entry = ins.pane.or(ins.osc).cloned();
+        hit_map.inspected_session = row.entry.session.clone();
+    }
+    if !expanded {
+        draw_panes_frame(buf, Vec::new());
+        return (inspected_wid, 0, peek_scroll);
+    }
+
+    draw_panes_frame(
+        buf,
+        scroll_indicator_spans(plan.has_above, plan.has_below, fc.f_panes),
+    );
+    hit_map
+        .delete_hits
+        .extend(draw_planned_tiles(buf, area, &plan, &params));
+    hit_map.tiles = plan.tiles;
+    hit_map.panes_snap_ys = plan.snap_ys;
+    (inspected_wid, plan.scroll_y, peek_scroll)
+}
+
+fn render_search_frame(
+    buf: &mut Buffer,
+    cols: u16,
+    bar_y: u16,
+    bar_area: Rect,
+    search_state: &SearchState,
+    view: &FrameView<'_>,
+    now: Instant,
+) -> FrameLayout {
+    let ctrl = view.ctrl;
+    let mut hit_map = HitMap::default();
+    let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
+    let (search_scroll, cursor_xy) =
+        render_search_pane(buf, frame_rect, search_state, view, &mut hit_map);
+
+    let can_cycle_host = ctrl
+        .machines
+        .iter()
+        .filter(|m| m.state == "connected")
+        .count()
+        > 1;
+    let (is_create_unlocked, has_hc) = match search_state.selected() {
+        Some(it) => match &it.target {
+            SearchTarget::Create(spec) => (can_cycle_host && !spec.explicit_host, false),
+            SearchTarget::Session { .. } | SearchTarget::Pane { .. } => (
+                false,
+                it.preview_pane
+                    .as_ref()
+                    .is_some_and(|p| !p.hc_id.is_empty()),
+            ),
+        },
+        None => (false, false),
+    };
+    let left_btns = search_left_actions(is_create_unlocked, has_hc);
+    let right_btns = search_right_actions(ctrl.snapshot.show_hidden);
+    render_split_action_bar(
+        buf,
+        bar_area,
+        left_btns,
+        right_btns,
+        ctrl.hover.button,
+        &mut hit_map,
+    );
+    render_toast(buf, hit_map.search_box, ctrl, now, &mut hit_map);
+
+    FrameLayout {
+        hit_map,
+        sessions_scroll: ctrl.sessions_scroll,
+        search_scroll,
+        activity_scroll: 0,
+        panes_scroll: ctrl.panes_scroll,
+        peek_scroll: ctrl.peek_scroll,
+        cursor_xy,
+        inspected_window_id: None,
+    }
+}
+
+fn render_activity_frame(
+    buf: &mut Buffer,
+    cols: u16,
+    bar_y: u16,
+    bar_area: Rect,
+    activity_state: &ActivityState,
+    view: &FrameView<'_>,
+    now: Instant,
+) -> FrameLayout {
+    let ctrl = view.ctrl;
+    let mut hit_map = HitMap::default();
+    let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
+    let (activity_scroll, cursor_xy) =
+        render_activity_pane(buf, frame_rect, activity_state, view, &mut hit_map);
+
+    let has_hc = activity_state
+        .selected()
+        .is_some_and(|it| !it.entry.hc_id.is_empty());
+    let left_btns = activity_actions(has_hc);
+    render_buttons(
+        buf,
+        bar_area,
+        left_btns,
+        ctrl.hover.button,
+        false,
+        false,
+        &mut hit_map,
+    );
+    render_toast(buf, hit_map.activity_box, ctrl, now, &mut hit_map);
+
+    FrameLayout {
+        hit_map,
+        sessions_scroll: ctrl.sessions_scroll,
+        search_scroll: 0,
+        activity_scroll,
+        panes_scroll: ctrl.panes_scroll,
+        peek_scroll: ctrl.peek_scroll,
+        cursor_xy,
+        inspected_window_id: None,
+    }
+}
+
+pub(super) fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> FrameLayout {
+    let cols = area.width.max(7);
+    let rows = area.height.max(HUB_MIN_ROWS);
+    T::draw_glass_frame(
+        buf,
+        Rect::new(0, 0, cols, rows),
+        T::BORDER,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    if rows >= 3 {
+        T::render_spans(
+            buf,
+            1,
+            1,
+            cols.saturating_sub(2),
+            vec![
+                Span::raw(" "),
+                T::span_fg(T::spinner_glyph(frame), T::state_color("working")),
+            ],
+            None,
+        );
+    }
+    FrameLayout::default()
+}
+
+pub(super) fn render_frame(buf: &mut Buffer, area: Rect, ctrl: &HubController) -> FrameLayout {
+    render_frame_at(buf, area, ctrl, now_epoch_ms(), Instant::now())
+}
+
+fn render_frame_at(
+    buf: &mut Buffer,
+    area: Rect,
+    ctrl: &HubController,
+    now_ms: u64,
+    now: Instant,
+) -> FrameLayout {
+    let cols = area.width.max(7);
+    let term_rows = area.height.max(HUB_MIN_ROWS);
+    let bar_y = term_rows.saturating_sub(1);
+    let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
+
+    let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
+    let view = FrameView {
+        ctrl,
+        colors: frame_colors(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal)),
+        now_ms,
+        osc_by_hc: primary_osc.by_hc,
+        unseen_sessions: primary_osc.unseen_sessions,
+    };
+
+    if let Mode::Search(search_state) = &ctrl.mode {
+        return render_search_frame(buf, cols, bar_y, bar_area, search_state, &view, now);
+    }
+    if let Mode::Activity(activity_state) = &ctrl.mode {
+        return render_activity_frame(buf, cols, bar_y, bar_area, activity_state, &view, now);
+    }
+
+    let machines = &ctrl.machines;
+    let has_host_bar = machines.len() > 1 && term_rows >= 7;
+    let host_bar_h: u16 = if has_host_bar {
+        if term_rows >= 10 { 2 } else { 1 }
+    } else {
+        0
+    };
+    let box_y0: u16 = host_bar_h;
+    let box_h = bar_y.saturating_sub(box_y0).max(3);
+
+    // Independent rounded glass boxes (Sessions + Panes + Peek) with a 1-col gap.
+    let gap: u16 = if cols >= 64 { 1 } else { 0 };
+    let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
+    let left_w = ((avail * 20) / 100).clamp(1, 28) as u16;
+    let panes_w = ((avail * 36) / 100).clamp(1, 54) as u16;
+    let peek_w = (avail as u16).saturating_sub(left_w + panes_w).max(1);
+
+    let left_box = Rect::new(0, box_y0, left_w + 2, box_h);
+    let panes_box = Rect::new(left_box.right() + gap, box_y0, panes_w + 2, box_h);
+    let peek_box = Rect::new(panes_box.right() + gap, box_y0, peek_w + 2, box_h);
+
+    let margin = Margin::new(1, 1);
+    let mut hit_map = HitMap {
+        left: left_box.inner(margin),
+        panes: panes_box.inner(margin),
+        peek: peek_box.inner(margin),
+        ..Default::default()
+    };
+
+    if has_host_bar {
+        render_host_bar(
+            buf,
+            Rect::new(0, 0, cols, host_bar_h),
+            machines,
+            ctrl,
+            &mut hit_map,
+        );
+    }
+
+    let sessions_scroll = render_left_pane(buf, left_box, &view, &mut hit_map);
+    let cur = ctrl.current_row();
+    let (inspected_window_id, panes_scroll, peek_scroll) =
+        render_right_details(buf, panes_box, peek_box, &view, cur, &mut hit_map);
+
+    let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
+    let right_btns = right_actions_for(ctrl.focus_col, &ctrl.snapshot);
+    render_split_action_bar(
+        buf,
+        bar_area,
+        left_btns,
+        right_btns,
+        ctrl.hover.button,
+        &mut hit_map,
+    );
+
+    let cursor_xy = match &ctrl.mode {
+        Mode::Prompt(prompt) => render_prompt_modal(buf, area, ctrl, prompt, &mut hit_map),
+        Mode::ConfirmRm(confirm) => {
+            render_confirm_modal(buf, area, ctrl, confirm, &mut hit_map);
+            None
+        }
+        Mode::Normal => {
+            render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
+            None
+        }
+        Mode::Search(_) | Mode::Activity(_) => unreachable!(),
+    };
+
+    FrameLayout {
+        hit_map,
+        sessions_scroll,
+        search_scroll: 0,
+        activity_scroll: 0,
+        panes_scroll,
+        peek_scroll,
+        cursor_xy,
+        inspected_window_id,
+    }
+}

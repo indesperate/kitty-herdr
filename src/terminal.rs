@@ -12,8 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use vte::{Params, Parser, Perform};
 
-pub const POINTER_PUSH_HAND: &str = "\x1b]22;>pointer\x1b\\";
-pub const POINTER_POP: &str = "\x1b]22;<\x1b\\";
+const POINTER_PUSH_HAND: &str = "\x1b]22;>pointer\x1b\\";
+const POINTER_POP: &str = "\x1b]22;<\x1b\\";
 
 const LEAVE_INDICATOR: u16 = 1 << 8;
 const EXTRA_BTN_INDICATOR: u16 = 1 << 7;
@@ -65,7 +65,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
-    pub fn from_kitty_bits(bits: u16) -> Self {
+    fn from_kitty_bits(bits: u16) -> Self {
         Self {
             shift: (bits & 1) != 0,
             alt: (bits & 2) != 0,
@@ -103,15 +103,15 @@ pub enum TermEvent {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ScreenGeom {
-    pub cols: u16,
-    pub rows: u16,
-    pub width_px: u16,
-    pub height_px: u16,
+struct ScreenGeom {
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
 }
 
 impl ScreenGeom {
-    pub fn query() -> Self {
+    fn query() -> Self {
         if let Ok(WindowSize {
             columns,
             rows,
@@ -135,7 +135,7 @@ impl ScreenGeom {
         }
     }
 
-    pub fn pixel_to_cell(self, px: u16, py: u16) -> (u16, u16) {
+    fn pixel_to_cell(self, px: u16, py: u16) -> (u16, u16) {
         let cx = if self.width_px >= self.cols && self.cols > 0 {
             let cell_w = (self.width_px / self.cols).max(1);
             (px.min(self.width_px.saturating_sub(1)) / cell_w).min(self.cols - 1)
@@ -172,7 +172,7 @@ fn parse_sgr_mouse_body(buf: &[u8]) -> Option<(u16, i32, i32)> {
     Some((cb, x, y))
 }
 
-pub struct VtInput {
+struct VtInput {
     parser: Parser,
     performer: InputPerformer,
     pending_esc_since: Option<Instant>,
@@ -181,7 +181,7 @@ pub struct VtInput {
 }
 
 impl VtInput {
-    pub fn new(geom: ScreenGeom) -> Self {
+    fn new(geom: ScreenGeom) -> Self {
         Self {
             parser: Parser::new(),
             performer: InputPerformer::new(geom),
@@ -602,7 +602,7 @@ impl Perform for InputPerformer {
 /// Manages raw TTY lifecycle, Kitty mouse/keyboard/OSC modes, signals, and Ratatui terminal.
 pub struct TuiHost {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
-    pub geom: ScreenGeom,
+    geom: ScreenGeom,
     input: VtInput,
     winch_rx: UnixStream,
     term_rx: UnixStream,

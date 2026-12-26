@@ -1,5 +1,11 @@
+use crate::daemon::Shared;
+use crate::daemon::transfer_common::{
+    CHUNK_SIZE, MAX_UPLOAD_BYTES, MachineTarget, PUT_FILE_TIMEOUT, ProgressEmitter, ProgressInit,
+    TempFileGuard, build_ssh_command, parse_ssh_target, random_part_id,
+    resolve_machine_target_by_name, shell_single_quote, validate_basename,
+};
 use crate::daemon::transport::{RpcError, TransportHandle};
-use crate::daemon::{Shared, refresh_machines_now};
+use crate::path_util::candidate_name;
 use crate::protocol::addr_machine;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
@@ -7,17 +13,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use walkdir::WalkDir;
 
-pub const MAX_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
-pub const PUT_FILE_TIMEOUT: Duration = Duration::from_secs(120);
-pub const SSH_TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
-
-pub(super) const CHUNK_SIZE: usize = 64 * 1024;
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const STAGING_TMP_DIR: &str = "/tmp/herdr-paste";
 
 /// Atomic POSIX sh receiver for a single file streamed over SSH stdin.
@@ -73,8 +73,9 @@ trap - EXIT HUP INT TERM
 printf '%s\n' "$dest"
 "#;
 
-/// Atomic POSIX sh receiver for a directory streamed as a `tar` archive over SSH stdin.
-/// Extracts into `.herdr-dir-*` and moves into place only after `tar -xf -` exits 0.
+/// Atomic POSIX sh receiver for a directory streamed as a `tar` archive rooted at `.` over SSH stdin.
+/// Extracts into `.herdr-dir-*` and renames `$stage` into `$dest` only after `tar -xf -` exits 0,
+/// so symlinked local directories upload their directory contents cleanly.
 const REMOTE_SSH_DIR_SCRIPT: &str = r#"set -eu
 dir=$1
 name=$2
@@ -91,60 +92,18 @@ cleanup() { rm -rf -- "$stage"; }
 trap cleanup EXIT HUP INT TERM
 mkdir -p -- "$stage"
 tar -xf - -C "$stage"
-src="$stage/$name"
-if [ ! -d "$src" ]; then
-    echo "missing extracted directory: $name" >&2
-    exit 1
-fi
 dest="$dir/$name"
 n=2
 while [ -e "$dest" ] || [ -L "$dest" ]; do
     dest="$dir/$name-$n"
     n=$((n + 1))
 done
-mv -- "$src" "$dest"
-rm -rf -- "$stage"
+mv -- "$stage" "$dest"
 trap - EXIT HUP INT TERM
 printf '%s\n' "$dest"
 "#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MachineTarget {
-    pub name: String,
-    pub target: String,
-    pub via: bool,
-    pub network: bool,
-}
-
-impl MachineTarget {
-    pub fn from_value(v: &Value) -> Option<Self> {
-        let obj = v.as_object()?;
-        let name = obj.get("name").and_then(Value::as_str)?.trim().to_owned();
-        if name.is_empty() {
-            return None;
-        }
-        let target = obj
-            .get("target")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let via = obj.get("via").and_then(Value::as_bool).unwrap_or(false);
-        let network = obj.get("network").and_then(Value::as_bool).unwrap_or(false);
-        Some(Self {
-            name,
-            target,
-            via,
-            network,
-        })
-    }
-
-    pub fn is_ssh(&self) -> bool {
-        !self.via && !self.network && !self.target.is_empty()
-    }
-}
-
-pub fn validate_paths(paths: &[String]) -> Result<(), String> {
+fn validate_paths(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no file paths provided".to_owned());
     }
@@ -160,7 +119,7 @@ pub fn validate_paths(paths: &[String]) -> Result<(), String> {
 }
 
 /// Return `Some(reason)` if `path` cannot be uploaded via legacy `terminal.put` (8 MiB single file).
-pub fn upload_refusal(path: &Path) -> Option<String> {
+fn upload_refusal(path: &Path) -> Option<String> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => return Some(format!("cannot read file: {e}")),
@@ -177,84 +136,9 @@ pub fn upload_refusal(path: &Path) -> Option<String> {
     None
 }
 
-/// Parse a `herdr-core` SSH target (`host`, `user@host`, `user@host:2222`,
-/// `ssh://user@host:2222`, `[::1]:2222`) into `(destination, optional_port)`.
-pub fn parse_ssh_target(raw: &str) -> Result<(String, Option<u16>), String> {
-    let clean = raw.trim();
-    if clean.is_empty() {
-        return Err("machine has an empty SSH target".to_owned());
-    }
-    if clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("invalid SSH target {raw:?}"));
-    }
-
-    let body = if let Some(rest) = clean
-        .strip_prefix("ssh://")
-        .or_else(|| clean.strip_prefix("SSH://"))
-    {
-        rest.split('/').next().unwrap_or("")
-    } else {
-        clean
-    };
-
-    let (user_prefix, host_port) = match body.rsplit_once('@') {
-        Some((u, hp)) if !u.is_empty() => (Some(u), hp),
-        _ => (None, body),
-    };
-
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((h, rest)) = after_open.split_once(']') else {
-            return Err(format!("invalid IPv6 SSH target {raw:?}"));
-        };
-        if rest.is_empty() {
-            (h, None)
-        } else if let Some(p_str) = rest.strip_prefix(':') {
-            let p = p_str
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p > 0)
-                .ok_or_else(|| format!("invalid SSH port in {raw:?}"))?;
-            (h, Some(p))
-        } else {
-            return Err(format!("invalid SSH target {raw:?}"));
-        }
-    } else if let Some((h, p_str)) = host_port.rsplit_once(':')
-        && !h.is_empty()
-        && !h.contains(':')
-        && !p_str.is_empty()
-        && p_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        let p = p_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| format!("invalid SSH port in {raw:?}"))?;
-        (h, Some(p))
-    } else {
-        (host_port, None)
-    };
-
-    if host.is_empty() || host.starts_with('-') {
-        return Err(format!("invalid SSH host in {raw:?}"));
-    }
-    let dest = match user_prefix {
-        Some(u) if !u.starts_with('-') => format!("{u}@{host}"),
-        Some(_) => return Err(format!("invalid SSH user in {raw:?}")),
-        None => host.to_owned(),
-    };
-    Ok((dest, port))
-}
-
 fn sanitize_basename(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
-    let base = crate::protocol::path_basename(&raw);
-    if base.is_empty() || matches!(base, "." | "..") {
-        return Err(format!("cannot upload path {raw:?}"));
-    }
-    if base.chars().any(char::is_control) || base.contains('/') || base.contains('\\') {
-        return Err(format!("invalid filename {base:?}"));
-    }
-    Ok(base.to_owned())
+    validate_basename(&raw, "cannot upload path")
 }
 
 fn path_display_name(path: &Path) -> String {
@@ -264,43 +148,6 @@ fn path_display_name(path: &Path) -> String {
         raw.into_owned()
     } else {
         base.to_owned()
-    }
-}
-
-pub(super) fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-pub(super) fn random_part_id() -> String {
-    format!("{:016x}", fastrand::u64(..))
-}
-
-fn split_stem_ext(name: &str) -> (&str, &str) {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, ext),
-        _ => (name, ""),
-    }
-}
-
-pub fn candidate_name(name: &str, attempt: usize) -> String {
-    if attempt <= 1 {
-        return name.to_owned();
-    }
-    let (stem, ext) = split_stem_ext(name);
-    if ext.is_empty() {
-        format!("{stem}-{attempt}")
-    } else {
-        format!("{stem}-{attempt}.{ext}")
     }
 }
 
@@ -400,177 +247,12 @@ fn read_and_encode_small_file(path: &Path) -> Result<(String, String), String> {
     Ok((path_display_name(path), B64.encode(bytes)))
 }
 
-struct UnlinkGuard {
-    paths: Vec<PathBuf>,
-    enabled: bool,
-}
-
-impl Drop for UnlinkGuard {
-    fn drop(&mut self) {
-        if self.enabled {
-            for p in &self.paths {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-}
-
-fn ensure_ssh_control_dir() -> Option<PathBuf> {
-    let base = dirs::runtime_dir()
-        .filter(|p| p.as_os_str().len() <= 50 && p.is_dir())
-        .map(|p| p.join("kh-ssh"))
-        .unwrap_or_else(|| {
-            let uid = rustix::process::geteuid().as_raw();
-            PathBuf::from(format!("/tmp/kh-ssh-{uid}"))
-        });
-    if fs::create_dir_all(&base).is_err() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
-    }
-    Some(base)
-}
-
-pub(super) fn build_ssh_command(dest: &str, port: Option<u16>, remote_cmd: &str) -> Command {
-    let custom_bin = std::env::var("KITTY_HERDR_SSH_BIN")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let mut cmd = Command::new(custom_bin.as_deref().unwrap_or("ssh"));
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .arg("-T")
-        .args(["-o", "BatchMode=yes"])
-        .args(["-o", "ConnectTimeout=15"])
-        .args(["-o", "ServerAliveInterval=15"])
-        .args(["-o", "ServerAliveCountMax=3"]);
-    if custom_bin.is_none()
-        && let Some(ctl_dir) = ensure_ssh_control_dir()
-    {
-        let ctl_path = ctl_dir.join("%C");
-        cmd.args(["-o", "ControlMaster=auto"])
-            .args(["-o", "ControlPersist=60"])
-            .arg("-o")
-            .arg(format!("ControlPath={}", ctl_path.display()));
-    }
-    if let Some(p) = port {
-        cmd.arg("-p").arg(p.to_string());
-    }
-    cmd.arg("--").arg(dest).arg(remote_cmd);
-    cmd
-}
-
-pub(super) struct ProgressEmitter<'a> {
-    shared: &'a Shared,
-    req_id: u64,
-    route: &'static str,
-    dest: String,
-    ephemeral: bool,
-    pub(super) bytes_total: u64,
-    files_total: usize,
-    pub(super) bytes_sent: u64,
-    pub(super) files_done: usize,
-    last_emit: Instant,
-    last_sample_at: Instant,
-    last_sample_bytes: u64,
-    ema_bps: f64,
-    pub(super) label: String,
-}
-
-pub(super) struct ProgressInit {
-    pub(super) req_id: u64,
-    pub(super) route: &'static str,
-    pub(super) dest: String,
-    pub(super) ephemeral: bool,
-    pub(super) bytes_total: u64,
-    pub(super) files_total: usize,
-    pub(super) label: String,
-}
-
 #[derive(Clone, Copy)]
 struct SshEndpoint<'a> {
     dest: &'a str,
     port: Option<u16>,
     remote_dir: &'a str,
     create_dir: bool,
-}
-
-impl<'a> ProgressEmitter<'a> {
-    pub(super) fn new(shared: &'a Shared, init: ProgressInit) -> Self {
-        let now = Instant::now();
-        Self {
-            shared,
-            req_id: init.req_id,
-            route: init.route,
-            dest: init.dest,
-            ephemeral: init.ephemeral,
-            bytes_total: init.bytes_total,
-            files_total: init.files_total,
-            bytes_sent: 0,
-            files_done: 0,
-            last_emit: now.checked_sub(PROGRESS_EMIT_INTERVAL).unwrap_or(now),
-            last_sample_at: now,
-            last_sample_bytes: 0,
-            ema_bps: 0.0,
-            label: init.label,
-        }
-    }
-
-    pub(super) fn emit(&mut self, phase: &str, force: bool) {
-        if self.req_id == 0 {
-            return;
-        }
-        let now = Instant::now();
-        if !force && now.saturating_duration_since(self.last_emit) < PROGRESS_EMIT_INTERVAL {
-            return;
-        }
-        let dt = now.saturating_duration_since(self.last_sample_at).as_secs_f64();
-        if dt >= 0.08 {
-            let db = self.bytes_sent.saturating_sub(self.last_sample_bytes) as f64;
-            let inst = db / dt;
-            if self.ema_bps <= 0.0 {
-                self.ema_bps = inst;
-            } else {
-                self.ema_bps = 0.35 * inst + 0.65 * self.ema_bps;
-            }
-            self.last_sample_at = now;
-            self.last_sample_bytes = self.bytes_sent;
-        }
-        self.last_emit = now;
-        let reported_sent = if self.bytes_total > 0 {
-            self.bytes_sent.min(self.bytes_total)
-        } else {
-            self.bytes_sent
-        };
-        self.shared.send_event(json!({
-            "event": "transfer_progress",
-            "req_id": self.req_id,
-            "phase": phase,
-            "label": self.label,
-            "route": self.route,
-            "dest": self.dest,
-            "ephemeral": self.ephemeral,
-            "bytes_sent": reported_sent,
-            "bytes_total": self.bytes_total,
-            "speed_bps": self.ema_bps.round() as u64,
-            "files_done": self.files_done,
-            "files_total": self.files_total,
-        }));
-    }
-
-    pub(super) fn add_bytes_phase(&mut self, n: u64, phase: &str) {
-        self.bytes_sent = self.bytes_sent.saturating_add(n);
-        self.emit(phase, false);
-    }
-
-    fn add_bytes(&mut self, n: u64) {
-        self.add_bytes_phase(n, "uploading");
-    }
 }
 
 fn parse_remote_stdout_path(output: &std::process::Output) -> Result<String, String> {
@@ -701,10 +383,6 @@ async fn stream_ssh_dir(
     is_last: bool,
     progress: &mut ProgressEmitter<'_>,
 ) -> Result<String, String> {
-    let parent = local_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("/"));
     let part_id = random_part_id();
     let remote_cmd = format!(
         "sh -c {} _ {} {} {}",
@@ -719,12 +397,9 @@ async fn stream_ssh_dir(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .arg("-cf")
-        .arg("-")
         .arg("-C")
-        .arg(parent)
-        .arg("--")
-        .arg(name)
+        .arg(local_dir)
+        .args(["-cf", "-", "."])
         .spawn()
         .map_err(|e| format!("failed to launch local tar: {e}"))?;
 
@@ -893,20 +568,6 @@ async fn upload_via_terminal_put(
     Ok(remote.to_owned())
 }
 
-pub(super) async fn resolve_machine_target_by_name(
-    shared: &Rc<Shared>,
-    mname: &str,
-) -> Option<MachineTarget> {
-    if !shared.events.borrow().machines_loaded() {
-        refresh_machines_now(shared).await;
-    }
-    shared
-        .events
-        .borrow()
-        .machine(mname)
-        .and_then(MachineTarget::from_value)
-}
-
 async fn resolve_machine_target(shared: &Rc<Shared>, addr: &str) -> Option<MachineTarget> {
     let mname = addr_machine(addr)?;
     resolve_machine_target_by_name(shared, mname).await
@@ -959,7 +620,173 @@ fn summarize_label(items: &[ScannedItem]) -> String {
     }
 }
 
-pub async fn put_files(
+fn partition_upload_items(
+    scanned: Vec<ScannedItem>,
+    ephemeral: bool,
+    has_ssh: bool,
+) -> (Vec<(ScannedItem, bool)>, Vec<Value>) {
+    let mut active = Vec::new();
+    let mut refused = Vec::new();
+    for item in scanned {
+        match &item.kind {
+            ScannedKind::Refused(reason) => {
+                refused.push(json!({"name": item.name, "reason": reason}));
+            }
+            ScannedKind::File { size } => {
+                if ephemeral {
+                    if *size <= MAX_UPLOAD_BYTES {
+                        active.push((item, false));
+                    } else if has_ssh {
+                        active.push((item, true));
+                    } else {
+                        refused.push(json!({
+                            "name": item.name,
+                            "reason": format!("file exceeds 8 MiB limit ({size} bytes; large files require an SSH machine)"),
+                        }));
+                    }
+                } else if has_ssh {
+                    active.push((item, true));
+                } else if *size > MAX_UPLOAD_BYTES {
+                    refused.push(json!({
+                        "name": item.name,
+                        "reason": format!("file exceeds 8 MiB limit ({size} bytes; large files require an SSH machine)"),
+                    }));
+                } else {
+                    active.push((item, false));
+                }
+            }
+            ScannedKind::Dir { .. } => {
+                if ephemeral {
+                    refused.push(json!({
+                        "name": item.name,
+                        "reason": "directories cannot be staged as temporary files",
+                    }));
+                } else if has_ssh {
+                    active.push((item, true));
+                } else {
+                    refused.push(json!({
+                        "name": item.name,
+                        "reason": "folders require an SSH machine",
+                    }));
+                }
+            }
+        }
+    }
+    (active, refused)
+}
+
+async fn put_item_ssh(
+    item: &ScannedItem,
+    ssh_info: Option<&(String, Option<u16>)>,
+    ephemeral: bool,
+    dest_cwd: Option<&str>,
+    is_last: bool,
+    progress: &mut ProgressEmitter<'_>,
+) -> Result<String, String> {
+    let Some((ssh_dest, ssh_port)) = ssh_info else {
+        return Err("SSH target unavailable".to_owned());
+    };
+    let target_dir = if ephemeral {
+        STAGING_TMP_DIR
+    } else {
+        dest_cwd.unwrap_or("")
+    };
+    match item.kind {
+        ScannedKind::File { size } => {
+            stream_ssh_file(
+                SshEndpoint {
+                    dest: ssh_dest,
+                    port: *ssh_port,
+                    remote_dir: target_dir,
+                    create_dir: ephemeral,
+                },
+                &item.path,
+                &item.name,
+                size,
+                is_last,
+                progress,
+            )
+            .await
+        }
+        ScannedKind::Dir { .. } => {
+            stream_ssh_dir(
+                ssh_dest,
+                *ssh_port,
+                target_dir,
+                &item.path,
+                &item.name,
+                is_last,
+                progress,
+            )
+            .await
+        }
+        ScannedKind::Refused(ref r) => Err(r.clone()),
+    }
+}
+
+enum HcItemOutcome {
+    Uploaded(String),
+    Refused(Value),
+    Fatal(RpcError),
+}
+
+async fn put_item_hc(
+    shared: &Shared,
+    addr: &str,
+    item: &ScannedItem,
+    ephemeral: bool,
+    dest_cwd: Option<&str>,
+    is_last: bool,
+    progress: &mut ProgressEmitter<'_>,
+) -> HcItemOutcome {
+    let pbuf = item.path.clone();
+    let size = match item.kind {
+        ScannedKind::File { size } => size,
+        _ => 0,
+    };
+    let read_res = match tokio::task::spawn_blocking(move || read_and_encode_small_file(&pbuf))
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return HcItemOutcome::Fatal(RpcError::runtime(format!(
+                "file upload reader failed: {e}"
+            )));
+        }
+    };
+    let (name, b64) = match read_res {
+        Ok(pair) => pair,
+        Err(reason) => return HcItemOutcome::Refused(json!({"name": item.name, "reason": reason})),
+    };
+
+    let hc_result: Result<String, RpcError> = if !ephemeral
+        && let (Some(m), Some(cwd)) = (addr_machine(addr), dest_cwd)
+    {
+        match upload_via_hc_cwd(&shared.transport, m, cwd, &name, &b64).await {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => upload_via_terminal_put(&shared.transport, addr, &name, &b64).await,
+            Err(err) => Err(err),
+        }
+    } else {
+        upload_via_terminal_put(&shared.transport, addr, &name, &b64).await
+    };
+
+    match hc_result {
+        Ok(remote_path) => {
+            progress.files_done += 1;
+            progress.bytes_sent = progress.bytes_sent.saturating_add(size);
+            progress.emit(if is_last { "finalizing" } else { "uploading" }, true);
+            HcItemOutcome::Uploaded(remote_path)
+        }
+        Err(err) if err.class == "rpc" => HcItemOutcome::Refused(json!({
+            "name": name,
+            "reason": err.display_message(),
+        })),
+        Err(err) => HcItemOutcome::Fatal(err),
+    }
+}
+
+pub(super) async fn put_files(
     shared: &Rc<Shared>,
     req_id: u64,
     addr: &str,
@@ -973,10 +800,7 @@ pub async fn put_files(
     }
     validate_paths(paths).map_err(RpcError::value)?;
 
-    let _unlink = UnlinkGuard {
-        paths: paths.iter().map(PathBuf::from).collect(),
-        enabled: unlink_after,
-    };
+    let _unlink = TempFileGuard::many(paths.iter().map(PathBuf::from).collect(), unlink_after);
 
     let ephemeral = stage_only || unlink_after;
     let paths_owned = paths.to_vec();
@@ -995,61 +819,10 @@ pub async fn put_files(
         resolve_dest_cwd(shared, addr, req_cwd).await
     };
 
+    let (active_items, mut refused) = partition_upload_items(scanned, ephemeral, ssh_info.is_some());
     let mut uploaded: Vec<String> = Vec::new();
-    let mut refused: Vec<Value> = Vec::new();
-    let mut active_items: Vec<(ScannedItem, bool)> = Vec::new(); // (item, use_ssh)
-
-    for item in scanned {
-        match &item.kind {
-            ScannedKind::Refused(reason) => {
-                refused.push(json!({"name": item.name, "reason": reason}));
-            }
-            ScannedKind::File { size } => {
-                if ephemeral {
-                    if *size <= MAX_UPLOAD_BYTES {
-                        active_items.push((item, false));
-                    } else if ssh_info.is_some() {
-                        active_items.push((item, true));
-                    } else {
-                        refused.push(json!({
-                            "name": item.name,
-                            "reason": format!("file exceeds 8 MiB limit ({size} bytes; large files require an SSH machine)"),
-                        }));
-                    }
-                } else if ssh_info.is_some() {
-                    active_items.push((item, true));
-                } else if *size > MAX_UPLOAD_BYTES {
-                    refused.push(json!({
-                        "name": item.name,
-                        "reason": format!("file exceeds 8 MiB limit ({size} bytes; large files require an SSH machine)"),
-                    }));
-                } else {
-                    active_items.push((item, false));
-                }
-            }
-            ScannedKind::Dir { .. } => {
-                if ephemeral {
-                    refused.push(json!({
-                        "name": item.name,
-                        "reason": "directories cannot be staged as temporary files",
-                    }));
-                } else if ssh_info.is_some() {
-                    active_items.push((item, true));
-                } else {
-                    refused.push(json!({
-                        "name": item.name,
-                        "reason": "folders require an SSH machine",
-                    }));
-                }
-            }
-        }
-    }
-
     if active_items.is_empty() {
-        return Ok(json!({
-            "paths": uploaded,
-            "refused": refused,
-        }));
+        return Ok(json!({ "paths": uploaded, "refused": refused }));
     }
 
     let total_bytes: u64 = active_items
@@ -1072,7 +845,7 @@ pub async fn put_files(
         dest_cwd.clone().unwrap_or_else(|| "~".to_owned())
     };
     let summary_items: Vec<ScannedItem> = active_items.iter().map(|(it, _)| it.clone()).collect();
-    let label = summarize_label(&summary_items);
+    let batch_label = summarize_label(&summary_items);
     let total_count = active_items.len();
 
     let mut progress = ProgressEmitter::new(
@@ -1084,7 +857,7 @@ pub async fn put_files(
             ephemeral,
             bytes_total: total_bytes,
             files_total: total_count,
-            label,
+            label: batch_label.clone(),
         },
     );
     progress.emit("uploading", true);
@@ -1097,50 +870,16 @@ pub async fn put_files(
         }
 
         if use_ssh {
-            let Some((ref ssh_dest, ssh_port)) = ssh_info else {
-                refused.push(json!({
-                    "name": item.name,
-                    "reason": "SSH target unavailable",
-                }));
-                continue;
-            };
-            let target_dir = if ephemeral {
-                STAGING_TMP_DIR
-            } else {
-                dest_cwd.as_deref().unwrap_or("")
-            };
-            let res = match item.kind {
-                ScannedKind::File { size } => {
-                    stream_ssh_file(
-                        SshEndpoint {
-                            dest: ssh_dest,
-                            port: ssh_port,
-                            remote_dir: target_dir,
-                            create_dir: ephemeral,
-                        },
-                        &item.path,
-                        &item.name,
-                        size,
-                        is_last,
-                        &mut progress,
-                    )
-                    .await
-                }
-                ScannedKind::Dir { .. } => {
-                    stream_ssh_dir(
-                        ssh_dest,
-                        ssh_port,
-                        target_dir,
-                        &item.path,
-                        &item.name,
-                        is_last,
-                        &mut progress,
-                    )
-                    .await
-                }
-                ScannedKind::Refused(r) => Err(r),
-            };
-            match res {
+            match put_item_ssh(
+                &item,
+                ssh_info.as_ref(),
+                ephemeral,
+                dest_cwd.as_deref(),
+                is_last,
+                &mut progress,
+            )
+            .await
+            {
                 Ok(remote_path) => {
                     uploaded.push(remote_path);
                     progress.files_done += 1;
@@ -1152,59 +891,35 @@ pub async fn put_files(
             continue;
         }
 
-        // herdr-core RPC path (`file.write` to CWD on non-SSH, or `terminal.put` staging).
-        let pbuf = item.path.clone();
-        let size = match item.kind {
-            ScannedKind::File { size } => size,
-            _ => 0,
-        };
-        let read_res = tokio::task::spawn_blocking(move || read_and_encode_small_file(&pbuf))
-            .await
-            .map_err(|e| RpcError::runtime(format!("file upload reader failed: {e}")))?;
-        let (name, b64) = match read_res {
-            Ok(pair) => pair,
-            Err(reason) => {
-                refused.push(json!({"name": item.name, "reason": reason}));
-                continue;
-            }
-        };
-
-        let hc_result: Result<String, RpcError> = if !ephemeral
-            && let (Some(m), Some(cwd)) = (addr_machine(addr), dest_cwd.as_deref())
+        match put_item_hc(
+            shared,
+            addr,
+            &item,
+            ephemeral,
+            dest_cwd.as_deref(),
+            is_last,
+            &mut progress,
+        )
+        .await
         {
-            match upload_via_hc_cwd(&shared.transport, m, cwd, &name, &b64).await {
-                Ok(Some(path)) => Ok(path),
-                Ok(None) => upload_via_terminal_put(&shared.transport, addr, &name, &b64).await,
-                Err(err) => Err(err),
-            }
-        } else {
-            upload_via_terminal_put(&shared.transport, addr, &name, &b64).await
-        };
-
-        match hc_result {
-            Ok(remote_path) => {
-                uploaded.push(remote_path);
-                progress.files_done += 1;
-                progress.bytes_sent = progress.bytes_sent.saturating_add(size);
-                progress.emit(if is_last { "finalizing" } else { "uploading" }, true);
-            }
-            Err(err) if err.class == "rpc" => {
-                refused.push(json!({
-                    "name": name,
-                    "reason": err.display_message(),
-                }));
-            }
-            Err(err) => {
+            HcItemOutcome::Uploaded(remote_path) => uploaded.push(remote_path),
+            HcItemOutcome::Refused(entry) => refused.push(entry),
+            HcItemOutcome::Fatal(err) => {
                 if uploaded.is_empty() && refused.is_empty() {
                     return Err(err);
                 }
                 refused.push(json!({
-                    "name": name,
+                    "name": item.name,
                     "reason": err.display_message(),
                 }));
                 break;
             }
         }
+    }
+
+    if total_count > 1 {
+        progress.label = batch_label;
+        progress.emit("finalizing", true);
     }
 
     Ok(json!({
@@ -1229,36 +944,6 @@ mod tests {
         assert!(validate_paths(&["/tmp/a\tb".to_owned()]).is_err());
         assert!(validate_paths(&["/tmp/a\x7fb".to_owned()]).is_err());
         assert!(validate_paths(&["/tmp/ok file's.png".to_owned()]).is_ok());
-    }
-
-    #[test]
-    fn parse_ssh_target_handles_aliases_ports_urls_ipv6_and_rejects_flags() {
-        assert_eq!(parse_ssh_target("vps").unwrap(), ("vps".into(), None));
-        assert_eq!(
-            parse_ssh_target("alice@10.0.0.5").unwrap(),
-            ("alice@10.0.0.5".into(), None)
-        );
-        assert_eq!(
-            parse_ssh_target("alice@10.0.0.5:2222").unwrap(),
-            ("alice@10.0.0.5".into(), Some(2222))
-        );
-        assert_eq!(
-            parse_ssh_target("ssh://alice@box.lan:2200").unwrap(),
-            ("alice@box.lan".into(), Some(2200))
-        );
-        assert_eq!(
-            parse_ssh_target("ssh://box.lan").unwrap(),
-            ("box.lan".into(), None)
-        );
-        assert_eq!(
-            parse_ssh_target("alice@[::1]:2222").unwrap(),
-            ("alice@::1".into(), Some(2222))
-        );
-        assert_eq!(parse_ssh_target("[::1]").unwrap(), ("::1".into(), None));
-        assert!(parse_ssh_target("").is_err());
-        assert!(parse_ssh_target("-oProxyCommand=evil").is_err());
-        assert!(parse_ssh_target("user@-evil").is_err());
-        assert!(parse_ssh_target("host with space").is_err());
     }
 
     #[test]
@@ -1341,17 +1026,24 @@ mod tests {
             .collect();
         assert!(left_parts.is_empty(), "leaked part files: {left_parts:?}");
 
-        // 4. Directory tar stream lands atomically and auto-numbers on collision.
+        // 4. Directory tar stream (including symlinked dirs) lands atomically and auto-numbers on collision.
         let src_parent = td.path().join("src");
         let src_dir = src_parent.join("proj dir");
         fs::create_dir_all(src_dir.join("nested")).unwrap();
         fs::write(src_dir.join("nested/a.txt"), b"alpha").unwrap();
 
-        let run_dir_script = |dest: &Path, name: &str| {
+        #[cfg(unix)]
+        let sym_dir = {
+            let link = src_parent.join("linked.v1");
+            std::os::unix::fs::symlink(&src_dir, &link).unwrap();
+            link
+        };
+
+        let run_dir_script = |dest: &Path, local_dir: &Path, name: &str| {
             let tar_bytes = std::process::Command::new("tar")
-                .args(["-cf", "-", "-C"])
-                .arg(&src_parent)
-                .args(["--", name])
+                .arg("-C")
+                .arg(local_dir)
+                .args(["-cf", "-", "."])
                 .output()
                 .unwrap();
             assert!(tar_bytes.status.success());
@@ -1376,16 +1068,25 @@ mod tests {
             child.wait_with_output().unwrap()
         };
 
-        let d1 = run_dir_script(&remote_dir, "proj dir");
+        let d1 = run_dir_script(&remote_dir, &src_dir, "proj dir");
         assert!(d1.status.success(), "{d1:?}");
         let dp1 = PathBuf::from(String::from_utf8(d1.stdout).unwrap().trim());
         assert_eq!(dp1, remote_dir.join("proj dir"));
         assert_eq!(fs::read(dp1.join("nested/a.txt")).unwrap(), b"alpha");
 
-        let d2 = run_dir_script(&remote_dir, "proj dir");
+        let d2 = run_dir_script(&remote_dir, &src_dir, "proj dir");
         assert!(d2.status.success(), "{d2:?}");
         let dp2 = PathBuf::from(String::from_utf8(d2.stdout).unwrap().trim());
         assert_eq!(dp2, remote_dir.join("proj dir-2"));
         assert_eq!(fs::read(dp2.join("nested/a.txt")).unwrap(), b"alpha");
+
+        #[cfg(unix)]
+        {
+            let ds = run_dir_script(&remote_dir, &sym_dir, "linked.v1");
+            assert!(ds.status.success(), "{ds:?}");
+            let dps = PathBuf::from(String::from_utf8(ds.stdout).unwrap().trim());
+            assert_eq!(dps, remote_dir.join("linked.v1"));
+            assert_eq!(fs::read(dps.join("nested/a.txt")).unwrap(), b"alpha");
+        }
     }
 }

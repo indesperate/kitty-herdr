@@ -87,7 +87,7 @@ fn send_line_rpc(
     reader: &mut BufReader<UnixStream>,
     id: u64,
     method: &str,
-    params: Value,
+    params: &Value,
 ) -> Result<Value, String> {
     let mut payload = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -140,7 +140,7 @@ pub fn create_remote_terminal(
         &mut reader,
         0,
         "hello",
-        json!({"generation": PROTOCOL_GENERATION}),
+        &json!({"generation": PROTOCOL_GENERATION}),
     )?;
     let generation = hello.get("generation").and_then(Value::as_u64);
     if generation != Some(PROTOCOL_GENERATION) {
@@ -150,7 +150,7 @@ pub fn create_remote_terminal(
     }
 
     let run = args.terminal_run(fallback_size);
-    let created = send_line_rpc(&mut reader, 1, "terminal.run", run.params())?;
+    let created = send_line_rpc(&mut reader, 1, "terminal.run", &run.params())?;
     let address = created
         .get("address")
         .and_then(Value::as_str)

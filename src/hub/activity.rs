@@ -119,6 +119,11 @@ pub fn build_activity_items(
         let (_, short_sess) = split_session_display(&entry.session);
         let host_slug = format!("{host_label}:{short_sess}");
         if !raw_query.trim().is_empty() {
+            let short_cwd = if entry.cwd.is_empty() {
+                String::new()
+            } else {
+                T::short_cwd(&entry.cwd, 64, !machine.is_empty())
+            };
             let fields = [
                 (20, entry.app.as_str(), false),
                 (18, entry.msg.as_str(), false),
@@ -127,6 +132,7 @@ pub fn build_activity_items(
                 (12, host_slug.as_str(), false),
                 (10, host_label, false),
                 (8, entry.state.as_str(), false),
+                (4, short_cwd.as_str(), true),
             ];
             if engine.eval_query_on_fields(raw_query, &fields).is_none() {
                 continue;
@@ -211,7 +217,9 @@ mod tests {
     }
 
     #[test]
-    fn filters_activity_by_app_msg_host_or_state() {
+    fn filters_activity_by_app_msg_host_state_or_cwd() {
+        let mut w1 = osc("w1", "working", "claude", "local-dev", "refactoring", false);
+        w1.cwd = "/srv/repos/billing-service".into();
         let snap = StatusSnapshot {
             current_session: "box:still-cedar".into(),
             entries: vec![
@@ -224,7 +232,7 @@ mod tests {
                     "approve prisma?",
                     true,
                 ),
-                osc("w1", "working", "claude", "local-dev", "refactoring", false),
+                w1,
             ],
             ..Default::default()
         };
@@ -240,5 +248,9 @@ mod tests {
         let by_state = build_activity_items(&mut engine, "working", &snap);
         assert_eq!(by_state.len(), 1);
         assert_eq!(by_state[0].key, "w1");
+
+        let by_cwd = build_activity_items(&mut engine, "billing", &snap);
+        assert_eq!(by_cwd.len(), 1);
+        assert_eq!(by_cwd[0].key, "w1");
     }
 }

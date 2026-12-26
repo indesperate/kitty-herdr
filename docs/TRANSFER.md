@@ -27,8 +27,8 @@ Transfer routing is decided automatically in `kitty-herdr daemon` (`src/daemon/p
 - Installs `trap cleanup EXIT HUP INT TERM` on the remote shell: if a transfer is cancelled or the network drops mid-stream, `got != expected_bytes` prevents publishing and the `.herdr-part-*` file is deleted immediately.
 
 ### Folders over SSH
-- Streams `tar -cf - -C <parent> -- <dirname>` (with `COPYFILE_DISABLE=1`) through the daemon's byte-counting forwarder into remote `tar -xf - -C <dir>/.herdr-dir-<hex>`.
-- Only after `tar -xf -` exits `0` does the remote script move `<stage>/<dirname>` to `<dir>/<dirname>` (or `<dirname>-2` on collision) and remove the staging directory. Premature EOF on abort causes `tar` to exit non-zero and `trap cleanup` removes `.herdr-dir-*`.
+- Streams `tar -C <local_dir> -cf - .` (with `COPYFILE_DISABLE=1`) through the daemon's byte-counting forwarder into remote `tar -xf - -C <dir>/.herdr-dir-<hex>`.
+- Only after `tar -xf -` exits `0` does the remote script move `<stage>` to `<dir>/<dirname>` (or `<dirname>-2` on collision). Premature EOF on abort causes `tar` to exit non-zero and `trap cleanup` removes `.herdr-dir-*`.
 
 ### Non-SSH (`via` / Herdr Network) CWD Uploads
 - Before calling `herdr-core` `file.write`, the daemon probes `<cwd>/<name>` (`name`, `stem-2.ext`, …) via zero-line `file.read(..., offset=1, limit=0)` so existing files in CWD are never clobbered.
@@ -79,8 +79,8 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
    - Remembers the last chosen directory in `$XDG_CACHE_HOME/kitty-herdr/download-dir.txt`.
 4. **Download Progress & Transport**:
    - **SSH machines (`!via && !network`)**:
-     - **Files (any size)**: Streams raw bytes via `ssh` (`ControlMaster=auto`) into local `<dir>/.herdr-part-<hex>`, checks exact byte count on EOF, and publishes atomically with collision-safe `-2` naming.
-     - **Folders (any size)**: Streams remote `tar -C "$p" -cf - .` through the daemon byte counter into local `tar -C <dir>/.herdr-dir-<hex> -xf -`, moving atomically into place (collision-safe `-2`) only after both `ssh` and `tar` exit `0`.
+     - **Files (any size)**: Streams raw bytes via `ssh` (`ControlMaster=auto`) into local `<dir>/.herdr-part-<hex>` (using click-time `expected_size` as a progress hint so growing files succeed) and publishes atomically with collision-safe `-2` naming once `ssh` exits `0`.
+     - **Folders (any size)**: Streams remote `COPYFILE_DISABLE=1 tar -C "$p" -cf - .` through the daemon byte counter into local `tar -C <dir>/.herdr-dir-<hex> -xf -`, moving atomically into place (collision-safe `-2`) only after both `ssh` and `tar` exit `0`.
    - **Non-SSH machines (`via` / Herdr Network)**:
      - **Files `<= 8 MiB`**: Downloaded as raw binary via `herdr-core` `machine.exec` (`cat` with explicit `8 MiB` + `truncated` guards).
      - **Files `> 8 MiB` and folders**: Refused cleanly right inside the action card (*requires SSH machine*).
@@ -89,7 +89,7 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
 ## 5. Wire Protocol
 
 - **Daemon → Boss (`NDJSON`)**: `{"event":"transfer_progress","req_id":...,"phase":"uploading"|"downloading"|"finalizing","label":...,"route":"ssh"|"hc","dest":...,"ephemeral":bool,"bytes_sent":u64,"bytes_total":u64,"speed_bps":u64,"files_done":usize,"files_total":usize}` (throttled to ~10 Hz plus immediate start/item/finalizing edges).
-- **Boss → `kitty-herdr transfer` (`DCS @kitty-cmd`)**: `{"herdr":"transfer", ...}` (`BossMessage::Transfer(TransferMessage)`) and `{"herdr":"hidden"}` (`BossMessage::Hidden`).
+- **Boss → `kitty-herdr transfer` (`DCS @kitty-cmd`)**: `{"herdr":"transfer", ...}` (`BossMessage::Transfer(TransferMessage)`). Transient `float-window`s (`transfer` and `remote-file`) are closed directly via `boss.mark_window_for_close` (only persistent `float-os-window`s `hub` and `toast` receive `{"herdr":"hidden"}`).
 - **`kitty-herdr transfer` → Boss (`OSC 1337 SetUserVar=hc_act`)**: `transfer_ready`, `cancel_transfer`, `dismiss_transfer`.
 - **Boss → `kitty-herdr remote-file` (`DCS @kitty-cmd`)**: `{"herdr":"remote_file", ...}` (`BossMessage::RemoteFile(RemoteFileMessage)`).
 - **`kitty-herdr remote-file` → Boss (`OSC 1337 SetUserVar=hc_act`)**: `remote_file_ready`, `remote_file_open`, `remote_file_save`, `remote_file_cancel`.

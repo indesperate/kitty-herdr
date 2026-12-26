@@ -63,6 +63,7 @@ def _tab_status(
     fallback: tuple[str, int, int | None] = ("", 0, None)
     for pane in panes:
         progress = pane.window.progress
+        status: tuple[str, int, int | None]
         match progress.state.name:
             case "error":
                 status = ("error", 1, None)
@@ -166,7 +167,6 @@ class BarBridge:
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._hc_pane_meta: dict[str, PaneMeta] = {}
-        self._status_notices: dict[int, str] = {}
         self._cooldown_timer: int | None = None
         self._trailing_os_wids: set[int] = set()
         self._trailing_all = False
@@ -180,21 +180,6 @@ class BarBridge:
         self._last_sent.pop(wid, None)
         if had_bars and not self._ready_wids and self._on_bars_changed is not None:
             self._on_bars_changed()
-
-    def set_status_notice(self, os_wid: int, text: str) -> None:
-        clean = str(text or "")
-        prev = self._status_notices.get(os_wid, "")
-        if clean == prev:
-            return
-        if clean:
-            self._status_notices[os_wid] = clean
-        else:
-            self._status_notices.pop(os_wid, None)
-        if (
-            not self._is_shutting_down()
-            and (tm := self._windows.boss.os_window_map.get(os_wid)) is not None
-        ):
-            self.push_for_tm(tm)
 
     def on_daemon_bar_meta(
         self,
@@ -265,7 +250,6 @@ class BarBridge:
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
-        os_wid = int(tm.os_window_id)
         return {
             "session": key.display if key is not None else "",
             "tabs": tabs,
@@ -274,7 +258,6 @@ class BarBridge:
             "working": working,
             "done": done,
             "hub_open": hub_open,
-            "status_notice": self._status_notices.get(os_wid, ""),
         }
 
     def push_for_tm(self, tm: Any) -> None:
@@ -481,6 +464,5 @@ class BarBridge:
         self._cooldown_timer = None
         self._trailing_os_wids.clear()
         self._trailing_all = False
-        self._status_notices.clear()
         self._ready_wids.clear()
         self._last_sent.clear()

@@ -11,8 +11,8 @@ use crate::theme::{BLUE, CYAN, GREEN, MAUVE, OV1, PEACH, RED, TEXT, YELLOW};
 use ratatui::style::Color;
 use std::fmt::Write as _;
 
-pub const VG_ICON_FIRST_CP: u32 = 0x10005E;
-pub const VG_ICON_LAST_CP: u32 = 0x10009B;
+const VG_ICON_FIRST_CP: u32 = 0x10005E;
+const VG_ICON_LAST_CP: u32 = 0x10009B;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
 pub fn is_vg_icon_cp(c: char) -> bool {
@@ -44,47 +44,47 @@ pub const ICON_HUB: &str = "\u{100071} ";
 pub const ICON_ZOOM: &str = "\u{100072} ";
 
 // 41 full-color official brand program icons (U+100073..=U+10009B).
-pub const ICON_PROG_AGY: &str = "\u{100073} "; // Official 4-Color Mark
-pub const ICON_PROG_CLAUDE: &str = "\u{100074} "; // Clawd Mascot #D97757
-pub const ICON_PROG_CODEX: &str = "\u{100075} "; // Official Full-Bleed Cloud
-pub const ICON_PROG_OPENCODE: &str = "\u{100076} "; // Official 2-Tone Mark
-pub const ICON_PROG_PI: &str = "\u{100077} "; // Official 3-Color π
-pub const ICON_PROG_NVIM: &str = "\u{100078} "; // Devicon Gradient
-pub const ICON_PROG_VIM: &str = "\u{100079} "; // Papirus Green+Silver
-pub const ICON_PROG_FISH: &str = "\u{10007a} "; // Twemoji Blue Fish
-pub const ICON_PROG_BASH: &str = "\u{10007b} "; // Emerald Badge $_
-pub const ICON_PROG_ZSH: &str = "\u{10007c} "; // Flame Gradient Badge
-pub const ICON_PROG_NUSHELL: &str = "\u{10007d} "; // Official Green #54A706
-pub const ICON_PROG_GIT: &str = "\u{10007e} "; // Devicon Orange #F34F29
-pub const ICON_PROG_JJ: &str = "\u{10007f} "; // Official 7-Color JJ
-pub const ICON_PROG_YAZI: &str = "\u{100080} "; // Official Yazi Badge
-pub const ICON_PROG_TUICR: &str = "\u{100081} "; // Material Blue Diff
-pub const ICON_PROG_GDB: &str = "\u{100082} "; // Crimson Ladybug
-pub const ICON_PROG_TMUX: &str = "\u{100083} "; // VS Code Green+Silver
-pub const ICON_PROG_SSH: &str = "\u{100084} "; // Material Teal Key
-pub const ICON_PROG_PARU: &str = "\u{100085} "; // Official Arch #1791CF
-pub const ICON_PROG_MPV: &str = "\u{100086} "; // Official 4-Tone MPV
-pub const ICON_PROG_BTOP: &str = "\u{100087} "; // Tri-Color Speed Gauge
-pub const ICON_PROG_MAN: &str = "\u{100088} "; // Crimson Bookmark Book
-pub const ICON_PROG_CARGO: &str = "\u{100089} "; // Material Rust Orange
-pub const ICON_PROG_GH: &str = "\u{10008a} "; // Crisp White Octocat
-pub const ICON_PROG_GO: &str = "\u{10008b} "; // VS Code Classic Gopher
-pub const ICON_PROG_BUN: &str = "\u{10008c} "; // 6-Color Bun Dumpling
-pub const ICON_PROG_MISE: &str = "\u{10008d} "; // Official Flame Gradient
-pub const ICON_PROG_JUST: &str = "\u{10008e} "; // Indigo+White Colon
-pub const ICON_PROG_FZF: &str = "\u{10008f} "; // 4-Color Blue Loupe
-pub const ICON_PROG_BAT: &str = "\u{100090} "; // Official Origami Bright
-pub const ICON_PROG_DOCKER: &str = "\u{100091} "; // Official 9-Color Whale
-pub const ICON_PROG_PYTHON: &str = "\u{100092} "; // Official Blue+Gold Snakes
-pub const ICON_PROG_NODE: &str = "\u{100093} "; // Official 8-Color Green Hex
-pub const ICON_PROG_UV: &str = "\u{100094} "; // Official Magenta #DE5FE9
-pub const ICON_PROG_ZIG: &str = "\u{100095} "; // Official Floating #F7A41D
-pub const ICON_PROG_PNPM: &str = "\u{100096} "; // Orange + White Blocks
-pub const ICON_PROG_NPM: &str = "\u{100097} "; // Red Square White n
-pub const ICON_PROG_YARN: &str = "\u{100098} "; // Official Blue Circle Cat
-pub const ICON_PROG_CMAKE: &str = "\u{100099} "; // Classic 3-Color Triangle
-pub const ICON_PROG_MAKE: &str = "\u{10009a} "; // Papirus Makefile Sheet
-pub const ICON_PROG_NINJA: &str = "\u{10009b} "; // Silver+Crimson Shuriken
+const ICON_PROG_AGY: &str = "\u{100073} "; // Official 4-Color Mark
+const ICON_PROG_CLAUDE: &str = "\u{100074} "; // Clawd Mascot #D97757
+const ICON_PROG_CODEX: &str = "\u{100075} "; // Official Full-Bleed Cloud
+const ICON_PROG_OPENCODE: &str = "\u{100076} "; // Official 2-Tone Mark
+const ICON_PROG_PI: &str = "\u{100077} "; // Official 3-Color π
+const ICON_PROG_NVIM: &str = "\u{100078} "; // Devicon Gradient
+const ICON_PROG_VIM: &str = "\u{100079} "; // Papirus Green+Silver
+const ICON_PROG_FISH: &str = "\u{10007a} "; // Twemoji Blue Fish
+const ICON_PROG_BASH: &str = "\u{10007b} "; // Emerald Badge $_
+const ICON_PROG_ZSH: &str = "\u{10007c} "; // Flame Gradient Badge
+const ICON_PROG_NUSHELL: &str = "\u{10007d} "; // Official Green #54A706
+const ICON_PROG_GIT: &str = "\u{10007e} "; // Devicon Orange #F34F29
+const ICON_PROG_JJ: &str = "\u{10007f} "; // Official 7-Color JJ
+const ICON_PROG_YAZI: &str = "\u{100080} "; // Official Yazi Badge
+const ICON_PROG_TUICR: &str = "\u{100081} "; // Material Blue Diff
+const ICON_PROG_GDB: &str = "\u{100082} "; // Crimson Ladybug
+const ICON_PROG_TMUX: &str = "\u{100083} "; // VS Code Green+Silver
+const ICON_PROG_SSH: &str = "\u{100084} "; // Material Teal Key
+const ICON_PROG_PARU: &str = "\u{100085} "; // Official Arch #1791CF
+const ICON_PROG_MPV: &str = "\u{100086} "; // Official 4-Tone MPV
+const ICON_PROG_BTOP: &str = "\u{100087} "; // Tri-Color Speed Gauge
+const ICON_PROG_MAN: &str = "\u{100088} "; // Crimson Bookmark Book
+const ICON_PROG_CARGO: &str = "\u{100089} "; // Material Rust Orange
+const ICON_PROG_GH: &str = "\u{10008a} "; // Crisp White Octocat
+const ICON_PROG_GO: &str = "\u{10008b} "; // VS Code Classic Gopher
+const ICON_PROG_BUN: &str = "\u{10008c} "; // 6-Color Bun Dumpling
+const ICON_PROG_MISE: &str = "\u{10008d} "; // Official Flame Gradient
+const ICON_PROG_JUST: &str = "\u{10008e} "; // Indigo+White Colon
+const ICON_PROG_FZF: &str = "\u{10008f} "; // 4-Color Blue Loupe
+const ICON_PROG_BAT: &str = "\u{100090} "; // Official Origami Bright
+const ICON_PROG_DOCKER: &str = "\u{100091} "; // Official 9-Color Whale
+const ICON_PROG_PYTHON: &str = "\u{100092} "; // Official Blue+Gold Snakes
+const ICON_PROG_NODE: &str = "\u{100093} "; // Official 8-Color Green Hex
+const ICON_PROG_UV: &str = "\u{100094} "; // Official Magenta #DE5FE9
+const ICON_PROG_ZIG: &str = "\u{100095} "; // Official Floating #F7A41D
+const ICON_PROG_PNPM: &str = "\u{100096} "; // Orange + White Blocks
+const ICON_PROG_NPM: &str = "\u{100097} "; // Red Square White n
+const ICON_PROG_YARN: &str = "\u{100098} "; // Official Blue Circle Cat
+const ICON_PROG_CMAKE: &str = "\u{100099} "; // Classic 3-Color Triangle
+const ICON_PROG_MAKE: &str = "\u{10009a} "; // Papirus Makefile Sheet
+const ICON_PROG_NINJA: &str = "\u{10009b} "; // Silver+Crimson Shuriken
 
 const ICON_VB: &str = "0,0,100,145";
 

@@ -15,7 +15,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 const PENDING_MOVE_TTL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HitKind {
+enum HitKind {
     Session,
     Tab,
     Close,
@@ -24,24 +24,24 @@ pub enum HitKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BarHit {
-    pub x0: u16,
-    pub x1: u16,
-    pub kind: HitKind,
-    pub tab_id: i64,
+struct BarHit {
+    x0: u16,
+    x1: u16,
+    kind: HitKind,
+    tab_id: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BarHover {
-    pub kind: Option<HitKind>,
-    pub tab_id: i64,
+struct BarHover {
+    kind: Option<HitKind>,
+    tab_id: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TabDrag {
-    pub tab_id: i64,
-    pub start_x: u16,
-    pub active: bool,
+struct TabDrag {
+    tab_id: i64,
+    start_x: u16,
+    active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -68,21 +68,21 @@ fn apply_order(tabs: &mut [BarTab], order: &[i64]) -> bool {
 }
 
 #[derive(Debug, Default)]
-pub struct BarController {
-    pub state: BarState,
-    pub hover: BarHover,
-    pub hits: Vec<BarHit>,
-    pub bar_rows: u16,
-    pub drag: Option<TabDrag>,
+struct BarController {
+    state: BarState,
+    hover: BarHover,
+    hits: Vec<BarHit>,
+    bar_rows: u16,
+    drag: Option<TabDrag>,
     pending_move: Option<PendingMove>,
     last_empty_click: Option<Instant>,
-    pub pointer_hand: bool,
-    pub dirty: bool,
+    pointer_hand: bool,
+    dirty: bool,
     outgoing: Vec<BarAction>,
 }
 
 impl BarController {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             bar_rows: 2,
             dirty: true,
@@ -90,16 +90,16 @@ impl BarController {
         }
     }
 
-    pub fn dragging_tab_id(&self) -> Option<i64> {
+    fn dragging_tab_id(&self) -> Option<i64> {
         self.drag.filter(|d| d.active).map(|d| d.tab_id)
     }
 
-    pub fn take_actions(&mut self) -> Vec<BarAction> {
+    fn take_actions(&mut self) -> Vec<BarAction> {
         std::mem::take(&mut self.outgoing)
     }
 
     /// Process a single terminal event; returns `true` if the bar loop should exit.
-    pub fn handle_event(&mut self, ev: TermEvent, now: Instant) -> bool {
+    fn handle_event(&mut self, ev: TermEvent, now: Instant) -> bool {
         match ev {
             TermEvent::Quit | TermEvent::Interrupt | TermEvent::Eot => return true,
             TermEvent::Resize => self.dirty = true,
@@ -444,7 +444,7 @@ fn hit_at(hits: &[BarHit], x: u16, y: u16, bar_rows: u16) -> Option<BarHit> {
 }
 
 /// Compute a tab's full pill horizontal interval `[x0, x1)` by merging its `Tab` and `Close` hits.
-pub(crate) fn tab_pill_range(hits: &[BarHit], tab_id: i64) -> Option<(u16, u16)> {
+fn tab_pill_range(hits: &[BarHit], tab_id: i64) -> Option<(u16, u16)> {
     let mut range: Option<(u16, u16)> = None;
     for h in hits {
         if matches!(h.kind, HitKind::Tab | HitKind::Close) && h.tab_id == tab_id {
@@ -913,21 +913,21 @@ mod tests {
         assert_eq!(tab_ids(&ctrl), vec![2, 1, 3]);
         assert_eq!(ctrl.dragging_tab_id(), Some(1));
 
-        // Stale pre-move Boss state arrives 20ms later with updated notice -> no flicker,
-        // keeps optimistic order [2, 1, 3], keeps drag alive, adopts fresh status_notice!
+        // Stale pre-move Boss state arrives 20ms later with updated fields -> no flicker,
+        // keeps optimistic order [2, 1, 3], keeps drag alive, adopts fresh counters!
         let mut stale = make_tabs(&[
             (1, "alpha-updated", true),
             (2, "beta", false),
             (3, "gamma", false),
         ]);
-        stale.status_notice = "↑ Sending file…".into();
+        stale.errors = 2;
         ctrl.handle_event(
             TermEvent::Boss(Box::new(BossMessage::Bar(stale))),
             t0 + Duration::from_millis(20),
         );
         assert_eq!(tab_ids(&ctrl), vec![2, 1, 3]);
         assert_eq!(ctrl.state.tabs[1].title, "alpha-updated");
-        assert_eq!(ctrl.state.status_notice, "↑ Sending file…");
+        assert_eq!(ctrl.state.errors, 2);
         assert_eq!(ctrl.dragging_tab_id(), Some(1));
 
         // Boss echoes confirmed order [2, 1, 3] -> clears pending_move, drag stays alive.

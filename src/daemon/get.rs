@@ -1,10 +1,11 @@
 use crate::daemon::Shared;
-use crate::daemon::put::{
+use crate::daemon::transfer_common::{
     CHUNK_SIZE, MAX_UPLOAD_BYTES, MachineTarget, PUT_FILE_TIMEOUT, ProgressEmitter, ProgressInit,
-    build_ssh_command, candidate_name, parse_ssh_target, random_part_id,
-    resolve_machine_target_by_name, shell_single_quote,
+    TempDirGuard, TempFileGuard, build_ssh_command, parse_ssh_target, random_part_id,
+    resolve_machine_target_by_name, shell_single_quote, validate_basename,
 };
 use crate::daemon::transport::RpcError;
+use crate::path_util::{candidate_dir_name, candidate_name, resolve_local_dest};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::fs;
@@ -49,11 +50,12 @@ exec cat -- "$p"
 "#;
 
 /// Stream a remote directory as a tar archive rooted at `.` over SSH stdout.
-/// Using `-C "$p" .` follows symlinks to directories and lets the receiver rename freely.
+/// Using `-C "$p" .` follows symlinks to directories and lets the receiver rename freely;
+/// `COPYFILE_DISABLE=1` suppresses macOS AppleDouble `._*` entries.
 const REMOTE_SSH_TAR_DIR_SCRIPT: &str = r#"set -eu
 p=$1
 [ -d "$p" ] || { echo "not a directory: $p" >&2; exit 1; }
-exec tar -C "$p" -cf - .
+COPYFILE_DISABLE=1 exec tar -C "$p" -cf - .
 "#;
 
 /// Size-guarded POSIX sh reader for non-SSH (`via` / network) machines via `machine.exec`.
@@ -73,63 +75,23 @@ exec cat -- "$p"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteStat {
-    pub kind: String,
-    pub size: u64,
+struct RemoteStat {
+    kind: String,
+    size: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct GetFileParams<'a> {
-    pub req_id: u64,
-    pub machine: &'a str,
-    pub remote_path: &'a str,
-    pub dest: &'a str,
-    pub open_temp: bool,
-    pub expected_kind: Option<&'a str>,
-    pub expected_size: Option<u64>,
+pub(super) struct GetFileParams<'a> {
+    pub(super) req_id: u64,
+    pub(super) machine: &'a str,
+    pub(super) remote_path: &'a str,
+    pub(super) dest: &'a str,
+    pub(super) open_temp: bool,
+    pub(super) expected_kind: Option<&'a str>,
+    pub(super) expected_size: Option<u64>,
 }
 
-struct FileCleanup(Option<PathBuf>);
-
-impl FileCleanup {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for FileCleanup {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-struct DirCleanup(Option<PathBuf>);
-
-impl DirCleanup {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for DirCleanup {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
-}
-
-pub fn validate_remote_path(path: &str) -> Result<String, String> {
+fn validate_remote_path(path: &str) -> Result<String, String> {
     if path.is_empty() {
         return Err("empty remote path".to_owned());
     }
@@ -143,63 +105,11 @@ pub fn validate_remote_path(path: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-pub fn remote_basename(remote_path: &str) -> Result<String, String> {
-    let base = crate::protocol::path_basename(remote_path);
-    if base.is_empty() || matches!(base, "." | "..") {
-        return Err(format!("invalid remote filename in {remote_path:?}"));
-    }
-    if base.chars().any(char::is_control) || base.contains('/') || base.contains('\\') {
-        return Err(format!("invalid filename {base:?}"));
-    }
-    Ok(base.to_owned())
+fn remote_basename(remote_path: &str) -> Result<String, String> {
+    validate_basename(remote_path, "invalid remote filename in")
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(raw)
-}
-
-pub fn resolve_local_dest(
-    raw_dest: &str,
-    fallback_name: &str,
-    is_dir_download: bool,
-) -> Result<PathBuf, String> {
-    let clean = raw_dest.trim();
-    if clean.is_empty() {
-        return Err("destination path is empty".to_owned());
-    }
-    if clean.chars().any(char::is_control) {
-        return Err("destination path contains control characters".to_owned());
-    }
-    let trailing_sep = clean.ends_with('/');
-    let expanded = expand_tilde(clean);
-    let target = if trailing_sep || (!is_dir_download && expanded.is_dir()) {
-        expanded.join(fallback_name)
-    } else {
-        expanded
-    };
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .trim();
-    if name.is_empty() || matches!(name, "." | "..") {
-        return Err(format!("invalid destination path: {}", target.display()));
-    }
-    if target.parent().is_none() {
-        return Err(format!("invalid destination parent: {}", target.display()));
-    }
-    Ok(target)
-}
-
-pub fn parse_stat_output(stdout: &str) -> Result<RemoteStat, String> {
+fn parse_stat_output(stdout: &str) -> Result<RemoteStat, String> {
     let line = stdout
         .lines()
         .rev()
@@ -217,7 +127,10 @@ pub fn parse_stat_output(stdout: &str) -> Result<RemoteStat, String> {
 fn evaluate_download_policy(stat: &RemoteStat, is_ssh: bool) -> (bool, String) {
     match stat.kind.as_str() {
         "missing" => (false, "Remote path not found".to_owned()),
-        "other" => (false, "Only regular files and folders can be downloaded".to_owned()),
+        "other" => (
+            false,
+            "Only regular files and folders can be downloaded".to_owned(),
+        ),
         "dir" if !is_ssh => (false, "Folder download requires an SSH machine".to_owned()),
         "file" if !is_ssh && stat.size > MAX_UPLOAD_BYTES => (
             false,
@@ -309,7 +222,7 @@ async fn probe_remote_with_target(
     }
 }
 
-pub async fn stat_remote(
+pub(super) async fn stat_remote(
     shared: &Rc<Shared>,
     machine_name: &str,
     raw_path: &str,
@@ -377,7 +290,7 @@ fn publish_local_dir(stage_dir: &Path, desired_dest: &Path) -> Result<PathBuf, S
         .ok_or_else(|| format!("invalid directory name in {}", desired_dest.display()))?;
 
     for attempt in 1..=256 {
-        let cand = parent.join(candidate_name(base, attempt));
+        let cand = parent.join(candidate_dir_name(base, attempt));
         if cand.symlink_metadata().is_ok() {
             continue;
         }
@@ -412,7 +325,6 @@ async fn download_ssh_file(
     port: Option<u16>,
     remote_path: &str,
     local_dest: &Path,
-    expected_size: Option<u64>,
     progress: &mut ProgressEmitter<'_>,
 ) -> Result<(PathBuf, u64), String> {
     let parent = local_dest
@@ -421,7 +333,7 @@ async fn download_ssh_file(
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
 
     let part_path = parent.join(format!(".herdr-part-{}", random_part_id()));
-    let mut part_guard = FileCleanup::new(part_path.clone());
+    let mut part_guard = TempFileGuard::single(part_path.clone());
 
     let remote_cmd = format!(
         "sh -c {} _ {}",
@@ -481,8 +393,7 @@ async fn download_ssh_file(
     }
 
     let (write_join, ssh_res) = tokio::join!(writer_task, child.wait_with_output());
-    let written = write_join
-        .map_err(|e| format!("file writer task panicked: {e}"))??;
+    let written = write_join.map_err(|e| format!("file writer task panicked: {e}"))??;
     let ssh_output = ssh_res.map_err(|e| format!("ssh wait failed: {e}"))?;
 
     if let Some(err) = read_err {
@@ -497,14 +408,9 @@ async fn download_ssh_file(
             stderr
         });
     }
-    if let Some(exp) = expected_size
-        && written != exp
-    {
-        return Err(format!(
-            "incomplete download: received {written} of {exp} bytes"
-        ));
-    }
 
+    // `ssh` + remote `cat` exit non-zero on any connection drop or read error; exit 0 means
+    // clean remote EOF even if an active file grew after the click-time `expected_size` hint.
     let final_path = publish_local_file(&part_path, local_dest)?;
     part_guard.disarm();
     Ok((final_path, written))
@@ -525,7 +431,7 @@ async fn download_ssh_dir(
     let stage_dir = parent.join(format!(".herdr-dir-{}", random_part_id()));
     fs::create_dir_all(&stage_dir)
         .map_err(|e| format!("cannot create staging directory: {e}"))?;
-    let mut dir_guard = DirCleanup::new(stage_dir.clone());
+    let mut dir_guard = TempDirGuard::new(stage_dir.clone());
 
     let remote_cmd = format!(
         "sh -c {} _ {}",
@@ -604,7 +510,10 @@ async fn download_ssh_dir(
     if !ssh_output.status.success() {
         let stderr = String::from_utf8_lossy(&ssh_output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() {
-            format!("ssh folder download failed (exit {:?})", ssh_output.status.code())
+            format!(
+                "ssh folder download failed (exit {:?})",
+                ssh_output.status.code()
+            )
         } else {
             stderr
         });
@@ -612,7 +521,10 @@ async fn download_ssh_dir(
     if !tar_output.status.success() {
         let stderr = String::from_utf8_lossy(&tar_output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() {
-            format!("local tar extract failed (exit {:?})", tar_output.status.code())
+            format!(
+                "local tar extract failed (exit {:?})",
+                tar_output.status.code()
+            )
         } else {
             stderr
         });
@@ -642,7 +554,10 @@ async fn download_hc_file(
         )
         .await?;
     let code = reply.get("code").and_then(Value::as_i64);
-    let truncated = reply.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let truncated = reply
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let stdout_b64 = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
     let stderr_b64 = reply.get("stderr").and_then(Value::as_str).unwrap_or("");
     if code != Some(0) {
@@ -679,16 +594,19 @@ async fn download_hc_file(
     fs::create_dir_all(parent)
         .map_err(|e| RpcError::rpc("io", format!("cannot create {}: {e}", parent.display()), ""))?;
     let part_path = parent.join(format!(".herdr-part-{}", random_part_id()));
-    let mut part_guard = FileCleanup::new(part_path.clone());
+    let mut part_guard = TempFileGuard::single(part_path.clone());
     fs::write(&part_path, &bytes)
         .map_err(|e| RpcError::rpc("io", format!("cannot write staging file: {e}"), ""))?;
-    let final_path = publish_local_file(&part_path, local_dest)
-        .map_err(|e| RpcError::rpc("io", e, ""))?;
+    let final_path =
+        publish_local_file(&part_path, local_dest).map_err(|e| RpcError::rpc("io", e, ""))?;
     part_guard.disarm();
     Ok((final_path, bytes.len() as u64))
 }
 
-pub async fn get_file(shared: &Rc<Shared>, params: GetFileParams<'_>) -> Result<Value, RpcError> {
+pub(super) async fn get_file(
+    shared: &Rc<Shared>,
+    params: GetFileParams<'_>,
+) -> Result<Value, RpcError> {
     let mname = params.machine.trim();
     if mname.is_empty() {
         return Err(RpcError::value("missing machine name"));
@@ -721,7 +639,7 @@ pub async fn get_file(shared: &Rc<Shared>, params: GetFileParams<'_>) -> Result<
         let tdir = create_private_open_temp_dir().map_err(|e| RpcError::rpc("io", e, ""))?;
         let tdir_str = tdir.to_string_lossy().into_owned();
         let dst = tdir.join(&base_name);
-        (dst, Some(DirCleanup::new(tdir)), Some(tdir_str))
+        (dst, Some(TempDirGuard::new(tdir)), Some(tdir_str))
     } else {
         let dst = resolve_local_dest(params.dest, &base_name, stat.kind == "dir")
             .map_err(RpcError::value)?;
@@ -759,17 +677,9 @@ pub async fn get_file(shared: &Rc<Shared>, params: GetFileParams<'_>) -> Result<
                 .await
                 .map_err(|e| RpcError::rpc("ssh", e, ""))?
         } else {
-            let expected = (stat.size > 0 || params.expected_size == Some(0)).then_some(stat.size);
-            download_ssh_file(
-                &host,
-                port,
-                &remote_path,
-                &local_dest,
-                expected,
-                &mut progress,
-            )
-            .await
-            .map_err(|e| RpcError::rpc("ssh", e, ""))?
+            download_ssh_file(&host, port, &remote_path, &local_dest, &mut progress)
+                .await
+                .map_err(|e| RpcError::rpc("ssh", e, ""))?
         }
     } else {
         let res = download_hc_file(shared, &target.name, &remote_path, &local_dest).await?;
@@ -808,7 +718,10 @@ mod tests {
         assert!(validate_remote_path("").is_err());
         assert!(validate_remote_path("/tmp/a\nb").is_err());
 
-        assert_eq!(remote_basename("/srv/work/report.pdf").unwrap(), "report.pdf");
+        assert_eq!(
+            remote_basename("/srv/work/report.pdf").unwrap(),
+            "report.pdf"
+        );
         assert_eq!(remote_basename("/srv/work/logs").unwrap(), "logs");
 
         assert_eq!(
@@ -850,39 +763,40 @@ mod tests {
         assert!(evaluate_download_policy(&folder, true).0);
         assert!(!evaluate_download_policy(&folder, false).0);
 
-        let dir = std::env::temp_dir().join(format!("kh-get-unit-{}", random_part_id()));
-        fs::create_dir_all(&dir).unwrap();
-        let existing = dir.join("note.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("note.txt");
         fs::write(&existing, b"first").unwrap();
 
-        let part = dir.join(".herdr-part-test");
+        let part = dir.path().join(".herdr-part-test");
         fs::write(&part, b"second").unwrap();
         let published = publish_local_file(&part, &existing).unwrap();
-        assert_eq!(published, dir.join("note-2.txt"));
+        assert_eq!(published, dir.path().join("note-2.txt"));
         assert_eq!(fs::read(&existing).unwrap(), b"first");
         assert_eq!(fs::read(&published).unwrap(), b"second");
         assert!(!part.exists());
 
-        // Directory collision gets `-2` suffix without clobbering.
-        let existing_dir = dir.join("logs");
+        // Directory collision gets `-2` suffix without splitting on dots (e.g. `app.v1` -> `app.v1-2`).
+        let existing_dir = dir.path().join("app.v1");
         fs::create_dir_all(&existing_dir).unwrap();
-        let stage_dir = dir.join(".herdr-dir-test");
+        let stage_dir = dir.path().join(".herdr-dir-test");
         fs::create_dir_all(&stage_dir).unwrap();
         fs::write(stage_dir.join("a.txt"), b"ok").unwrap();
         let published_dir = publish_local_dir(&stage_dir, &existing_dir).unwrap();
-        assert_eq!(published_dir, dir.join("logs-2"));
+        assert_eq!(published_dir, dir.path().join("app.v1-2"));
         assert_eq!(fs::read(published_dir.join("a.txt")).unwrap(), b"ok");
         assert!(!stage_dir.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn remote_stat_and_tar_scripts_work_on_real_files_and_folders() {
-        let dir = std::env::temp_dir().join(format!("kh-get-sh-{}", random_part_id()));
-        let sub = dir.join("sub folder");
+        assert!(
+            REMOTE_SSH_TAR_DIR_SCRIPT.contains("COPYFILE_DISABLE=1"),
+            "tar script must disable macOS AppleDouble files"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub folder");
         fs::create_dir_all(&sub).unwrap();
-        let file = dir.join("hello.bin");
+        let file = dir.path().join("hello.bin");
         fs::write(&file, b"0123456789").unwrap();
         fs::write(sub.join("inside.txt"), b"nested").unwrap();
 
@@ -912,7 +826,7 @@ mod tests {
                 "-c",
                 REMOTE_STAT_SCRIPT,
                 "_",
-                &dir.join("nope").to_string_lossy(),
+                &dir.path().join("nope").to_string_lossy(),
             ])
             .output()
             .unwrap();
@@ -923,7 +837,5 @@ mod tests {
                 .kind,
             "missing"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

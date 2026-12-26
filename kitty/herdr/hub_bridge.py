@@ -272,10 +272,13 @@ class HubBridge:
             if view is not None
             else self._hub.view_for_os_window(os_wid)
         )
-        if toggle and self._hub.is_hub_focused_in_tm(target_tm):
-            if view is None or self._hub.view_for_os_window(os_wid) == target_view:
-                self._hub.hide_in_os_window(os_wid)
-                return
+        if (
+            toggle
+            and self._hub.is_hub_focused_in_tm(target_tm)
+            and (view is None or self._hub.view_for_os_window(os_wid) == target_view)
+        ):
+            self._hub.hide_in_os_window(os_wid)
+            return
         if self._windows.tm_session_key(target_tm) is not None:
             self._windows.note_last_session_os_window(os_wid)
         win, needs_shown = self._hub.show_in_tm(target_tm, view=target_view)
@@ -565,11 +568,6 @@ class HubBridge:
             self.on_hub_ready(hub_win)
             return
         hub_wid = int(hub_win.id)
-        if action == "set_view" and payload.get("view"):
-            self._hub.set_view_for_os_window(
-                int(hub_win.os_window_id), str(payload["view"])
-            )
-            return
         if action == "inspect":
             raw_wid = payload.get("window_id")
             self._set_hub_inspect_target(

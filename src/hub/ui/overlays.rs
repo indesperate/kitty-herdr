@@ -209,7 +209,7 @@ pub(super) fn render_prompt_modal(
             color: T::OV1,
             primary: false,
         };
-        super::render_buttons(
+        super::chrome::render_buttons(
             buf,
             Rect::new(content_x, btn_y, content_w, 1),
             &[b_ok, b_no],
@@ -290,7 +290,7 @@ pub(super) fn render_confirm_modal(
             color: T::OV1,
             primary: false,
         };
-        super::render_buttons(
+        super::chrome::render_buttons(
             buf,
             Rect::new(content_x, btn_y, content_w, 1),
             &[b_y, b_n],

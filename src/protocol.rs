@@ -19,7 +19,7 @@ pub const HUB_VIEW_SEARCH: &str = "search";
 pub fn normalize_hub_view(raw: &str) -> &'static str {
     match raw {
         HUB_VIEW_SEARCH => HUB_VIEW_SEARCH,
-        HUB_VIEW_ACTIVITY | "inbox" => HUB_VIEW_ACTIVITY,
+        HUB_VIEW_ACTIVITY => HUB_VIEW_ACTIVITY,
         _ => HUB_VIEW_SESSIONS,
     }
 }
@@ -281,7 +281,6 @@ pub struct BarState {
     pub working: usize,
     pub done: usize,
     pub hub_open: bool,
-    pub status_notice: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -346,8 +345,6 @@ pub struct TransferMessage {
     pub files_total: usize,
     #[serde(default, deserialize_with = "null_to_default")]
     pub message: String,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -356,8 +353,6 @@ pub struct RemoteFileMessage {
     pub req_id: u64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub machine: String,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub hostname: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub remote_path: String,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -385,7 +380,7 @@ pub fn is_attention_state(state: &str) -> bool {
     matches!(state, "done" | "blocked" | "error")
 }
 
-/// Whether an OSC 7501 status record inside a hidden session should still surface in Inbox / Bar.
+/// Whether an OSC 7501 status record inside a hidden session should still surface in Activity / Bar.
 pub fn hidden_osc_is_attention(state: &str, unseen: bool) -> bool {
     state == "blocked" || (matches!(state, "error" | "done") && unseen)
 }
@@ -479,8 +474,8 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Filter `entries` down to the deduplicated primary OSC 7501 inbox entries.
-pub fn primary_inbox_entries(entries: &[StatusEntry]) -> Vec<&StatusEntry> {
+/// Filter `entries` down to the deduplicated primary OSC 7501 status entries.
+pub fn primary_osc_entries(entries: &[StatusEntry]) -> Vec<&StatusEntry> {
     let mut seen_hc: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut progs = Vec::new();
     for e in entries {
@@ -683,7 +678,7 @@ mod tests {
                 assert_eq!(normalize_hub_view("sessions"), HUB_VIEW_SESSIONS);
                 assert_eq!(normalize_hub_view("search"), HUB_VIEW_SEARCH);
                 assert_eq!(normalize_hub_view("activity"), HUB_VIEW_ACTIVITY);
-                assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_ACTIVITY);
+                assert_eq!(normalize_hub_view("inbox"), HUB_VIEW_SESSIONS);
                 assert_eq!(normalize_hub_view("unknown"), HUB_VIEW_SESSIONS);
                 assert_eq!(s.snapshot.current_session, "s");
                 assert_eq!(s.snapshot.session_tabs["s"][0].panes, vec!["t1", "t2"]);
@@ -725,7 +720,7 @@ mod tests {
             _ => panic!("expected Toast"),
         }
 
-        let transfer_json = r#"{"herdr":"transfer","req_id":17,"phase":"uploading","label":"dataset.tar.gz","route":"ssh","dest":"/srv/app","bytes_sent":1024,"bytes_total":2048,"speed_bps":512,"files_done":0,"files_total":1,"message":null,"duration_ms":null}"#;
+        let transfer_json = r#"{"herdr":"transfer","req_id":17,"phase":"uploading","label":"dataset.tar.gz","route":"ssh","dest":"/srv/app","bytes_sent":1024,"bytes_total":2048,"speed_bps":512,"files_done":0,"files_total":1,"message":null}"#;
         let msg: BossMessage = serde_json::from_str(transfer_json).unwrap();
         match msg {
             BossMessage::Transfer(t) => {
@@ -739,7 +734,6 @@ mod tests {
                 assert_eq!(t.speed_bps, 512);
                 assert_eq!(t.files_total, 1);
                 assert_eq!(t.message, "");
-                assert_eq!(t.duration_ms, 0);
             }
             _ => panic!("expected Transfer"),
         }
@@ -749,7 +743,7 @@ mod tests {
         let decoded: Value = serde_json::from_slice(&B64.decode(b64).unwrap()).unwrap();
         assert_eq!(decoded, json!({"action": "cancel_transfer", "req_id": 17}));
 
-        let rf_json = r#"{"herdr":"remote_file","req_id":21,"machine":"vps","hostname":"vps.lan","remote_path":"/srv/app/logs","name":"logs","kind":"dir","size":4096,"route":"ssh","can_download":true,"default_save_dir":"/home/u/Downloads","error":null}"#;
+        let rf_json = r#"{"herdr":"remote_file","req_id":21,"machine":"vps","remote_path":"/srv/app/logs","name":"logs","kind":"dir","size":4096,"route":"ssh","can_download":true,"default_save_dir":"/home/u/Downloads","error":null}"#;
         let msg: BossMessage = serde_json::from_str(rf_json).unwrap();
         match msg {
             BossMessage::RemoteFile(rf) => {

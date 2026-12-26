@@ -1,15 +1,16 @@
 use super::{
     FrameView,
     card::{card_surface_bg, push_session_attach_icon},
-    overlays::render_text_input_field,
-    scroll_indicator_spans,
+    chrome::scroll_indicator_spans,
+    palette::{clamp_grouped_scroll, render_compact_input_bar},
 };
 use crate::hub::model::{
-    CLOSE_SLOT, Hit, HitMap, MACHINE_LOCAL, SearchState, entry_machine, host_visual,
-    resolve_pane_program_icon, session_highest_status, tucked_hidden_total,
+    Hit, HitMap, MACHINE_LOCAL, SearchState, entry_machine, host_visual, resolve_pane_program_icon,
+    session_highest_status, tucked_hidden_total,
 };
 use crate::hub::search::{CreateSpec, HighlightStyle, SearchItem, SearchTarget};
 use crate::hub::tiles::format_pane_tile_label;
+use crate::protocol::StatusEntry;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{
@@ -33,74 +34,11 @@ enum VisualLine<'a> {
     },
 }
 
-pub(super) fn render_compact_input_bar(
-    buf: &mut Buffer,
-    area: Rect,
-    input: &tui_input::Input,
-    placeholder: &str,
-    clear_hovered: bool,
-    clear_hit: &mut Option<Rect>,
-) -> Option<(u16, u16)> {
-    if area.width < 6 || area.height == 0 {
-        return None;
-    }
-    let bg = T::SURFACE0;
-    let prefix = vec![
-        T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true),
-        T::span_styled(" ", None, Some(bg), false),
-        T::span_styled(
-            format!("{}{}", T::ICON_SEARCH, T::icon_gap(T::ICON_SEARCH)),
-            Some(T::CYAN),
-            Some(bg),
-            true,
-        ),
-        T::span_styled(" ", None, Some(bg), false),
-    ];
-    let prefix_w = T::spans_width(&prefix);
-    let query = input.value();
-    let has_clear = !query.is_empty() && (area.width as usize) >= prefix_w + 8;
-    let right_w = if has_clear { 3 } else { 1 };
-
-    T::render_spans(buf, area.x, area.y, area.width, prefix, Some(bg));
-
-    if has_clear {
-        let clear_x = area.right() - 3;
-        let clear_fg = if clear_hovered { T::RED } else { T::OV1 };
-        T::render_spans(
-            buf,
-            clear_x,
-            area.y,
-            3,
-            vec![T::span_styled(
-                CLOSE_SLOT,
-                Some(clear_fg),
-                Some(bg),
-                clear_hovered,
-            )],
-            Some(bg),
-        );
-        *clear_hit = Some(Rect::new(clear_x, area.y, 3, 1));
-    }
-
-    let field_w = (area.width as usize)
-        .saturating_sub(prefix_w + right_w)
-        .max(1) as u16;
-    let text_x = area.x + prefix_w as u16;
-    let cursor = render_text_input_field(
-        buf,
-        Rect::new(text_x, area.y, field_w, 1),
-        input,
-        placeholder,
-        bg,
-    );
-    let cx = text_x + cursor as u16;
-    (cx < area.right() && area.y < buf.area.bottom()).then_some((cx, area.y))
-}
-
 fn build_host_target_pill(
     machine_key: &str,
     locked: bool,
     hovered: bool,
+    outer_bg: Option<Color>,
 ) -> (Vec<Span<'static>>, usize) {
     let is_local = machine_key.is_empty();
     let label = if is_local { "local" } else { machine_key };
@@ -111,7 +49,7 @@ fn build_host_target_pill(
         T::blend(col, 0.18)
     };
     let mut spans = vec![
-        T::pill_left(bg),
+        T::span_styled(T::VG_BTN_L.to_string(), Some(bg), outer_bg, false),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(col),
@@ -123,7 +61,12 @@ fn build_host_target_pill(
     if !locked {
         spans.push(T::span_styled(" ⇄", Some(T::OV1), Some(bg), false));
     }
-    spans.push(T::pill_right(bg));
+    spans.push(T::span_styled(
+        T::VG_BTN_R.to_string(),
+        Some(bg),
+        outer_bg,
+        false,
+    ));
     let w = T::spans_width(&spans);
     (spans, w)
 }
@@ -212,114 +155,94 @@ fn build_state_right_spans(
     spans
 }
 
-fn draw_search_row(
+fn draw_create_row(
     buf: &mut Buffer,
     area: Rect,
     item: &SearchItem,
+    spec: &CreateSpec,
     is_sel: bool,
-    search: &SearchState,
     view: &FrameView<'_>,
     hit_map: &mut HitMap,
 ) {
-    let ctrl = view.ctrl;
-    let query = search.input.value();
     let tw = area.width as usize;
-
-    if let SearchTarget::Create(spec) = &item.target {
-        let bg = if is_sel {
-            T::blend(T::GREEN, 0.22)
-        } else {
-            T::TILE_BG
-        };
-        let mut left = vec![
-            if is_sel {
-                T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), Some(bg), true)
-            } else {
-                T::span_styled(" ", None, Some(bg), false)
-            },
-            T::span_styled(" + ", Some(T::GREEN), Some(bg), true),
-            T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
-        ];
-        let (pill, pill_w) = build_host_target_pill(
-            spec.machine_key(),
-            spec.explicit_host,
-            ctrl.hover.search_host_pill,
-        );
-        let name_budget = tw.saturating_sub(T::spans_width(&left) + pill_w + 4).max(2);
-        left.push(T::span_styled(
-            format!("\"{}\"", T::truncate(&spec.name, name_budget)),
-            Some(T::GREEN),
-            Some(bg),
-            true,
-        ));
-        let gap = tw.saturating_sub(T::spans_width(&left) + pill_w + 1);
-        if gap > 0 {
-            left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
-        }
-        let pill_x = area.x + T::spans_width(&left) as u16;
-        left.extend(pill);
-        left.push(T::span_styled(" ", None, Some(bg), false));
-        T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
-        if !spec.explicit_host && pill_x < area.right() {
-            hit_map.search_host_pills.push(Hit {
-                rect: Rect::new(
-                    pill_x,
-                    area.y,
-                    (pill_w as u16).min(area.right() - pill_x),
-                    1,
-                ),
-                target: (),
-            });
-        }
-        hit_map.search_rows.push(Hit {
-            rect: area,
-            target: item.key.clone(),
-        });
-        return;
-    }
-
-    let sess = &item.session_entry;
-    let is_open = sess.is_open();
-    let is_tucked = sess.is_tucked_hidden();
-    let is_current_session =
-        !ctrl.snapshot.current_session.is_empty() && sess.session == ctrl.snapshot.current_session;
-
-    let (raw_st, progress, urgent_msg) = match &item.target {
-        SearchTarget::Session { .. } => {
-            let st = session_highest_status(sess);
-            let osc = item
-                .preview_pane
-                .as_ref()
-                .and_then(|p| view.osc_by_hc.get(p.hc_id.as_str()).copied());
-            let prog = osc
-                .and_then(|o| o.progress)
-                .or_else(|| item.preview_pane.as_ref().and_then(|p| p.progress));
-            let msg = if matches!(st, "error" | "blocked") {
-                osc.map(|o| {
-                    if !o.msg.is_empty() {
-                        o.msg.as_str()
-                    } else {
-                        o.title.as_str()
-                    }
-                })
-                .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            (st, prog, msg)
-        }
-        SearchTarget::Pane { pane, .. } => {
-            let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-            let (st, prog) = match osc {
-                Some(o) => (o.state.as_str(), o.progress.or(pane.progress)),
-                None => (pane.state.as_str(), pane.progress),
-            };
-            (if T::is_program_status(st) { st } else { "" }, prog, None)
-        }
-        SearchTarget::Create(_) => unreachable!(),
+    let bg = if is_sel {
+        T::blend(T::GREEN, 0.22)
+    } else {
+        T::TILE_BG
     };
+    let mut left = vec![
+        if is_sel {
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), Some(bg), true)
+        } else {
+            T::span_styled(" ", None, Some(bg), false)
+        },
+        T::span_styled(" + ", Some(T::GREEN), Some(bg), true),
+        T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
+    ];
+    let (pill, pill_w) = build_host_target_pill(
+        spec.machine_key(),
+        spec.explicit_host,
+        view.ctrl.hover.search_host_pill,
+        Some(bg),
+    );
+    let name_budget = tw.saturating_sub(T::spans_width(&left) + pill_w + 4).max(2);
+    left.push(T::span_styled(
+        format!("\"{}\"", T::truncate(&spec.name, name_budget)),
+        Some(T::GREEN),
+        Some(bg),
+        true,
+    ));
+    let gap = tw.saturating_sub(T::spans_width(&left) + pill_w + 1);
+    if gap > 0 {
+        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+    }
+    let pill_x = area.x + T::spans_width(&left) as u16;
+    left.extend(pill);
+    left.push(T::span_styled(" ", None, Some(bg), false));
+    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
+    if !spec.explicit_host && pill_x < area.right() {
+        hit_map.search_host_pills.push(Hit {
+            rect: Rect::new(
+                pill_x,
+                area.y,
+                (pill_w as u16).min(area.right() - pill_x),
+                1,
+            ),
+            target: (),
+        });
+    }
+    hit_map.search_rows.push(Hit {
+        rect: area,
+        target: item.key.clone(),
+    });
+}
 
-    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
+fn finish_match_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    mut left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    bg: Color,
+    hit_map: &mut HitMap,
+) {
+    let gap = (area.width as usize).saturating_sub(T::spans_width(&left) + T::spans_width(&right));
+    if gap > 0 {
+        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+    }
+    left.extend(right);
+    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
+    hit_map.search_rows.push(Hit {
+        rect: area,
+        target: item.key.clone(),
+    });
+}
+
+fn build_match_prefix(
+    sess: &StatusEntry,
+    is_sel: bool,
+    bg: Color,
+) -> Vec<Span<'static>> {
     let mut left = vec![
         if is_sel {
             T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
@@ -328,16 +251,128 @@ fn draw_search_row(
         },
         T::span_styled(" ", None, Some(bg), false),
     ];
-    push_session_attach_icon(&mut left, is_open, sess.hidden, is_sel, bg);
+    push_session_attach_icon(&mut left, sess.is_open(), sess.hidden, is_sel, bg);
+    left
+}
 
+fn draw_session_match_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    is_sel: bool,
+    query: &str,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
+    let ctrl = view.ctrl;
+    let tw = area.width as usize;
+    let sess = &item.session_entry;
+    let is_open = sess.is_open();
+    let is_tucked = sess.is_tucked_hidden();
+    let is_current_session =
+        !ctrl.snapshot.current_session.is_empty() && sess.session == ctrl.snapshot.current_session;
+
+    let raw_st = session_highest_status(sess);
+    let osc = item
+        .preview_pane
+        .as_ref()
+        .and_then(|p| view.osc_by_hc.get(p.hc_id.as_str()).copied());
+    let progress = osc
+        .and_then(|o| o.progress)
+        .or_else(|| item.preview_pane.as_ref().and_then(|p| p.progress));
+    let urgent_msg = if matches!(raw_st, "error" | "blocked") {
+        osc.map(|o| {
+            if !o.msg.is_empty() {
+                o.msg.as_str()
+            } else {
+                o.title.as_str()
+            }
+        })
+        .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
+    let mut left = build_match_prefix(sess, is_sel, bg);
     let right = build_state_right_spans(
         raw_st,
         progress,
         is_tucked,
-        matches!(item.target, SearchTarget::Session { .. }) && is_current_session,
+        is_current_session,
         bg,
         ctrl.anim_frame,
     );
+    let right_w = T::spans_width(&right);
+
+    let (machine_opt, short_sess) = split_session_display(&sess.session);
+    let sess_fg = if is_open || is_sel {
+        T::TEXT
+    } else if is_tucked {
+        T::OV0
+    } else {
+        T::SUB1
+    };
+    let style = HighlightStyle {
+        normal_fg: sess_fg,
+        match_fg: T::CYAN,
+        bg: Some(bg),
+        base_bold: (is_open || is_sel) && !is_tucked,
+    };
+
+    let sess_budget = tw
+        .saturating_sub(T::spans_width(&left) + right_w + 1)
+        .max(2);
+    let truncated = T::truncate(short_sess, sess_budget);
+    left.extend(
+        ctrl.search_engine
+            .borrow_mut()
+            .highlight_session_under_host(query, machine_opt.unwrap_or("local"), &truncated, style),
+    );
+    if let Some(msg) = urgent_msg {
+        let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 4);
+        if rem >= 6 {
+            let msg_col = if raw_st == "error" { T::RED } else { T::YELLOW };
+            left.push(T::span_styled(" · ", Some(msg_col), Some(bg), false));
+            left.push(T::span_styled(
+                T::truncate(msg, rem),
+                Some(msg_col),
+                Some(bg),
+                false,
+            ));
+        }
+    }
+    finish_match_row(buf, area, item, left, right, bg, hit_map);
+}
+
+fn draw_pane_match_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    is_sel: bool,
+    query: &str,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
+    let SearchTarget::Pane { pane, .. } = &item.target else {
+        return;
+    };
+    let ctrl = view.ctrl;
+    let tw = area.width as usize;
+    let sess = &item.session_entry;
+    let is_open = sess.is_open();
+    let is_tucked = sess.is_tucked_hidden();
+
+    let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
+    let (st, progress) = match osc {
+        Some(o) => (o.state.as_str(), o.progress.or(pane.progress)),
+        None => (pane.state.as_str(), pane.progress),
+    };
+    let raw_st = if T::is_program_status(st) { st } else { "" };
+
+    let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
+    let mut left = build_match_prefix(sess, is_sel, bg);
+    let right = build_state_right_spans(raw_st, progress, is_tucked, false, bg, ctrl.anim_frame);
     let right_w = T::spans_width(&right);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -356,77 +391,57 @@ fn draw_search_row(
     };
 
     let mut engine = ctrl.search_engine.borrow_mut();
-    match &item.target {
-        SearchTarget::Session { .. } => {
-            let sess_budget = tw
-                .saturating_sub(T::spans_width(&left) + right_w + 1)
-                .max(2);
-            let truncated = T::truncate(short_sess, sess_budget);
-            left.extend(engine.highlight_session_under_host(
+    let sess_budget = tw
+        .saturating_sub(T::spans_width(&left) + right_w + 1)
+        .clamp(2, 18);
+    let truncated = T::truncate(short_sess, sess_budget);
+    left.extend(engine.highlight_spans(query, &truncated, false, hl(sess_fg, true)));
+    let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+    if rem >= 8 {
+        let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
+        left.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
+        left.push(T::span_styled(
+            format!("{pi}{}", T::icon_gap(pi)),
+            Some(pc),
+            Some(bg),
+            false,
+        ));
+        let label_budget = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+        if label_budget >= 3 {
+            let raw_label = format_pane_tile_label(pane, machine_opt.is_some(), label_budget);
+            let label = T::truncate(&raw_label, label_budget);
+            left.extend(engine.highlight_spans(
                 query,
-                machine_opt.unwrap_or("local"),
-                &truncated,
-                hl(sess_fg, (is_open || is_sel) && !is_tucked),
+                &label,
+                false,
+                hl(if is_sel { T::SUB1 } else { T::SUB0 }, false),
             ));
-            if let Some(msg) = urgent_msg {
-                let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 4);
-                if rem >= 6 {
-                    let msg_col = if raw_st == "error" { T::RED } else { T::YELLOW };
-                    left.push(T::span_styled(" · ", Some(msg_col), Some(bg), false));
-                    left.push(T::span_styled(
-                        T::truncate(msg, rem),
-                        Some(msg_col),
-                        Some(bg),
-                        false,
-                    ));
-                }
-            }
         }
-        SearchTarget::Pane { pane, .. } => {
-            let sess_budget = tw
-                .saturating_sub(T::spans_width(&left) + right_w + 1)
-                .clamp(2, 18);
-            let truncated = T::truncate(short_sess, sess_budget);
-            left.extend(engine.highlight_spans(query, &truncated, false, hl(sess_fg, true)));
-            let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
-            if rem >= 8 {
-                let osc = view.osc_by_hc.get(pane.hc_id.as_str()).copied();
-                let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
-                left.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
-                left.push(T::span_styled(
-                    format!("{pi}{}", T::icon_gap(pi)),
-                    Some(pc),
-                    Some(bg),
-                    false,
-                ));
-                let label_budget = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
-                if label_budget >= 3 {
-                    let raw_label =
-                        format_pane_tile_label(pane, machine_opt.is_some(), label_budget);
-                    let label = T::truncate(&raw_label, label_budget);
-                    left.extend(engine.highlight_spans(
-                        query,
-                        &label,
-                        false,
-                        hl(if is_sel { T::SUB1 } else { T::SUB0 }, false),
-                    ));
-                }
-            }
-        }
-        SearchTarget::Create(_) => unreachable!(),
     }
     drop(engine);
 
-    let gap = tw.saturating_sub(T::spans_width(&left) + right_w);
-    if gap > 0 {
-        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
+    finish_match_row(buf, area, item, left, right, bg, hit_map);
+}
+
+fn draw_search_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    is_sel: bool,
+    search: &SearchState,
+    view: &FrameView<'_>,
+    hit_map: &mut HitMap,
+) {
+    let query = search.input.value();
+    match &item.target {
+        SearchTarget::Create(spec) => draw_create_row(buf, area, item, spec, is_sel, view, hit_map),
+        SearchTarget::Session { .. } => {
+            draw_session_match_row(buf, area, item, is_sel, query, view, hit_map)
+        }
+        SearchTarget::Pane { .. } => {
+            draw_pane_match_row(buf, area, item, is_sel, query, view, hit_map)
+        }
     }
-    left.extend(right);
-    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
-    hit_map.search_rows.push(Hit {
-        rect: area,
-        target: item.key.clone(),
-    });
 }
 
 fn draw_footer(
@@ -449,7 +464,12 @@ fn draw_footer(
         ),
     };
 
-    let (pill, pill_w) = build_host_target_pill(target_key, false, ctrl.hover.search_host_pill);
+    let (pill, pill_w) = build_host_target_pill(
+        target_key,
+        false,
+        ctrl.hover.search_host_pill,
+        None,
+    );
     let label_fg = if ctrl.hover.search_footer_create {
         T::GREEN
     } else {
@@ -546,22 +566,14 @@ pub(super) fn render_search_pane(
     let list_y = body.y + input_rows;
     let list_h = body.height.saturating_sub(input_rows + footer_rows) as usize;
 
-    let max_scroll = lines.len().saturating_sub(list_h);
-    let mut scroll = search.scroll.min(max_scroll);
-    if search.reveal_selection
-        && let Some(sel_line) = sel_line_idx
-        && list_h > 0
-    {
-        if sel_line < scroll {
-            scroll = sel_line;
-            if scroll > 0 && matches!(lines[scroll - 1], VisualLine::HostHeader { .. }) {
-                scroll -= 1;
-            }
-        } else if sel_line >= scroll + list_h {
-            scroll = sel_line + 1 - list_h;
-        }
-    }
-    scroll = scroll.min(max_scroll);
+    let (scroll, max_scroll) = clamp_grouped_scroll(
+        &lines,
+        list_h,
+        search.scroll,
+        search.reveal_selection,
+        sel_line_idx,
+        |l| matches!(l, VisualLine::HostHeader { .. }),
+    );
     hit_map.search_max_scroll = max_scroll;
     hit_map.search_page_step = list_h.saturating_sub(1).max(1);
 
@@ -611,14 +623,16 @@ pub(super) fn render_search_pane(
         right_hdr.push(Span::raw(" "));
         right_hdr.extend(scroll_hint);
     }
-    if ghost_w > 0 && area.width >= 4 {
-        let inner = (area.width - 2) as usize;
-        let lw = T::spans_width(&left_hdr);
-        let rw = T::spans_width(&right_hdr);
-        if inner >= 2 + lw + 1 + rw + 3 {
-            let rx = area.right() - 3 - rw as u16 + ghost_offset_from_right_start as u16;
-            hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
-        }
+    if ghost_w > 0
+        && let Some(rx) =
+            T::frame_header_right_x(area, T::spans_width(&left_hdr), T::spans_width(&right_hdr))
+    {
+        hit_map.hidden_toggle = Some(Rect::new(
+            rx + ghost_offset_from_right_start as u16,
+            area.y,
+            ghost_w as u16,
+            1,
+        ));
     }
 
     T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);

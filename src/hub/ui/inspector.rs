@@ -1,8 +1,7 @@
-use super::{FrameView, format_elapsed, scroll_indicator_spans};
+use super::{FrameView, chrome::scroll_indicator_spans, format_elapsed};
 use crate::hub::ansi::parse_ansi_line;
 use crate::hub::model::{
-    HitMap, LeftRow, Mode, find_session_entry, inspector_pane_rank, resolve_pane_program_icon,
-    sub_agents_for,
+    HitMap, LeftRow, Mode, inspector_pane_rank, resolve_pane_program_icon, sub_agents_for,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::Tile;
@@ -73,7 +72,6 @@ struct InspectorView {
 /// Use exactly the pane order that navigation and mouse hits use. Tied
 /// urgency goes to the first pane in layout order.
 pub(super) fn resolve_inspected_pane<'a>(
-    _row: &'a LeftRow,
     view: &FrameView<'a>,
     tiles: &'a [Tile],
 ) -> Option<InspectedPane<'a>> {
@@ -106,10 +104,7 @@ pub(super) fn resolve_inspected_pane<'a>(
 }
 
 fn has_active_toast(ctrl: &HubController) -> bool {
-    matches!(
-        ctrl.mode,
-        Mode::Normal | Mode::Search(_) | Mode::Activity(_)
-    ) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
+    matches!(ctrl.mode, Mode::Normal) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
 }
 
 fn resolve_inspector_prog(
@@ -202,11 +197,26 @@ struct PeekScrollMeta {
     has_below: bool,
 }
 
+#[derive(Clone, Copy)]
 struct PeekStyle {
     bar_col: Color,
     card_bg: Color,
     is_alert: bool,
-    peek_key: &'static str,
+}
+
+impl PeekStyle {
+    fn prefix(self) -> Vec<Span<'static>> {
+        vec![
+            Span::raw(" "),
+            T::span_styled(
+                T::VG_GUTTER_BAR.to_string(),
+                Some(self.bar_col),
+                Some(self.card_bg),
+                self.is_alert,
+            ),
+            T::span_styled(" ", None, Some(self.card_bg), false),
+        ]
+    }
 }
 
 fn push_peek_tail(
@@ -218,24 +228,7 @@ fn push_peek_tail(
     content_w: usize,
     style: PeekStyle,
 ) -> PeekScrollMeta {
-    let PeekStyle {
-        bar_col,
-        card_bg,
-        is_alert,
-        peek_key,
-    } = style;
-    let prefix = || {
-        vec![
-            Span::raw(" "),
-            T::span_styled(
-                T::VG_GUTTER_BAR.to_string(),
-                Some(bar_col),
-                Some(card_bg),
-                is_alert,
-            ),
-            T::span_styled(" ", None, Some(card_bg), false),
-        ]
-    };
+    let card_bg = style.card_bg;
     if let Some(lines) = preview_lines
         && !lines.is_empty()
     {
@@ -245,7 +238,7 @@ fn push_peek_tail(
         let avail = max_lines.saturating_sub(out.len());
         let need_sep = !out.is_empty() && avail >= 3;
         if need_sep {
-            let mut sep = prefix();
+            let mut sep = style.prefix();
             sep.push(T::span_styled(
                 "─".repeat(content_w),
                 Some(T::SURFACE1),
@@ -260,12 +253,12 @@ fn push_peek_tail(
         let end = lines.len() - scroll;
         let start = end.saturating_sub(rows);
         for raw in &lines[start..end] {
-            let mut segs = prefix();
+            let mut segs = style.prefix();
             segs.extend(parse_ansi_line(raw, content_w, card_bg));
             out.push(segs);
         }
         for _ in (end - start)..rows {
-            out.push(prefix());
+            out.push(style.prefix());
         }
         return PeekScrollMeta {
             peek_scroll: scroll,
@@ -278,7 +271,7 @@ fn push_peek_tail(
     }
 
     if out.is_empty() && preview_lines.is_some() {
-        let mut row = prefix();
+        let mut row = style.prefix();
         row.push(T::span_styled(
             "(empty)",
             Some(T::OV1),
@@ -287,7 +280,7 @@ fn push_peek_tail(
         ));
         out.push(row);
     } else if out.is_empty() && is_open {
-        let mut row = prefix();
+        let mut row = style.prefix();
         row.push(T::span_styled(
             "loading preview…",
             Some(T::OV1),
@@ -296,14 +289,14 @@ fn push_peek_tail(
         ));
         out.push(row);
     } else if !is_open {
-        let mut hint = prefix();
+        let mut hint = style.prefix();
         hint.push(T::span_styled(
             "detached · press ",
             Some(T::OV1),
             Some(card_bg),
             false,
         ));
-        hint.push(T::span_styled(peek_key, Some(T::CYAN), Some(card_bg), true));
+        hint.push(T::span_styled("p", Some(T::CYAN), Some(card_bg), true));
         hint.push(T::span_styled(
             " to peek",
             Some(T::OV1),
@@ -329,7 +322,7 @@ fn push_peek_tail(
     if is_open {
         // Keep open pane cards at full height while waiting for live preview lines.
         while out.len() < max_lines {
-            out.push(prefix());
+            out.push(style.prefix());
         }
     }
     PeekScrollMeta {
@@ -338,6 +331,7 @@ fn push_peek_tail(
     }
 }
 
+#[derive(Clone, Copy)]
 struct PeekLayout {
     area: Rect,
     draw_header: bool,
@@ -359,93 +353,134 @@ impl PeekLayout {
     }
 }
 
-fn build_inspector(
-    inspected: &InspectedPane<'_>,
-    view: &FrameView<'_>,
-    layout: &PeekLayout,
-    row: &LeftRow,
-) -> Option<InspectorView> {
-    let ctrl = view.ctrl;
-    let now_ms = view.now_ms;
-    let inspected_wid = inspected.window_id();
-    let width = layout.area.width as usize;
-    let max_lines = layout.max_lines;
-    let is_remote = split_session_display(&row.entry.session).0.is_some();
-    let fallback_cwd = if !row.entry.cwd.is_empty() {
-        row.entry.cwd.as_str()
-    } else {
-        find_session_entry(row, &ctrl.snapshot).map_or("", |s| s.cwd.as_str())
-    };
-    let inner_w = width.saturating_sub(2).max(4);
-    let content_w = width.saturating_sub(5).max(4);
-    let cwd = inspected
-        .osc
-        .map(|e| e.cwd.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            inspected
-                .pane
-                .map(|p| p.cwd.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(fallback_cwd);
-    let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
-    let is_open = inspected_wid.is_some();
-    let is_hidden = find_session_entry(row, &ctrl.snapshot).is_some_and(|s| s.hidden);
-    let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
-    let has_live_preview = preview_lines.is_some_and(|l| !l.is_empty());
-    let peek_scroll = if inspected_wid == ctrl.inspected_window_id() {
-        ctrl.peek_scroll
-    } else {
-        0
-    };
-    let prog_owned = resolve_inspector_prog(inspected);
-    let prog_ref = prog_owned
-        .as_ref()
-        .map(|&(icon, ref label)| (icon, label.as_str()));
+struct InspectorCtx<'a> {
+    view: &'a FrameView<'a>,
+    layout: PeekLayout,
+    width: usize,
+    inner_w: usize,
+    content_w: usize,
+    is_open: bool,
+    preview_lines: Option<&'a [String]>,
+    has_live_preview: bool,
+    peek_scroll: usize,
+    header_spans: Vec<Span<'static>>,
+}
 
-    let peek_key = if matches!(ctrl.mode, Mode::Search(_)) {
-        "ctrl+o"
-    } else {
-        "p"
-    };
-
-    let Some(e) = inspected.osc else {
-        if inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
-            return None;
-        }
-        let header_spans = build_inspector_header(
-            width,
-            inspected.hc_id,
-            is_open,
-            is_hidden,
-            prog_ref,
-            header_cwd,
-            is_remote,
-        );
-        let mut out = Vec::new();
-        let meta = push_peek_tail(
-            &mut out,
-            preview_lines,
-            is_open,
-            max_lines,
-            peek_scroll,
-            content_w,
-            PeekStyle {
-                bar_col: T::SURFACE2,
-                card_bg: T::TILE_BG,
-                is_alert: false,
-                peek_key,
-            },
-        );
-        return Some(InspectorView {
-            header_spans,
+fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorView {
+    let mut out = Vec::new();
+    let meta = push_peek_tail(
+        &mut out,
+        ctx.preview_lines,
+        ctx.is_open,
+        ctx.layout.max_lines,
+        ctx.peek_scroll,
+        ctx.content_w,
+        PeekStyle {
+            bar_col: T::SURFACE2,
             card_bg: T::TILE_BG,
-            lines: out,
-            meta,
-        });
-    };
+            is_alert: false,
+        },
+    );
+    InspectorView {
+        header_spans: ctx.header_spans,
+        card_bg: T::TILE_BG,
+        lines: out,
+        meta,
+    }
+}
 
+fn push_sub_agent_rows(
+    out: &mut Vec<Vec<Span<'static>>>,
+    e: &StatusEntry,
+    ctx: &InspectorCtx<'_>,
+    style: PeekStyle,
+) {
+    let ctrl = ctx.view.ctrl;
+    let now_ms = ctx.view.now_ms;
+    let subs = sub_agents_for(e, &ctrl.snapshot);
+    if subs.is_empty() {
+        return;
+    }
+    let card_bg = style.card_bg;
+    let sub_cap = if ctx.has_live_preview { 2 } else { subs.len() };
+    let shown = &subs[..subs.len().min(sub_cap)];
+    for (i, sub) in shown.iter().enumerate() {
+        let (sg, sgc) = T::state_glyph_with_progress(&sub.state, sub.progress, ctrl.anim_frame);
+        let raw_label = if !sub.title.is_empty() {
+            sub.title.as_str()
+        } else if !sub.record_id.is_empty() {
+            sub.record_id.rsplit('/').next().unwrap_or("sub")
+        } else if !sub.app.is_empty() {
+            sub.app.as_str()
+        } else {
+            "sub"
+        };
+        let pct_v = match sub.progress {
+            Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => {
+                format!(" {p}%")
+            }
+            _ => String::new(),
+        };
+        let max_label = if !sub.msg.is_empty() {
+            ctx.inner_w.saturating_sub(20).clamp(8, 22)
+        } else {
+            ctx.inner_w.saturating_sub(10).max(8)
+        };
+        let mut segs = style.prefix();
+        let branch = if i + 1 == shown.len() {
+            format!("{} ", T::VG_TREE_END)
+        } else {
+            format!("{} ", T::VG_TREE_TEE)
+        };
+        segs.push(T::span_styled(
+            branch,
+            Some(T::SURFACE2),
+            Some(card_bg),
+            false,
+        ));
+        segs.push(T::span_styled(
+            T::icon_text(&sg, &T::truncate(raw_label, max_label)),
+            Some(sgc),
+            Some(card_bg),
+            true,
+        ));
+        if !pct_v.is_empty() {
+            segs.push(T::span_styled(pct_v, Some(sgc), Some(card_bg), false));
+        }
+        if sub.is_unseen_attention() && T::spans_width(&segs) + 2 <= ctx.width.saturating_sub(1) {
+            segs.push(T::span_styled(
+                " ●",
+                Some(T::pulse_color(&sub.state, ctrl.anim_frame)),
+                Some(card_bg),
+                true,
+            ));
+        }
+        if T::is_program_status(&sub.state)
+            && let Some(dur) = format_elapsed(sub.status_since_ms, now_ms)
+            && T::spans_width(&segs) + 1 + T::display_width(&dur) <= ctx.width.saturating_sub(1)
+        {
+            segs.push(T::span_styled(
+                format!(" {dur}"),
+                Some(T::OV1),
+                Some(card_bg),
+                false,
+            ));
+        }
+        let mb = ctx.width.saturating_sub(2 + T::spans_width(&segs));
+        if !sub.msg.is_empty() && mb >= 3 {
+            segs.push(T::span_styled(
+                format!(" {}", T::truncate(&sub.msg, mb)),
+                Some(T::SUB0),
+                Some(card_bg),
+                false,
+            ));
+        }
+        out.push(segs);
+    }
+}
+
+fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView {
+    let ctrl = ctx.view.ctrl;
     let scol = T::state_color(&e.state);
     let is_alert = T::is_program_status(&e.state);
     let card_bg = T::status_card_bg(&e.state, ctrl.anim_frame);
@@ -454,33 +489,16 @@ fn build_inspector(
     } else {
         T::SURFACE2
     };
-    let header_spans = build_inspector_header(
-        width,
-        inspected.hc_id,
-        is_open,
-        is_hidden,
-        prog_ref,
-        header_cwd,
-        is_remote,
-    );
-
-    let card_prefix = || -> Vec<Span<'static>> {
-        vec![
-            Span::raw(" "),
-            T::span_styled(
-                T::VG_GUTTER_BAR.to_string(),
-                Some(bar_col),
-                Some(card_bg),
-                is_alert,
-            ),
-            T::span_styled(" ", None, Some(card_bg), false),
-        ]
+    let style = PeekStyle {
+        bar_col,
+        card_bg,
+        is_alert,
     };
 
     let mut out = Vec::new();
     let unseen = e.is_unseen_attention();
     let elapsed = T::is_program_status(&e.state)
-        .then(|| format_elapsed(e.status_since_ms, now_ms))
+        .then(|| format_elapsed(e.status_since_ms, ctx.view.now_ms))
         .flatten();
     let state_label = if is_alert {
         e.state.to_ascii_uppercase()
@@ -496,7 +514,7 @@ fn build_inspector(
         ""
     };
 
-    let mut st_segs = card_prefix();
+    let mut st_segs = style.prefix();
     st_segs.extend(T::state_spans(
         &e.state,
         ctrl.anim_frame,
@@ -534,9 +552,11 @@ fn build_inspector(
     }
     let meta_w = T::spans_width(&right_meta);
     let mut inline_detail_used = false;
-    if has_live_preview && !detail.is_empty() {
+    if ctx.has_live_preview && !detail.is_empty() {
         let cur_w = T::spans_width(&st_segs);
-        let avail_msg = width.saturating_sub(1 + cur_w + 1 + meta_w + usize::from(meta_w > 0) + 1);
+        let avail_msg = ctx
+            .width
+            .saturating_sub(1 + cur_w + 1 + meta_w + usize::from(meta_w > 0) + 1);
         if avail_msg >= 10 {
             let short = T::truncate(&collapse_ws(detail), avail_msg);
             st_segs.push(T::span_styled(" ", None, Some(card_bg), false));
@@ -551,9 +571,9 @@ fn build_inspector(
     }
     if meta_w > 0 {
         let cur_w = T::spans_width(&st_segs);
-        if cur_w + 1 + meta_w < width.saturating_sub(1) {
+        if cur_w + 1 + meta_w < ctx.width.saturating_sub(1) {
             let gap = if inline_detail_used {
-                width.saturating_sub(1 + cur_w + meta_w + 1).max(1)
+                ctx.width.saturating_sub(1 + cur_w + meta_w + 1).max(1)
             } else {
                 1
             };
@@ -561,18 +581,17 @@ fn build_inspector(
             st_segs.extend(right_meta);
         }
     }
-
     out.push(st_segs);
 
     if !detail.is_empty() && !inline_detail_used {
-        let detail_lines = wrap_text(detail, inner_w.saturating_sub(4).max(8));
-        let limit = if has_live_preview {
+        let detail_lines = wrap_text(detail, ctx.inner_w.saturating_sub(4).max(8));
+        let limit = if ctx.has_live_preview {
             1
         } else {
             detail_lines.len()
         };
         for wl in detail_lines.into_iter().take(limit) {
-            let mut segs = card_prefix();
+            let mut segs = style.prefix();
             segs.push(T::span_styled(
                 wl,
                 Some(T::TEXT),
@@ -587,10 +606,11 @@ fn build_inspector(
         && matches!(e.state.as_str(), "working" | "blocked")
     {
         let pct_str = format!(" {prog}%");
-        let bw = inner_w
+        let bw = ctx
+            .inner_w
             .saturating_sub(4 + T::display_width(&pct_str))
             .clamp(8, 30);
-        let mut bar_segs = card_prefix();
+        let mut bar_segs = style.prefix();
         bar_segs.extend(T::progress_bar_spans(
             prog,
             bw,
@@ -603,107 +623,88 @@ fn build_inspector(
         out.push(bar_segs);
     }
 
-    let subs = sub_agents_for(e, &ctrl.snapshot);
-    if !subs.is_empty() {
-        let sub_cap = if has_live_preview { 2 } else { subs.len() };
-        let shown = &subs[..subs.len().min(sub_cap)];
-        for (i, sub) in shown.iter().enumerate() {
-            let (sg, sgc) = T::state_glyph_with_progress(&sub.state, sub.progress, ctrl.anim_frame);
-            let raw_label = if !sub.title.is_empty() {
-                sub.title.as_str()
-            } else if !sub.record_id.is_empty() {
-                sub.record_id.rsplit('/').next().unwrap_or("sub")
-            } else if !sub.app.is_empty() {
-                sub.app.as_str()
-            } else {
-                "sub"
-            };
-            let pct_v = match sub.progress {
-                Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => {
-                    format!(" {p}%")
-                }
-                _ => String::new(),
-            };
-            let max_label = if !sub.msg.is_empty() {
-                inner_w.saturating_sub(20).clamp(8, 22)
-            } else {
-                inner_w.saturating_sub(10).max(8)
-            };
-            let mut segs = card_prefix();
-            let branch = if i + 1 == shown.len() {
-                format!("{} ", T::VG_TREE_END)
-            } else {
-                format!("{} ", T::VG_TREE_TEE)
-            };
-            segs.push(T::span_styled(
-                branch,
-                Some(T::SURFACE2),
-                Some(card_bg),
-                false,
-            ));
-            segs.push(T::span_styled(
-                T::icon_text(&sg, &T::truncate(raw_label, max_label)),
-                Some(sgc),
-                Some(card_bg),
-                true,
-            ));
-            if !pct_v.is_empty() {
-                segs.push(T::span_styled(pct_v, Some(sgc), Some(card_bg), false));
-            }
-            let sub_unseen = sub.is_unseen_attention();
-            if sub_unseen && T::spans_width(&segs) + 2 <= width.saturating_sub(1) {
-                segs.push(T::span_styled(
-                    " ●",
-                    Some(T::pulse_color(&sub.state, ctrl.anim_frame)),
-                    Some(card_bg),
-                    true,
-                ));
-            }
-            if T::is_program_status(&sub.state)
-                && let Some(dur) = format_elapsed(sub.status_since_ms, now_ms)
-                && T::spans_width(&segs) + 1 + T::display_width(&dur) <= width.saturating_sub(1)
-            {
-                segs.push(T::span_styled(
-                    format!(" {dur}"),
-                    Some(T::OV1),
-                    Some(card_bg),
-                    false,
-                ));
-            }
-            let mb = width.saturating_sub(2 + T::spans_width(&segs));
-            if !sub.msg.is_empty() && mb >= 3 {
-                segs.push(T::span_styled(
-                    format!(" {}", T::truncate(&sub.msg, mb)),
-                    Some(T::SUB0),
-                    Some(card_bg),
-                    false,
-                ));
-            }
-            out.push(segs);
-        }
-    }
+    push_sub_agent_rows(&mut out, e, &ctx, style);
 
     let meta = push_peek_tail(
         &mut out,
-        preview_lines,
-        is_open,
-        max_lines,
-        peek_scroll,
-        content_w,
-        PeekStyle {
-            bar_col,
-            card_bg,
-            is_alert,
-            peek_key,
-        },
+        ctx.preview_lines,
+        ctx.is_open,
+        ctx.layout.max_lines,
+        ctx.peek_scroll,
+        ctx.content_w,
+        style,
     );
 
-    Some(InspectorView {
-        header_spans,
+    InspectorView {
+        header_spans: ctx.header_spans,
         card_bg,
         lines: out,
         meta,
-    })
+    }
+}
+
+fn build_inspector(
+    inspected: &InspectedPane<'_>,
+    view: &FrameView<'_>,
+    layout: PeekLayout,
+    row: &LeftRow,
+) -> Option<InspectorView> {
+    let ctrl = view.ctrl;
+    let inspected_wid = inspected.window_id();
+    let width = layout.area.width as usize;
+    let is_remote = split_session_display(&row.entry.session).0.is_some();
+    let cwd = inspected
+        .osc
+        .map(|e| e.cwd.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            inspected
+                .pane
+                .map(|p| p.cwd.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(&row.entry.cwd);
+    let is_open = inspected_wid.is_some();
+    if inspected.osc.is_none() && inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
+        return None;
+    }
+
+    let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
+    let prog_owned = resolve_inspector_prog(inspected);
+    let prog_ref = prog_owned
+        .as_ref()
+        .map(|&(icon, ref label)| (icon, label.as_str()));
+    let header_spans = build_inspector_header(
+        width,
+        inspected.hc_id,
+        is_open,
+        row.entry.hidden,
+        prog_ref,
+        header_cwd,
+        is_remote,
+    );
+    let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
+    let ctx = InspectorCtx {
+        view,
+        layout,
+        width,
+        inner_w: width.saturating_sub(2).max(4),
+        content_w: width.saturating_sub(5).max(4),
+        is_open,
+        preview_lines,
+        has_live_preview: preview_lines.is_some_and(|l| !l.is_empty()),
+        peek_scroll: if inspected_wid == ctrl.inspected_window_id() {
+            ctrl.peek_scroll
+        } else {
+            0
+        },
+        header_spans,
+    };
+
+    match inspected.osc {
+        None => Some(build_plain_inspector(ctx)),
+        Some(e) => Some(build_osc_inspector(e, ctx)),
+    }
 }
 
 fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView) {
@@ -780,7 +781,7 @@ pub(super) fn render_inspector(
 ) -> usize {
     let layout = PeekLayout::new(peek_box.inner(ratatui::layout::Margin::new(1, 1)));
     let inspector =
-        target.and_then(|(row, inspected)| build_inspector(inspected, view, &layout, row));
+        target.and_then(|(row, inspected)| build_inspector(inspected, view, layout, row));
     let meta = inspector.as_ref().map(|iv| iv.meta).unwrap_or_default();
     hit_map.peek_max_scroll = meta.max_scroll;
     hit_map.peek_page_step = meta.page_step;

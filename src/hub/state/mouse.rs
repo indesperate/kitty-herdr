@@ -1,5 +1,6 @@
 use super::HubController;
-use crate::hub::model::{FocusCol, HitMap, Mode};
+use crate::hub::model::{FocusCol, HitMap, Mode, PrimaryOscIndex};
+use crate::hub::search::default_session_pane;
 use crate::hub::tiles::Tile;
 use crate::protocol::HubAction;
 use ratatui::layout::Position;
@@ -91,6 +92,7 @@ impl HubController {
         if matches!(self.mode, Mode::Search(_)) {
             if HitMap::box_contains(self.hit_map.search_box, pos) && self.step_search_scroll(up) {
                 self.clear_hover();
+                self.last_mouse_pos = None;
                 return true;
             }
             return false;
@@ -99,6 +101,7 @@ impl HubController {
             if HitMap::box_contains(self.hit_map.activity_box, pos) && self.step_activity_scroll(up)
             {
                 self.clear_hover();
+                self.last_mouse_pos = None;
                 return true;
             }
             return false;
@@ -110,6 +113,7 @@ impl HubController {
             Some(FocusCol::Left) => {
                 if self.step_sessions_scroll(up) {
                     self.clear_hover();
+                    self.last_mouse_pos = None;
                     return true;
                 }
                 false
@@ -117,11 +121,18 @@ impl HubController {
             Some(FocusCol::Panes) => {
                 if self.step_panes_scroll(up) {
                     self.clear_hover();
+                    self.last_mouse_pos = None;
                     return true;
                 }
                 false
             }
-            Some(FocusCol::Peek) => self.step_peek_scroll(up, 3),
+            Some(FocusCol::Peek) => {
+                if self.step_peek_scroll(up, 3) {
+                    self.last_mouse_pos = None;
+                    return true;
+                }
+                false
+            }
             None => false,
         }
     }
@@ -263,7 +274,11 @@ impl HubController {
                 return false;
             };
             if right {
-                return self.peek_terminal(row.entry.hc_id.clone());
+                let osc = PrimaryOscIndex::build(&self.snapshot.entries);
+                let hc_id = default_session_pane(&row.entry.session, &self.snapshot, &osc.by_hc)
+                    .map(|p| p.hc_id.clone())
+                    .unwrap_or_default();
+                return self.peek_terminal(hc_id);
             }
             if self.selected_key == row.key && self.focus_col == FocusCol::Left {
                 return self.trigger_action("↵");

@@ -4,12 +4,13 @@ use super::{
         StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
         draw_rounded_card, push_session_attach_icon,
     },
-    scroll_indicator_spans,
+    chrome::scroll_indicator_spans,
 };
 use crate::hub::model::{
     CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit,
     HitMap, LeftRow, session_highest_status, tucked_hidden_count,
 };
+use crate::hub::search::default_session_pane;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{
@@ -109,13 +110,20 @@ fn draw_session_row(
         T::VG_GUTTER_BAR,
         is_tucked,
     );
+    let progress = default_session_pane(&e.session, &ctrl.snapshot, &view.osc_by_hc).and_then(
+        |pane| {
+            view.osc_by_hc
+                .get(pane.hc_id.as_str())
+                .and_then(|o| o.progress)
+                .or(pane.progress)
+        },
+    );
     let has_unseen = view.unseen_sessions.contains(e.session.as_str());
     let mut badge = build_status_badge(StatusBadgeSpec {
         raw_st: sess_st,
+        progress,
         is_tucked,
         show_unseen: has_unseen && (area.width as usize) >= 22,
-        unseen: has_unseen,
-        elapsed: None,
         bg,
         anim_frame: ctrl.anim_frame,
     });
@@ -213,19 +221,12 @@ pub(super) fn render_left_pane(
         }
         right_spans.extend(scroll_hint);
     }
-    if ghost_w > 0 && area.width >= 2 && area.height >= 2 {
-        let inner = (area.width - 2) as usize;
-        let lw = T::spans_width(&left_spans);
-        let rw = T::spans_width(&right_spans);
-        let left_need = if lw > 0 && inner >= lw + 3 {
-            2 + lw + 1
-        } else {
-            0
-        };
-        if rw > 0 && inner >= left_need + rw + 3 {
-            let rx = area.right() - 3 - rw as u16;
-            hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
-        }
+    if ghost_w > 0
+        && area.height >= 2
+        && let Some(rx) =
+            T::frame_header_right_x(area, T::spans_width(&left_spans), T::spans_width(&right_spans))
+    {
+        hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
     }
 
     T::draw_glass_frame(buf, area, view.colors.left, left_spans, right_spans, None);

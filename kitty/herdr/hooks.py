@@ -180,13 +180,7 @@ def handle_result(
     engine = get_engine(boss)
 
     try:
-        if cmd == "hub":
-            engine.toggle_hub(
-                toggle=False,
-                view=cmd_args[1] if len(cmd_args) > 1 else None,
-                source_window_id=target_window_id,
-            )
-        elif cmd == "hub-toggle":
+        if cmd == "hub-toggle":
             engine.toggle_hub(
                 toggle=True,
                 view=cmd_args[1] if len(cmd_args) > 1 else None,
@@ -197,7 +191,7 @@ def handle_result(
         else:
             boss.show_error(
                 "launch_wrapper.py",
-                "Expected command: hub, hub-toggle, or jump-attention.",
+                "Expected command: hub-toggle or jump-attention.",
             )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))

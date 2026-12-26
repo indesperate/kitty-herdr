@@ -238,6 +238,13 @@ class HubWindowManager:
     def forget_os_window(self, os_wid: int) -> None:
         self._os_window_views.pop(os_wid, None)
 
+    @staticmethod
+    def _mark_internal_popup(win: Any) -> Any:
+        if win is not None:
+            with suppress(AttributeError):
+                win.is_kitty_popup = True
+        return win
+
     def _ensure_chrome_window(
         self,
         tm: Any,
@@ -276,7 +283,8 @@ class HubWindowManager:
             return None
         if win is None:
             launching_set.discard(os_wid)
-        return win
+            return None
+        return self._mark_internal_popup(win)
 
     @staticmethod
     def disable_bar_border(win: Any, tm: Any) -> None:
@@ -404,7 +412,7 @@ class HubWindowManager:
             launch_mod = importlib.import_module("kitty.launch")
             ui_bin = find_ui_binary()
             opts, _ = launch_mod.parse_launch_args(launch_args)
-            return launch_mod.launch(
+            win = launch_mod.launch(
                 self.boss,
                 opts,
                 [ui_bin, subcmd],
@@ -412,6 +420,7 @@ class HubWindowManager:
                 force_target_tab=True,
                 use_launch_wrapper=False,
             )
+            return self._mark_internal_popup(win)
         except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
             log_kitty_error(f"herdr {subcmd} float launch failed: {exc}")
             return None
@@ -433,12 +442,6 @@ class HubWindowManager:
             keep_focus=True,
         )
 
-    def close_transfer_float(self, float_win: Any) -> None:
-        if float_win is None or getattr(float_win, "destroyed", False):
-            return
-        with suppress(*RECOVERABLE_ERRORS, AttributeError):
-            self.boss.mark_window_for_close(float_win)
-
     def open_remote_file_float_for_window(
         self,
         target_window: Any,
@@ -456,7 +459,7 @@ class HubWindowManager:
             keep_focus=False,
         )
 
-    def close_remote_file_float(self, float_win: Any) -> None:
+    def close_pane_float(self, float_win: Any) -> None:
         if float_win is None or getattr(float_win, "destroyed", False):
             return
         with suppress(*RECOVERABLE_ERRORS, AttributeError):
@@ -515,6 +518,7 @@ class HubWindowManager:
             overlay_target=hub_win,
         )
         if win is not None:
+            self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
             return win
         self.restore_hub_float_spec(os_wid)
@@ -583,9 +587,6 @@ class HubWindowManager:
     def view_for_os_window(self, os_wid: int) -> str:
         return self._os_window_views.get(os_wid, HUB_VIEW_SESSIONS)
 
-    def set_view_for_os_window(self, os_wid: int, view: str) -> None:
-        self._os_window_views[os_wid] = normalize_hub_view(view)
-
     def is_hub_focused_in_tm(self, tm: Any) -> bool:
         if tm is None:
             return False
@@ -646,6 +647,7 @@ class HubWindowManager:
             use_launch_wrapper=False,
         )
         if win is not None:
+            self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
         return win, True
 

@@ -3,7 +3,7 @@
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
-// - U+1000A8..=U+1000A9 (2 slots): Hidden/Daemon session Ghost icon & Quick Search magnifying glass.
+// - U+1000A8..=U+1000A9 (2 slots): Hidden/Daemon session Ghost icon & Search magnifying glass.
 // - U+1000AA..=U+1003FF (854 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
@@ -97,7 +97,7 @@ pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
-// 14. Hidden / Daemon session Ghost icon (U+1000A8) & Quick Search magnifying glass (U+1000A9).
+// 14. Hidden / Daemon session Ghost icon (U+1000A8) & Search magnifying glass (U+1000A9).
 pub const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
 pub const VG_SEARCH: char = '\u{1000A9}';
@@ -695,7 +695,7 @@ pub fn vg_ui_glyph_registrations() -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M15 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z",
     );
 
-    // 15. Cross-machine Quick Search magnifying glass icon (U+1000A9, Lucide 24x24 mapped to vb=0,0,100,145).
+    // 15. Search magnifying glass icon (U+1000A9, Lucide 24x24 mapped to vb=0,0,100,145).
     push_vg(
         &mut out,
         VG_SEARCH as u32,
@@ -707,7 +707,7 @@ pub fn vg_ui_glyph_registrations() -> String {
     out
 }
 
-pub(crate) fn spinner_vg_layers(idx: usize, use_orbital: bool) -> String {
+fn spinner_vg_layers(idx: usize, use_orbital: bool) -> String {
     if use_orbital {
         let track = svg_circle(50.0, 72.5, 40.0);
         let head_end = (idx as f64) * (360.0 / VG_SPINNER_COUNT as f64);

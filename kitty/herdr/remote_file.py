@@ -11,13 +11,16 @@ from urllib.parse import unquote, urlparse
 from .common import (
     HOME,
     RECOVERABLE_ERRORS,
-    cancel_kitty_timer,
     encode_remote_file_dcs,
-    encode_transfer_dcs,
     kitty_fdt,
-    schedule_kitty_timer,
 )
 from .rpc import HerdrClient
+from .transfer_float import (
+    DONE_CLOSE_DELAY,
+    ERROR_CLOSE_DELAY,
+    QUIET_TRANSFER_BYTES,
+    TransferFloatManager,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,17 +28,10 @@ if TYPE_CHECKING:
     from .hub import HubWindowManager
     from .windows import WindowRegistry
 
-_QUIET_OPEN_BYTES = 1024 * 1024  # 1 MiB
-_QUIET_OPEN_DELAY = 0.5
-_DONE_CLOSE_DELAY = 1.2
-_CANCELLED_CLOSE_DELAY = 1.0
-_ERROR_CLOSE_DELAY = 4.0
-
 
 class MachineInfo(NamedTuple):
     name: str
     target: str
-    host: str
     via: bool = False
     network: bool = False
 
@@ -55,14 +51,13 @@ def parse_machine_info(raw: Any) -> MachineInfo | None:
     return MachineInfo(
         name=name,
         target=str(raw.get("target") or "").strip(),
-        host=str(raw.get("host") or "").strip(),
         via=bool(raw.get("via", False)),
         network=bool(raw.get("network", False)),
     )
 
 
-def _parse_file_url(url: str, *, hyperlink_id: int) -> tuple[str, str] | None:
-    """Return (netloc, unquoted_path) if url is a file URL eligible for remote download."""
+def _parse_file_url(url: str, *, hyperlink_id: int) -> str | None:
+    """Return unquoted path if url is a file URL eligible for remote download."""
     try:
         purl = urlparse(url)
     except ValueError:
@@ -76,39 +71,22 @@ def _parse_file_url(url: str, *, hyperlink_id: int) -> tuple[str, str] | None:
     elif scheme != "file":
         return None
     path = unquote(purl.path)
-    if not path:
-        return None
-    return purl.netloc, path
+    return path or None
 
 
-def resolve_remote_file_target(
-    netloc: str,
-    path: str,
+def resolve_remote_path(
+    raw_path: str,
     *,
-    machine_host: str,
-    machine_name: str,
     remote_cwd: str | None = None,
-) -> tuple[str, str] | None:
-    """Resolve (hostname, remote_path) for a clicked file:// link in a remote herdr pane."""
-    if not path:
+) -> str | None:
+    """Resolve an absolute remote path for a clicked file:// link in a remote herdr pane."""
+    if not raw_path:
         return None
-    if path.startswith("/"):
-        remote_path = path
-    elif remote_cwd and remote_cwd.startswith("/"):
-        remote_path = posixpath.normpath(posixpath.join(remote_cwd, path))
-    else:
-        return None
-
-    host_part = netloc.rsplit("@", 1)[-1]
-    if host_part.startswith("["):
-        netloc_host = host_part[1:].partition("]")[0]
-    else:
-        netloc_host = host_part.partition(":")[0]
-    if not netloc_host or netloc_host.lower() == "localhost":
-        hostname = machine_host or machine_name
-    else:
-        hostname = netloc_host
-    return hostname, remote_path
+    if raw_path.startswith("/"):
+        return raw_path
+    if remote_cwd and remote_cwd.startswith("/"):
+        return posixpath.normpath(posixpath.join(remote_cwd, raw_path))
+    return None
 
 
 def _remote_basename(remote_path: str) -> str:
@@ -188,7 +166,6 @@ class _PromptState:
     prompt_id: int
     target_wid: int
     machine: str
-    hostname: str
     remote_path: str
     name: str
     anchor_cell: tuple[int, int] | None
@@ -203,23 +180,6 @@ class _PromptState:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class _DownloadState:
-    req_id: int
-    target_wid: int
-    label: str
-    open_temp: bool
-    anchor_cell: tuple[int, int] | None
-    float_wid: int | None = None
-    float_launched: bool = False
-    float_ready: bool = False
-    quiet_timer_id: int | None = None
-    close_timer_id: int | None = None
-    settled: bool = False
-    cancelled: bool = False
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
 class RemoteFileController:
     """Replaces Kitty's native remote_file kitten with Catppuccin glass action/prompt & progress floats."""
 
@@ -229,17 +189,23 @@ class RemoteFileController:
         hub: HubWindowManager,
         client: HerdrClient,
         *,
+        transfers: TransferFloatManager | None = None,
         is_shutting_down: Callable[[], bool] = lambda: False,
     ) -> None:
         self._windows = windows
         self._hub = hub
         self._client = client
         self._is_shutting_down = is_shutting_down
+        self._transfers = transfers or TransferFloatManager(
+            windows, hub, client, is_shutting_down=is_shutting_down
+        )
         self._prompt_seq = 0
         self._prompts: dict[int, _PromptState] = {}
         self._prompt_float_wid_to_id: dict[int, int] = {}
-        self._downloads: dict[int, _DownloadState] = {}
-        self._download_float_wid_to_req: dict[int, int] = {}
+
+    @property
+    def transfers(self) -> TransferFloatManager:
+        return self._transfers
 
     def _lookup_machine(self, machine_name: str) -> MachineInfo | None:
         raw = self._client.lookup_machine(
@@ -257,14 +223,10 @@ class RemoteFileController:
     def _push_prompt_payload(self, prompt: _PromptState) -> None:
         if prompt.float_wid is None or not prompt.float_ready or not prompt.payload:
             return
-        if not self._write_dcs(prompt.float_wid, encode_remote_file_dcs(prompt.payload)):
+        if not self._write_dcs(
+            prompt.float_wid, encode_remote_file_dcs(prompt.payload)
+        ):
             prompt.float_ready = False
-
-    def _push_download_payload(self, state: _DownloadState) -> None:
-        if state.float_wid is None or not state.float_ready or not state.payload:
-            return
-        if not self._write_dcs(state.float_wid, encode_transfer_dcs(state.payload)):
-            state.float_ready = False
 
     def _restore_focus(self, target_wid: int) -> None:
         target = self._windows.boss.window_id_map.get(target_wid)
@@ -297,14 +259,14 @@ class RemoteFileController:
             self._prompt_float_wid_to_id.pop(float_wid, None)
             if close_float:
                 float_win = self._windows.boss.window_id_map.get(float_wid)
-                closer = getattr(self._hub, "close_remote_file_float", None)
+                closer = getattr(self._hub, "close_pane_float", None)
                 if float_win is not None and callable(closer):
                     closer(float_win)
         if restore_focus:
             self._restore_focus(prompt.target_wid)
         return prompt
 
-    def _close_all_prompts(self) -> None:
+    def close_all_prompts(self) -> None:
         for pid in list(self._prompts):
             self._close_prompt(pid, close_float=True, cancel_probe=True)
 
@@ -325,10 +287,9 @@ class RemoteFileController:
         if key is None or key.machine is None:
             return False
 
-        parsed = _parse_file_url(url, hyperlink_id=hyperlink_id)
-        if parsed is None:
+        raw_path = _parse_file_url(url, hyperlink_id=hyperlink_id)
+        if raw_path is None:
             return False
-        netloc, raw_path = parsed
 
         try:
             machine = self._lookup_machine(key.machine)
@@ -347,16 +308,9 @@ class RemoteFileController:
             if raw_path.startswith("/")
             else self._windows.resolve_cwd(window, target_machine=key.machine)
         )
-        resolved = resolve_remote_file_target(
-            netloc,
-            raw_path,
-            machine_host=machine.host,
-            machine_name=machine.name,
-            remote_cwd=remote_cwd,
-        )
-        if resolved is None:
+        remote_path = resolve_remote_path(raw_path, remote_cwd=remote_cwd)
+        if remote_path is None:
             return False
-        hostname, remote_path = resolved
         name = _remote_basename(remote_path)
         if not name:
             boss.show_error(
@@ -366,16 +320,19 @@ class RemoteFileController:
             return True
 
         anchor_cell = _capture_anchor_cell(window)
-        self._close_all_prompts()
+        self.close_all_prompts()
 
         self._prompt_seq += 1
         prompt_id = self._prompt_seq
-        route_hint = "ssh" if (not machine.via and not machine.network and machine.target) else "hc"
+        route_hint = (
+            "ssh"
+            if (not machine.via and not machine.network and machine.target)
+            else "hc"
+        )
         prompt = _PromptState(
             prompt_id=prompt_id,
             target_wid=int(window.id),
             machine=machine.name,
-            hostname=hostname,
             remote_path=remote_path,
             name=name,
             anchor_cell=anchor_cell,
@@ -383,7 +340,6 @@ class RemoteFileController:
             payload={
                 "req_id": prompt_id,
                 "machine": machine.name,
-                "hostname": hostname,
                 "remote_path": remote_path,
                 "name": name,
                 "kind": "probing",
@@ -503,7 +459,7 @@ class RemoteFileController:
         if action == "remote_file_ready":
             prompt = self._prompts.get(pid) if pid is not None else None
             if prompt is None:
-                self._hub.close_remote_file_float(float_win)
+                self._hub.close_pane_float(float_win)
                 return
             prompt.float_wid = int(float_win.id)
             prompt.float_ready = True
@@ -517,12 +473,12 @@ class RemoteFileController:
                     pid, close_float=True, cancel_probe=True, restore_focus=True
                 )
             else:
-                self._hub.close_remote_file_float(float_win)
+                self._hub.close_pane_float(float_win)
             return
 
         if action == "remote_file_open":
             if pid is None:
-                self._hub.close_remote_file_float(float_win)
+                self._hub.close_pane_float(float_win)
                 return
             prompt = self._close_prompt(
                 pid, close_float=True, cancel_probe=True, restore_focus=True
@@ -533,7 +489,7 @@ class RemoteFileController:
 
         if action == "remote_file_save":
             if pid is None:
-                self._hub.close_remote_file_float(float_win)
+                self._hub.close_pane_float(float_win)
                 return
             dest = str(payload.get("dest") or "").strip()
             prompt = self._close_prompt(
@@ -556,6 +512,13 @@ class RemoteFileController:
         if focused:
             prompt.ever_focused = True
         elif prompt.ever_focused:
+            # OS-window blur (Alt-Tab or pointer leaving under focus-follows-mouse)
+            # leaves `tm.active_window` pointing at the float; keep the prompt open.
+            if (
+                (tm := self._windows.window_tm(float_win)) is not None
+                and getattr(tm, "active_window", None) is float_win
+            ):
+                return
             self._close_prompt(pid, close_float=True, cancel_probe=True)
 
     def on_remote_file_float_closed(self, float_wid: int) -> None:
@@ -563,161 +526,34 @@ class RemoteFileController:
         if pid is not None:
             self._close_prompt(pid, close_float=False, cancel_probe=True)
 
-    # --- Download progress float lifecycle ---
-
-    def _dismiss_settled_downloads_for_target(
-        self, target_wid: int, *, except_req: int
-    ) -> None:
-        for req_id, st in list(self._downloads.items()):
-            if req_id != except_req and st.target_wid == target_wid and st.settled:
-                self._cleanup_download(req_id, close_float=True)
-
-    def _ensure_download_float_open(self, state: _DownloadState) -> bool:
-        if self._is_shutting_down():
-            return False
-        if state.float_launched:
-            return state.float_wid is not None
-        cancel_kitty_timer(state.quiet_timer_id)
-        state.quiet_timer_id = None
-        state.float_launched = True
-        self._dismiss_settled_downloads_for_target(
-            state.target_wid, except_req=state.req_id
-        )
-
-        target_win = self._windows.boss.window_id_map.get(state.target_wid)
-        if target_win is None or getattr(target_win, "destroyed", False):
-            return False
-        opener = getattr(self._hub, "open_transfer_float_for_window", None)
-        if not callable(opener):
-            return False
-        float_win = opener(target_win, state.req_id, anchor_cell=state.anchor_cell)
-        if float_win is None:
-            return False
-        raw_wid = getattr(float_win, "id", None)
-        if not isinstance(raw_wid, int) or raw_wid <= 0:
-            return False
-        state.float_wid = raw_wid
-        self._download_float_wid_to_req[raw_wid] = state.req_id
-        return True
-
-    def _cleanup_download(self, req_id: int, *, close_float: bool) -> None:
-        state = self._downloads.pop(req_id, None)
-        if state is None:
-            return
-        cancel_kitty_timer(state.quiet_timer_id)
-        state.quiet_timer_id = None
-        cancel_kitty_timer(state.close_timer_id)
-        state.close_timer_id = None
-        float_wid = state.float_wid
-        state.float_wid = None
-        state.float_ready = False
-        if float_wid is not None:
-            self._download_float_wid_to_req.pop(float_wid, None)
-            if close_float:
-                float_win = self._windows.boss.window_id_map.get(float_wid)
-                closer = getattr(self._hub, "close_transfer_float", None)
-                if float_win is not None and callable(closer):
-                    closer(float_win)
-
-    def _schedule_download_auto_close(
-        self, state: _DownloadState, delay: float
-    ) -> None:
-        cancel_kitty_timer(state.close_timer_id)
-        req_id = state.req_id
-
-        def _on_close_timer(_timer_id: int | None = None) -> None:
-            cur = self._downloads.get(req_id)
-            if cur is not None:
-                cur.close_timer_id = None
-            self._cleanup_download(req_id, close_float=True)
-
-        state.close_timer_id = schedule_kitty_timer(delay, _on_close_timer)
-
-    def _settle_download(
-        self,
-        state: _DownloadState,
-        *,
-        phase: str,
-        message: str,
-        delay: float,
-        open_if_hidden: bool,
-        final_bytes: int | None = None,
-    ) -> bool:
-        cancel_kitty_timer(state.quiet_timer_id)
-        state.quiet_timer_id = None
-        state.settled = True
-        payload = {
-            **state.payload,
-            "req_id": state.req_id,
-            "phase": phase,
-            "label": state.payload.get("label") or state.label,
-            "message": message,
-            "duration_ms": int(delay * 1000),
-        }
-        if final_bytes is not None and final_bytes > 0:
-            payload["bytes_sent"] = final_bytes
-            payload["bytes_total"] = max(int(payload.get("bytes_total") or 0), final_bytes)
-        state.payload = payload
-
-        if not state.float_launched:
-            if not open_if_hidden:
-                self._cleanup_download(state.req_id, close_float=False)
-                return False
-            if not self._ensure_download_float_open(state):
-                self._cleanup_download(state.req_id, close_float=False)
-                return False
-        elif state.float_wid is None:
-            self._cleanup_download(state.req_id, close_float=False)
-            return False
-
-        self._push_download_payload(state)
-        self._schedule_download_auto_close(state, delay)
-        return True
+    # --- Download orchestration ---
 
     def _start_download(
         self, prompt: _PromptState, *, open_temp: bool, dest: str
     ) -> None:
         label = f"{prompt.name}/" if prompt.kind == "dir" else prompt.name
-        state = _DownloadState(
-            req_id=0,
+        state = self._transfers.create_state(
             target_wid=prompt.target_wid,
             label=label,
-            open_temp=open_temp,
+            phase="downloading",
+            route=prompt.route,
+            dest=os.path.dirname(dest) if dest else "",
+            bytes_total=prompt.size,
+            files_total=1,
+            ephemeral=False,
             anchor_cell=prompt.anchor_cell,
-            payload={
-                "req_id": 0,
-                "phase": "downloading",
-                "label": label,
-                "route": prompt.route,
-                "dest": os.path.dirname(dest) if dest else "",
-                "bytes_sent": 0,
-                "bytes_total": prompt.size,
-                "speed_bps": 0,
-                "files_done": 0,
-                "files_total": 1,
-                "message": "",
-                "duration_ms": 0,
-            },
         )
         finished = False
-
-        def _on_quiet_timer(_timer_id: int | None = None) -> None:
-            state.quiet_timer_id = None
-            if finished or state.settled or state.cancelled or self._is_shutting_down():
-                return
-            self._ensure_download_float_open(state)
 
         def _on_reply(res: Any) -> None:
             nonlocal finished
             if finished:
                 return
             finished = True
-            cancel_kitty_timer(state.quiet_timer_id)
-            state.quiet_timer_id = None
             if state.cancelled or self._is_shutting_down():
                 return
             if not isinstance(res, dict) or not res.get("path"):
-                self._cleanup_download(state.req_id, close_float=True)
+                self._transfers.cleanup(state.req_id, close_float=True)
                 return
 
             local_path = str(res["path"])
@@ -725,20 +561,20 @@ class RemoteFileController:
             dl_bytes = int(res.get("bytes") or 0)
             if open_temp:
                 open_local_file(self._windows.boss, local_path, temp_dir=temp_dir)
-                self._settle_download(
+                self._transfers.settle(
                     state,
                     phase="done",
                     message=local_path,
-                    delay=_DONE_CLOSE_DELAY,
+                    delay=DONE_CLOSE_DELAY,
                     open_if_hidden=False,
                     final_bytes=dl_bytes,
                 )
             else:
-                self._settle_download(
+                self._transfers.settle(
                     state,
                     phase="done",
                     message=local_path,
-                    delay=_DONE_CLOSE_DELAY,
+                    delay=DONE_CLOSE_DELAY,
                     open_if_hidden=True,
                     final_bytes=dl_bytes,
                 )
@@ -748,16 +584,14 @@ class RemoteFileController:
             if finished:
                 return
             finished = True
-            cancel_kitty_timer(state.quiet_timer_id)
-            state.quiet_timer_id = None
             if state.cancelled or self._is_shutting_down():
                 return
             err_msg = str(exc) or type(exc).__name__
-            shown = self._settle_download(
+            shown = self._transfers.settle(
                 state,
                 phase="error",
                 message=err_msg,
-                delay=_ERROR_CLOSE_DELAY,
+                delay=ERROR_CLOSE_DELAY,
                 open_if_hidden=True,
             )
             if not shown:
@@ -779,130 +613,18 @@ class RemoteFileController:
             return
 
         if not finished:
-            state.req_id = req_id
-            state.payload["req_id"] = req_id
-            self._downloads[req_id] = state
-            if not open_temp or prompt.size > _QUIET_OPEN_BYTES:
-                self._ensure_download_float_open(state)
-            else:
-                state.quiet_timer_id = schedule_kitty_timer(
-                    _QUIET_OPEN_DELAY, _on_quiet_timer
-                )
-
-    def on_transfer_progress(self, msg: dict[str, Any]) -> None:
-        if self._is_shutting_down():
-            return
-        try:
-            req_id = int(msg.get("req_id") or 0)
-        except (TypeError, ValueError):
-            return
-        state = self._downloads.get(req_id)
-        if state is None or state.settled or state.cancelled:
-            return
-        state.payload = {
-            "req_id": req_id,
-            "phase": str(msg.get("phase") or "downloading"),
-            "label": str(msg.get("label") or state.label),
-            "route": str(msg.get("route") or state.payload.get("route") or ""),
-            "dest": str(msg.get("dest") or state.payload.get("dest") or ""),
-            "bytes_sent": int(msg.get("bytes_sent") or 0),
-            "bytes_total": int(msg.get("bytes_total") or 0),
-            "speed_bps": int(msg.get("speed_bps") or 0),
-            "files_done": int(msg.get("files_done") or 0),
-            "files_total": int(msg.get("files_total") or 1),
-            "message": "",
-            "duration_ms": 0,
-        }
-        if not state.float_launched and state.payload["bytes_total"] > _QUIET_OPEN_BYTES:
-            self._ensure_download_float_open(state)
-        self._push_download_payload(state)
-
-    def owns_transfer_window(self, float_win: Any) -> bool:
-        float_wid = int(float_win.id)
-        if float_wid in self._download_float_wid_to_req:
-            return True
-        req_id = self._hub.transfer_req_id(float_win)
-        return req_id is not None and req_id in self._downloads
-
-    def handle_transfer_osc(
-        self, float_win: Any, payload: dict[str, Any]
-    ) -> bool:
-        if self._is_shutting_down():
-            return False
-        float_wid = int(float_win.id)
-        req_id = self._download_float_wid_to_req.get(float_wid)
-        if req_id is None:
-            req_id = self._hub.transfer_req_id(float_win)
-        if req_id is None:
-            raw_req = payload.get("req_id")
-            if isinstance(raw_req, int) and raw_req > 0:
-                req_id = raw_req
-        if req_id is None or req_id not in self._downloads:
-            return False
-
-        action = payload.get("action")
-        if action == "transfer_ready":
-            state = self._downloads[req_id]
-            state.float_wid = float_wid
-            state.float_ready = True
-            self._download_float_wid_to_req[float_wid] = req_id
-            self._push_download_payload(state)
-            return True
-
-        if action == "cancel_transfer":
-            self.cancel_download(req_id)
-            return True
-
-        if action == "dismiss_transfer":
-            self._cleanup_download(req_id, close_float=True)
-            return True
-
-        return False
-
-    def cancel_download(self, req_id: int) -> None:
-        state = self._downloads.get(req_id)
-        if state is None or state.settled or state.cancelled:
-            return
-        state.cancelled = True
-        self._client.transport.cancel(req_id)
-        self._settle_download(
-            state,
-            phase="cancelled",
-            message="Cancelled · partial cleaned",
-            delay=_CANCELLED_CLOSE_DELAY,
-            open_if_hidden=False,
-        )
-
-    def on_transfer_float_closed(self, float_wid: int) -> None:
-        req_id = self._download_float_wid_to_req.pop(float_wid, None)
-        if req_id is None:
-            return
-        state = self._downloads.get(req_id)
-        if state is None:
-            return
-        state.float_wid = None
-        state.float_ready = False
-        if state.settled:
-            self._cleanup_download(req_id, close_float=False)
+            self._transfers.register(
+                state,
+                req_id,
+                open_immediately=(not open_temp or prompt.size > QUIET_TRANSFER_BYTES),
+            )
 
     def on_target_window_closed(self, target_wid: int) -> None:
         for pid, prompt in list(self._prompts.items()):
             if prompt.target_wid == target_wid:
                 self._close_prompt(pid, close_float=True, cancel_probe=True)
-        for req_id, state in list(self._downloads.items()):
-            if state.target_wid != target_wid:
-                continue
-            if not state.settled and not state.cancelled:
-                self._client.transport.cancel(req_id)
-            self._cleanup_download(req_id, close_float=True)
 
     def shutdown(self) -> None:
-        self._close_all_prompts()
-        for req_id, state in list(self._downloads.items()):
-            if not state.settled and not state.cancelled:
-                self._client.transport.cancel(req_id)
-            self._cleanup_download(req_id, close_float=True)
+        self.close_all_prompts()
         self._prompts.clear()
         self._prompt_float_wid_to_id.clear()
-        self._downloads.clear()
-        self._download_float_wid_to_req.clear()

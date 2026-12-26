@@ -1,4 +1,4 @@
-use super::summary_icon_span;
+use super::chrome::summary_icon_span;
 use crate::theme as T;
 use ratatui::{
     buffer::Buffer,
@@ -47,18 +47,19 @@ pub(super) fn card_surface_bg(
     T::surface_bg(bg_st, anim_frame, is_sel, col_active, is_hov)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct StatusBadgeSpec<'a> {
     pub raw_st: &'a str,
+    pub progress: Option<i64>,
     pub is_tucked: bool,
     pub show_unseen: bool,
-    pub unseen: bool,
-    pub elapsed: Option<&'a str>,
     pub bg: Color,
     pub anim_frame: usize,
 }
 
 pub(super) fn build_status_badge(spec: StatusBadgeSpec<'_>) -> Vec<Span<'static>> {
-    let Some(mut st_seg) = summary_icon_span(spec.raw_st, spec.bg, spec.anim_frame) else {
+    let Some(mut st_seg) = summary_icon_span(spec.raw_st, spec.progress, spec.bg, spec.anim_frame)
+    else {
         return Vec::new();
     };
     if spec.is_tucked && spec.raw_st == "working" {
@@ -71,14 +72,6 @@ pub(super) fn build_status_badge(spec: StatusBadgeSpec<'_>) -> Vec<Span<'static>
             Some(T::pulse_color(spec.raw_st, spec.anim_frame)),
             Some(spec.bg),
             true,
-        ));
-    }
-    if let Some(dur) = spec.elapsed {
-        badge.push(T::span_styled(
-            format!(" {dur}"),
-            Some(if spec.unseen { T::SUB0 } else { T::OV1 }),
-            Some(spec.bg),
-            false,
         ));
     }
     badge.push(st_seg);

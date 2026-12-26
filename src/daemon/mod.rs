@@ -1,22 +1,23 @@
-pub mod events;
-pub mod get;
+mod events;
+mod get;
 mod ops;
-pub mod plan;
-pub mod put;
-pub mod snapshot;
-pub mod store;
-pub mod terminal;
-pub mod transport;
+mod plan;
+mod put;
+mod snapshot;
+mod store;
+pub(crate) mod terminal;
+mod transfer_common;
+pub(crate) mod transport;
 
 use crate::daemon::events::{EventAction, EventTracker};
 use crate::daemon::ops::{build_hub_snapshot, execute_op};
-use crate::daemon::put::SSH_TRANSFER_TIMEOUT;
 use crate::daemon::snapshot::{OpenWinInfo, snapshot_counts, snapshot_pane_meta};
 use crate::daemon::store::{
     CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
     apply_batch, parse_sessions_doc, qualify_all_snapshots,
 };
 use crate::daemon::terminal::{TerminalRun, session_label_params};
+use crate::daemon::transfer_common::SSH_TRANSFER_TIMEOUT;
 use crate::daemon::transport::{
     DEFAULT_CALL_TIMEOUT, RpcError, TransportEvent, TransportHandle, spawn_transport,
 };
@@ -381,7 +382,7 @@ fn arm_snapshot_cooldown(shared: &Rc<Shared>) {
     }));
 }
 
-fn spawn_snapshot_push(shared: Rc<Shared>) {
+fn spawn_snapshot_push(shared: &Rc<Shared>) {
     let (use_shown, use_view, use_target_wid, open_sessions, win_by_hc_id, open_snaps) = {
         let mut sp = shared.snap_push.borrow_mut();
         sp.in_flight = true;
@@ -399,7 +400,7 @@ fn spawn_snapshot_push(shared: Rc<Shared>) {
             ks.open_snaps.clone(),
         )
     };
-    let shared_clone = Rc::clone(&shared);
+    let shared_clone = Rc::clone(shared);
     let handle = tokio::task::spawn_local(async move {
         let snapshot =
             build_hub_snapshot(&shared_clone, open_sessions, win_by_hc_id, open_snaps).await;
@@ -422,7 +423,7 @@ fn spawn_snapshot_push(shared: Rc<Shared>) {
             pending
         };
         if rerun {
-            spawn_snapshot_push(shared_clone);
+            spawn_snapshot_push(&shared_clone);
         }
     });
     shared.snap_push.borrow_mut().push_task = Some(handle);
@@ -458,7 +459,7 @@ fn schedule_snapshot_push(
         }
     };
     if should_start {
-        spawn_snapshot_push(Rc::clone(shared));
+        spawn_snapshot_push(shared);
         if !immediate {
             arm_snapshot_cooldown(shared);
         }
@@ -485,9 +486,9 @@ fn spawn_refresh_machines(shared: Rc<Shared>) {
     });
 }
 
-fn spawn_mirror_flush(shared: Rc<Shared>, machine: Option<String>) {
+fn spawn_mirror_flush(shared: &Rc<Shared>, machine: Option<String>) {
     let key = machine.clone();
-    let shared_clone = Rc::clone(&shared);
+    let shared_clone = Rc::clone(shared);
     let handle = tokio::task::spawn_local(async move {
         loop {
             let Some(batch) = shared_clone
@@ -553,7 +554,7 @@ pub(super) fn enqueue_snapshot_change(
             .enqueue_drop(machine, name, waiter)
     };
     if start {
-        spawn_mirror_flush(Rc::clone(shared), machine.map(str::to_owned));
+        spawn_mirror_flush(shared, machine.map(str::to_owned));
     }
 }
 

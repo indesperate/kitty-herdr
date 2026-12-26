@@ -115,7 +115,7 @@ fn save_detached_tabs(
     shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
-    tabs: Vec<Value>,
+    tabs: &[Value],
     reset_hidden: bool,
 ) {
     let mut snapshot = json!({
@@ -165,7 +165,7 @@ async fn op_create_session(
         )
         .await?;
     let addr = created["address"].as_str().unwrap_or_default();
-    save_detached_tabs(shared, machine, &clean, vec![tab_snapshot(&[addr])], true);
+    save_detached_tabs(shared, machine, &clean, &[tab_snapshot(&[addr])], true);
     Ok(json!({ "address": addr }))
 }
 
@@ -225,7 +225,7 @@ async fn op_spawn_detached_tab(
         }
     }
     tabs.push(tab_snapshot(&[addr]));
-    save_detached_tabs(shared, machine, name, tabs, false);
+    save_detached_tabs(shared, machine, name, &tabs, false);
     Ok(json!({ "address": addr }))
 }
 

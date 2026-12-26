@@ -2,8 +2,7 @@ use crate::hub::activity::ActivityState;
 use crate::hub::search::{CreateSpec, SearchItem};
 use crate::hub::tiles::Tile;
 use crate::protocol::{
-    HubAction, StatusEntry, StatusSnapshot, TabInfo, addr_machine, collapse_ws,
-    primary_inbox_entries,
+    HubAction, StatusEntry, StatusSnapshot, TabInfo, addr_machine, collapse_ws, primary_osc_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
@@ -338,7 +337,7 @@ pub fn inspector_pane_rank(
     }
 }
 
-/// Shared primary OSC 7501 lookup index used by Hub frame rendering and Quick Search.
+/// Shared primary OSC 7501 lookup index used by Hub frame rendering and compact floats.
 pub struct PrimaryOscIndex<'a> {
     pub entries: Vec<&'a StatusEntry>,
     pub by_hc: HashMap<&'a str, &'a StatusEntry>,
@@ -347,7 +346,7 @@ pub struct PrimaryOscIndex<'a> {
 
 impl<'a> PrimaryOscIndex<'a> {
     pub fn build(all_entries: &'a [StatusEntry]) -> Self {
-        let entries = primary_inbox_entries(all_entries);
+        let entries = primary_osc_entries(all_entries);
         let by_hc = entries
             .iter()
             .filter(|e| !e.hc_id.is_empty())
@@ -366,7 +365,7 @@ impl<'a> PrimaryOscIndex<'a> {
     }
 }
 
-/// Canonical program icon resolver across Hub Panes tiles, Peek inspector, and Quick Search cards.
+/// Canonical program icon resolver across Hub Panes tiles, Peek inspector, and compact floats.
 /// Prefers explicit `app` (`osc.app` -> `pane.app`), then path-safe title matching (`pane.title` -> `osc.title`).
 pub fn resolve_pane_program_icon(
     pane: Option<&StatusEntry>,
@@ -419,7 +418,7 @@ pub fn entry_machine(entry: &StatusEntry) -> &str {
 
 pub fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
     let mut by_machine: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in primary_inbox_entries(&snapshot.entries) {
+    for e in primary_osc_entries(&snapshot.entries) {
         by_machine
             .entry(entry_machine(e))
             .or_default()
@@ -516,13 +515,6 @@ pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow>
             digit: (i < 9).then_some(i + 1),
         })
         .collect()
-}
-
-pub fn find_session_entry<'a>(
-    row: &'a LeftRow,
-    _snapshot: &'a StatusSnapshot,
-) -> Option<&'a StatusEntry> {
-    Some(&row.entry)
 }
 
 pub fn sub_agents_for<'a>(
@@ -781,7 +773,11 @@ pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
         .collect();
     snapshot.machines.iter().any(|(_, st)| st == "connecting")
         || snapshot.entries.iter().any(|e| {
-            (e.section == "osc" && T::is_pulsing_state(&e.state))
+            (e.section == "osc"
+                && T::is_pulsing_state(&e.state)
+                && (!tucked.contains(e.session.as_str())
+                    || snapshot.show_hidden
+                    || e.state != "working"))
                 || (e.section == "session"
                     && (!tucked.contains(e.session.as_str()) || snapshot.show_hidden)
                     && e.status_counts.iter().any(|(st, c)| {

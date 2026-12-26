@@ -5,7 +5,7 @@
 | Shortcut | CLI View | Float Spec | Purpose |
 |---|---|---|---|
 | `Alt+K` | `--view search` | `size=66x22 anchor=center` | Compact **Session Switcher** — fuzzy jump, inline `host:name` session creation, hidden toggle, and `Ctrl+O` interactive Peek |
-| `Alt+.` | `--view activity` (`inbox` alias) | `size=66x22 anchor=center` | Compact **Activity** — status-grouped alerts (`Error → Blocked → Working → Done`) across all machines with live fuzzy filter and `Ctrl+O` Peek |
+| `Alt+.` | `--view activity` | `size=66x22 anchor=center` | Compact **Activity** — status-grouped alerts (`Error → Blocked → Working → Done`) across all machines with live fuzzy filter and `Ctrl+O` Peek |
 | `Ctrl+.` | `--view sessions` (default) | `size=80%x65% anchor=center` | Full 3-pane **Sessions Hub** — Host Bar tabs, full-height Sessions cards, proportional 2D split-layout Panes tiles, and live scrollable Peek |
 
 All three surfaces share live view-switching (pressing another surface's shortcut resizes and swaps the float in place; pressing the active surface's shortcut closes it), silent `Ctrl+N`/`Ctrl+P` navigation, and zero live preview polling while in compact floats (`HubAction::Inspect { window_id: None }`).
@@ -67,6 +67,5 @@ Compact floats (`Alt+K` and `Alt+.`) use **last-input-wins** pointer + keyboard 
 | `Tab` / Click host pill | Cycle target host on unlocked create row | — |
 | `Alt+N` / Click footer | Create typed name or new random session (`open: true`) | — |
 | `Alt+H` / Click `👻 N` | Toggle hidden daemon sessions | — |
-| `Alt+1`..`Alt+9` | Instant jump to result `1..9` | Instant jump to item `1..9` |
 | `Ctrl+U` / `Ctrl+W` / `Ctrl+A` / `Ctrl+E` | Readline input editing | Readline input editing |
 | `Esc` / `Ctrl+C` | Clear query if non-empty; otherwise close float | Clear filter if non-empty; otherwise close float |
