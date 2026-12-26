@@ -10,7 +10,7 @@ Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`)
 | `SURFACE0` | `#313244` | Unfocused selection background & local session pill cap |
 | `YELLOW` | `#f9e2af` | `blocked` status (sonar beacon + alert surface tint) & `ICON_CMD` (`kind` icon) |
 | `RED` | `#f38ba8` | `error` status (sonar beacon + alert surface tint), offline host tint & delete/cancel hover |
-| `BLUE` | `#89b4fa` | `working` / active transfer status (orbital comet spinner, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
+| `BLUE` | `#89b4fa` | `working` / active transfer status (3-dot pulsing wave running indicator, radial progress donut, subtle breathing tint on unselected Hub rows/tiles & Top Bar tab, Peek gutter rail & shimmer capsule bar) |
 | `GREEN` | `#a6e3a1` | `done` / transfer complete status (calm static check) & attached chain-link (`VG_ATTACHED`) |
 | `MAUVE` | `#cba6f7` | Remote host pill, remote session cap, `hc` transfer route tag & unboxed shortcut digits `1..9` on unselected Hub cards and inactive Top Bar tabs |
 | `PEACH` | `#fab387` | Folder path chip, empty-session `a` hint & warm Inspector program chip accents (Claude, Zsh, Git, Cargo, Pi) |
@@ -22,7 +22,7 @@ Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`)
 | State | Glyph | Color | Pulse (30 FPS period) | Hub Surface Pulse (`surface_bg` / `status_card_bg`) | Top Bar Inactive Tab | Floating Toast |
 |---|---|---|---|---|---|---|
 | `idle` | `·` | `OV0` | None (static) | Static `TILE_BG` | Unified `TILE_BG` + unboxed `MAUVE` digit | Bell (`BLUE`) fallback |
-| `working` | Orbital comet (`U+100010..=U+10001F`) + radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | Soft pulsing blue surface + orbital spinner + 2-cell donut | Bell (`BLUE`) fallback |
+| `working` | 3-dot pulsing wave (`U+100010..=U+10001F`, `KITTY_HERDR_SPINNER=orbital` for orbital comet), replaced in-place by radial donut (`U+100028..=U+100038`) when progress present | `BLUE` | Yes (`36` frames = 1.2s) | Subtle blue breathe on unselected rows/tiles; Peek `VG_GUTTER_BAR` breathes on `TILE_BG`; Peek capsule progress bar shimmers | Soft pulsing blue surface + single-slot 3-dot wave (or 2-cell donut when progress present) | Bell (`BLUE`) fallback |
 | `done` | `ICON_CHECK` (`U+100068`, Lucide `fmt=vg`) | `GREEN` | None (static) | Static `TILE_BG` | Zero-width green top accent bar (`VG_TAB_*_GREEN`) + bold `GREEN` digit on `TILE_BG` (0px slide) | Green glass border + `✓` + hairline countdown bar |
 | `blocked` | Sonar radar beacon (`U+100020..=U+100027`) | `YELLOW` | Yes (`42` frames = 1.4s) | Breathing `YELLOW` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `YELLOW` surface + sonar beacon | Yellow glass border + sonar beacon + hairline countdown bar |
 | `error` | Sonar radar beacon (`U+100020..=U+100027`) | `RED` | Yes (`30` frames = 1.0s) | Breathing `RED` tint on rows/tiles/Peek + pulsing `VG_GUTTER_BAR` | Breathing `RED` surface + sonar beacon | Red glass border + sonar beacon + hairline countdown bar |
@@ -30,9 +30,9 @@ Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`)
 ## 3. Animation Cadence & Zero-Idle-CPU
 
 - **Top Bar**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`).
-- **Hub**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`) — silky-smooth orbital spinner, sonar radar rings, and Peek progress shimmer while open; drops straight to **0 FPS** when hidden or idle.
+- **Hub**: 30 FPS (`33 ms` tick, `frame += 1` mod `1260`) — silky-smooth 3-dot running wave, sonar radar rings, and Peek progress shimmer while open; drops straight to **0 FPS** when hidden or idle.
 - **Floating Toast**: Transient 30 FPS (`33 ms` tick) only while a toast is visible so the bottom-border hairline countdown drains smoothly in sync with Boss's auto-hide timer (`duration_ms`, default `6000 ms` for `blocked`/`error`, `3500 ms` for `done`) and urgent sonar rings pulse; drops immediately to **0 FPS** (`poll_events(None)`) when hidden or expired.
-- **Floating Transfer Card (`kitty-herdr transfer`)**: Transient per-pane `--type=float-window` anchored under the cursor/click (auto-flipping above near the bottom edge, see [`docs/TRANSFER.md`](TRANSFER.md)). Animates at 30 FPS only while active (`uploading`/`downloading`/`finalizing` orbital spinner + shimmer capsule bar); on completion (`done`/`cancelled`/`error`) it switches cleanly to a static color state (solid 100% `GREEN` bar on `done`, `RED` on `cancelled`/`error`, dropping immediately to **0 FPS** with no countdown animation) until Boss auto-closes the float (`1.2 s` `done`, `1.0 s` `cancelled`, `4.0 s` `error`), leaving **0** background processes and **0% CPU** when idle.
+- **Floating Transfer Card (`kitty-herdr transfer`)**: Transient per-pane `--type=float-window` anchored under the cursor/click (auto-flipping above near the bottom edge, see [`docs/TRANSFER.md`](TRANSFER.md)). Animates at 30 FPS only while active (`uploading`/`downloading`/`finalizing` 3-dot running wave + shimmer capsule bar); on completion (`done`/`cancelled`/`error`) it switches cleanly to a static color state (solid 100% `GREEN` bar on `done`, `RED` on `cancelled`/`error`, dropping immediately to **0 FPS** with no countdown animation) until Boss auto-closes the float (`1.2 s` `done`, `1.0 s` `cancelled`, `4.0 s` `error`), leaving **0** background processes and **0% CPU** when idle.
 - **Floating Remote File Prompt (`kitty-herdr remote-file`)**: Transient focusable 4-row per-pane `--type=float-window` anchored at the clicked `file://` cell (`Open` / `Save` for files, `Save` only for folders, plus in-place Tab-completing local save-path prompt). Animates at 30 FPS only during the `< 20 ms` remote `stat` probe, then drops straight to **0 FPS** while waiting for input and closes completely once an action is chosen or focus leaves.
 - **Phase alignment**: `LCM(30, 36, 42) = 1260`, so all three pulses wrap cleanly with zero phase jump.
 - **Idle sleep**: Both Hub (`has_animated_entries`) and Top Bar (`is_animated`) gate ticks on `T::is_pulsing_state` (`working` | `blocked` | `error`) + `connecting` machines, dropping to **0 FPS** when everything is `idle` or `done`.
@@ -47,9 +47,9 @@ Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`)
    - `U+100008..=U+10000D`: Precision uniform-weight glass frame corners & edges (`T::draw_glass_frame`).
    - `U+10000E`, `U+100059..=U+10005B`: Rounded glowing selection gutter (`VG_GUTTER_BAR` for 1-row) and seamless multi-row glowing vertical rail (`VG_RAIL_TOP` / `VG_RAIL_MID` / `VG_RAIL_BOT` via `T::rail_char` for Peek & tall tiles).
    - `U+10000F`, `U+100039`: Curved sub-agent tree branch connectors (`VG_TREE_END`, `VG_TREE_TEE`).
-   - `U+100010..=U+10001F`: 16-frame Orbital Comet Spinner (`T::spinner_glyph`).
+   - `U+100010..=U+10001F`: 16-frame 3-dot pulsing wave running indicator (`T::spinner_glyph`; set `KITTY_HERDR_SPINNER=orbital` to switch back to the orbital comet ring at runtime without recompiling).
    - `U+100020..=U+100027`: 8-frame Sonar Radar Beacon (`T::sonar_glyph`).
-   - `U+100028..=U+100038`: 17-step Radial Progress Donut (`T::donut_glyph`) used on Top Bar tabs, Hub Inbox rows, Hub Pane tiles, and Peek sub-agents.
+   - `U+100028..=U+100038`: 17-step Radial Progress Donut (`T::donut_glyph`) replacing the 3-dot wave in-place via `T::state_glyph_with_progress` on Top Bar tabs, Hub Inbox rows, Hub Pane tiles, and Peek sub-agents when `working` reports a percentage (never rendered alongside a second spinner).
    - `U+10003A..=U+100047`: Sub-cell 1/8-increment capsule progress bar + specular shimmer (`T::progress_bar_spans`) used in Peek.
    - `U+100048..=U+10004F`: Top Bar 1:1 Tab Split-Layout Maps (`2h`, `2v`, `3l`, `3r`, `3t`, `3b`, `4g`, `multi` via `T::split_map_glyph`) shown **only** on non-zoomed Top Bar tabs with `> 1` pane (never on Hub Session rows, which can contain multiple tabs with distinct split trees).
    - `U+100050..=U+100058`: Hairline Floating Toast bottom-border countdown segments (`0/8..=8/8` via `T::draw_glass_frame_with_countdown`).
@@ -79,7 +79,7 @@ Single source of visual truth across all four TUI surfaces: **Hub** (`src/hub/`)
 Prefer reusing these helpers instead of hand-formatting spans:
 - `T::is_pulsing_state(state)` — single gate for animation loops (Hub + Bar).
 - `T::pulse_state(state, frame)` / `T::pulse_color(state, frame)` — unified breathing phase & fg color.
-- `T::state_color(state)` / `T::state_glyph(state, frame)` — canonical color + orbital/sonar/check glyph per state.
+- `T::state_color(state)` / `T::state_glyph(state, frame)` / `T::state_glyph_with_progress(state, progress, frame)` — canonical color + 3-dot wave / radial donut / sonar / check glyph per state (unified single-slot progress replacement for `working`).
 - `T::spinner_glyph(frame)` / `T::sonar_glyph(state, frame)` / `T::donut_glyph(progress)` / `T::split_map_glyph(kind)` / `T::attach_icon(is_open)` / `T::session_icon(is_open, is_hidden)` — 2-cell `fmt=vg` status, attachment, hidden-ghost & layout indicators.
 - `T::rail_char(idx, total)` — seamless 1-row (`VG_GUTTER_BAR`) or multi-row (`VG_RAIL_TOP/MID/BOT`) glowing vertical rail.
 - `T::progress_bar_spans(progress, width, color, bg, frame, shimmer)` — sub-cell capsule progress bar with specular shimmer.

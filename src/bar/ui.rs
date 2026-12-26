@@ -876,10 +876,20 @@ mod tests {
                     group_ids: vec![10],
                     ..Default::default()
                 },
+                BarTab {
+                    tab_id: 5,
+                    title: "build".into(),
+                    active: false,
+                    status: "working".into(),
+                    progress: None,
+                    layout: "splits".into(),
+                    group_ids: vec![11],
+                    ..Default::default()
+                },
             ],
             errors: 1,
             blocked: 1,
-            working: 1,
+            working: 2,
             done: 0,
             hub_open: false,
             status_notice: String::new(),
@@ -896,15 +906,15 @@ mod tests {
             (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
         };
 
-        // Tab 1: claude icon + orbital spinner + count "2", radial 50% donut, and 3l split map.
+        // Tab 1: claude icon + unified 50% radial donut (replaces running wave in-place) + count "2" + 3l split map.
         let t1 = tab_text(1);
         assert!(
             t1.contains(crate::icons::ICON_PROG_CLAUDE.trim()),
             "t1 missing claude icon: {t1:?}"
         );
         assert!(
-            t1.contains(T::spinner_char(6)),
-            "t1 missing orbital spinner: {t1:?}"
+            !t1.contains(T::spinner_char(6)),
+            "t1 should not duplicate running spinner alongside 50% donut: {t1:?}"
         );
         assert!(t1.contains(" 2 "), "t1 lost count prefix: {t1:?}");
         assert!(
@@ -955,6 +965,19 @@ mod tests {
         assert!(
             !t4.chars()
                 .any(|c| (T::VG_SPLIT_2H..=T::VG_SPLIT_MULTI).contains(&c))
+        );
+
+        // Tab 5: indeterminate working tab (no %) shows the 3-dot running wave and no donut.
+        let t5 = tab_text(5);
+        assert!(
+            t5.contains(T::spinner_char(6)),
+            "t5 missing 3-dot running wave: {t5:?}"
+        );
+        assert!(
+            !t5.chars()
+                .any(|c| (T::VG_DONUT_BASE..=T::VG_DONUT_BASE + T::VG_DONUT_STEPS as u32)
+                    .contains(&(c as u32))),
+            "t5 without progress should not show donut: {t5:?}"
         );
     }
 

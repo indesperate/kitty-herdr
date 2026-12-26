@@ -642,7 +642,8 @@ pub fn pulse_wave(frame: usize, period: usize) -> f64 {
     0.5 - 0.5 * (phase * std::f64::consts::TAU).cos()
 }
 
-/// 16-frame Orbital Comet Spinner glyph stepped every 2 frames (~66 ms/step at 30 FPS).
+/// 16-frame running indicator glyph (3-dot pulsing wave default, or orbital comet via
+/// `KITTY_HERDR_SPINNER=orbital`) stepped every 2 frames (~66 ms/step at 30 FPS).
 pub fn spinner_char(frame: usize) -> char {
     let idx = (frame / 2) % VG_SPINNER_COUNT;
     char::from_u32(VG_SPINNER_BASE + idx as u32).unwrap_or('·')
@@ -826,6 +827,21 @@ pub fn state_glyph(state: &str, frame: usize) -> (String, Color) {
         "done" => (ICON_CHECK.to_owned(), col),
         _ => ("· ".to_owned(), col),
     }
+}
+
+/// Unified single-slot status glyph: replaces the `working` running wave with the
+/// radial progress donut when a percentage is reported, avoiding duplicate icons.
+pub fn state_glyph_with_progress(
+    state: &str,
+    progress: Option<i64>,
+    frame: usize,
+) -> (String, Color) {
+    if state == "working"
+        && let Some(pct) = progress
+    {
+        return (donut_glyph(pct), pulse_color(state, frame));
+    }
+    state_glyph(state, frame)
 }
 
 /// Return the alert tint color for states that warrant a tinted card background.
@@ -1481,7 +1497,7 @@ mod tests {
 
     #[test]
     fn vg_animation_and_widget_helpers() {
-        // 16-frame orbital spinner cycles across VG_SPINNER_BASE..+16 every 2 frames.
+        // 16-frame running indicator cycles across VG_SPINNER_BASE..+16 every 2 frames.
         assert_eq!(spinner_char(0) as u32, VG_SPINNER_BASE);
         assert_eq!(spinner_char(1) as u32, VG_SPINNER_BASE);
         assert_eq!(spinner_char(2) as u32, VG_SPINNER_BASE + 1);
@@ -1495,7 +1511,7 @@ mod tests {
         assert_eq!(sonar_char("blocked", 41) as u32, VG_SONAR_BASE + 7);
         assert_eq!(sonar_char("blocked", 42) as u32, VG_SONAR_BASE);
 
-        // state_glyph routes working -> orbital, blocked/error -> sonar, done -> static check.
+        // state_glyph routes working -> 3-dot wave (or orbital), blocked/error -> sonar, done -> static check.
         assert_eq!(state_glyph("working", 0).0, format!("{} ", spinner_char(0)));
         assert_eq!(
             state_glyph("blocked", 10).0,
@@ -1506,6 +1522,29 @@ mod tests {
             format!("{} ", sonar_char("error", 10))
         );
         assert_eq!(state_glyph("done", 10).0, ICON_CHECK);
+
+        // state_glyph_with_progress replaces working's running wave with radial donut when % is present,
+        // without overriding blocked/error sonar beacons or static done check.
+        assert_eq!(
+            state_glyph_with_progress("working", None, 0).0,
+            spinner_glyph(0)
+        );
+        assert_eq!(
+            state_glyph_with_progress("working", Some(50), 0).0,
+            donut_glyph(50)
+        );
+        assert_eq!(
+            state_glyph_with_progress("blocked", Some(50), 10).0,
+            sonar_glyph("blocked", 10)
+        );
+        assert_eq!(
+            state_glyph_with_progress("error", Some(50), 10).0,
+            sonar_glyph("error", 10)
+        );
+        assert_eq!(
+            state_glyph_with_progress("done", Some(100), 10).0,
+            ICON_CHECK
+        );
 
         // Wide fmt=vg icons carry a trailing space and get 1 extra visual gap before text.
         assert_eq!(icon_gap(&spinner_glyph(0)), " ");

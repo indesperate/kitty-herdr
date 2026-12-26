@@ -141,7 +141,7 @@ impl TabPill {
         let title = T::span_full(title, Some(title_fg), Some(body_bg), title_bold, ul);
         // Done uses the green cap and digit, never a glyph that shifts the tabs.
         let status = T::is_pulsing_state(&tab.status).then(|| {
-            let (glyph, color) = T::state_glyph(&tab.status, frame);
+            let (glyph, color) = T::state_glyph_with_progress(&tab.status, tab.progress, frame);
             let text = if tab.status_count > 1 {
                 T::icon_text(&glyph, &tab.status_count.to_string())
             } else {
@@ -151,15 +151,6 @@ impl TabPill {
         });
 
         let mut badges = Vec::new();
-        if let Some(pct) = tab
-            .progress
-            .filter(|_| matches!(tab.status.as_str(), "working" | "blocked"))
-        {
-            badges.push((
-                Cow::Owned(T::donut_glyph(pct)),
-                T::pulse_color(&tab.status, frame),
-            ));
-        }
         if tab.is_zoomed() {
             badges.push((
                 Cow::Borrowed(T::ICON_ZOOM),

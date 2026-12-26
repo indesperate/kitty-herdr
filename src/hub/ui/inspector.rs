@@ -617,7 +617,7 @@ fn build_inspector(
         let sub_cap = if has_live_preview { 2 } else { subs.len() };
         let shown = &subs[..subs.len().min(sub_cap)];
         for (i, sub) in shown.iter().enumerate() {
-            let (sg, sgc) = T::state_glyph(&sub.state, ctrl.anim_frame);
+            let (sg, sgc) = T::state_glyph_with_progress(&sub.state, sub.progress, ctrl.anim_frame);
             let raw_label = if !sub.title.is_empty() {
                 sub.title.as_str()
             } else if !sub.record_id.is_empty() {
@@ -629,7 +629,7 @@ fn build_inspector(
             };
             let pct_v = match sub.progress {
                 Some(p) if matches!(sub.state.as_str(), "working" | "blocked") => {
-                    format!(" {}", T::icon_text(&T::donut_glyph(p), &format!("{p}%")))
+                    format!(" {p}%")
                 }
                 _ => String::new(),
             };

@@ -1405,8 +1405,28 @@ mod tests {
             .map(|x| buf[(x, cy)].symbol())
             .collect();
         assert!(
-            tile_row.contains(T::donut_char(75)),
-            "pane tile should display 75% radial donut: {tile_row:?}"
+            tile_row.contains(T::donut_char(75)) && tile_row.contains("75%"),
+            "pane tile should display 75% radial donut and percentage: {tile_row:?}"
+        );
+        assert!(
+            !tile_row.contains(T::spinner_char(2)),
+            "pane tile should not duplicate running wave alongside 75% donut: {tile_row:?}"
+        );
+
+        let inbox_hit = layout
+            .hit_map
+            .left_rows
+            .iter()
+            .find(|h| h.target == "osc:t1")
+            .expect("osc:t1 inbox card hit");
+        let inbox_txt = buf_text(&buf, inbox_hit.rect);
+        assert!(
+            inbox_txt.contains(T::donut_char(75)),
+            "inbox card should display 75% radial donut: {inbox_txt:?}"
+        );
+        assert!(
+            !inbox_txt.contains(T::spinner_char(2)),
+            "inbox card should not duplicate running wave alongside 75% donut: {inbox_txt:?}"
         );
 
         let right_area = Rect::new(
@@ -1424,9 +1444,17 @@ mod tests {
             peek_txt.contains(T::VG_TREE_TEE) && peek_txt.contains(T::VG_TREE_END),
             "Peek sub-agents should use curved VG_TREE_TEE and VG_TREE_END:\n{peek_txt}"
         );
+        let sub_line = peek_txt
+            .lines()
+            .find(|l| l.contains("tests"))
+            .expect("Peek sub-agent line for tests");
         assert!(
-            peek_txt.contains(T::donut_char(50)),
-            "Peek working sub-agent should render 50% radial donut:\n{peek_txt}"
+            sub_line.contains(T::donut_char(50)) && sub_line.contains("50%"),
+            "Peek working sub-agent should render 50% radial donut and label: {sub_line:?}"
+        );
+        assert!(
+            !sub_line.contains(T::spinner_char(2)),
+            "Peek working sub-agent should not duplicate running wave alongside 50% donut: {sub_line:?}"
         );
         assert!(
             peek_txt.contains(T::VG_RAIL_TOP)

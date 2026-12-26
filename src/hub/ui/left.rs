@@ -248,7 +248,7 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
             bg,
             T::VG_GUTTER_BAR,
         );
-        let (g, gc) = T::state_glyph(&e.state, ctrl.anim_frame);
+        let (g, gc) = T::state_glyph_with_progress(&e.state, e.progress, ctrl.anim_frame);
         let unseen = e.is_unseen_attention();
         let elapsed = T::is_program_status(&e.state)
             .then(|| format_elapsed(e.status_since_ms, view.now_ms))
@@ -284,7 +284,7 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
         let rem = inner_w.saturating_sub(T::spans_width(&prefix) + 1 + close_extra);
         let want_label = T::display_width(label).min(6);
         let dot_col = T::pulse_color(&e.state, ctrl.anim_frame);
-        let mut badge = match (unseen, elapsed.as_deref()) {
+        let badge = match (unseen, elapsed.as_deref()) {
             (true, Some(dur)) if rem >= want_label + 3 + dur.len() => vec![
                 T::span_styled("● ", Some(dot_col), Some(bg), true),
                 T::span_styled(format!("{dur} "), Some(T::SUB0), Some(bg), false),
@@ -302,20 +302,6 @@ fn draw_row(buf: &mut Buffer, area: Rect, r: &LeftRow, view: &FrameView<'_>, hit
             }
             _ => Vec::new(),
         };
-        if let Some(p) = e.progress
-            && matches!(e.state.as_str(), "working" | "blocked")
-            && rem >= want_label + 3 + T::spans_width(&badge)
-        {
-            badge.insert(
-                0,
-                T::span_styled(
-                    format!("{} ", T::donut_glyph(p)),
-                    Some(dot_col),
-                    Some(bg),
-                    false,
-                ),
-            );
-        }
 
         let emph = is_sel || unseen || T::is_pulsing_state(&e.state);
         let label_fg = if emph {

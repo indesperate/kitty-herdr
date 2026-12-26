@@ -56,7 +56,7 @@ Transfer progress is rendered by a dedicated 3-row Kitty `--type=float-window` (
 
 | Event | Visual State | Auto-Close / Cleanup |
 |---|---|---|
-| `uploading` / `finalizing` | `BLUE` glass border, orbital spinner, route tag (`SSH`/`hc`), shimmer capsule progress bar, `% · speed · ETA` (holds at `99% · finalizing` while remote atomic rename finishes) | Stays open while active; `0` idle processes once closed |
+| `uploading` / `finalizing` | `BLUE` glass border, 3-dot running wave, route tag (`SSH`/`hc`), shimmer capsule progress bar, `% · speed · ETA` (holds at `99% · finalizing` while remote atomic rename finishes) | Stays open while active; `0` idle processes once closed |
 | `done` (float already visible) | Static color change to `GREEN` border + `✓` + 100% solid `GREEN` capsule bar (`100% · <size>`); drops straight to `0 FPS` (no separate countdown animation) | Auto-closes after `1.2 s`; left-click or right-click dismisses immediately |
 | `cancelled` (click `×` or right-click while uploading) | Static `RED` border + `Cancelled · partial cleaned` (`0 FPS`); daemon aborts task (`kill_on_drop` kills `ssh`/`tar`, remote `trap` removes `.part`/`.herdr-dir-*`) | Auto-closes after `1.0 s` |
 | `error` / refusal | Static `RED` border + reason text (`0 FPS`) | Auto-closes after `4.0 s`; left-click or right-click dismisses immediately |

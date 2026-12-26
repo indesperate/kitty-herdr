@@ -214,7 +214,7 @@ def test_bar(bin_path: str) -> None:
             for a in acts
         ), f"missing move_tab during row-1 drag: {acts!r}"
 
-        # Clear temporary status_notice so full 2-cell orbital spinner, 50% donut, and 3l split map fit cleanly.
+        # Clear temporary status_notice so full 2-cell 50% donut and 3l split map fit cleanly.
         os.write(
             fd,
             encode_bar_state_dcs(

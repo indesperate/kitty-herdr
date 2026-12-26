@@ -34,7 +34,7 @@ pub const VG_FRAME_V: char = '\u{10000D}';
 pub const VG_GUTTER_BAR: char = '\u{10000E}';
 pub const VG_TREE_END: char = '\u{10000F}';
 
-// 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F).
+// 3. 16-frame Running Indicator — 3-dot pulsing wave default, orbital comet via KITTY_HERDR_SPINNER=orbital (U+100010..=U+10001F).
 pub const VG_SPINNER_BASE: u32 = 0x100010;
 pub const VG_SPINNER_COUNT: usize = 16;
 
@@ -308,14 +308,13 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
     );
 
-    // 3. 16-frame Orbital Comet Spinner (U+100010..=U+10001F, 2-cell cap-height icon).
-    let track = svg_circle(50.0, 72.5, 40.0);
+    // 3. 16-frame Running Indicator (U+100010..=U+10001F, 2-cell cap-height icon).
+    // Default: 3-dot pulsing wave (`dots`); set `KITTY_HERDR_SPINNER=orbital` for orbital comet ring.
+    let use_orbital = std::env::var("KITTY_HERDR_SPINNER")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("orbital"));
     for i in 0..VG_SPINNER_COUNT {
-        let head_end = (i as f64) * (360.0 / VG_SPINNER_COUNT as f64);
-        let tail = svg_arc_cw(50.0, 72.5, 40.0, head_end - 140.0, 90.0);
-        let head = svg_arc_cw(50.0, 72.5, 40.0, head_end - 68.0, 68.0);
-        let layers =
-            format!("stroke=10.5,fg@0.22:{track}|stroke=11.5,fg@0.50:{tail}|stroke=13,fg:{head}");
+        let layers = spinner_vg_layers(i, use_orbital);
         push_vg(
             &mut out,
             VG_SPINNER_BASE + i as u32,
@@ -346,6 +345,7 @@ pub fn vg_ui_glyph_registrations() -> String {
     }
 
     // 5. 17-step Radial Progress Donut (U+100028..=U+100038, 2-cell cap-height icon).
+    let track = svg_circle(50.0, 72.5, 40.0);
     for step in 0..=VG_DONUT_STEPS {
         let layers = if step == 0 {
             format!("stroke=11,fg@0.24:{track}")
@@ -705,4 +705,57 @@ pub fn vg_ui_glyph_registrations() -> String {
     );
 
     out
+}
+
+pub(crate) fn spinner_vg_layers(idx: usize, use_orbital: bool) -> String {
+    if use_orbital {
+        let track = svg_circle(50.0, 72.5, 40.0);
+        let head_end = (idx as f64) * (360.0 / VG_SPINNER_COUNT as f64);
+        let tail = svg_arc_cw(50.0, 72.5, 40.0, head_end - 140.0, 90.0);
+        let head = svg_arc_cw(50.0, 72.5, 40.0, head_end - 68.0, 68.0);
+        format!("stroke=10.5,fg@0.22:{track}|stroke=11.5,fg@0.50:{tail}|stroke=13,fg:{head}")
+    } else {
+        let phase = (idx as f64) / (VG_SPINNER_COUNT as f64);
+        let mut parts = Vec::with_capacity(3);
+        for (d, cx) in [16.0_f64, 50.0, 84.0].into_iter().enumerate() {
+            let angle = std::f64::consts::TAU * (phase - (d as f64) / 3.0);
+            let wave = (0.5 + 0.5 * angle.cos()).powf(1.6);
+            let alpha = 0.24 + 0.76 * wave;
+            let r = 11.2 + 1.8 * wave;
+            let dot = svg_circle(cx, 72.5, r);
+            parts.push(format!("fill=nonzero,fg@{alpha:.2}:{dot} Z"));
+        }
+        parts.join("|")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinner_layers_support_dots_default_and_orbital_fallback() {
+        for i in 0..VG_SPINNER_COUNT {
+            let dots = spinner_vg_layers(i, false);
+            let dot_layers: Vec<&str> = dots.split('|').collect();
+            assert_eq!(dot_layers.len(), 3, "dots frame {i} must have 3 dots");
+            assert!(
+                dot_layers.iter().all(|l| l.starts_with("fill=nonzero,fg@")),
+                "dots frame {i} must use filled fg@alpha layers: {dots}"
+            );
+            assert!(!dots.contains(';'), "dots frame {i} contains ';' in vg payload");
+
+            let orb = spinner_vg_layers(i, true);
+            let orb_layers: Vec<&str> = orb.split('|').collect();
+            assert_eq!(orb_layers.len(), 3, "orbital frame {i} must have 3 stroke arcs");
+            assert!(
+                orb_layers.iter().all(|l| l.starts_with("stroke=")),
+                "orbital frame {i} must use stroke layers: {orb}"
+            );
+            assert!(!orb.contains(';'), "orbital frame {i} contains ';' in vg payload");
+        }
+        // Adjacent frames must animate (differ in opacity/radius).
+        assert_ne!(spinner_vg_layers(0, false), spinner_vg_layers(4, false));
+        assert_ne!(spinner_vg_layers(0, true), spinner_vg_layers(4, true));
+    }
 }

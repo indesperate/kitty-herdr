@@ -283,34 +283,21 @@ fn draw_tile(
                 tw >= 16
             };
         let mut tail: Vec<Span<'static>> = if show_badge {
-            let (glyph, gcol) = T::state_glyph(&tile.entry.state, frame);
+            let (glyph, gcol) =
+                T::state_glyph_with_progress(&tile.entry.state, tile.entry.progress, frame);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
             let unseen_dot = tile.entry.is_unseen_attention();
-            let donut = tile
-                .entry
-                .progress
-                .filter(|_| matches!(tile.entry.state.as_str(), "working" | "blocked"))
-                .map(T::donut_glyph);
             let badge_txt = if show_word {
+                let word = match tile.entry.progress {
+                    Some(p) if tile.entry.state == "working" => format!("{p}%"),
+                    _ => tile.entry.state.clone(),
+                };
                 let tail_word = if unseen_dot {
-                    format!("{} ● ", tile.entry.state)
+                    format!("{word} ● ")
                 } else {
-                    format!("{} ", tile.entry.state)
+                    format!("{word} ")
                 };
-                let body = match donut {
-                    Some(d) => T::icon_text(&d, &tail_word),
-                    None => tail_word,
-                };
-                format!(" {}", T::icon_text(&glyph, &body))
-            } else if let Some(d) = donut
-                && tw >= 22
-            {
-                let body = if unseen_dot {
-                    T::icon_text(&d, "● ")
-                } else {
-                    d
-                };
-                format!(" {}", T::icon_text(&glyph, &body))
+                format!(" {}", T::icon_text(&glyph, &tail_word))
             } else if unseen_dot && tw >= 20 {
                 format!(" {}", T::icon_text(&glyph, "● "))
             } else {
