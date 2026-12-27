@@ -244,6 +244,12 @@ class TransferFloatManager:
             self.cleanup(state.req_id, close_float=False)
             return False
 
+        if state.float_wid is not None:
+            float_win = self._windows.boss.window_id_map.get(state.float_wid)
+            set_border = getattr(self._hub, "set_float_border_color", None)
+            if float_win is not None and callable(set_border):
+                border_col = 0x3E5045 if phase == "done" else 0x5A3B4B
+                set_border(float_win, border_col)
         self._push_payload(state)
         self._schedule_auto_close(state, delay)
         return True

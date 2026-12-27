@@ -369,6 +369,17 @@ class RemoteFileController:
         self._prompts[prompt_id] = prompt
         self._prompt_float_wid_to_id[raw_wid] = prompt_id
 
+        def _sync_prompt_border(cur: _PromptState) -> None:
+            if cur.float_wid is None:
+                return
+            is_err = cur.kind in ("error", "missing") or not cur.can_download
+            if not is_err:
+                return
+            float_win = boss.window_id_map.get(cur.float_wid)
+            set_border = getattr(self._hub, "set_float_border_color", None)
+            if float_win is not None and callable(set_border):
+                set_border(float_win, 0x5A3B4B, active_color=0x5A3B4B)
+
         def _on_stat_reply(res: Any) -> None:
             cur = self._prompts.get(prompt_id)
             if cur is None or self._is_shutting_down():
@@ -383,6 +394,7 @@ class RemoteFileController:
                     "can_download": False,
                     "error": "Invalid stat reply from daemon",
                 }
+                _sync_prompt_border(cur)
                 self._push_prompt_payload(cur)
                 return
             kind = str(res.get("kind") or "error")
@@ -402,6 +414,7 @@ class RemoteFileController:
                 "can_download": can_dl,
                 "error": refusal,
             }
+            _sync_prompt_border(cur)
             self._push_prompt_payload(cur)
 
         def _on_stat_error(exc: Exception) -> None:
@@ -417,6 +430,7 @@ class RemoteFileController:
                 "can_download": False,
                 "error": str(exc) or type(exc).__name__,
             }
+            _sync_prompt_border(cur)
             self._push_prompt_payload(cur)
 
         try:

@@ -412,7 +412,6 @@ impl RemoteFileController {
                     self.state.kind.clear();
                     self.dirty = true;
                 }
-                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::Key(key) => match self.mode {
@@ -485,7 +484,7 @@ impl RemoteFileController {
 }
 
 pub fn run() -> io::Result<()> {
-    let mut host = TuiHost::enter_float(true)?;
+    let mut host = TuiHost::enter(true)?;
     let mut ctrl = RemoteFileController::new();
     let mut next_anim: Option<Instant> = None;
 
@@ -493,6 +492,7 @@ pub fn run() -> io::Result<()> {
 
     loop {
         if ctrl.dirty {
+            host.set_default_bg(ui::remote_file_card_bg(&ctrl.state))?;
             host.draw_frame(|f| {
                 let area = f.area();
                 let (hit_map, cursor) = render_remote_file(f.buffer_mut(), area, &ctrl);
@@ -544,7 +544,7 @@ mod tests {
     use super::path::preview_collision_name;
     use super::*;
     use crate::terminal::Modifiers;
-    use ratatui::{buffer::Buffer, layout::Rect};
+    use ratatui::{buffer::Buffer, layout::Rect, style::Color};
     use std::fs;
 
     fn row_text(buf: &Buffer, y: u16) -> String {
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn file_shows_open_and_save_while_folder_shows_save_only() {
-        let area = Rect::new(0, 0, 54, 5);
+        let area = Rect::new(0, 0, 52, 3);
         let mut ctrl = RemoteFileController::new();
         assert!(ctrl.is_animating(), "probing animates spinner");
 
@@ -582,20 +582,19 @@ mod tests {
         assert!(cursor.is_none());
         let r0 = row_text(&buf, 0);
         assert!(
-            r0.starts_with(crate::theme::VG_CAP_TL) && r0.ends_with(crate::theme::VG_CAP_TR),
-            "row0 cap: {r0:?}"
+            !r0.contains(crate::theme::VG_CAP_TL),
+            "native-chrome remote-file must not draw VG_CAP_* rows: {r0:?}"
         );
-        let r1 = row_text(&buf, 1);
-        assert!(r1.starts_with(crate::theme::VG_RAIL_TOP), "row1: {r1:?}");
-        assert!(r1.contains("report.pdf"), "row1: {r1:?}");
-        assert!(r1.contains("vps"), "row1: {r1:?}");
-        assert!(r1.contains("SSH"), "row1: {r1:?}");
-        let r3 = row_text(&buf, 3);
-        assert!(r3.starts_with(crate::theme::VG_RAIL_BOT), "row3: {r3:?}");
-        assert!(r3.contains("open"), "row3: {r3:?}");
-        assert!(r3.contains("save"), "row3: {r3:?}");
+        assert!(r0.contains("report.pdf"), "row0: {r0:?}");
+        assert!(r0.contains("vps"), "row0: {r0:?}");
+        assert!(r0.contains("SSH"), "row0: {r0:?}");
+        assert!(r0.ends_with(" ×"), "row0: {r0:?}");
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        let r2 = row_text(&buf, 2);
+        assert!(r2.contains("open"), "row2: {r2:?}");
+        assert!(r2.contains("save"), "row2: {r2:?}");
         assert_eq!(hits.buttons.len(), 2);
-        assert_eq!(hits.cancel_hit, Some(Rect::new(51, 1, 3, 1)));
+        assert_eq!(hits.cancel_hit, Some(Rect::new(49, 0, 3, 1)));
 
         // Pressing 'o' emits Open.
         ctrl.handle_event(TermEvent::Key(KeyEvent {
@@ -616,9 +615,9 @@ mod tests {
         ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::RemoteFile(dir_msg))));
         let mut dir_buf = Buffer::empty(area);
         let (dir_hits, _) = render_remote_file(&mut dir_buf, area, &ctrl);
-        let dr3 = row_text(&dir_buf, 3);
-        assert!(!dr3.contains("open"), "folder must not show open: {dr3:?}");
-        assert!(dr3.contains("save"), "folder must show save: {dr3:?}");
+        let dr2 = row_text(&dir_buf, 2);
+        assert!(!dr2.contains("open"), "folder must not show open: {dr2:?}");
+        assert!(dr2.contains("save"), "folder must show save: {dr2:?}");
         assert_eq!(dir_hits.buttons.len(), 1);
         assert_eq!(dir_hits.buttons[0].0, BtnKind::Save);
 
@@ -638,12 +637,12 @@ mod tests {
         let mut save_buf = Buffer::empty(area);
         let (_, save_cur) = render_remote_file(&mut save_buf, area, &ctrl);
         let (cx, cy) = save_cur.expect("save prompt cursor");
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
         assert_eq!(
-            save_buf[(2, cy)].symbol(),
+            save_buf[(0, cy)].symbol(),
             crate::theme::VG_BTN_L_RAIL.to_string()
         );
-        assert_eq!(save_buf[(2, cy)].bg, crate::theme::TILE_BG);
+        assert_eq!(save_buf[(0, cy)].bg, Color::Reset);
         assert_eq!(save_buf[(cx, cy)].bg, crate::theme::SURFACE0);
 
         // Enter emits Save with expanded path.

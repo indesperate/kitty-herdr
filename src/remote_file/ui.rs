@@ -1,34 +1,43 @@
 use super::path::{graphemes, preview_collision_name};
 use super::{BtnKind, HitMap, PromptMode, RemoteFileController};
-use crate::protocol::collapse_ws;
+use crate::protocol::{RemoteFileMessage, collapse_ws};
 use crate::theme as T;
 use crate::transfer::format_bytes;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 
+pub(super) fn remote_file_card_bg(state: &RemoteFileMessage) -> Color {
+    if matches!(state.kind.as_str(), "error" | "missing")
+        || (state.kind != "probing" && !state.can_download)
+    {
+        T::mix_rgb(T::TILE_BG, T::RED, 0.06)
+    } else {
+        T::TILE_BG
+    }
+}
+
 fn build_header(
     ctrl: &RemoteFileController,
     total_w: usize,
-    card_bg: Color,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let state = &ctrl.state;
     let mut right = Vec::new();
-    if total_w >= 26
-        && let Some(route_pill) = T::route_pill_spans_on(&state.route, Some(card_bg))
+    if total_w >= 24
+        && let Some(route_pill) = T::route_pill_spans_on(&state.route, None)
     {
-        if !state.machine.is_empty() && total_w >= 40 {
+        if !state.machine.is_empty() && total_w >= 38 {
             right.push(T::span_styled(
                 T::truncate(&collapse_ws(&state.machine), 12),
                 Some(T::MAUVE),
-                Some(card_bg),
+                None,
                 false,
             ));
-            right.push(T::span_styled(" ", None, Some(card_bg), false));
+            right.push(Span::raw(" "));
         }
         right.extend(route_pill);
     }
-    T::push_card_close_glyph(&mut right, ctrl.cancel_hovered, card_bg);
+    T::push_card_close_glyph(&mut right, ctrl.cancel_hovered);
     let right_w = T::spans_width(&right);
-    let left_budget = total_w.saturating_sub(2 + right_w + 1);
+    let left_budget = total_w.saturating_sub(right_w + 1);
     if left_budget == 0 {
         return (Vec::new(), right);
     }
@@ -47,19 +56,14 @@ fn build_header(
     let icon_prefix = format!("{icon}{}", T::icon_gap(&icon));
     let icon_w = T::display_width(&icon_prefix);
     if icon_w <= left_budget {
-        left.push(T::span_styled(
-            icon_prefix,
-            Some(icon_col),
-            Some(card_bg),
-            true,
-        ));
+        left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
         used += icon_w;
     }
     if !prefix_word.is_empty() && used + T::display_width(prefix_word) + 3 <= left_budget {
         left.push(T::span_styled(
             prefix_word.to_owned(),
             Some(T::GREEN),
-            Some(card_bg),
+            None,
             true,
         ));
         used += T::display_width(prefix_word);
@@ -75,7 +79,7 @@ fn build_header(
         left.push(T::span_styled(
             T::truncate(&name, text_budget),
             Some(T::TEXT),
-            Some(card_bg),
+            None,
             true,
         ));
     }
@@ -90,7 +94,6 @@ fn render_input_row(
     width: u16,
     input: &str,
     cursor_g: usize,
-    card_bg: Color,
 ) -> Option<(u16, u16)> {
     if width < 5 {
         return None;
@@ -133,15 +136,15 @@ fn render_input_row(
 
     let pad_w = field_w.saturating_sub(vis_w);
     let mut spans = vec![
-        T::pill_left_rail_on(bg, Some(card_bg)),
+        T::pill_left_rail_on(bg, None),
         T::span_styled(" ", None, Some(bg), false),
         T::span_styled(visible, Some(T::TEXT), Some(bg), true),
     ];
     if pad_w > 0 {
         spans.push(T::span_styled(" ".repeat(pad_w), None, Some(bg), false));
     }
-    spans.push(T::pill_right_on(bg, Some(card_bg)));
-    T::render_spans(buf, x, y, width, spans, Some(card_bg));
+    spans.push(T::pill_right_on(bg, None));
+    T::render_spans(buf, x, y, width, spans, None);
     Some((
         x + prefix_w + (cursor_x_offset as u16).min(field_w.saturating_sub(1) as u16),
         y,
@@ -151,7 +154,6 @@ fn render_input_row(
 fn render_menu_rows(
     buf: &mut Buffer,
     body: Rect,
-    card_bg: Color,
     ctrl: &RemoteFileController,
     hit_map: &mut HitMap,
 ) {
@@ -186,33 +188,28 @@ fn render_menu_rows(
     };
     let path_text = T::truncate_left_path(&collapse_ws(&state.remote_path), path_budget);
     let path_w = T::display_width(&path_text);
-    r1.push(T::span_styled(
-        path_text,
-        Some(T::SUB1),
-        Some(card_bg),
-        false,
-    ));
+    r1.push(T::span_styled(path_text, Some(T::SUB1), None, false));
     if meta_w > 0 && cw > path_w + meta_w {
         let pad = cw - path_w - meta_w;
-        r1.push(T::span_styled(" ".repeat(pad), None, Some(card_bg), false));
+        r1.push(Span::raw(" ".repeat(pad)));
         r1.push(T::span_styled(
             right_meta.0,
             Some(right_meta.1),
-            Some(card_bg),
+            None,
             false,
         ));
     }
-    T::render_spans(buf, content_x, row1, content_w, r1, Some(card_bg));
+    T::render_spans(buf, content_x, row1, content_w, r1, None);
 
     // Row 2: rounded SVG pill actions (File: open + save; Folder: save only).
     if state.kind == "probing" {
         let spans = vec![T::span_styled(
             "checking remote path…",
             Some(T::OV1),
-            Some(card_bg),
+            None,
             false,
         )];
-        T::render_spans(buf, content_x, row2, content_w, spans, Some(card_bg));
+        T::render_spans(buf, content_x, row2, content_w, spans, None);
         return;
     }
 
@@ -233,7 +230,7 @@ fn render_menu_rows(
             },
             ctrl.hovered_btn == Some(BtnKind::Close),
             compact_btns,
-            Some(card_bg),
+            None,
         );
         let pill_w = T::spans_width(&close_pill);
         let mut r2 = Vec::new();
@@ -241,10 +238,10 @@ fn render_menu_rows(
             let msg_w = cw - pill_w - 2;
             let trunc = T::truncate(&msg, msg_w);
             let used = T::display_width(&trunc);
-            r2.push(T::span_styled(trunc, Some(T::RED), Some(card_bg), false));
+            r2.push(T::span_styled(trunc, Some(T::RED), None, false));
             let pad = cw.saturating_sub(used + pill_w);
             if pad > 0 {
-                r2.push(T::span_styled(" ".repeat(pad), None, Some(card_bg), false));
+                r2.push(Span::raw(" ".repeat(pad)));
             }
             let bx = content_x + (used + pad) as u16;
             hit_map
@@ -255,11 +252,11 @@ fn render_menu_rows(
             r2.push(T::span_styled(
                 T::truncate(&msg, cw),
                 Some(T::RED),
-                Some(card_bg),
+                None,
                 false,
             ));
         }
-        T::render_spans(buf, content_x, row2, content_w, r2, Some(card_bg));
+        T::render_spans(buf, content_x, row2, content_w, r2, None);
         return;
     }
 
@@ -268,7 +265,7 @@ fn render_menu_rows(
     let mut cur_x = content_x;
     for (idx, kind) in buttons.iter().copied().enumerate() {
         if idx > 0 {
-            r2.push(T::span_styled(" ", None, Some(card_bg), false));
+            r2.push(Span::raw(" "));
             cur_x += 1;
         }
         let is_sel = idx == ctrl.selected.min(buttons.len().saturating_sub(1));
@@ -288,7 +285,7 @@ fn render_menu_rows(
             },
             is_hov,
             compact_btns,
-            Some(card_bg),
+            None,
         );
         let w = T::spans_width(&spans) as u16;
         hit_map.buttons.push((kind, row2, cur_x, cur_x + w));
@@ -299,21 +296,15 @@ fn render_menu_rows(
     let hint_w = T::display_width(hint);
     let used = (cur_x - content_x) as usize;
     if cw >= used + hint_w + 2 {
-        r2.push(T::span_styled(
-            " ".repeat(cw - used - hint_w),
-            None,
-            Some(card_bg),
-            false,
-        ));
-        r2.push(T::span_styled(hint, Some(T::OV1), Some(card_bg), false));
+        r2.push(Span::raw(" ".repeat(cw - used - hint_w)));
+        r2.push(T::span_styled(hint, Some(T::OV1), None, false));
     }
-    T::render_spans(buf, content_x, row2, content_w, r2, Some(card_bg));
+    T::render_spans(buf, content_x, row2, content_w, r2, None);
 }
 
 fn render_save_rows(
     buf: &mut Buffer,
     body: Rect,
-    card_bg: Color,
     ctrl: &RemoteFileController,
     hit_map: &mut HitMap,
 ) -> Option<(u16, u16)> {
@@ -325,15 +316,7 @@ fn render_save_rows(
     let cw = content_w as usize;
 
     // Row 1: editable local destination path inside a rounded SURFACE0 input pill.
-    let cursor_pos = render_input_row(
-        buf,
-        content_x,
-        row1,
-        content_w,
-        &ctrl.input,
-        ctrl.cursor,
-        card_bg,
-    );
+    let cursor_pos = render_input_row(buf, content_x, row1, content_w, &ctrl.input, ctrl.cursor);
 
     // Row 2: live tab/collision hint + clickable save pill.
     let save_pill = T::button_spans_on(
@@ -346,7 +329,7 @@ fn render_save_rows(
         },
         ctrl.hovered_btn == Some(BtnKind::ConfirmSave),
         cw < 38,
-        Some(card_bg),
+        None,
     );
     let pill_w = T::spans_width(&save_pill);
     let hint_budget = cw.saturating_sub(pill_w + 2);
@@ -374,10 +357,10 @@ fn render_save_rows(
     if hint_budget >= 6 {
         let trunc = T::truncate(&hint_text, hint_budget);
         let used = T::display_width(&trunc);
-        r2.push(T::span_styled(trunc, Some(hint_col), Some(card_bg), false));
+        r2.push(T::span_styled(trunc, Some(hint_col), None, false));
         let pad = cw.saturating_sub(used + pill_w);
         if pad > 0 {
-            r2.push(T::span_styled(" ".repeat(pad), None, Some(card_bg), false));
+            r2.push(Span::raw(" ".repeat(pad)));
         }
         let bx = content_x + (used + pad) as u16;
         hit_map
@@ -391,102 +374,44 @@ fn render_save_rows(
             .push((BtnKind::ConfirmSave, row2, bx, bx + pill_w as u16));
         r2.extend(save_pill);
     }
-    T::render_spans(buf, content_x, row2, content_w, r2, Some(card_bg));
+    T::render_spans(buf, content_x, row2, content_w, r2, None);
     cursor_pos
 }
 
-/// Render the 5-row Style A Glass-Rim remote-file action / save-path card (with 4-row fallback).
+/// Render the 3-row remote-file action / save-path card inside Kitty's native 1pt rounded chrome,
+/// painting all normal cells with `Color::Reset` over `OSC 11` `default_bg`.
 pub(super) fn render_remote_file(
     buf: &mut Buffer,
     area: Rect,
     ctrl: &RemoteFileController,
 ) -> (HitMap, Option<(u16, u16)>) {
     let mut hit_map = HitMap::default();
-    if area.width < 12 || area.height < 4 {
+    if area.width < 12 || area.height < 3 {
         return (hit_map, None);
     }
 
-    let state = &ctrl.state;
-    let rail_col = if ctrl.cancel_hovered {
-        T::RED
-    } else if ctrl.mode == PromptMode::SavePath {
-        T::GREEN
-    } else {
-        match state.kind.as_str() {
-            "probing" => T::BLUE,
-            "dir" if state.can_download => T::PEACH,
-            "error" | "missing" => T::RED,
-            _ if !state.can_download => T::RED,
-            _ => T::CYAN,
-        }
-    };
-    let card_bg = if matches!(state.kind.as_str(), "error" | "missing")
-        || (state.kind != "probing" && !state.can_download)
-    {
-        T::blend(T::RED, 0.10)
-    } else if state.kind == "probing" {
-        T::surface_bg("working", ctrl.anim_frame, false, false, false)
-    } else {
-        T::TILE_BG
-    };
-
     T::clear_rect(buf, area);
     let w = area.width as usize;
-    let y0 = if area.height >= 5 {
-        T::render_spans(
-            buf,
-            area.x,
-            area.y,
-            area.width,
-            vec![T::card_cap_top(w, card_bg)],
-            None,
-        );
-        area.y + 1
-    } else {
-        area.y
-    };
 
-    for idx in 0..3usize {
-        let y = y0 + idx as u16;
-        let rail = T::rail_char(idx, 3);
-        let prefix = vec![
-            T::span_styled(rail.to_string(), Some(rail_col), Some(card_bg), true),
-            T::span_styled(" ", None, Some(card_bg), false),
-        ];
-        T::render_spans(buf, area.x, y, area.width, prefix, Some(card_bg));
-    }
-
-    let bot_y = y0 + 3;
-    if bot_y < area.bottom() {
-        T::render_spans(
-            buf,
-            area.x,
-            bot_y,
-            area.width,
-            vec![T::card_cap_bot(w, card_bg)],
-            None,
-        );
-    }
-
-    let (header_left, header_right) = build_header(ctrl, w, card_bg);
-    let right_w = T::spans_width(&header_right).min(w.saturating_sub(2)) as u16;
-    let left_max = area.width.saturating_sub(2 + right_w);
-    T::render_spans(buf, area.x + 2, y0, left_max, header_left, Some(card_bg));
+    let (header_left, header_right) = build_header(ctrl, w);
+    let right_w = T::spans_width(&header_right).min(w) as u16;
+    let left_max = area.width.saturating_sub(right_w);
+    T::render_spans(buf, area.x, area.y, left_max, header_left, None);
     if right_w > 0 {
         let rx = area.right() - right_w;
-        T::render_spans(buf, rx, y0, right_w, header_right, Some(card_bg));
+        T::render_spans(buf, rx, area.y, right_w, header_right, None);
     }
-    hit_map.cancel_hit = Some(Rect::new(area.right() - 3, y0, 3, 1));
+    hit_map.cancel_hit = Some(Rect::new(area.right() - 3, area.y, 3, 1));
 
-    let body = Rect::new(area.x + 2, y0 + 1, area.width.saturating_sub(3), 2);
+    let body = Rect::new(area.x, area.y + 1, area.width, 2);
 
     match ctrl.mode {
         PromptMode::Menu => {
-            render_menu_rows(buf, body, card_bg, ctrl, &mut hit_map);
+            render_menu_rows(buf, body, ctrl, &mut hit_map);
             (hit_map, None)
         }
         PromptMode::SavePath => {
-            let cursor = render_save_rows(buf, body, card_bg, ctrl, &mut hit_map);
+            let cursor = render_save_rows(buf, body, ctrl, &mut hit_map);
             (hit_map, cursor)
         }
     }

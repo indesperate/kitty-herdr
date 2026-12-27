@@ -27,7 +27,6 @@ from _bin import find_test_binary
 from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
-    encode_bg_opacity_dcs,
     encode_hub_hidden_dcs,
     encode_hub_preview_dcs,
     encode_hub_reply_dcs,
@@ -95,26 +94,16 @@ def read_osc_actions(
 
 
 def spawn_in_pty(
-    argv: list[str],
-    *,
-    rows: int,
-    cols: int,
-    xpx: int,
-    ypx: int,
-    extra_env: dict[str, str] | None = None,
+    argv: list[str], *, rows: int, cols: int, xpx: int, ypx: int
 ) -> tuple[subprocess.Popen[bytes], int]:
     master, slave = pty.openpty()
     set_winsize(slave, rows, cols, xpx, ypx)
-    env = None
-    if extra_env:
-        env = {**os.environ, **extra_env}
     proc = subprocess.Popen(
         argv,
         stdin=slave,
         stdout=slave,
         stderr=slave,
         close_fds=True,
-        env=env,
     )
     os.close(slave)
     return proc, master
@@ -592,7 +581,7 @@ def test_toast(bin_path: str) -> None:
 
 def test_transfer(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "transfer"], rows=4, cols=48, xpx=480, ypx=80
+        [bin_path, "transfer"], rows=2, cols=46, xpx=460, ypx=40
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -602,14 +591,15 @@ def test_transfer(bin_path: str) -> None:
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
         vg_cap_tl = "\U00100000".encode()
-        vg_cap_br = "\U00100003".encode()
-        vg_rail_top = "\U00100059".encode()
-        vg_slim_l_full = "\U001000ac".encode()
+        vg_slim_l_full = "\U001000b3".encode()
         initial = raw
-        if vg_cap_br not in initial:
-            initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
-        assert vg_cap_tl in initial and vg_rail_top in initial, (
-            f"transfer Style A glass-rim card missing: {initial!r}"
+        if b"\xc3\x97" not in initial:
+            initial += read_until_bytes(fd, b"\xc3\x97", timeout=1.0)
+        assert b"\x1b]11;#181825\x1b\\" in initial, (
+            f"transfer OSC 11 default_bg missing: {initial!r}"
+        )
+        assert vg_cap_tl not in initial, (
+            "native-chrome transfer must not emit self-drawn VG_CAP_* rows"
         )
         assert b"\xc3\x97" in initial, f"transfer cancel × missing: {initial!r}"
 
@@ -637,8 +627,8 @@ def test_transfer(bin_path: str) -> None:
         assert b"SSH" in rendered, f"transfer route tag missing: {rendered!r}"
         assert b"50%" in rendered, f"transfer pct missing: {rendered!r}"
 
-        # Click × on Row 1 (col 46 -> xpx 465, row 1 -> ypx 30) emits cancel_transfer.
-        os.write(fd, b"\x1b[<0;465;30M\x1b[<0;465;30m")
+        # Click × on Row 0 (col 45 -> xpx 455, row 0 -> ypx 10) emits cancel_transfer.
+        os.write(fd, b"\x1b[<0;455;10M\x1b[<0;455;10m")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [{"action": "cancel_transfer", "req_id": 42}], (
             f"unexpected transfer cancel action: {acts!r}"
@@ -669,7 +659,7 @@ def test_transfer(bin_path: str) -> None:
             f"unexpected toast slim countdown bar on done transfer: {done_out!r}"
         )
 
-        os.write(fd, b"\x1b[<0;120;50M\x1b[<0;120;50m")
+        os.write(fd, b"\x1b[<0;120;30M\x1b[<0;120;30m")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [{"action": "dismiss_transfer", "req_id": 42}], (
             f"unexpected transfer dismiss action: {acts!r}"
@@ -687,7 +677,7 @@ def test_transfer(bin_path: str) -> None:
 
 def test_remote_file(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "remote-file"], rows=5, cols=54, xpx=540, ypx=100
+        [bin_path, "remote-file"], rows=3, cols=52, xpx=520, ypx=60
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -697,13 +687,14 @@ def test_remote_file(bin_path: str) -> None:
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
         vg_cap_tl = "\U00100000".encode()
-        vg_cap_br = "\U00100003".encode()
-        vg_rail_top = "\U00100059".encode()
         initial = raw
-        if vg_cap_br not in initial:
-            initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
-        assert vg_cap_tl in initial and vg_rail_top in initial, (
-            f"remote_file Style A glass-rim card missing: {initial!r}"
+        if b"\xc3\x97" not in initial:
+            initial += read_until_bytes(fd, b"\xc3\x97", timeout=1.0)
+        assert b"\x1b]11;#181825\x1b\\" in initial, (
+            f"remote_file OSC 11 default_bg missing: {initial!r}"
+        )
+        assert vg_cap_tl not in initial, (
+            "native-chrome remote_file must not emit self-drawn VG_CAP_* rows"
         )
 
         # Push probed file payload -> Open + Save render; pressing `o` emits remote_file_open.
@@ -775,99 +766,6 @@ def test_remote_file(bin_path: str) -> None:
             proc.wait(timeout=2.0)
 
 
-def test_float_opacity_sync(bin_path: str) -> None:
-    proc, fd = spawn_in_pty(
-        [bin_path, "hub", "--view", "sessions"],
-        rows=24,
-        cols=100,
-        xpx=1000,
-        ypx=480,
-        extra_env={"KITTY_HERDR_BG_OPACITY": "0.8000"},
-    )
-    try:
-        raw, acts = read_osc_actions(fd, wait_count=1)
-        assert acts == [{"action": "ready"}], f"unexpected hub ready: {acts!r}"
-        assert b"fg@0.8000" in raw and b"#11111bcc" in raw, (
-            "expected opacity-calibrated fmt=vg atlas on 0.8000 float launch"
-        )
-
-        snap = {
-            "entries": [
-                {
-                    "key": "session:dev",
-                    "section": "session",
-                    "state": "open",
-                    "title": "dev",
-                    "session": "dev",
-                    "window_id": 1,
-                    "hc_id": "t1",
-                }
-            ],
-            "session_panes": {
-                "dev": [
-                    {
-                        "key": "pane:t1",
-                        "section": "pane",
-                        "state": "open",
-                        "title": "zsh",
-                        "session": "dev",
-                        "cwd": "/tmp",
-                        "window_id": 1,
-                        "hc_id": "t1",
-                    }
-                ]
-            },
-            "session_tabs": {"dev": [{"panes": ["t1"], "active_hc_id": "t1"}]},
-            "machines": [["", "connected"]],
-            "error": "",
-        }
-        os.write(
-            fd,
-            encode_hub_snapshot_dcs(
-                json.dumps(snap), shown=True, view="sessions", current_session="dev"
-            ),
-        )
-        rendered = read_until_bytes(
-            fd, b"transparent_background_color1=#11111b@0.8000", timeout=2.0
-        )
-        assert b"\x1b]21;transparent_background_color1=#11111b@0.8000" in rendered, (
-            f"expected OSC 21 transparent_background_color1 at 0.8000: {rendered!r}"
-        )
-        vg_icap_tl = "\U001000c1".encode()
-        if vg_icap_tl not in rendered:
-            rendered += read_until_bytes(fd, vg_icap_tl, timeout=1.0)
-        assert vg_icap_tl in rendered, (
-            "expected inner-frame card caps rewritten to VG_ICAP_TL at 0.8000"
-        )
-
-        # Switch Kitty background_opacity dynamically to 1.0 (non-transparent):
-        # Hub clears OSC 21 transparent_background_color slots and re-renders opaque VG_CAP_TL.
-        os.write(fd, encode_bg_opacity_dcs(1.0))
-        opaque_out = read_until_bytes(
-            fd, b"\x1b]21;transparent_background_color1;", timeout=2.0
-        )
-        assert b"\x1b_25a1;c;reply=0\x1b\\" in opaque_out, (
-            "expected glyph atlas clear + opaque re-registration on BgOpacity(1.0)"
-        )
-        assert b"transparent_background_color1=#" not in opaque_out, (
-            f"expected OSC 21 slots cleared on BgOpacity(1.0): {opaque_out!r}"
-        )
-        assert "\U00100000".encode() in opaque_out, (
-            "expected opaque VG_CAP_TL after switching to BgOpacity(1.0)"
-        )
-
-        os.write(fd, b"q")
-        _, acts = read_osc_actions(fd, wait_count=2)
-        assert {"action": "back"} in acts, f"unexpected back action: {acts!r}"
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=2.0) == 0
-    finally:
-        os.close(fd)
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2.0)
-
-
 def main() -> None:
     bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
@@ -881,8 +779,6 @@ def main() -> None:
     print("  transfer PTY roundtrip (transfer_ready + progress + cancel + done + dismiss): OK")
     test_remote_file(bin_path)
     print("  remote-file PTY roundtrip (ready + file Open + folder Save prompt): OK")
-    test_float_opacity_sync(bin_path)
-    print("  float opacity sync PTY roundtrip (0.80 OSC 21 + VG_ICAP -> live 1.0 opaque): OK")
 
 
 if __name__ == "__main__":

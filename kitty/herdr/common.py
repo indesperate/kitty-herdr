@@ -304,11 +304,6 @@ def encode_remote_file_dcs(payload: dict[str, Any]) -> bytes:
     return encode_hub_dcs({"herdr": "remote_file", **payload})
 
 
-def encode_bg_opacity_dcs(opacity: float) -> bytes:
-    clamped = max(0.0, min(1.0, float(opacity)))
-    return encode_hub_dcs({"herdr": "bg_opacity", "opacity": round(clamped, 4)})
-
-
 def _history_lines() -> int:
     with suppress(ImportError, RuntimeError):
         opts = kitty_fdt().get_options()

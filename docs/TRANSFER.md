@@ -36,7 +36,7 @@ Transfer routing is decided automatically in `kitty-herdr daemon` (`src/daemon/p
 
 ## 3. Per-Pane Floating Transfer Status (`kitty-herdr transfer`)
 
-Transfer progress is rendered by a dedicated 3-row Kitty `--type=float-window` (`src/transfer/mod.rs`) attached directly to the drop target pane (`--next-to=id:<target_wid>`, `focusable=no`, `--keep-focus`), so it causes **zero `SIGWINCH` reflow**, never steals keyboard focus, hides automatically when switching tabs, and closes if the target pane closes.
+Transfer progress is rendered by a dedicated 2-row Kitty `--type=float-window` (`src/transfer/mod.rs`) using Kitty's native 1pt rounded chrome (`border-radius=10pt shadow=none`, `opacity=effective_bg_opacity(os_wid)`, `OSC 11` `default_bg` + `--spacing=padding-v=7 --spacing=padding-h=10`) attached directly to the drop target pane (`--next-to=id:<target_wid>`, `focusable=no`, `--keep-focus`), so it causes **zero `SIGWINCH` reflow**, never steals keyboard focus, hides automatically when switching tabs, and closes if the target pane closes.
 
 ### Quiet Threshold (Small & Temporary Files)
 
@@ -49,7 +49,7 @@ Transfer progress is rendered by a dedicated 3-row Kitty `--type=float-window` (
 `compute_transfer_float_spec` (`kitty/herdr/hub/manager.py`) reads the target pane's live cursor `(screen.cursor.x, screen.cursor.y)` and dimensions `(columns, lines)`:
 
 - **Default (below cursor / filename line)**: `anchor=top-left offset=<cx>,<cy + 1>` — sits directly underneath where the path will be pasted.
-- **Bottom-prompt auto-flip**: When `cy + 1 + 3 > lines` (e.g. Claude Code / Codex bottom input box or a full scrollback shell), flips cleanly **above** the cursor (`offset=<cx>,max(0, cy - 3)`) so it never covers your input line.
+- **Bottom-prompt auto-flip**: When `cy + 1 + 2 > lines` (e.g. Claude Code / Codex bottom input box or a full scrollback shell), flips cleanly **above** the cursor (`offset=<cx>,max(0, cy - 2)`) so it never covers your input line.
 - **Horizontal clamp**: Width adapts to `min(46, max(24, cols - 2))` clamped to pane width, and `x = max(0, min(cx, cols - width))` prevents right-edge clipping.
 
 ### Lifecycle, Cancellation & Zero Idle CPU
@@ -68,7 +68,7 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
 
 ### Click Flow & Actions
 
-1. **Instant Click-Anchored Popover**: Captures the exact clicked cell via `window.current_mouse_position()` (falling back to cursor), opens a 4-row focusable `--type=float-window` (`kitty-herdr remote-file`) anchored directly underneath the link (auto-flipping above near the bottom edge), and probes the remote path via `stat_remote` (`O(1)` `stat` for files + 1 s bounded `du` for folders).
+1. **Instant Click-Anchored Popover**: Captures the exact clicked cell via `window.current_mouse_position()` (falling back to cursor), opens a 3-row (`52×3`) focusable `--type=float-window` (`kitty-herdr remote-file`) with native 1pt rounded chrome (`border-radius=10pt shadow=none`, `opacity=effective_bg_opacity(os_wid)`) anchored directly underneath the link (auto-flipping above near the bottom edge), and probes the remote path via `stat_remote` (`O(1)` `stat` for files + 1 s bounded `du` for folders).
 2. **Action Set by Remote Kind**:
    - **Remote file**: **`o Open`** (downloads to a private `0700` temp dir `kitty-herdr-open-*`, opens with Kitty's `open_url_with` / OS default app, cleaned up via `boss.atexit.rmtree`) and **`s Save`**.
    - **Remote folder**: **`s Save`** only.

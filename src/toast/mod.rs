@@ -119,7 +119,6 @@ impl ToastController {
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
-                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::MouseMove { x, y } => {
@@ -246,8 +245,7 @@ fn build_header_spans(
         ));
         right.push(Span::raw(" "));
     }
-    let close_fg = if close_hovered { T::RED } else { T::OV1 };
-    right.push(T::span_styled(" ×", Some(close_fg), None, close_hovered));
+    T::push_card_close_glyph(&mut right, close_hovered);
 
     let right_w = T::spans_width(&right);
     let left_budget = total_w.saturating_sub(right_w + 1);

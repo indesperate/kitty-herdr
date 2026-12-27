@@ -23,7 +23,6 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
-pub const FRAME_BG: Color = BASE;
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
@@ -118,18 +117,6 @@ pub fn span_full(
 
 fn is_glyph_protocol_cp(c: char) -> bool {
     matches!(c as u32, 0x100000..=0x1003FF)
-}
-
-/// Whether `c` is a `fg`-tinted card or attached-tab top/bottom cap glyph whose `cell.fg`
-/// encodes the surface fill color of its adjacent card/tab body row.
-pub fn is_surface_cap_glyph(c: char) -> bool {
-    matches!(
-        c,
-        VG_CAP_TL..=VG_CAP_BOT
-            | VG_TAB_TL..=VG_TAB_TR_CYAN
-            | VG_TAB_TL_GREEN..=VG_TAB_TR_GREEN
-            | VG_ICAP_TL..=VG_OCAP_BOT
-    )
 }
 
 /// Whether a Glyph Protocol codepoint is a 2-cell cap-height icon (`vb=0,0,100,145;fit=contain`,
@@ -550,7 +537,8 @@ pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span
     render_spans(buf, x, y + 1, width, row1_segs, None);
 }
 
-/// Clear a rectangular region to Kitty's native `Color::Reset` open-air background.
+/// Clear a rectangular region to Kitty's native `Color::Reset` background so floating
+/// overlays erase dimmed cells beneath them while preserving Kitty's translucent canvas.
 pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
     let clipped = rect.intersection(buf.area);
     for y in clipped.top()..clipped.bottom() {
@@ -560,25 +548,11 @@ pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
     }
 }
 
-/// Fill a rectangular region with blank spaces on an explicit `bg` surface color, erasing
-/// underlying glyphs inside a glass frame without punching a `Color::Reset` hole.
-pub fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color) {
-    let clipped = rect.intersection(buf.area);
-    for y in clipped.top()..clipped.bottom() {
-        for x in clipped.left()..clipped.right() {
-            let cell = &mut buf[(x, y)];
-            cell.reset();
-            cell.set_bg(bg);
-        }
-    }
-}
-
 fn build_frame_rule(
     left_corner: char,
     right_corner: char,
     inner: usize,
     border_col: Color,
-    inner_fill: Color,
     left_spans: Vec<Span<'static>>,
     right_spans: Vec<Span<'static>>,
 ) -> Vec<Span<'static>> {
@@ -588,23 +562,11 @@ fn build_frame_rule(
     let left_need = if has_left { 2 + lw + 1 } else { 0 };
     let has_right = rw > 0 && inner >= left_need + rw + 3;
 
-    let with_fill_bg = |spans: Vec<Span<'static>>| {
-        spans
-            .into_iter()
-            .map(|mut sp| {
-                if sp.style.bg.is_none() {
-                    sp.style = sp.style.bg(inner_fill);
-                }
-                sp
-            })
-            .collect::<Vec<_>>()
-    };
-
     let mut rule = vec![span_fg(left_corner.to_string(), border_col)];
     if has_left {
-        rule.push(span_fg(format!("{VG_FRAME_H}{VG_FRAME_HDR_L}"), border_col));
-        rule.extend(with_fill_bg(left_spans));
-        rule.push(span_fg(VG_FRAME_HDR_R.to_string(), border_col));
+        rule.push(span_fg(format!("{VG_FRAME_H} "), border_col));
+        rule.extend(left_spans);
+        rule.push(Span::raw(" "));
     }
     let right_need = if has_right { 1 + rw + 2 } else { 0 };
     let used = spans_width(&rule).saturating_sub(1);
@@ -613,9 +575,9 @@ fn build_frame_rule(
         rule.push(span_fg(VG_FRAME_H.to_string().repeat(fill), border_col));
     }
     if has_right {
-        rule.push(span_fg(VG_FRAME_HDR_L.to_string(), border_col));
-        rule.extend(with_fill_bg(right_spans));
-        rule.push(span_fg(format!("{VG_FRAME_HDR_R}{VG_FRAME_H}"), border_col));
+        rule.push(Span::raw(" "));
+        rule.extend(right_spans);
+        rule.push(span_fg(format!(" {VG_FRAME_H}"), border_col));
     }
     rule.push(span_fg(right_corner.to_string(), border_col));
     rule
@@ -636,9 +598,8 @@ pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option
     Some(rect.right().saturating_sub(3 + right_w as u16))
 }
 
-/// Draw the shared Catppuccin Glass Minimal precision rounded frame with `Color::Reset` outer
-/// corners and `inner_bg.unwrap_or(FRAME_BG)` interior surface backdrop (shared by Hub panes,
-/// floats, and modals).
+/// Draw the shared Catppuccin Glass Minimal precision rounded frame
+/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, floats, and modals).
 pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
@@ -652,44 +613,36 @@ pub fn draw_glass_frame(
     }
     clear_rect(buf, rect);
     let inner = rect.width.saturating_sub(2) as usize;
-    let fill_bg = inner_bg.unwrap_or(FRAME_BG);
 
     let top = build_frame_rule(
         VG_FRAME_TL,
         VG_FRAME_TR,
         inner,
         border_col,
-        fill_bg,
         header_left,
         header_right,
     );
     render_spans(buf, rect.x, rect.y, rect.width, top, None);
 
-    let vbar_l = VG_FRAME_V.to_string();
-    let vbar_r = VG_FRAME_VR.to_string();
+    let vbar = VG_FRAME_V.to_string();
     for y in rect.y + 1..rect.bottom().saturating_sub(1) {
         render_spans(
             buf,
             rect.x,
             y,
             1,
-            vec![span_fg(vbar_l.clone(), border_col)],
+            vec![span_fg(vbar.clone(), border_col)],
             None,
         );
-        render_spans(
-            buf,
-            rect.x + 1,
-            y,
-            rect.width - 2,
-            Vec::new(),
-            Some(fill_bg),
-        );
+        if let Some(bg) = inner_bg {
+            render_spans(buf, rect.x + 1, y, rect.width - 2, Vec::new(), Some(bg));
+        }
         render_spans(
             buf,
             rect.right() - 1,
             y,
             1,
-            vec![span_fg(vbar_r.clone(), border_col)],
+            vec![span_fg(vbar.clone(), border_col)],
             None,
         );
     }
@@ -698,7 +651,7 @@ pub fn draw_glass_frame(
     let mut bot = String::with_capacity((inner + 2) * 4);
     bot.push(VG_FRAME_BL);
     for _ in 0..inner {
-        bot.push(VG_FRAME_BOT);
+        bot.push(VG_FRAME_H);
     }
     bot.push(VG_FRAME_BR);
     render_spans(
@@ -770,80 +723,11 @@ pub fn slim_progress_bar_spans(
     vec![span_styled(s, Some(color), bg, false)]
 }
 
-/// Append the shared top-right Style A card close (`×`) slot (`" × "`, `OV1` idle / bold `RED` hovered).
-pub fn push_card_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool, card_bg: Color) {
+/// Append the shared top-right native-chrome card close (`×`) slot (`" ×"`, `OV1` idle / bold `RED` hovered)
+/// on `Color::Reset` (`None`) so it blends seamlessly with Kitty's OSC 11 rounded float padding.
+pub fn push_card_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool) {
     let fg = if hovered { RED } else { OV1 };
-    right.push(span_styled(" × ", Some(fg), Some(card_bg), hovered));
-}
-
-pub type ToastCardRow = (Vec<Span<'static>>, Vec<Span<'static>>);
-
-/// Draw a Style A rounded Glass-Rim Card (`VG_CAP_TOP` + `1..N` body rows with col-0 glowing
-/// `VG_RAIL_*` / `VG_GUTTER_BAR` accent rail + clean `VG_CAP_BOT`),
-/// returning the 3-cell clickable `×` `Rect` at the top-right of the first body row when `area.width >= 10`.
-pub fn draw_glass_toast_card(
-    buf: &mut Buffer,
-    area: Rect,
-    rail_col: Color,
-    card_bg: Color,
-    rows: Vec<ToastCardRow>,
-) -> Option<Rect> {
-    if area.width == 0 || area.height == 0 || rows.is_empty() {
-        return None;
-    }
-    clear_rect(buf, area);
-    let w = area.width as usize;
-    let has_caps = area.height as usize >= rows.len() + 2 && w >= 4;
-    let y0 = if has_caps {
-        render_spans(
-            buf,
-            area.x,
-            area.y,
-            area.width,
-            vec![card_cap_top(w, card_bg)],
-            None,
-        );
-        area.y + 1
-    } else {
-        area.y
-    };
-    let max_body_rows =
-        (area.bottom().saturating_sub(y0) as usize).saturating_sub(usize::from(has_caps));
-    let total = rows.len().min(max_body_rows);
-    for (idx, (left, right)) in rows.into_iter().take(total).enumerate() {
-        let y = y0 + idx as u16;
-        let rail = rail_char(idx, total);
-        let mut line = Vec::with_capacity(left.len() + 2);
-        line.push(span_styled(
-            rail.to_string(),
-            Some(rail_col),
-            Some(card_bg),
-            true,
-        ));
-        line.push(span_styled(" ", None, Some(card_bg), false));
-        line.extend(left);
-        let right_w = spans_width(&right).min(w.saturating_sub(2));
-        let left_max = area.width.saturating_sub(right_w as u16);
-        render_spans(buf, area.x, y, left_max, line, Some(card_bg));
-        if right_w > 0 {
-            let rx = area.right() - right_w as u16;
-            render_spans(buf, rx, y, right_w as u16, right, Some(card_bg));
-        }
-    }
-    if has_caps {
-        let bot_y = y0 + total as u16;
-        if bot_y < area.bottom() {
-            render_spans(
-                buf,
-                area.x,
-                bot_y,
-                area.width,
-                vec![card_cap_bot(w, card_bg)],
-                None,
-            );
-        }
-    }
-    (total > 0 && area.width >= 10).then(|| Rect::new(area.right() - 3, y0, 3, 1))
+    right.push(span_styled(" ×", Some(fg), None, hovered));
 }
 
 /// Paint the top (`mid_y - 1`) and bottom (`mid_y + 1`) half-block rounded glass-rim caps
@@ -1933,37 +1817,16 @@ mod tests {
             assert!(!is_vg_wide_icon(char::from_u32(cp).unwrap()));
         }
 
-        // Style A 4-row glass card (Transfer) paints top cap, multi-row rail, right-aligned ×, and clean plain bottom cap.
-        let mut buf = Buffer::empty(Rect::new(0, 0, 14, 4));
-        let mut r1_right = Vec::new();
-        push_card_close_glyph(&mut r1_right, false, TILE_BG);
-        assert_eq!(spans_width(&r1_right), 3);
-        let close_rect = draw_glass_toast_card(
-            &mut buf,
-            Rect::new(0, 0, 14, 4),
-            YELLOW,
-            TILE_BG,
-            vec![
-                (
-                    vec![span_styled("claude", Some(PEACH), Some(TILE_BG), true)],
-                    r1_right,
-                ),
-                (
-                    vec![span_styled("ready", Some(TEXT), Some(TILE_BG), false)],
-                    Vec::new(),
-                ),
-            ],
-        );
-        assert_eq!(close_rect, Some(Rect::new(11, 1, 3, 1)));
-        assert_eq!(buf[(0, 0)].symbol(), VG_CAP_TL.to_string());
-        assert_eq!(buf[(13, 0)].symbol(), VG_CAP_TR.to_string());
-        assert_eq!(buf[(0, 1)].symbol(), VG_RAIL_TOP.to_string());
-        assert_eq!(buf[(0, 2)].symbol(), VG_RAIL_BOT.to_string());
-        assert_eq!(buf[(12, 1)].symbol(), "×");
-        assert_eq!(buf[(0, 3)].symbol(), VG_CAP_BL.to_string());
-        assert_eq!(buf[(1, 3)].symbol(), VG_CAP_BOT.to_string());
-        assert_eq!(buf[(1, 3)].fg, TILE_BG);
-        assert_eq!(buf[(13, 3)].symbol(), VG_CAP_BR.to_string());
+        // Shared native-chrome floating card close glyph (`" ×"`) uses Color::Reset (`None`) bg.
+        let mut r_idle = Vec::new();
+        push_card_close_glyph(&mut r_idle, false);
+        assert_eq!(spans_width(&r_idle), 2);
+        assert_eq!(r_idle[0].style.fg, Some(OV1));
+        assert_eq!(r_idle[0].style.bg, None);
+        let mut r_hov = Vec::new();
+        push_card_close_glyph(&mut r_hov, true);
+        assert_eq!(r_hov[0].style.fg, Some(RED));
+        assert_eq!(r_hov[0].style.bg, None);
 
         // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.
         let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, VG_GUTTER_BAR);

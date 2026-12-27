@@ -116,7 +116,6 @@ impl TransferController {
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
-                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::MouseMove { x, y } => {
@@ -182,23 +181,32 @@ fn phase_visuals(phase: &str, frame: usize) -> (String, Color, Color) {
     }
 }
 
-fn build_row1_spans(
+fn transfer_card_bg(phase: &str, hovered: bool) -> Color {
+    if hovered {
+        T::mix_rgb(T::TILE_BG, T::CYAN, 0.08)
+    } else if matches!(phase, "error" | "cancelled") {
+        T::mix_rgb(T::TILE_BG, T::RED, 0.06)
+    } else {
+        T::TILE_BG
+    }
+}
+
+fn build_row0_spans(
     state: &TransferMessage,
     total_w: usize,
     icon: &str,
     icon_col: Color,
     cancel_hovered: bool,
-    card_bg: Color,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let mut right = Vec::new();
-    if total_w >= 26
-        && let Some(pill) = T::route_pill_spans_on(&state.route, Some(card_bg))
+    if total_w >= 24
+        && let Some(pill) = T::route_pill_spans_on(&state.route, None)
     {
         right.extend(pill);
     }
-    T::push_card_close_glyph(&mut right, cancel_hovered, card_bg);
+    T::push_card_close_glyph(&mut right, cancel_hovered);
     let right_w = T::spans_width(&right);
-    let left_budget = total_w.saturating_sub(2 + right_w + 1);
+    let left_budget = total_w.saturating_sub(right_w + 1);
     if left_budget == 0 {
         return (Vec::new(), right);
     }
@@ -208,12 +216,7 @@ fn build_row1_spans(
     let icon_w = T::display_width(&icon_prefix);
     let mut used = 0usize;
     if icon_w <= left_budget {
-        left.push(T::span_styled(
-            icon_prefix,
-            Some(icon_col),
-            Some(card_bg),
-            true,
-        ));
+        left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
         used += icon_w;
     }
 
@@ -238,15 +241,15 @@ fn build_row1_spans(
             left.push(T::span_styled(
                 T::truncate(&label, name_budget),
                 Some(T::TEXT),
-                Some(card_bg),
+                None,
                 true,
             ));
-            left.push(T::span_styled(suffix, Some(T::OV1), Some(card_bg), false));
+            left.push(T::span_styled(suffix, Some(T::OV1), None, false));
         } else {
             left.push(T::span_styled(
                 T::truncate(&label, text_budget),
                 Some(T::TEXT),
-                Some(card_bg),
+                None,
                 true,
             ));
         }
@@ -322,10 +325,9 @@ fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
     "100%".to_owned()
 }
 
-fn build_row2_spans(
+fn build_row1_spans(
     state: &TransferMessage,
     content_w: usize,
-    card_bg: Color,
     frame: usize,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     if content_w == 0 {
@@ -338,25 +340,19 @@ fn build_row2_spans(
             let stats_w = T::display_width(&stats);
             let bar_w = content_w.saturating_sub(stats_w + 1);
             let left = if bar_w >= 4 {
-                T::progress_bar_spans(100, bar_w.min(22), T::GREEN, card_bg, 0, false)
+                T::progress_bar_spans(100, bar_w.min(22), T::GREEN, Color::Reset, 0, false)
             } else {
                 Vec::new()
             };
             let mut right = Vec::new();
             if let Some(rest) = stats.strip_prefix("100%") {
-                right.push(T::span_styled("100%", Some(T::GREEN), Some(card_bg), true));
+                right.push(T::span_styled("100%", Some(T::GREEN), None, true));
                 if !rest.is_empty() {
-                    right.push(T::span_styled(
-                        rest.to_owned(),
-                        Some(T::GREEN),
-                        Some(card_bg),
-                        false,
-                    ));
+                    right.push(T::span_styled(rest.to_owned(), Some(T::GREEN), None, false));
                 }
             } else {
-                right.push(T::span_styled(stats, Some(T::GREEN), Some(card_bg), false));
+                right.push(T::span_styled(stats, Some(T::GREEN), None, false));
             }
-            right.push(T::span_styled(" ", None, Some(card_bg), false));
             (left, right)
         }
         "cancelled" => {
@@ -370,7 +366,7 @@ fn build_row2_spans(
                 vec![T::span_styled(
                     T::truncate(text, content_w),
                     Some(T::RED),
-                    Some(card_bg),
+                    None,
                     false,
                 )],
                 Vec::new(),
@@ -387,7 +383,7 @@ fn build_row2_spans(
                 vec![T::span_styled(
                     T::truncate(text, content_w),
                     Some(T::RED),
-                    Some(card_bg),
+                    None,
                     false,
                 )],
                 Vec::new(),
@@ -400,31 +396,20 @@ fn build_row2_spans(
                 let stats_w = T::display_width(&stats);
                 let bar_w = content_w.saturating_sub(stats_w + 1);
                 let left = if bar_w >= 4 {
-                    T::progress_bar_spans(pct, bar_w.min(22), T::BLUE, card_bg, frame, true)
+                    T::progress_bar_spans(pct, bar_w.min(22), T::BLUE, Color::Reset, frame, true)
                 } else {
                     Vec::new()
                 };
                 let pct_prefix = format!("{pct}%");
                 let mut right = Vec::new();
                 if let Some(rest) = stats.strip_prefix(&pct_prefix) {
-                    right.push(T::span_styled(
-                        pct_prefix,
-                        Some(T::BLUE),
-                        Some(card_bg),
-                        true,
-                    ));
+                    right.push(T::span_styled(pct_prefix, Some(T::BLUE), None, true));
                     if !rest.is_empty() {
-                        right.push(T::span_styled(
-                            rest.to_owned(),
-                            Some(T::SUB1),
-                            Some(card_bg),
-                            false,
-                        ));
+                        right.push(T::span_styled(rest.to_owned(), Some(T::SUB1), None, false));
                     }
                 } else {
-                    right.push(T::span_styled(stats, Some(T::SUB1), Some(card_bg), false));
+                    right.push(T::span_styled(stats, Some(T::SUB1), None, false));
                 }
-                right.push(T::span_styled(" ", None, Some(card_bg), false));
                 (left, right)
             } else {
                 let text = if state.bytes_sent > 0 {
@@ -454,7 +439,7 @@ fn build_row2_spans(
                     vec![T::span_styled(
                         T::truncate(&text, content_w),
                         Some(T::SUB1),
-                        Some(card_bg),
+                        None,
                         false,
                     )],
                     Vec::new(),
@@ -464,21 +449,22 @@ fn build_row2_spans(
     }
 }
 
-/// Render the Style A floating transfer Glass-Rim Card (`48×4`) and return the clickable `×` `Rect`.
+/// Render the 2-row floating transfer card (`46×2` inside Kitty's native 1pt rounded chrome,
+/// painting all normal cells with `Color::Reset` over `OSC 11` `default_bg`) and return the clickable `×` `Rect`.
 fn render_transfer(
     buf: &mut Buffer,
     area: Rect,
     state: &TransferMessage,
-    hovered: bool,
     cancel_hovered: bool,
     frame: usize,
 ) -> Option<Rect> {
     if area.width == 0 || area.height == 0 {
         return None;
     }
+    T::clear_rect(buf, area);
     let (icon, accent, icon_col) = phase_visuals(&state.phase, frame);
 
-    if area.width < 10 || area.height < 3 {
+    if area.width < 10 || area.height < 2 {
         let pct = transfer_percent(state)
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| collapse_ws(&state.label));
@@ -494,49 +480,47 @@ fn render_transfer(
         return None;
     }
 
-    let rail_col = if cancel_hovered {
-        T::RED
-    } else if hovered {
-        T::CYAN
-    } else {
-        accent
-    };
-    let card_bg = if hovered {
-        T::blend(accent, 0.14)
-    } else if matches!(state.phase.as_str(), "error" | "cancelled") {
-        T::blend(T::RED, 0.10)
-    } else if is_active_phase(&state.phase) {
-        T::surface_bg("working", frame, false, false, false)
-    } else {
-        T::TILE_BG
-    };
-
-    let (r1_left, r1_right) = build_row1_spans(
+    let (r0_left, r0_right) = build_row0_spans(
         state,
         area.width as usize,
         &icon,
         icon_col,
         cancel_hovered,
-        card_bg,
     );
-    let (r2_left, r2_right) = build_row2_spans(
-        state,
-        (area.width as usize).saturating_sub(3),
-        card_bg,
-        frame,
-    );
+    let r0_right_w = T::spans_width(&r0_right).min(area.width as usize) as u16;
+    let r0_left_max = area.width.saturating_sub(r0_right_w);
+    T::render_spans(buf, area.x, area.y, r0_left_max, r0_left, None);
+    if r0_right_w > 0 {
+        T::render_spans(
+            buf,
+            area.right() - r0_right_w,
+            area.y,
+            r0_right_w,
+            r0_right,
+            None,
+        );
+    }
 
-    T::draw_glass_toast_card(
-        buf,
-        area,
-        rail_col,
-        card_bg,
-        vec![(r1_left, r1_right), (r2_left, r2_right)],
-    )
+    let (r1_left, r1_right) = build_row1_spans(state, area.width as usize, frame);
+    let r1_right_w = T::spans_width(&r1_right).min(area.width as usize) as u16;
+    let r1_left_max = area.width.saturating_sub(r1_right_w);
+    T::render_spans(buf, area.x, area.y + 1, r1_left_max, r1_left, None);
+    if r1_right_w > 0 {
+        T::render_spans(
+            buf,
+            area.right() - r1_right_w,
+            area.y + 1,
+            r1_right_w,
+            r1_right,
+            None,
+        );
+    }
+
+    Some(Rect::new(area.right() - 3, area.y, 3, 1))
 }
 
 pub fn run() -> io::Result<()> {
-    let mut host = TuiHost::enter_float(false)?;
+    let mut host = TuiHost::enter(false)?;
     let mut ctrl = TransferController::new();
     let mut next_anim: Option<Instant> = None;
 
@@ -544,13 +528,13 @@ pub fn run() -> io::Result<()> {
 
     loop {
         if ctrl.dirty {
+            host.set_default_bg(transfer_card_bg(&ctrl.state.phase, ctrl.hovered))?;
             host.draw_frame(|f| {
                 let area = f.area();
                 ctrl.cancel_hit = render_transfer(
                     f.buffer_mut(),
                     area,
                     &ctrl.state,
-                    ctrl.hovered,
                     ctrl.cancel_hovered,
                     ctrl.anim_frame,
                 );
@@ -622,51 +606,46 @@ mod tests {
 
     #[test]
     fn renders_uploading_done_error_and_narrow_widths_cleanly() {
-        let area = Rect::new(0, 0, 48, 4);
+        let area = Rect::new(0, 0, 46, 2);
         let mut buf = Buffer::empty(area);
         let msg = sample_uploading();
-        let cancel = render_transfer(&mut buf, area, &msg, false, false, 4);
-        assert_eq!(cancel, Some(Rect::new(45, 1, 3, 1)));
+        let cancel = render_transfer(&mut buf, area, &msg, false, 4);
+        assert_eq!(cancel, Some(Rect::new(43, 0, 3, 1)));
 
         let r0 = row_text(&buf, 0);
         let r1 = row_text(&buf, 1);
-        let r2 = row_text(&buf, 2);
-        let r3 = row_text(&buf, 3);
         assert!(
-            r0.starts_with(T::VG_CAP_TL) && r0.ends_with(T::VG_CAP_TR),
-            "row0: {r0:?}"
+            !r0.contains(T::VG_CAP_TL) && !r1.contains(T::VG_CAP_BL),
+            "native-chrome transfer must not draw self-drawn VG_CAP_* rows"
         );
-        assert!(r1.starts_with(T::VG_RAIL_TOP), "row1: {r1:?}");
-        assert!(r1.contains("dataset.tar.gz"), "row1: {r1:?}");
-        assert!(r1.contains("SSH"), "row1: {r1:?}");
-        assert!(r1.contains('×'), "row1: {r1:?}");
-        assert!(r2.starts_with(T::VG_RAIL_BOT), "row2: {r2:?}");
-        assert!(r2.contains("50%"), "row2: {r2:?}");
-        assert!(r2.contains("48.0M/s"), "row2: {r2:?}");
-        assert!(
-            r3.starts_with(T::VG_CAP_BL) && r3.ends_with(T::VG_CAP_BR),
-            "row3: {r3:?}"
-        );
-        assert_eq!(buf[(0, 1)].fg, T::BLUE);
+        assert!(r0.contains("dataset.tar.gz"), "row0: {r0:?}");
+        assert!(r0.contains("SSH"), "row0: {r0:?}");
+        assert!(r0.ends_with(" ×"), "row0: {r0:?}");
+        assert!(r1.contains("50%"), "row1: {r1:?}");
+        assert!(r1.contains("48.0M/s"), "row1: {r1:?}");
+        assert_eq!(buf[(0, 0)].fg, T::BLUE);
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        assert_eq!(buf[(0, 1)].bg, Color::Reset);
 
-        // Done keeps the 100% progress bar turned static green on a plain TILE_BG glass-rim card (no countdown).
+        // Done keeps the 100% progress bar turned static green on Color::Reset (no countdown).
         let mut done_msg = msg.clone();
         done_msg.phase = "done".into();
         done_msg.message = "/home/user/work/api/dataset.tar.gz".into();
         let mut done_buf = Buffer::empty(area);
-        render_transfer(&mut done_buf, area, &done_msg, false, false, 0);
+        render_transfer(&mut done_buf, area, &done_msg, false, 0);
+        assert_eq!(done_buf[(0, 0)].fg, T::GREEN);
         assert_eq!(done_buf[(0, 1)].fg, T::GREEN);
-        assert_eq!(done_buf[(2, 2)].fg, T::GREEN);
-        assert!(row_text(&done_buf, 2).contains("100%"));
-        assert!(row_text(&done_buf, 2).contains("240M"));
-        assert_eq!(done_buf[(1, 3)].symbol(), T::VG_CAP_BOT.to_string());
-        assert_eq!(done_buf[(1, 3)].fg, T::TILE_BG);
+        assert_eq!(done_buf[(0, 1)].bg, Color::Reset);
+        assert!(row_text(&done_buf, 1).contains("100%"));
+        assert!(row_text(&done_buf, 1).contains("240M"));
+        assert_eq!(transfer_card_bg("done", false), T::TILE_BG);
+        assert_ne!(transfer_card_bg("error", false), T::TILE_BG);
 
         // Narrow widths never panic.
-        for (w, h) in [(0, 0), (4, 1), (10, 3), (20, 3), (30, 4), (48, 4)] {
+        for (w, h) in [(0, 0), (4, 1), (10, 2), (20, 2), (30, 2), (46, 2)] {
             let small = Rect::new(0, 0, w, h);
             let mut b = Buffer::empty(small);
-            render_transfer(&mut b, small, &msg, true, true, 2);
+            render_transfer(&mut b, small, &msg, true, 2);
         }
     }
 
@@ -682,25 +661,25 @@ mod tests {
         );
         assert!(ctrl.is_animating());
 
-        let area = Rect::new(0, 0, 48, 4);
+        let area = Rect::new(0, 0, 46, 2);
         let mut buf = Buffer::empty(area);
-        ctrl.cancel_hit = render_transfer(&mut buf, area, &ctrl.state, false, false, 0);
+        ctrl.cancel_hit = render_transfer(&mut buf, area, &ctrl.state, false, 0);
         let cancel_rect = ctrl.cancel_hit.unwrap();
 
         // Clicking body while uploading does NOT cancel accidentally; clicking `×` DOES.
         ctrl.handle_event(TermEvent::MouseClick {
             x: 4,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Left,
         });
         ctrl.handle_event(TermEvent::MouseUp {
             x: 4,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Left,
         });
         assert!(ctrl.take_actions().is_empty());
 
-        // Left-click `×` on Row 1 cancels.
+        // Left-click `×` on Row 0 cancels.
         ctrl.handle_event(TermEvent::MouseClick {
             x: cancel_rect.x + 1,
             y: cancel_rect.y,
@@ -719,12 +698,12 @@ mod tests {
         // Right-click anywhere while uploading cancels.
         ctrl.handle_event(TermEvent::MouseClick {
             x: 10,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Right,
         });
         ctrl.handle_event(TermEvent::MouseUp {
             x: 10,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Right,
         });
         assert_eq!(
@@ -740,12 +719,12 @@ mod tests {
 
         ctrl.handle_event(TermEvent::MouseClick {
             x: 10,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Left,
         });
         ctrl.handle_event(TermEvent::MouseUp {
             x: 10,
-            y: 2,
+            y: 1,
             btn: MouseBtn::Left,
         });
         assert_eq!(

@@ -180,19 +180,21 @@ class PasteTests(unittest.TestCase):
             )
         )
         spec_mid = compute_transfer_float_spec(mid_win)
-        self.assertIn("size=48x4", spec_mid)
+        self.assertIn("size=46x2", spec_mid)
         self.assertIn("anchor=top-left", spec_mid)
         self.assertIn("offset=10,6", spec_mid)
         self.assertIn("focusable=no", spec_mid)
+        self.assertIn("border-radius=10pt", spec_mid)
+        self.assertIn("shadow=none", spec_mid)
 
-        # Near bottom row (y=22 on 24-row screen) -> flips cleanly above cursor (y=18).
+        # Near bottom row (y=22 on 24-row screen) -> flips cleanly above cursor (y=20).
         bot_win = SimpleNamespace(
             screen=SimpleNamespace(
                 columns=100, lines=24, cursor=SimpleNamespace(x=80, y=22)
             )
         )
         spec_bot = compute_transfer_float_spec(bot_win)
-        self.assertIn("offset=52,18", spec_bot)
+        self.assertIn("offset=54,20", spec_bot)
 
         # Narrow pane clamps width cleanly.
         narrow_win = SimpleNamespace(
@@ -201,7 +203,7 @@ class PasteTests(unittest.TestCase):
             )
         )
         spec_narrow = compute_transfer_float_spec(narrow_win)
-        self.assertIn("size=28x4", spec_narrow)
+        self.assertIn("size=28x2", spec_narrow)
         self.assertIn("offset=2,3", spec_narrow)
 
     def test_small_and_clipboard_transfers_stay_quiet_while_large_files_open_float_and_cancel(
@@ -802,7 +804,9 @@ class PreviewTests(unittest.TestCase):
         frozen = object()
         self.assertIs(hub._mark_internal_popup(frozen), frozen)
 
-    def test_floats_have_zero_outer_halo_and_follow_background_opacity(self) -> None:
+    def test_floats_follow_outer_background_opacity_with_native_chrome_and_no_shadow(
+        self,
+    ) -> None:
         import importlib
 
         from herdr.common import (
@@ -811,13 +815,11 @@ class PreviewTests(unittest.TestCase):
             USER_VAR_HC_REMOTE_FILE,
             USER_VAR_HC_TOAST,
             USER_VAR_HC_TRANSFER,
-            encode_bg_opacity_dcs,
         )
         from herdr.hub.manager import (
-            _FLOAT_SPEC,
-            _GLASS_FLOAT_CHROME,
-            _PALETTE_FLOAT_SPEC,
             HubWindowManager,
+            _float_spec,
+            _palette_float_spec,
             _peek_float_spec,
             _toast_float_spec,
             compute_remote_file_float_spec,
@@ -825,27 +827,6 @@ class PreviewTests(unittest.TestCase):
             effective_bg_opacity,
         )
 
-        # 1. Vector-framed TUI float specs use zero outer opacity, zero border radius, and no drop shadow.
-        self.assertIn("opacity=0", _GLASS_FLOAT_CHROME)
-        self.assertIn("border-radius=0", _GLASS_FLOAT_CHROME)
-        self.assertIn("shadow=none", _GLASS_FLOAT_CHROME)
-        win_stub = SimpleNamespace(
-            screen=SimpleNamespace(
-                columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2)
-            )
-        )
-        for spec in (
-            _FLOAT_SPEC,
-            _PALETTE_FLOAT_SPEC,
-            compute_transfer_float_spec(win_stub),
-            compute_remote_file_float_spec(win_stub),
-        ):
-            self.assertIn("opacity=0", spec)
-            self.assertIn("border-radius=0", spec)
-            self.assertIn("shadow=none", spec)
-
-        # 2. Launch env, Toast spec, & Peek spec follow OS-window background_opacity (both 0.8 and 1.0)
-        #    with shadow=none, and runtime changes push encode_bg_opacity_dcs + update native float specs live.
         os_opacity = {7: 0.8}
         fake_fdt = SimpleNamespace(
             background_opacity_of=lambda os_wid: os_opacity.get(int(os_wid)),
@@ -874,20 +855,19 @@ class PreviewTests(unittest.TestCase):
                 destroyed=False,
                 user_vars=uv,
                 tabref=lambda: tab,
-                update_effective_padding=Mock(),
             )
 
         class FakeGroup(list):
-            def __init__(self, wins: list[Any], hidden: bool = False) -> None:
+            def __init__(self, wins: list[Any], *, opacity: float = 0.8) -> None:
                 super().__init__(wins)
                 self.floating = SimpleNamespace(
-                    hidden=hidden,
+                    hidden=False,
                     border_color=0x45475A,
-                    opacity=0.8,
+                    opacity=opacity,
                     _replace=lambda **kw: SimpleNamespace(
-                        hidden=kw.get("hidden", hidden),
+                        hidden=kw.get("hidden", False),
                         border_color=kw.get("border_color", 0x45475A),
-                        opacity=kw.get("opacity", 0.8),
+                        opacity=kw.get("opacity", opacity),
                     ),
                 )
 
@@ -913,7 +893,9 @@ class PreviewTests(unittest.TestCase):
             os_window_id=7,
             destroyed=False,
             tabref=lambda: tab,
-            screen=win_stub.screen,
+            screen=SimpleNamespace(
+                columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2)
+            ),
         )
         tm = SimpleNamespace(
             os_window_id=7,
@@ -924,13 +906,11 @@ class PreviewTests(unittest.TestCase):
             os_window_floats=[],
             sync_os_window_docks=Mock(),
         )
-        needs_write = Mock(return_value=True)
         boss = SimpleNamespace(
             os_window_map={7: tm},
             all_tab_managers=[tm],
             focus_os_window=Mock(),
             set_active_window=Mock(),
-            child_monitor=SimpleNamespace(needs_write=needs_write),
         )
         hub = HubWindowManager(boss)
         fake_launch = SimpleNamespace(
@@ -941,6 +921,7 @@ class PreviewTests(unittest.TestCase):
             parse_float_spec=lambda raw: SimpleNamespace(
                 raw=raw,
                 hidden=False,
+                opacity=0.8,
                 _replace=lambda **kw: SimpleNamespace(raw=raw, **kw),
             )
         )
@@ -962,29 +943,39 @@ class PreviewTests(unittest.TestCase):
             ),
         ):
             self.assertAlmostEqual(effective_bg_opacity(7), 0.8)
-            for native_spec in (_toast_float_spec(7), _peek_float_spec(7)):
-                self.assertIn("opacity=0.8 ", native_spec)
-                self.assertIn("shadow=none", native_spec)
+            for spec in (
+                _float_spec(7),
+                _palette_float_spec(7),
+                _peek_float_spec(7),
+                _toast_float_spec(7),
+                compute_transfer_float_spec(target_win),
+                compute_remote_file_float_spec(target_win),
+            ):
+                self.assertIn("opacity=0.8 ", spec)
+                self.assertIn("shadow=none", spec)
+
+            self.assertIn("border-radius=8pt", _float_spec(7))
+            self.assertIn("border-radius=8pt", _palette_float_spec(7))
+            for card_spec in (
+                _toast_float_spec(7),
+                compute_transfer_float_spec(target_win),
+                compute_remote_file_float_spec(target_win),
+            ):
+                self.assertIn("border-style=solid", card_spec)
+                self.assertIn("border-width=1pt", card_spec)
+                self.assertIn("border-radius=10pt", card_spec)
 
             toast_win = hub.ensure_toast_in_tm(tm)
             hub_win, _ = hub.show_in_tm(tm, view="sessions")
             transfer_win = hub.open_transfer_float_for_window(target_win, 1)
             rf_win = hub.open_remote_file_float_for_window(target_win, 2)
 
-            toast_launch_args = launched_args[0]
-            self.assertIn("--spacing=margin=0", toast_launch_args)
-            self.assertTrue(
-                any(
-                    a.startswith("--float-spec=")
-                    and "opacity=0.8 " in a
-                    and "shadow=none" in a
-                    for a in toast_launch_args
-                )
-            )
-            for args in launched_args[1:]:
-                self.assertIn("--spacing=padding=0", args)
-                self.assertIn("--spacing=margin=0", args)
-                self.assertIn("--env=KITTY_HERDR_BG_OPACITY=0.8000", args)
+            # Hub preserves default outer padding; Toast, Transfer, and Remote-file set #181825 + native padding.
+            hub_launch_args = launched_args[1]
+            self.assertFalse(any(a.startswith("--spacing=") for a in hub_launch_args))
+            for card_args in (launched_args[0], launched_args[2], launched_args[3]):
+                self.assertIn("--color=background=#181825", card_args)
+                self.assertIn("--spacing=margin=0", card_args)
 
             self.assertIn(USER_VAR_HC_TOAST, toast_win.user_vars)
             self.assertIn(USER_VAR_HC_HUB, hub_win.user_vars)
@@ -994,51 +985,36 @@ class PreviewTests(unittest.TestCase):
             tm.os_window_floats = [FakeGroup([hub_win]), FakeGroup([toast_win])]
             tab_floats.extend([FakeGroup([transfer_win]), FakeGroup([rf_win])])
 
-            # No redundant DCS push or set_float_spec when opacity is unchanged (0.8).
+            # No redundant set_float_spec when opacity is unchanged (0.8).
             hub.sync_visible_floats_bg_opacity(tm)
-            needs_write.assert_not_called()
             tab.set_float_spec.assert_not_called()
 
-            # Switch OS window 7 to non-transparent (1.0):
-            # - vector-framed TUI floats receive encode_bg_opacity_dcs(1.0)
-            # - native-chrome Toast updates FloatSpec.opacity to 1.0 (preserving border_color)
+            # Switch OS window 7 to non-transparent (1.0) -> all visible floats sync FloatSpec.opacity to 1.0!
             os_opacity[7] = 1.0
-            self.assertIn("opacity=1 ", _toast_float_spec(7))
-            self.assertIn("opacity=1 ", _peek_float_spec(7))
-            hub.sync_visible_floats_bg_opacity(tm)
-            expected_dcs = encode_bg_opacity_dcs(1.0)
-            written_wids = {c.args[0] for c in needs_write.call_args_list}
-            self.assertEqual(
-                written_wids,
-                {hub_win.id, transfer_win.id, rf_win.id},
-            )
-            for call in needs_write.call_args_list:
-                self.assertEqual(call.args[1], expected_dcs)
-            self.assertEqual(tab.set_float_spec.call_args.args[0], toast_win)
-            self.assertAlmostEqual(tab.set_float_spec.call_args.args[1].opacity, 1.0)
-            self.assertEqual(
-                tab.set_float_spec.call_args.args[1].border_color, 0x45475A
-            )
+            for spec in (
+                _float_spec(7),
+                _palette_float_spec(7),
+                _peek_float_spec(7),
+                _toast_float_spec(7),
+                compute_transfer_float_spec(target_win),
+                compute_remote_file_float_spec(target_win),
+            ):
+                self.assertIn("opacity=1 ", spec)
 
-            # Opening Peek at 1.0 sets opacity=1 on hub_win; changing back to 0.85 updates Peek & Toast specs live.
+            hub.sync_visible_floats_bg_opacity(tm)
+            synced_wids = {c.args[0].id for c in tab.set_float_spec.call_args_list}
+            self.assertEqual(
+                synced_wids,
+                {hub_win.id, toast_win.id, transfer_win.id, rf_win.id},
+            )
+            for call in tab.set_float_spec.call_args_list:
+                self.assertAlmostEqual(call.args[1].opacity, 1.0)
+                self.assertEqual(call.args[1].border_color, 0x45475A)
+
+            # Opening Peek at 1.0 sets opacity=1 on hub_win.
             peek_win = hub.open_peek_in_tm(tm, "t1")
             self.assertIn(USER_VAR_HC_PEEK, peek_win.user_vars)
             self.assertIn("opacity=1 ", tab.set_float_spec.call_args.args[1].raw)
-            tm.os_window_floats[0].append(peek_win)
-            os_opacity[7] = 0.85
-            tab.set_float_spec.reset_mock()
-            hub.sync_visible_floats_bg_opacity(tm)
-            peek_spec_calls = [
-                c for c in tab.set_float_spec.call_args_list if c.args[0] is hub_win
-            ]
-            toast_spec_calls = [
-                c for c in tab.set_float_spec.call_args_list if c.args[0] is toast_win
-            ]
-            self.assertEqual(len(peek_spec_calls), 1)
-            self.assertIn("opacity=0.85 ", peek_spec_calls[0].args[1].raw)
-            self.assertEqual(len(toast_spec_calls), 1)
-            self.assertAlmostEqual(toast_spec_calls[0].args[1].opacity, 0.85)
-            hub_win.update_effective_padding.assert_called()
 
 
 def bar_window(wid: int, title: str, record: Any = None) -> Any:
@@ -1605,14 +1581,16 @@ class RemoteFileControllerTests(unittest.TestCase):
             screen=SimpleNamespace(columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2))
         )
         mid = compute_remote_file_float_spec(win, anchor_cell=(15, 10))
-        self.assertIn("size=54x5", mid)
+        self.assertIn("size=52x3", mid)
         self.assertIn("offset=15,11", mid)
         self.assertIn("focusable=yes", mid)
+        self.assertIn("border-radius=10pt", mid)
+        self.assertIn("shadow=none", mid)
 
         bottom = compute_remote_file_float_spec(win, anchor_cell=(80, 28))
-        self.assertIn("size=54x5", bottom)
-        # Flips above click (28 - 5 = 23) and clamps x to 100 - 54 = 46.
-        self.assertIn("offset=46,23", bottom)
+        self.assertIn("size=52x3", bottom)
+        # Flips above click (28 - 3 = 25) and clamps x to 100 - 52 = 48.
+        self.assertIn("offset=48,25", bottom)
 
     def test_click_flow_file_open_folder_save_cancel_and_focus_dismiss(self) -> None:
         import os
