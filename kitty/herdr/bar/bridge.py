@@ -192,7 +192,7 @@ class BarBridge:
             self._hc_pane_meta = pane_meta
             changed = True
         if changed and self._ready_wids and not self._is_shutting_down():
-            self.push_all()
+            self.schedule_push()
 
     def _write_to_bar(self, wid: int, data: bytes) -> bool:
         ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
@@ -239,7 +239,7 @@ class BarBridge:
             entry["status_count"] = count
         if progress is not None:
             entry["progress"] = progress
-        if len(groups) > 1 and layout.name == "splits":
+        if 1 < len(groups) <= 4 and layout.name == "splits":
             entry["splits"] = _strip_pair_bias(layout.layout_state()["pairs"])
         return entry
 

@@ -3,15 +3,16 @@ use super::{
     notify_ui_dirty, refresh_machines_now,
 };
 use crate::daemon::events::now_epoch_ms;
+use crate::daemon::get::{GetFileParams, get_file, stat_remote};
 use crate::daemon::plan::{
     DEFAULT_ENABLED_LAYOUTS, DEFAULT_LAYOUT, build_session_plan, classify_startup_plan,
     collect_startup_candidates, pick_host_replacement, pick_new_session_name,
     rank_best_startup_candidate, single_created_session_plan,
 };
-use crate::daemon::get::{GetFileParams, get_file, stat_remote};
 use crate::daemon::put::put_files;
 use crate::daemon::snapshot::{
-    OpenWinInfo, SnapshotInputs, build_status_snapshot, tab_info_from_snap,
+    OpenWinInfo, SnapshotInputs, build_status_snapshot, build_status_snapshot_preindexed,
+    tab_info_from_snap,
 };
 use crate::daemon::store::{
     SESSIONS_DOC, extract_hidden_sessions, is_machine_connected_or_unlisted,
@@ -746,50 +747,79 @@ pub(super) async fn build_hub_snapshot(
     open_snaps: HashMap<String, Value>,
 ) -> StatusSnapshot {
     let show_hidden = shared.show_hidden.get();
-    let listing = match current_listing(shared).await {
-        Ok(l) => l,
-        Err(err) => {
-            let err_str = format!("hc: {}", err.display_message());
-            let session_tabs = build_session_tabs(&open_snaps, None);
-            let empty_hidden = HashSet::new();
-            return build_status_snapshot(SnapshotInputs {
-                open_sessions: &open_sessions,
-                win_by_hc_id: &win_by_hc_id,
-                hc_listing: None,
-                session_tabs,
-                error: err_str,
-                status_since_by_addr: None,
-                seen_watermarks: None,
-                hidden_sessions: &empty_hidden,
-                show_hidden,
-            });
+    let is_seeded = shared.events.borrow().is_seeded();
+    if is_seeded && !shared.events.borrow().machines_loaded() {
+        refresh_machines_now(shared).await;
+    }
+
+    let fallback_listing = if shared.events.borrow().is_seeded() {
+        None
+    } else {
+        match shared.rpc("terminal.list", json!({"all": true})).await {
+            Ok(l) => Some(l),
+            Err(err) => {
+                let err_str = format!("hc: {}", err.display_message());
+                let session_tabs = build_session_tabs(&open_snaps, None);
+                let empty_hidden = HashSet::new();
+                return build_status_snapshot(SnapshotInputs {
+                    open_sessions: &open_sessions,
+                    win_by_hc_id: &win_by_hc_id,
+                    hc_listing: None,
+                    session_tabs,
+                    error: err_str,
+                    status_since_by_addr: None,
+                    seen_watermarks: None,
+                    hidden_sessions: &empty_hidden,
+                    show_hidden,
+                });
+            }
         }
     };
 
-    let terms_by_addr = listing_terms_by_addr(Some(&listing));
-    let machine_states = listing_machine_states(Some(&listing));
+    let doc_machines = {
+        let ev = shared.events.borrow();
+        let seeded_view = fallback_listing
+            .is_none()
+            .then(|| ev.snapshot_terms_and_machines());
+        let terms_by_addr: HashMap<String, &Value> = match (&seeded_view, &fallback_listing) {
+            (Some((cow_terms, _)), _) => cow_terms
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref()))
+                .collect(),
+            (None, listing) => listing_terms_by_addr(listing.as_ref()),
+        };
+        let fallback_machines;
+        let machine_states: &HashMap<String, String> = match (&seeded_view, &fallback_listing) {
+            (Some((_, ms)), _) => ms,
+            (None, listing) => {
+                fallback_machines = listing_machine_states(listing.as_ref());
+                &fallback_machines
+            }
+        };
 
-    let mut doc_machines: Vec<Option<String>> = Vec::new();
-    let mut seen_m: HashSet<Option<String>> = HashSet::new();
-    let mut note_machine = |m: Option<String>| {
-        if seen_m.insert(m.clone())
-            && is_machine_connected_or_unlisted(&machine_states, m.as_deref())
-        {
-            doc_machines.push(m);
+        let mut doc_machines: Vec<Option<String>> = Vec::new();
+        let mut seen_m: HashSet<Option<String>> = HashSet::new();
+        let mut note_machine = |m: Option<String>| {
+            if seen_m.insert(m.clone())
+                && is_machine_connected_or_unlisted(machine_states, m.as_deref())
+            {
+                doc_machines.push(m);
+            }
+        };
+        for s in &open_sessions {
+            let (m, _) = split_session_display(s);
+            note_machine(m.map(str::to_owned));
         }
+        for (addr, info) in &terms_by_addr {
+            if !term_is_restorable(info) {
+                continue;
+            }
+            if term_session_name(addr, &terms_by_addr).is_some() {
+                note_machine(addr_machine(addr).map(str::to_owned));
+            }
+        }
+        doc_machines
     };
-    for s in &open_sessions {
-        let (m, _) = split_session_display(s);
-        note_machine(m.map(str::to_owned));
-    }
-    for (addr, info) in &terms_by_addr {
-        if !term_is_restorable(info) {
-            continue;
-        }
-        if term_session_name(addr, &terms_by_addr).is_some() {
-            note_machine(addr_machine(addr).map(str::to_owned));
-        }
-    }
 
     let mut all_snaps = open_snaps;
     let mut hidden_sessions = HashSet::new();
@@ -811,24 +841,48 @@ pub(super) async fn build_hub_snapshot(
         }
     }
 
+    let ev = shared.events.borrow();
+    let seeded_view = if ev.is_seeded() {
+        Some(ev.snapshot_terms_and_machines())
+    } else {
+        None
+    };
+    let terms_by_addr: HashMap<String, &Value> = match (&seeded_view, &fallback_listing) {
+        (Some((cow_terms, _)), _) => cow_terms
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_ref()))
+            .collect(),
+        (None, listing) => listing_terms_by_addr(listing.as_ref()),
+    };
+    let fallback_machines;
+    let machine_states: &HashMap<String, String> = match (&seeded_view, &fallback_listing) {
+        (Some((_, ms)), _) => ms,
+        (None, listing) => {
+            fallback_machines = listing_machine_states(listing.as_ref());
+            &fallback_machines
+        }
+    };
     let restorable: HashSet<String> = terms_by_addr
         .iter()
         .filter(|(_, info)| term_is_restorable(info))
         .map(|(addr, _)| addr.clone())
         .collect();
     let session_tabs = build_session_tabs(&all_snaps, Some(&restorable));
-    let ev = shared.events.borrow();
-    build_status_snapshot(SnapshotInputs {
-        open_sessions: &open_sessions,
-        win_by_hc_id: &win_by_hc_id,
-        hc_listing: Some(&listing),
-        session_tabs,
-        error: String::new(),
-        status_since_by_addr: Some(ev.status_since_map()),
-        seen_watermarks: Some(ev.seen_watermarks()),
-        hidden_sessions: &hidden_sessions,
-        show_hidden,
-    })
+    build_status_snapshot_preindexed(
+        SnapshotInputs {
+            open_sessions: &open_sessions,
+            win_by_hc_id: &win_by_hc_id,
+            hc_listing: None,
+            session_tabs,
+            error: String::new(),
+            status_since_by_addr: Some(ev.status_since_map()),
+            seen_watermarks: Some(ev.seen_watermarks()),
+            hidden_sessions: &hidden_sessions,
+            show_hidden,
+        },
+        &terms_by_addr,
+        machine_states,
+    )
 }
 
 fn build_session_tabs(

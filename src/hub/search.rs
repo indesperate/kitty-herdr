@@ -53,6 +53,7 @@ pub struct SearchItem {
     pub target: SearchTarget,
     pub session_entry: StatusEntry,
     pub preview_pane: Option<StatusEntry>,
+    pub pulsing: bool,
     score: i64,
 }
 
@@ -158,20 +159,28 @@ fn parse_create_spec(
     })
 }
 
-pub struct SearchEngine {
+struct MatcherScratch {
     matcher: Matcher,
     char_buf: Vec<char>,
     idx_buf: Vec<u32>,
+    sess_hits_buf: Vec<u32>,
 }
 
-impl Default for SearchEngine {
+impl Default for MatcherScratch {
     fn default() -> Self {
         Self {
             matcher: Matcher::new(Config::DEFAULT),
             char_buf: Vec::with_capacity(128),
             idx_buf: Vec::with_capacity(32),
+            sess_hits_buf: Vec::with_capacity(32),
         }
     }
+}
+
+#[derive(Default)]
+pub struct SearchEngine {
+    scratch: MatcherScratch,
+    cached_pattern: Option<(String, Pattern, bool)>,
 }
 
 impl std::fmt::Debug for SearchEngine {
@@ -257,7 +266,7 @@ fn effective_pane_app(pane: &StatusEntry) -> String {
     String::new()
 }
 
-impl SearchEngine {
+impl MatcherScratch {
     fn score_atom_on_field(&mut self, atom: &Atom, text: &str, is_path: bool) -> Option<u16> {
         self.matcher.config = if is_path {
             Config::DEFAULT.match_paths()
@@ -302,9 +311,28 @@ impl SearchEngine {
     fn negative_atom_hits_text(&mut self, atom: &Atom, text: &str, is_path: bool) -> bool {
         !text.is_empty() && self.score_atom_on_field(atom, text, is_path).is_none()
     }
+}
+
+impl SearchEngine {
+    fn ensure_pattern(&mut self, raw_query: &str) {
+        if self
+            .cached_pattern
+            .as_ref()
+            .is_none_or(|(q, _, _)| q != raw_query)
+        {
+            let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+            let has_positive = pattern.atoms.iter().any(|a| !a.negative);
+            self.cached_pattern = Some((raw_query.to_owned(), pattern, has_positive));
+        }
+    }
 
     fn search(&mut self, raw_query: &str, snapshot: &StatusSnapshot) -> Vec<SearchItem> {
-        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        self.ensure_pattern(raw_query);
+        let (_, pattern, has_positive) = self.cached_pattern.as_ref().expect("cached pattern");
+        let has_positive = *has_positive;
+        let atoms = &pattern.atoms;
+        let scratch = &mut self.scratch;
+
         let offline_machines: HashSet<&str> = snapshot
             .machines
             .iter()
@@ -314,8 +342,6 @@ impl SearchEngine {
         let osc_index = PrimaryOscIndex::build(&snapshot.entries);
 
         let mut items: Vec<SearchItem> = Vec::new();
-        let atoms = &pattern.atoms;
-        let has_positive = atoms.iter().any(|a| !a.negative);
 
         for sess in snapshot.entries.iter().filter(|e| e.section == "session") {
             let (machine_opt, short_name) = split_session_display(&sess.session);
@@ -326,6 +352,7 @@ impl SearchEngine {
             let is_open = sess.state == "open";
             let is_tucked_hidden = sess.is_tucked_hidden();
             let sess_st = session_highest_status(sess);
+            let sess_pulsing = T::is_pulsing_state(sess_st);
             let sess_unseen = osc_index.unseen_sessions.contains(sess.session.as_str());
             let sess_urg = urgency_bonus(sess_st, sess_unseen);
             let def_pane = default_session_pane(&sess.session, snapshot, &osc_index.by_hc).cloned();
@@ -350,6 +377,7 @@ impl SearchEngine {
                     },
                     session_entry: sess.clone(),
                     preview_pane: def_pane,
+                    pulsing: sess_pulsing,
                     score: sess_urg + open_bonus + current_offset + hidden_offset,
                 });
                 continue;
@@ -367,7 +395,7 @@ impl SearchEngine {
                 (20, host_slug.as_str(), false),
                 (16, host_label, false),
             ];
-            let sess_id_score = self.eval_atoms_on_fields(atoms, &id_fields);
+            let sess_id_score = scratch.eval_atoms_on_fields(atoms, &id_fields);
 
             let ordered_panes = ordered_session_panes(&sess.session, snapshot);
             let any_neg_hits_pane = atoms.iter().filter(|a| a.negative).any(|neg_atom| {
@@ -380,10 +408,10 @@ impl SearchEngine {
                     } else {
                         T::short_cwd(&p.cwd, 64, is_remote)
                     };
-                    self.negative_atom_hits_text(neg_atom, &eff_app, false)
-                        || self.negative_atom_hits_text(neg_atom, &p.title, false)
-                        || self.negative_atom_hits_text(neg_atom, msg, false)
-                        || self.negative_atom_hits_text(neg_atom, &short_cwd, true)
+                    scratch.negative_atom_hits_text(neg_atom, &eff_app, false)
+                        || scratch.negative_atom_hits_text(neg_atom, &p.title, false)
+                        || scratch.negative_atom_hits_text(neg_atom, msg, false)
+                        || scratch.negative_atom_hits_text(neg_atom, &short_cwd, true)
                 })
             });
 
@@ -399,6 +427,7 @@ impl SearchEngine {
                     },
                     session_entry: sess.clone(),
                     preview_pane: def_pane,
+                    pulsing: sess_pulsing,
                     score: id_score + 25 + sess_urg + open_bonus + hidden_offset,
                 });
                 continue;
@@ -425,7 +454,7 @@ impl SearchEngine {
                     (8, msg, false),
                     (4, short_cwd.as_str(), true),
                 ];
-                if let Some(pscore) = self.eval_atoms_on_fields(atoms, &pane_fields) {
+                if let Some(pscore) = scratch.eval_atoms_on_fields(atoms, &pane_fields) {
                     let (p_state, p_unseen) = match osc {
                         Some(o) => (o.state.as_str(), o.is_unseen_attention()),
                         None => (pane.state.as_str(), pane.unseen),
@@ -440,6 +469,7 @@ impl SearchEngine {
                         },
                         session_entry: sess.clone(),
                         preview_pane: Some(pane.clone()),
+                        pulsing: T::is_pulsing_state(p_state),
                         score: pscore
                             + urgency_bonus(p_state, p_unseen)
                             + open_bonus
@@ -459,9 +489,14 @@ impl SearchEngine {
         items
     }
 
-    pub fn has_positive_atoms(&self, raw_query: &str) -> bool {
-        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
-        pattern.atoms.iter().any(|a| !a.negative)
+    pub fn has_positive_atoms(&mut self, raw_query: &str) -> bool {
+        if raw_query.trim().is_empty() {
+            return false;
+        }
+        self.ensure_pattern(raw_query);
+        self.cached_pattern
+            .as_ref()
+            .is_some_and(|(_, _, has_positive)| *has_positive)
     }
 
     pub fn eval_query_on_fields(
@@ -469,11 +504,15 @@ impl SearchEngine {
         raw_query: &str,
         fields: &[(i64, &str, bool)],
     ) -> Option<i64> {
-        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
+        if raw_query.trim().is_empty() {
+            return Some(0);
+        }
+        self.ensure_pattern(raw_query);
+        let (_, pattern, _) = self.cached_pattern.as_ref().expect("cached pattern");
         if pattern.atoms.is_empty() {
             return Some(0);
         }
-        self.eval_atoms_on_fields(&pattern.atoms, fields)
+        self.scratch.eval_atoms_on_fields(&pattern.atoms, fields)
     }
 
     /// Machine-grouped search results (`local`, then connected remote hosts) followed by an
@@ -517,6 +556,7 @@ impl SearchEngine {
                     },
                     session_entry: StatusEntry::default(),
                     preview_pane: None,
+                    pulsing: false,
                     score: 0,
                 });
             }
@@ -547,6 +587,7 @@ impl SearchEngine {
                 target: SearchTarget::Create(spec.clone()),
                 session_entry: StatusEntry::default(),
                 preview_pane: None,
+                pulsing: false,
                 score: i64::MIN,
             });
         }
@@ -574,20 +615,38 @@ impl SearchEngine {
         if text.is_empty() {
             return Vec::new();
         }
-        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
-        self.idx_buf.clear();
-        self.matcher.config = if is_path {
+        if raw_query.trim().is_empty() {
+            return vec![T::span_styled(
+                text.to_owned(),
+                Some(style.normal_fg),
+                style.bg,
+                style.base_bold,
+            )];
+        }
+        self.ensure_pattern(raw_query);
+        let (_, pattern, has_positive) = self.cached_pattern.as_ref().expect("cached pattern");
+        if !*has_positive {
+            return vec![T::span_styled(
+                text.to_owned(),
+                Some(style.normal_fg),
+                style.bg,
+                style.base_bold,
+            )];
+        }
+        let scratch = &mut self.scratch;
+        scratch.idx_buf.clear();
+        scratch.matcher.config = if is_path {
             Config::DEFAULT.match_paths()
         } else {
             Config::DEFAULT
         };
         for atom in pattern.atoms.iter().filter(|a| !a.negative) {
-            let hay = Utf32Str::new(text, &mut self.char_buf);
-            let _ = atom.indices(hay, &mut self.matcher, &mut self.idx_buf);
+            let hay = Utf32Str::new(text, &mut scratch.char_buf);
+            let _ = atom.indices(hay, &mut scratch.matcher, &mut scratch.idx_buf);
         }
-        self.idx_buf.sort_unstable();
-        self.idx_buf.dedup();
-        spans_from_hit_indices(text, &self.idx_buf, style)
+        scratch.idx_buf.sort_unstable();
+        scratch.idx_buf.dedup();
+        spans_from_hit_indices(text, &scratch.idx_buf, style)
     }
 
     /// Highlight `sess` displayed without an inline `host:` prefix (under a machine header or in
@@ -600,47 +659,73 @@ impl SearchEngine {
         sess: &str,
         sess_style: HighlightStyle,
     ) -> Vec<Span<'static>> {
-        let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
-        self.matcher.config = Config::DEFAULT;
-        let host_chars = host_txt.chars().count() as u32;
-        let combined = format!("{host_txt}:{sess}");
-        let mut sess_hits: Vec<u32> = Vec::new();
+        if sess.is_empty() {
+            return Vec::new();
+        }
+        if raw_query.trim().is_empty() {
+            return vec![T::span_styled(
+                sess.to_owned(),
+                Some(sess_style.normal_fg),
+                sess_style.bg,
+                sess_style.base_bold,
+            )];
+        }
+        self.ensure_pattern(raw_query);
+        let (_, pattern, has_positive) = self.cached_pattern.as_ref().expect("cached pattern");
+        if !*has_positive {
+            return vec![T::span_styled(
+                sess.to_owned(),
+                Some(sess_style.normal_fg),
+                sess_style.bg,
+                sess_style.base_bold,
+            )];
+        }
+        let scratch = &mut self.scratch;
+        scratch.matcher.config = Config::DEFAULT;
+        scratch.sess_hits_buf.clear();
+        let mut combined: Option<(u32, String)> = None;
 
         for atom in pattern.atoms.iter().filter(|a| !a.negative) {
-            self.idx_buf.clear();
-            let h_hay = Utf32Str::new(host_txt, &mut self.char_buf);
+            scratch.idx_buf.clear();
+            let h_hay = Utf32Str::new(host_txt, &mut scratch.char_buf);
             let h_ok = atom
-                .indices(h_hay, &mut self.matcher, &mut self.idx_buf)
+                .indices(h_hay, &mut scratch.matcher, &mut scratch.idx_buf)
                 .is_some();
 
-            self.idx_buf.clear();
-            let s_hay = Utf32Str::new(sess, &mut self.char_buf);
+            scratch.idx_buf.clear();
+            let s_hay = Utf32Str::new(sess, &mut scratch.char_buf);
             let s_ok = atom
-                .indices(s_hay, &mut self.matcher, &mut self.idx_buf)
+                .indices(s_hay, &mut scratch.matcher, &mut scratch.idx_buf)
                 .is_some();
             if s_ok {
-                sess_hits.extend_from_slice(&self.idx_buf);
+                scratch.sess_hits_buf.extend_from_slice(&scratch.idx_buf);
             }
 
             if !h_ok && !s_ok {
-                self.idx_buf.clear();
-                let c_hay = Utf32Str::new(&combined, &mut self.char_buf);
+                let (host_chars, comb) = combined.get_or_insert_with(|| {
+                    (
+                        host_txt.chars().count() as u32,
+                        format!("{host_txt}:{sess}"),
+                    )
+                });
+                scratch.idx_buf.clear();
+                let c_hay = Utf32Str::new(comb, &mut scratch.char_buf);
                 if atom
-                    .indices(c_hay, &mut self.matcher, &mut self.idx_buf)
+                    .indices(c_hay, &mut scratch.matcher, &mut scratch.idx_buf)
                     .is_some()
                 {
-                    for &idx in &self.idx_buf {
-                        if idx > host_chars {
-                            sess_hits.push(idx - host_chars - 1);
+                    for &idx in &scratch.idx_buf {
+                        if idx > *host_chars {
+                            scratch.sess_hits_buf.push(idx - *host_chars - 1);
                         }
                     }
                 }
             }
         }
 
-        sess_hits.sort_unstable();
-        sess_hits.dedup();
-        spans_from_hit_indices(sess, &sess_hits, sess_style)
+        scratch.sess_hits_buf.sort_unstable();
+        scratch.sess_hits_buf.dedup();
+        spans_from_hit_indices(sess, &scratch.sess_hits_buf, sess_style)
     }
 }
 

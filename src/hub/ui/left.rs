@@ -110,8 +110,10 @@ fn draw_session_row(
         T::VG_GUTTER_BAR,
         is_tucked,
     );
-    let progress =
-        default_session_pane(&e.session, &ctrl.snapshot, &view.osc_by_hc).and_then(|pane| {
+    let progress = (sess_st == "working")
+        .then(|| default_session_pane(&e.session, &ctrl.snapshot, &view.osc_by_hc))
+        .flatten()
+        .and_then(|pane| {
             view.osc_by_hc
                 .get(pane.hc_id.as_str())
                 .and_then(|o| o.progress)

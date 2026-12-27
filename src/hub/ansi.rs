@@ -88,33 +88,40 @@ fn resolve_style(style: Style, default_bg: Color) -> Style {
     Style::new().fg(fg).bg(bg).add_modifier(mods)
 }
 
-struct AnsiLineBuilder {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsiTemplateSpan {
+    content: String,
     style: Style,
-    default_bg: Color,
-    max_width: usize,
-    col: usize,
-    spans: Vec<Span<'static>>,
 }
 
-impl AnsiLineBuilder {
+struct AnsiTemplateBuilder {
+    style: Style,
+    max_width: usize,
+    col: usize,
+    spans: Vec<AnsiTemplateSpan>,
+}
+
+impl AnsiTemplateBuilder {
     fn push_char(&mut self, ch: char, w: usize) {
         if self.col + w > self.max_width {
             self.col = self.max_width;
             return;
         }
-        let style = resolve_style(self.style, self.default_bg);
         if let Some(last) = self.spans.last_mut()
-            && last.style == style
+            && last.style == self.style
         {
-            last.content.to_mut().push(ch);
+            last.content.push(ch);
         } else {
-            self.spans.push(Span::styled(ch.to_string(), style));
+            self.spans.push(AnsiTemplateSpan {
+                content: ch.to_string(),
+                style: self.style,
+            });
         }
         self.col += w;
     }
 }
 
-impl vte::Perform for AnsiLineBuilder {
+impl vte::Perform for AnsiTemplateBuilder {
     fn print(&mut self, c: char) {
         if self.col >= self.max_width {
             return;
@@ -146,20 +153,45 @@ impl vte::Perform for AnsiLineBuilder {
     }
 }
 
-/// Parse a single ANSI-styled terminal line into width-clipped Ratatui spans.
-pub fn parse_ansi_line(raw: &str, max_width: usize, default_bg: Color) -> Vec<Span<'static>> {
+/// Parse a single ANSI-styled terminal line into width-clipped template spans
+/// before resolving default foreground/background colors.
+pub fn parse_ansi_template(raw: &str, max_width: usize) -> Vec<AnsiTemplateSpan> {
     if max_width == 0 || raw.is_empty() {
         return Vec::new();
     }
-    let mut builder = AnsiLineBuilder {
+    let mut builder = AnsiTemplateBuilder {
         style: Style::new(),
-        default_bg,
         max_width,
         col: 0,
         spans: Vec::new(),
     };
     vte::Parser::new().advance(&mut builder, raw.as_bytes());
     builder.spans
+}
+
+/// Resolve a cached ANSI template against `default_bg` without re-running `vte::Parser`.
+pub fn materialize_ansi_template(
+    template: &[AnsiTemplateSpan],
+    default_bg: Color,
+) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(template.len());
+    for seg in template {
+        let resolved = resolve_style(seg.style, default_bg);
+        if let Some(last) = spans.last_mut()
+            && last.style == resolved
+        {
+            last.content.to_mut().push_str(&seg.content);
+        } else {
+            spans.push(Span::styled(seg.content.clone(), resolved));
+        }
+    }
+    spans
+}
+
+/// Parse a single ANSI-styled terminal line into width-clipped Ratatui spans.
+pub fn parse_ansi_line(raw: &str, max_width: usize, default_bg: Color) -> Vec<Span<'static>> {
+    let template = parse_ansi_template(raw, max_width);
+    materialize_ansi_template(&template, default_bg)
 }
 
 #[cfg(test)]
@@ -213,5 +245,21 @@ mod tests {
         assert_eq!(spans[1].style.fg, Some(Color::Rgb(249, 226, 175)));
         assert_eq!(spans[1].style.bg, Some(Color::Rgb(166, 227, 161)));
         assert_eq!(spans[2].content, "\u{e0c6}\u{e0c7}");
+    }
+
+    #[test]
+    fn template_rematerializes_identically_across_breathing_backgrounds() {
+        let line = "\x1b[7mREV\x1b[27m plain \x1b[48;2;9;8;7mexplicit\x1b[0m tail";
+        let tpl = parse_ansi_template(line, 40);
+        for bg in [
+            T::TILE_BG,
+            T::status_card_bg("error", 0),
+            T::status_card_bg("blocked", 12),
+        ] {
+            assert_eq!(
+                materialize_ansi_template(&tpl, bg),
+                parse_ansi_line(line, 40, bg)
+            );
+        }
     }
 }

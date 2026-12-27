@@ -30,9 +30,18 @@ if TYPE_CHECKING:
 _PREVIEW_MAX_LINES = 200
 _PREVIEW_LINE_MAX_CHARS = 2048
 _PREVIEW_REFRESH_SECS = 0.25
+_KITTY_SYNC_THROTTLE_SECONDS = 0.05
 _ANSI_STRIP_RE = re.compile(
     r"\x1b(?:\[[0-9:;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|.)"
 )
+
+
+def _is_blank_ansi_line(line: str) -> bool:
+    if not line:
+        return True
+    if "\x1b" not in line:
+        return not line.strip()
+    return not _ANSI_STRIP_RE.sub("", line).strip()
 
 
 def _capture_history_tail(win: Any, max_hist: int) -> list[str]:
@@ -52,6 +61,32 @@ def _capture_history_tail(win: Any, max_hist: int) -> list[str]:
         return []
 
 
+def _probe_history_sig(win: Any) -> tuple[tuple[bool, int, int, str], bool]:
+    """Return `((using_alt, count, xnum, newest_line), ring_full)` touching at most `line(0)`."""
+    try:
+        screen = getattr(win, "screen", None)
+        if screen is None or screen.is_using_alternate_linebuf():
+            return (True, 0, 0, ""), False
+        history = screen.historybuf
+        count = int(history.count)
+        if count <= 0:
+            return (False, 0, 0, ""), False
+        xnum = int(getattr(history, "xnum", 0) or 0)
+        ynum = getattr(history, "ynum", None)
+        ring_full = isinstance(ynum, int) and not isinstance(ynum, bool) and ynum > 0 and count >= ynum
+        top0 = history.line(0).as_ansi().rstrip("\r\n")
+        return (False, count, xnum, top0), ring_full
+    except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+        return (True, 0, 0, ""), False
+
+
+def _trim_screen_lines(raw: str) -> list[str]:
+    screen_lines = [line.rstrip("\r") for line in raw.splitlines()] if raw else []
+    while screen_lines and _is_blank_ansi_line(screen_lines[-1]):
+        screen_lines.pop()
+    return screen_lines
+
+
 def capture_window_preview(
     win: Any, *, max_lines: int = _PREVIEW_MAX_LINES
 ) -> list[str]:
@@ -61,17 +96,24 @@ def capture_window_preview(
         raw = str(win.as_text(as_ansi=True, add_history=False) or "")
     except (AttributeError, RuntimeError, TypeError):
         return []
-    screen_lines = [line.rstrip("\r") for line in raw.splitlines()] if raw else []
-    while screen_lines and not _ANSI_STRIP_RE.sub("", screen_lines[-1]).strip():
-        screen_lines.pop()
+    screen_lines = _trim_screen_lines(raw)
     if len(screen_lines) >= max_lines:
         return [line[:_PREVIEW_LINE_MAX_CHARS] for line in screen_lines[-max_lines:]]
     hist_lines = _capture_history_tail(win, max_lines - len(screen_lines))
     lines = hist_lines + screen_lines
     if not screen_lines:
-        while lines and not _ANSI_STRIP_RE.sub("", lines[-1]).strip():
+        while lines and _is_blank_ansi_line(lines[-1]):
             lines.pop()
     return [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
+
+
+_PreviewCacheEntry = tuple[
+    int,
+    str,
+    tuple[bool, int, int, str],
+    list[str],
+    list[str],
+]
 
 
 class HubBridge:
@@ -96,11 +138,15 @@ class HubBridge:
         self._has_live_bars = has_live_bars
         self._is_shutting_down = is_shutting_down
         self._last_hub_push_at = 0.0
+        self._showing_hub_depth = 0
         self._ready_hub_wids: set[int] = set()
         self._hub_last_snapshot: str | None = None
         self._inspect_targets: dict[int, int] = {}
         self._last_preview: dict[int, tuple[int, list[str]]] = {}
+        self._preview_cache: dict[int, _PreviewCacheEntry] = {}
         self._preview_timer_id: int | None = None
+        self._sync_cooldown_timer: int | None = None
+        self._trailing_kitty_sync = False
         self._last_synced_kitty_state: (
             tuple[
                 list[str],
@@ -115,6 +161,10 @@ class HubBridge:
     @property
     def last_push_at(self) -> float:
         return self._last_hub_push_at
+
+    @property
+    def is_showing_hub(self) -> bool:
+        return self._showing_hub_depth > 0
 
     def has_cached_snapshot(self) -> bool:
         return self._hub_last_snapshot is not None
@@ -148,19 +198,73 @@ class HubBridge:
     def _clear_hub_inspect_target(self, hub_wid: int) -> None:
         self._inspect_targets.pop(hub_wid, None)
         self._last_preview.pop(hub_wid, None)
+        self._preview_cache.pop(hub_wid, None)
         if not self._inspect_targets:
             self._stop_preview_timer()
+
+    def _capture_cached_preview(
+        self, hub_wid: int, target_wid: int, win: Any, *, force: bool
+    ) -> list[str] | None:
+        if win is None or self._hub.is_float_window(win):
+            self._preview_cache.pop(hub_wid, None)
+            return []
+        try:
+            raw = str(win.as_text(as_ansi=True, add_history=False) or "")
+        except (AttributeError, RuntimeError, TypeError):
+            self._preview_cache.pop(hub_wid, None)
+            return []
+        hist_sig, ring_full = _probe_history_sig(win)
+        prev = self._preview_cache.get(hub_wid)
+        if (
+            not force
+            and prev is not None
+            and prev[0] == target_wid
+            and prev[1] == raw
+            and prev[2] == hist_sig
+        ):
+            return None
+
+        screen_lines = _trim_screen_lines(raw)
+        if len(screen_lines) >= _PREVIEW_MAX_LINES:
+            lines = [
+                line[:_PREVIEW_LINE_MAX_CHARS]
+                for line in screen_lines[-_PREVIEW_MAX_LINES:]
+            ]
+            hist_tail = prev[3] if (prev is not None and prev[0] == target_wid and prev[2] == hist_sig) else []
+            self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_tail, lines)
+            return lines
+
+        need = _PREVIEW_MAX_LINES - len(screen_lines)
+        if (
+            prev is not None
+            and prev[0] == target_wid
+            and not ring_full
+            and prev[2] == hist_sig
+            and len(prev[3]) >= min(hist_sig[1], need)
+        ):
+            take = min(hist_sig[1], need)
+            hist_full = prev[3]
+            hist_lines = hist_full[-take:] if take > 0 else []
+        else:
+            hist_full = _capture_history_tail(win, _PREVIEW_MAX_LINES)
+            hist_lines = hist_full[-need:] if need > 0 else []
+
+        lines = hist_lines + screen_lines
+        if not screen_lines:
+            while lines and _is_blank_ansi_line(lines[-1]):
+                lines.pop()
+        clipped = [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
+        self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_full, clipped)
+        return clipped
 
     def _push_preview(self, hub_wid: int, target_wid: int, *, force: bool) -> None:
         if self._is_shutting_down() or hub_wid not in self._ready_hub_wids:
             self._clear_hub_inspect_target(hub_wid)
             return
         win = self._windows.boss.window_id_map.get(target_wid)
-        lines = (
-            capture_window_preview(win)
-            if win is not None and not self._hub.is_float_window(win)
-            else []
-        )
+        lines = self._capture_cached_preview(hub_wid, target_wid, win, force=force)
+        if lines is None:
+            return
         key = (target_wid, lines)
         if not force and self._last_preview.get(hub_wid) == key:
             return
@@ -281,7 +385,11 @@ class HubBridge:
             return
         if self._windows.tm_session_key(target_tm) is not None:
             self._windows.note_last_session_os_window(os_wid)
-        win, needs_shown = self._hub.show_in_tm(target_tm, view=target_view)
+        self._showing_hub_depth += 1
+        try:
+            win, needs_shown = self._hub.show_in_tm(target_tm, view=target_view)
+        finally:
+            self._showing_hub_depth -= 1
         if win is not None:
             self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
             self._on_bar_dirty(target_tm)
@@ -576,6 +684,31 @@ class HubBridge:
             return
         self._reply_hub_action(hub_wid, req_id, None)
 
+    def _arm_sync_cooldown(self) -> None:
+        if self._sync_cooldown_timer is not None or self._is_shutting_down():
+            return
+        self._sync_cooldown_timer = schedule_kitty_timer(
+            _KITTY_SYNC_THROTTLE_SECONDS, self._on_sync_cooldown
+        )
+
+    def _on_sync_cooldown(self, _timer_id: int | None = None) -> None:
+        self._sync_cooldown_timer = None
+        if not self._trailing_kitty_sync or self._is_shutting_down():
+            self._trailing_kitty_sync = False
+            return
+        self._trailing_kitty_sync = False
+        self.sync_kitty_state()
+        self._arm_sync_cooldown()
+
+    def schedule_sync_kitty_state(self) -> None:
+        if self._is_shutting_down():
+            return
+        if self._sync_cooldown_timer is not None:
+            self._trailing_kitty_sync = True
+            return
+        self.sync_kitty_state()
+        self._arm_sync_cooldown()
+
     def sync_kitty_state(
         self,
         *,
@@ -586,6 +719,7 @@ class HubBridge:
     ) -> None:
         if self._is_shutting_down():
             return
+        self._trailing_kitty_sync = False
         try:
             open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
             sorted_sessions = sorted(open_sessions)
@@ -601,6 +735,8 @@ class HubBridge:
             if not force_push and not shown and state == self._last_synced_kitty_state:
                 return
             self._last_synced_kitty_state = state
+            if force_push or shown:
+                self._last_hub_push_at = time.monotonic()
             self._client.sync_kitty_windows(
                 sorted_sessions,
                 win_by_hc_id,
@@ -631,6 +767,10 @@ class HubBridge:
 
     def shutdown(self) -> None:
         self._stop_preview_timer()
+        cancel_kitty_timer(self._sync_cooldown_timer)
+        self._sync_cooldown_timer = None
+        self._trailing_kitty_sync = False
         self._inspect_targets.clear()
         self._last_preview.clear()
+        self._preview_cache.clear()
         self._last_synced_kitty_state = None

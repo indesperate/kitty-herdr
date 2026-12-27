@@ -394,10 +394,20 @@ pub struct SnapshotInputs<'a> {
 }
 
 pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
+    let terms_by_addr = listing_terms_by_addr(inputs.hc_listing);
+    let machine_states = listing_machine_states(inputs.hc_listing);
+    build_status_snapshot_preindexed(inputs, &terms_by_addr, &machine_states)
+}
+
+pub fn build_status_snapshot_preindexed(
+    inputs: SnapshotInputs<'_>,
+    terms_by_addr: &HashMap<String, &Value>,
+    machine_states: &HashMap<String, String>,
+) -> StatusSnapshot {
     let SnapshotInputs {
         open_sessions,
         win_by_hc_id,
-        hc_listing,
+        hc_listing: _,
         session_tabs,
         error,
         status_since_by_addr,
@@ -405,7 +415,6 @@ pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
         hidden_sessions,
         show_hidden,
     } = inputs;
-    let terms_by_addr = listing_terms_by_addr(hc_listing);
 
     type SessionSortKey = (i32, String, String);
     type InboxGroup = (i32, i32, SessionSortKey, i32, String, Vec<StatusEntry>);
@@ -415,13 +424,13 @@ pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
     let mut session_panes: HashMap<String, Vec<StatusEntry>> = HashMap::new();
     let mut sess_live_counts: HashMap<String, usize> = HashMap::new();
 
-    for (addr, term) in &terms_by_addr {
+    for (addr, term) in terms_by_addr {
         if term.get("state").and_then(Value::as_str) != Some("live") {
             continue;
         }
         let cwd = term_cwd(term);
         let open_info = win_by_hc_id.get(addr);
-        let session = resolve_term_session(addr, &terms_by_addr, open_info);
+        let session = resolve_term_session(addr, terms_by_addr, open_info);
 
         let tab_title = open_info.map(|o| o.tab_title.as_str()).unwrap_or("");
         let open_wid = open_info.map(|o| o.window_id);
@@ -647,8 +656,10 @@ pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
     ranked_sessions.sort_by(|a, b| a.0.cmp(&b.0));
     entries.extend(ranked_sessions.into_iter().map(|(_, e)| e));
 
-    let mut machines: Vec<(String, String)> =
-        listing_machine_states(hc_listing).into_iter().collect();
+    let mut machines: Vec<(String, String)> = machine_states
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     machines.sort_by(|a, b| {
         let ao = if a.1 == "connected" { 0 } else { 1 };
         let bo = if b.1 == "connected" { 0 } else { 1 };

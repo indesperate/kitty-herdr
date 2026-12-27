@@ -42,8 +42,8 @@ pub fn run(initial_view: &str) -> io::Result<()> {
             dirty = false;
             // Keep an absolute deadline: unrelated mouse events shouldn't
             // postpone the elapsed-time refresh indefinitely.
-            next_elapsed = ui::elapsed_refresh_interval(&ctrl.snapshot)
-                .map(|interval| Instant::now() + interval);
+            next_elapsed =
+                ui::elapsed_refresh_interval(&ctrl).map(|interval| Instant::now() + interval);
         }
 
         flush_actions(&mut host, &mut ctrl)?;

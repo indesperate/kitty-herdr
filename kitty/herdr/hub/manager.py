@@ -200,7 +200,9 @@ class HubWindowManager:
     def is_launching_internal(self) -> bool:
         return self._launching_depth > 0
 
-    def sync_window_bg_opacity(self, win: Any) -> bool:
+    def sync_window_bg_opacity(
+        self, win: Any, *, target_opacity: float | None = None
+    ) -> bool:
         if (
             win is None
             or getattr(win, "destroyed", False)
@@ -215,10 +217,24 @@ class HubWindowManager:
             target_win = self.find_float_in_tm(tm) if tm is not None else None
             if target_win is None:
                 return False
+        opacity = (
+            target_opacity
+            if target_opacity is not None
+            else round(effective_bg_opacity(os_wid), 4)
+        )
+        ro_grp = self._float_group_readonly(target_win)
+        ro_floating = getattr(ro_grp, "floating", None) if ro_grp is not None else None
+        if ro_floating is not None:
+            cur_opacity = getattr(ro_floating, "opacity", None)
+            if (
+                isinstance(cur_opacity, int | float)
+                and not isinstance(cur_opacity, bool)
+                and round(float(cur_opacity), 4) == opacity
+            ):
+                return False
         tab, grp = self._synced_float_tab(target_win)
         if tab is None or grp is None or grp.floating is None:
             return False
-        opacity = round(effective_bg_opacity(os_wid), 4)
         cur_opacity = getattr(grp.floating, "opacity", None)
         if (
             isinstance(cur_opacity, int | float)
@@ -239,18 +255,23 @@ class HubWindowManager:
         for cur_tm in tms:
             if cur_tm is None:
                 continue
+            visible_wins: list[Any] = []
             for grp in list(getattr(cur_tm, "os_window_floats", ())):
                 if self._group_is_visible(grp):
-                    for win in grp:
-                        self.sync_window_bg_opacity(win)
+                    visible_wins.extend(grp)
             active_tab = getattr(cur_tm, "active_tab", None)
             windows = getattr(active_tab, "windows", None)
             iter_floats = getattr(windows, "iter_all_floats", None)
             if callable(iter_floats):
                 for grp in list(iter_floats()):
                     if self._group_is_visible(grp):
-                        for win in grp:
-                            self.sync_window_bg_opacity(win)
+                        visible_wins.extend(grp)
+            if not visible_wins:
+                continue
+            os_wid = int(getattr(cur_tm, "os_window_id", 0) or 0) or None
+            opacity = round(effective_bg_opacity(os_wid), 4)
+            for win in visible_wins:
+                self.sync_window_bg_opacity(win, target_opacity=opacity)
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -597,15 +618,23 @@ class HubWindowManager:
             return _palette_float_spec(os_wid)
         return _float_spec(os_wid)
 
-    def _set_hub_float_spec(self, hub_win: Any, spec_str: str) -> None:
-        tab, grp = self._synced_float_tab(hub_win)
+    def _set_hub_float_spec(
+        self,
+        hub_win: Any,
+        spec_str: str,
+        *,
+        hidden: bool | None = None,
+        synced: tuple[Any, Any] | None = None,
+    ) -> None:
+        tab, grp = synced if synced is not None else self._synced_float_tab(hub_win)
         if tab is None or grp is None or grp.floating is None:
             return
         types_mod = importlib.import_module("kitty.types")
-        spec = types_mod.parse_float_spec(spec_str)._replace(
-            hidden=bool(grp.floating.hidden)
-        )
+        target_hidden = bool(grp.floating.hidden) if hidden is None else hidden
+        spec = types_mod.parse_float_spec(spec_str)._replace(hidden=target_hidden)
         tab.set_float_spec(hub_win, spec)
+        if not target_hidden and grp.floating is not None and bool(grp.floating.hidden):
+            tab.set_float_hidden(hub_win, False)
 
     def _has_active_peek_in_tm(self, tm: Any) -> bool:
         return any(
@@ -754,9 +783,9 @@ class HubWindowManager:
         if hub_win is not None:
             tab, grp = self._synced_float_tab(hub_win)
             was_visible = self._group_is_visible(grp)
-            self._set_hub_float_spec(hub_win, target_spec)
-            if tab is not None and grp is not None and grp.floating is not None:
-                tab.set_float_hidden(hub_win, False)
+            self._set_hub_float_spec(
+                hub_win, target_spec, hidden=False, synced=(tab, grp)
+            )
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
             self.boss.focus_os_window(os_wid)
             return hub_win, (not was_visible or prev_view != target_view)

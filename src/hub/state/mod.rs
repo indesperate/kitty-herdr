@@ -6,6 +6,9 @@ mod search;
 mod tests;
 
 use crate::hub::activity::ActivityState;
+use crate::hub::ansi::{
+    AnsiTemplateSpan, materialize_ansi_template, parse_ansi_line, parse_ansi_template,
+};
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
     MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_left_rows,
@@ -19,10 +22,13 @@ use crate::protocol::{
     SnapshotMessage, StatusEntry, StatusSnapshot, normalize_hub_view,
 };
 use crate::session::split_session_display;
+use ratatui::{style::Color, text::Span};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tui_input::Input;
+
+type ParsedPreviewEntry = (usize, Vec<Option<Vec<AnsiTemplateSpan>>>);
 
 const TOAST_SLIDE_MS: u64 = 120;
 const TOAST_SLIDE_STEP_MS: u64 = 30;
@@ -65,6 +71,7 @@ pub struct HubController {
     pub hit_map: HitMap,
     pending_tile_key: String,
     preview_cache: HashMap<i64, Vec<String>>,
+    parsed_preview_cache: RefCell<HashMap<i64, ParsedPreviewEntry>>,
     inspected_window_id: Option<i64>,
     pub(crate) search_engine: RefCell<SearchEngine>,
 
@@ -73,6 +80,7 @@ pub struct HubController {
     pub anim_frame: usize,
     pub has_snapshot: bool,
     pub hiding: bool,
+    snapshot_animated: bool,
     next_req_id: u64,
     pending: PendingChanges,
     outgoing: Vec<HubOutgoing>,
@@ -106,6 +114,7 @@ impl HubController {
             hit_map: HitMap::default(),
             pending_tile_key: String::new(),
             preview_cache: HashMap::new(),
+            parsed_preview_cache: RefCell::new(HashMap::new()),
             inspected_window_id: None,
             search_engine: RefCell::new(SearchEngine::default()),
             mode,
@@ -113,6 +122,7 @@ impl HubController {
             anim_frame: 0,
             has_snapshot: false,
             hiding: false,
+            snapshot_animated: false,
             next_req_id: 0,
             pending: PendingChanges::default(),
             outgoing: Vec::new(),
@@ -129,6 +139,34 @@ impl HubController {
 
     pub fn preview_lines(&self, window_id: i64) -> Option<&[String]> {
         self.preview_cache.get(&window_id).map(Vec::as_slice)
+    }
+
+    pub(crate) fn render_preview_line(
+        &self,
+        window_id: Option<i64>,
+        line_idx: usize,
+        raw: &str,
+        content_w: usize,
+        default_bg: Color,
+    ) -> Vec<Span<'static>> {
+        let Some(wid) = window_id else {
+            return parse_ansi_line(raw, content_w, default_bg);
+        };
+        let Some(total_lines) = self.preview_cache.get(&wid).map(Vec::len) else {
+            return parse_ansi_line(raw, content_w, default_bg);
+        };
+        if line_idx >= total_lines {
+            return parse_ansi_line(raw, content_w, default_bg);
+        }
+        let mut cache = self.parsed_preview_cache.borrow_mut();
+        let entry = cache
+            .entry(wid)
+            .or_insert_with(|| (content_w, vec![None; total_lines]));
+        if entry.0 != content_w || entry.1.len() != total_lines {
+            *entry = (content_w, vec![None; total_lines]);
+        }
+        let template = entry.1[line_idx].get_or_insert_with(|| parse_ansi_template(raw, content_w));
+        materialize_ansi_template(template, default_bg)
     }
 
     pub fn apply_preview(&mut self, msg: PreviewMessage) -> bool {
@@ -170,12 +208,16 @@ impl HubController {
                 self.peek_scroll = msg.lines.len().saturating_sub(1 + new_idx);
             }
         }
+        self.parsed_preview_cache
+            .borrow_mut()
+            .remove(&msg.window_id);
         self.preview_cache.insert(msg.window_id, msg.lines);
         true
     }
 
     fn prune_preview_cache(&mut self) {
         if self.preview_cache.is_empty() {
+            self.parsed_preview_cache.borrow_mut().clear();
             return;
         }
         let mut live = std::collections::HashSet::new();
@@ -192,6 +234,9 @@ impl HubController {
             }
         }
         self.preview_cache.retain(|wid, _| live.contains(wid));
+        self.parsed_preview_cache
+            .borrow_mut()
+            .retain(|wid, _| live.contains(wid));
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -304,10 +349,21 @@ impl HubController {
         if !self.has_snapshot {
             return true;
         }
-        matches!(
-            self.mode,
-            Mode::Normal | Mode::Search(_) | Mode::Activity(_)
-        ) && has_animated_entries(&self.snapshot)
+        let toast_pulsing = self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.is_error || t.text.ends_with('…'));
+        match &self.mode {
+            Mode::Normal => toast_pulsing || self.snapshot_animated,
+            Mode::Search(s) => toast_pulsing || s.results.iter().any(|it| it.pulsing),
+            Mode::Activity(a) => {
+                toast_pulsing
+                    || a.items
+                        .iter()
+                        .any(|it| crate::theme::is_pulsing_state(&it.entry.state))
+            }
+            Mode::Prompt(_) | Mode::ConfirmRm(_) => false,
+        }
     }
 
     pub fn advance_anim(&mut self) {
@@ -387,6 +443,7 @@ impl HubController {
     pub fn begin_hide(&mut self) {
         self.hiding = true;
         self.preview_cache.clear();
+        self.parsed_preview_cache.borrow_mut().clear();
         self.peek_tile_key.clear();
         self.last_mouse_pos = None;
         if self.inspected_window_id.take().is_some() {
@@ -566,6 +623,7 @@ impl HubController {
     }
 
     fn rebuild_rows(&mut self, shown: bool, view_changed: bool, select: Option<String>) {
+        self.snapshot_animated = has_animated_entries(&self.snapshot);
         self.machines = build_machine_items(&self.snapshot);
         if shown && !self.snapshot.current_session.is_empty() {
             self.active_machine = self.current_os_machine();

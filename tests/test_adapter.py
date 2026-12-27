@@ -1810,5 +1810,188 @@ class RemoteFileControllerTests(unittest.TestCase):
             self.assertEqual(hub.open_transfer_float_for_window.call_count, 2)
 
 
+class PerformanceOptimizationTests(unittest.TestCase):
+    def test_cached_preview_skips_historybuf_rescans_on_idle_and_inplace_screen_updates(
+        self,
+    ) -> None:
+        from herdr.hub_bridge import HubBridge
+
+        history_reads: list[int] = []
+        hist_lines = [f"\x1b[36mhist-{i}\x1b[0m" for i in range(5)]
+
+        class CountingHistory:
+            count = len(hist_lines)
+            xnum = 80
+            ynum = 2000
+
+            def line(self, idx: int) -> Any:
+                history_reads.append(idx)
+                return SimpleNamespace(as_ansi=lambda: hist_lines[idx])
+
+        active_rows = ["\x1b[32mprompt 1\x1b[0m", ""]
+
+        win = SimpleNamespace(
+            id=42,
+            destroyed=False,
+            as_text=lambda **_kw: "\n".join(active_rows),
+            screen=SimpleNamespace(
+                lines=2,
+                is_using_alternate_linebuf=lambda: False,
+                historybuf=CountingHistory(),
+            ),
+        )
+        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
+        windows.boss.window_id_map = {42: win}
+        hub.is_float_window.return_value = False
+        bridge = HubBridge(
+            windows,
+            hub,
+            client,
+            sessions,
+            on_bar_dirty=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+
+        # 1. Initial capture reads history lines once (plus line(0) signature probe).
+        first = bridge._capture_cached_preview(77, 42, win, force=True)
+        self.assertEqual(
+            first,
+            [*(reversed(hist_lines)), "\x1b[32mprompt 1\x1b[0m"],
+        )
+        self.assertGreaterEqual(len(history_reads), 5)
+
+        # 2. Unchanged 250 ms tick touches at most history.line(0) and short-circuits with None.
+        history_reads.clear()
+        second = bridge._capture_cached_preview(77, 42, win, force=False)
+        self.assertIsNone(second)
+        self.assertEqual(history_reads, [0])
+
+        # 3. In-place active-screen edit reuses cached historybuf lines without reading history.line(1..).
+        history_reads.clear()
+        active_rows[0] = "\x1b[32mprompt 2\x1b[0m"
+        third = bridge._capture_cached_preview(77, 42, win, force=False)
+        self.assertEqual(
+            third,
+            [*(reversed(hist_lines)), "\x1b[32mprompt 2\x1b[0m"],
+        )
+        self.assertEqual(history_reads, [0])
+
+    def test_toggle_hub_suppresses_duplicate_focus_push_and_throttles_tab_bar_dirty(
+        self,
+    ) -> None:
+        from herdr.common import HUB_VIEW_SESSIONS, USER_VAR_HC_HUB
+        from herdr.engine import HerdrEngine
+        from herdr.hub_bridge import HubBridge
+
+        timers: list[tuple[float, Any]] = []
+        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
+        tm = SimpleNamespace(os_window_id=3, tabs=[])
+        hub_win = SimpleNamespace(id=77, os_window_id=3, user_vars={USER_VAR_HC_HUB: "1"})
+        windows.boss.all_tab_managers = [tm]
+        windows.is_detaching.return_value = False
+        windows.resolve_source.return_value = (None, tm)
+        windows.find_last_session_tm.return_value = tm
+        windows.window_tm.return_value = tm
+        windows.tm_session_key.return_value = SessionKey("", "dev")
+        hub.is_launching_internal = False
+        hub.is_visible_in_os_window.return_value = False
+        hub.is_any_hub_visible.return_value = True
+        hub.is_remote_file_window.return_value = False
+        hub.is_bar_window.return_value = False
+        hub.is_toast_window.return_value = False
+        hub.is_transfer_window.return_value = False
+        hub.is_peek_window.return_value = False
+        hub.is_hub_window.side_effect = lambda w: w is hub_win
+
+        bridge = HubBridge(
+            windows,
+            hub,
+            client,
+            sessions,
+            on_bar_dirty=Mock(),
+            has_live_bars=lambda: False,
+            is_shutting_down=lambda: False,
+        )
+        engine = HerdrEngine.__new__(HerdrEngine)
+        engine.hub = hub
+        engine._hub_bridge = bridge
+        engine._bar_bridge = Mock()
+        engine.windows = windows
+        engine._client = client
+        engine._remote_file = Mock()
+        engine._shutting_down = False
+
+        # Simulate Kitty firing on_focus_change(hub_win, {"focused": True}) synchronously inside show_in_tm.
+        def fake_show(target_tm: Any, view: str = HUB_VIEW_SESSIONS) -> tuple[Any, bool]:
+            engine.on_focus_change(hub_win, {"focused": True})
+            return hub_win, False
+
+        hub.show_in_tm.side_effect = fake_show
+        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SESSIONS)
+        self.assertEqual(
+            client.sync_kitty_windows.call_count,
+            1,
+            "toggle_hub + synchronous on_focus_change should emit a single snapshot push",
+        )
+
+        # Rapid on_tab_bar_dirty calls run once on the leading edge and coalesce the burst into one timer.
+        with (
+            patch.object(bridge, "sync_kitty_state") as sync_mock,
+            patch(
+                "herdr.hub_bridge.schedule_kitty_timer",
+                side_effect=lambda d, cb, **_kw: (timers.append((d, cb)) or len(timers)),
+            ),
+            patch("herdr.hub_bridge.cancel_kitty_timer"),
+        ):
+            engine.on_tab_bar_dirty(hub_win, {"tab_manager": tm})
+            engine.on_tab_bar_dirty(hub_win, {"tab_manager": tm})
+            engine.on_tab_bar_dirty(hub_win, {"tab_manager": tm})
+            self.assertEqual(sync_mock.call_count, 1)
+            self.assertEqual(len(timers), 1)
+            self.assertTrue(bridge._trailing_kitty_sync)
+
+    def test_bar_tab_payload_skips_layout_state_serialization_past_four_splits(
+        self,
+    ) -> None:
+        from herdr.bar.bridge import BarBridge
+
+        class FakeGroup(list[Any]):
+            def __init__(self, gid: int, win: Any) -> None:
+                super().__init__([win])
+                self.id = gid
+                self.needs_attention = False
+
+        windows = Mock()
+        windows.hc_id.return_value = None
+        windows.cached_cwd.return_value = ""
+        bridge = BarBridge(
+            windows,
+            Mock(),
+            Mock(),
+            toggle_hub=Mock(),
+            is_shutting_down=lambda: False,
+        )
+
+        panes = [bar_window(i, f"pane-{i}") for i in range(1, 6)]
+        groups = [FakeGroup(i, w) for i, w in enumerate(panes, 1)]
+        layout = SimpleNamespace(name="splits", layout_state=Mock())
+        tab = SimpleNamespace(
+            id=9,
+            name="many",
+            title="many",
+            last_focused_window_with_progress_id=0,
+            current_layout=layout,
+            windows=SimpleNamespace(
+                active_main_window=panes[0],
+                iter_all_layoutable_groups=lambda: groups,
+            ),
+        )
+        payload = bridge._tab_payload(tab, True)
+        self.assertEqual(payload["group_ids"], [1, 2, 3, 4, 5])
+        self.assertNotIn("splits", payload)
+        layout.layout_state.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

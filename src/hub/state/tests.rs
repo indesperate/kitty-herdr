@@ -2006,3 +2006,104 @@ fn tab_and_shift_tab_cycle_groups_hosts_and_hub_columns_symmetrically() {
     assert!(hub.handle_key(backtab_ev));
     assert_eq!(hub.focus_col, FocusCol::Left);
 }
+
+#[test]
+fn needs_animation_and_elapsed_refresh_scope_to_active_view_and_cache_previews() {
+    use crate::hub::ui::elapsed_refresh_interval;
+    use crate::protocol::now_epoch_ms;
+    use std::time::Duration;
+
+    let now_ms = now_epoch_ms();
+    let mut snap = sample_snapshot(true, Some("activity")).snapshot;
+    for e in &mut snap.entries {
+        if e.section == "osc" && e.state == "blocked" {
+            e.status_since_ms = now_ms.saturating_sub(5_000);
+        }
+    }
+    snap.entries.push(StatusEntry {
+        key: "osc:vps1:".into(),
+        section: "osc".into(),
+        state: "done".into(),
+        app: "cargo".into(),
+        title: "cargo test".into(),
+        msg: "all passed".into(),
+        session: "vps:prod".into(),
+        cwd: "/srv/app".into(),
+        hc_id: "vps/t1".into(),
+        status_since_ms: now_ms.saturating_sub(120_000),
+        ..Default::default()
+    });
+
+    // 1. Activity float drops to 0 FPS and relaxes elapsed refresh when filtered to static/empty items.
+    let mut act = HubController::new("activity");
+    assert!(act.apply_snapshot(SnapshotMessage {
+        snapshot: snap.clone(),
+        shown: true,
+        view: Some("activity".into()),
+    }));
+    assert!(act.needs_animation());
+    assert_eq!(elapsed_refresh_interval(&act), Some(Duration::from_secs(1)));
+
+    assert!(act.handle_text("done", false));
+    assert!(
+        !act.needs_animation(),
+        "Activity filtered to `done` items should drop to 0 FPS"
+    );
+    assert_eq!(
+        elapsed_refresh_interval(&act),
+        Some(Duration::from_secs(15))
+    );
+
+    assert!(act.handle_text("zzzz_nomatch", false));
+    assert!(!act.needs_animation());
+    assert_eq!(elapsed_refresh_interval(&act), None);
+
+    // 2. Session Switcher never schedules elapsed timers and drops to 0 FPS when filtered to non-pulsing rows.
+    let mut sw = HubController::new("search");
+    assert!(sw.apply_snapshot(SnapshotMessage {
+        snapshot: snap.clone(),
+        shown: true,
+        view: Some("search".into()),
+    }));
+    assert!(sw.needs_animation());
+    assert_eq!(elapsed_refresh_interval(&sw), None);
+
+    assert!(sw.handle_text("prod", false));
+    assert!(
+        !sw.needs_animation(),
+        "Search filtered to non-pulsing `vps:prod` + create row should drop to 0 FPS"
+    );
+
+    // 3. Cached ANSI preview template re-materializes across width changes and preview updates cleanly.
+    let mut hub = HubController::new("sessions");
+    assert!(hub.apply_snapshot(SnapshotMessage {
+        snapshot: snap,
+        shown: true,
+        view: Some("sessions".into()),
+    }));
+    render_and_commit(&mut hub, 136, 28);
+    let wid = hub.inspected_window_id().expect("inspected wid");
+    assert!(hub.apply_preview(PreviewMessage {
+        window_id: wid,
+        lines: vec!["\x1b[7mrev\x1b[0m \x1b[32mok\x1b[0m".into()],
+    }));
+    let bg_a = crate::theme::status_card_bg("error", 0);
+    let bg_b = crate::theme::status_card_bg("error", 10);
+    assert_ne!(bg_a, bg_b);
+    let spans_a = hub.render_preview_line(
+        Some(wid),
+        0,
+        "\x1b[7mrev\x1b[0m \x1b[32mok\x1b[0m",
+        20,
+        bg_a,
+    );
+    let spans_b = hub.render_preview_line(
+        Some(wid),
+        0,
+        "\x1b[7mrev\x1b[0m \x1b[32mok\x1b[0m",
+        20,
+        bg_b,
+    );
+    assert_eq!(spans_a[0].style.fg, Some(bg_a));
+    assert_eq!(spans_b[0].style.fg, Some(bg_b));
+}

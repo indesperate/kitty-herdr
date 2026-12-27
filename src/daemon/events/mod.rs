@@ -485,6 +485,55 @@ impl EventTracker {
         raw_parent.to_owned()
     }
 
+    /// Borrow live terminal records (cloning only rare child records whose `parent` needs
+    /// normalization) and machine states directly from RAM without building a full JSON listing.
+    pub fn snapshot_terms_and_machines(
+        &self,
+    ) -> (
+        HashMap<String, std::borrow::Cow<'_, Value>>,
+        HashMap<String, String>,
+    ) {
+        let mut terms = HashMap::with_capacity(self.terminals.len());
+        for (addr, term) in &self.terminals {
+            let needs_norm = term
+                .get("parent")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| {
+                    let norm = self.normalize_parent(raw);
+                    (norm != raw).then_some(norm)
+                });
+            let entry = match needs_norm {
+                Some(norm) => {
+                    let mut cloned = term.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("parent".to_owned(), Value::String(norm));
+                    }
+                    std::borrow::Cow::Owned(cloned)
+                }
+                None => std::borrow::Cow::Borrowed(term),
+            };
+            terms.insert(addr.clone(), entry);
+        }
+
+        let mut machine_states = HashMap::with_capacity(self.machines.len());
+        for m in &self.machines {
+            if let Some(name) = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            {
+                let state = m
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                machine_states.insert(name.to_owned(), state);
+            }
+        }
+        (terms, machine_states)
+    }
+
     /// Build a `terminal.list`-compatible JSON object straight from RAM with normalized `parent`s.
     pub fn live_listing(&self) -> Value {
         let mut terminals = Vec::with_capacity(self.terminals.len());

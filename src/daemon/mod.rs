@@ -159,15 +159,19 @@ struct KittyWindowState {
     has_bars: bool,
 }
 
+type PushedSnapshotSig = (String, [usize; 4], HashMap<String, [String; 3]>);
+
 #[derive(Default)]
 struct SnapshotPushState {
     in_flight: bool,
     pending: bool,
     cooldown_active: bool,
     trailing: bool,
+    force: bool,
     shown: bool,
     view: Option<String>,
     target_wid: Option<i64>,
+    last_pushed: Option<PushedSnapshotSig>,
     cooldown_task: Option<JoinHandle<()>>,
     push_task: Option<JoinHandle<()>>,
 }
@@ -351,7 +355,7 @@ pub(super) fn notify_ui_dirty(shared: &Rc<Shared>, bar: bool) {
     };
     if initialized {
         if wants_push {
-            schedule_snapshot_push(shared, false, false, None, None);
+            schedule_snapshot_push(shared, false, false, false, None, None);
         }
     } else {
         let _ = shared.out_tx.send(json!({"event": "ui_dirty", "bar": bar}));
@@ -376,22 +380,25 @@ fn arm_snapshot_cooldown(shared: &Rc<Shared>) {
             trailing
         };
         if should_push {
-            schedule_snapshot_push(&shared_clone, true, false, None, None);
+            schedule_snapshot_push(&shared_clone, true, false, false, None, None);
             arm_snapshot_cooldown(&shared_clone);
         }
     }));
 }
 
 fn spawn_snapshot_push(shared: &Rc<Shared>) {
-    let (use_shown, use_view, use_target_wid, open_sessions, win_by_hc_id, open_snaps) = {
+    let (use_force, use_shown, use_view, use_target_wid, open_sessions, win_by_hc_id, open_snaps) = {
         let mut sp = shared.snap_push.borrow_mut();
         sp.in_flight = true;
+        let force = sp.force;
         let shown = sp.shown;
         let view = sp.view.take();
         let target_wid = sp.target_wid.take();
+        sp.force = false;
         sp.shown = false;
         let ks = shared.kitty_state.borrow();
         (
+            force,
             shown,
             view,
             target_wid,
@@ -405,15 +412,31 @@ fn spawn_snapshot_push(shared: &Rc<Shared>) {
         let snapshot =
             build_hub_snapshot(&shared_clone, open_sessions, win_by_hc_id, open_snaps).await;
         let snapshot_json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned());
-        let _ = shared_clone.out_tx.send(json!({
-            "event": "hub_snapshot",
-            "snapshot_json": snapshot_json,
-            "counts": snapshot_counts(&snapshot),
-            "pane_meta": snapshot_pane_meta(&snapshot),
-            "shown": use_shown,
-            "view": use_view,
-            "target_wid": use_target_wid,
-        }));
+        let counts = snapshot_counts(&snapshot);
+        let pane_meta = snapshot_pane_meta(&snapshot);
+        let should_emit = {
+            let mut sp = shared_clone.snap_push.borrow_mut();
+            let unchanged = !use_force
+                && !use_shown
+                && sp.last_pushed.as_ref().is_some_and(|(pj, pc, pm)| {
+                    pj == &snapshot_json && pc == &counts && pm == &pane_meta
+                });
+            if !unchanged {
+                sp.last_pushed = Some((snapshot_json.clone(), counts, pane_meta.clone()));
+            }
+            !unchanged
+        };
+        if should_emit {
+            let _ = shared_clone.out_tx.send(json!({
+                "event": "hub_snapshot",
+                "snapshot_json": snapshot_json,
+                "counts": counts,
+                "pane_meta": pane_meta,
+                "shown": use_shown,
+                "view": use_view,
+                "target_wid": use_target_wid,
+            }));
+        }
         let rerun = {
             let mut sp = shared_clone.snap_push.borrow_mut();
             sp.in_flight = false;
@@ -432,12 +455,16 @@ fn spawn_snapshot_push(shared: &Rc<Shared>) {
 fn schedule_snapshot_push(
     shared: &Rc<Shared>,
     immediate: bool,
+    force: bool,
     shown: bool,
     view: Option<String>,
     target_wid: Option<i64>,
 ) {
     let should_start = {
         let mut sp = shared.snap_push.borrow_mut();
+        if force {
+            sp.force = true;
+        }
         if shown {
             sp.shown = true;
             if target_wid.is_some() {
@@ -588,9 +615,9 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
                 diff
             };
             if req.force_push || req.shown {
-                schedule_snapshot_push(shared, true, req.shown, req.view, req.target_wid);
+                schedule_snapshot_push(shared, true, true, req.shown, req.view, req.target_wid);
             } else if changed && wants_live {
-                schedule_snapshot_push(shared, false, false, None, None);
+                schedule_snapshot_push(shared, false, false, false, None, None);
             }
             return;
         }
@@ -722,6 +749,7 @@ async fn run_event_processor(
                 if is_reconnect {
                     shared.mirror.borrow_mut().invalidate_all();
                     shared.detached_cache.borrow_mut().invalidate_all();
+                    shared.snap_push.borrow_mut().last_pushed = None;
                 }
                 spawn_refresh_machines(Rc::clone(&shared));
             }

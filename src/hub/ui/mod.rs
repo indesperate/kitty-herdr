@@ -18,7 +18,9 @@ use crate::hub::model::{
 use crate::hub::search::SearchTarget;
 use crate::hub::state::HubController;
 use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
-use crate::protocol::{StatusEntry, StatusSnapshot, now_epoch_ms};
+#[cfg(test)]
+use crate::protocol::StatusSnapshot;
+use crate::protocol::{StatusEntry, now_epoch_ms};
 use crate::theme as T;
 use activity::render_activity_pane;
 use chrome::{render_buttons, render_host_bar, render_split_action_bar, scroll_indicator_spans};
@@ -61,13 +63,30 @@ pub(super) fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String
 }
 
 /// Suggest a gentle redraw interval when Hub is visible with active elapsed timestamps.
-pub(super) fn elapsed_refresh_interval(snapshot: &StatusSnapshot) -> Option<Duration> {
+pub(super) fn elapsed_refresh_interval(ctrl: &HubController) -> Option<Duration> {
+    if !ctrl.has_snapshot || ctrl.hiding {
+        return None;
+    }
     let now_ms = now_epoch_ms();
     let mut min_secs: Option<u64> = None;
-    for e in &snapshot.entries {
+    let mut consider = |e: &StatusEntry| {
         if e.status_since_ms > 0 && T::is_program_status(&e.state) {
             let secs = now_ms.saturating_sub(e.status_since_ms) / 1000;
             min_secs = Some(min_secs.map_or(secs, |cur| cur.min(secs)));
+        }
+    };
+    match &ctrl.mode {
+        // Session Switcher never renders elapsed timestamps.
+        Mode::Search(_) => return None,
+        Mode::Activity(a) => {
+            for item in &a.items {
+                consider(&item.entry);
+            }
+        }
+        Mode::Normal | Mode::Prompt(_) | Mode::ConfirmRm(_) => {
+            for e in &ctrl.snapshot.entries {
+                consider(e);
+            }
         }
     }
     match min_secs {
@@ -349,10 +368,22 @@ fn render_frame_at(
     let bar_y = term_rows.saturating_sub(1);
     let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
 
+    let colors = frame_colors(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal));
+    if let Mode::Activity(activity_state) = &ctrl.mode {
+        let view = FrameView {
+            ctrl,
+            colors,
+            now_ms,
+            osc_by_hc: HashMap::new(),
+            unseen_sessions: HashSet::new(),
+        };
+        return render_activity_frame(buf, cols, bar_y, bar_area, activity_state, &view, now);
+    }
+
     let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
     let view = FrameView {
         ctrl,
-        colors: frame_colors(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal)),
+        colors,
         now_ms,
         osc_by_hc: primary_osc.by_hc,
         unseen_sessions: primary_osc.unseen_sessions,
@@ -360,9 +391,6 @@ fn render_frame_at(
 
     if let Mode::Search(search_state) = &ctrl.mode {
         return render_search_frame(buf, cols, bar_y, bar_area, search_state, &view, now);
-    }
-    if let Mode::Activity(activity_state) = &ctrl.mode {
-        return render_activity_frame(buf, cols, bar_y, bar_area, activity_state, &view, now);
     }
 
     let machines = &ctrl.machines;

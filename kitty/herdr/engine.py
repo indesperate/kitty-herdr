@@ -336,6 +336,7 @@ class HerdrEngine:
         if self.hub.is_hub_window(window):
             if (
                 focused
+                and not self._hub_bridge.is_showing_hub
                 and time.monotonic() - self._hub_bridge.last_push_at
                 > _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS
             ):
@@ -379,7 +380,7 @@ class HerdrEngine:
             self._sync_visible_float_opacities(tm)
             self._bar_bridge.schedule_push(tm)
         if self.windows.tm_session_key(tm) is not None:
-            self._hub_bridge.sync_kitty_state()
+            self._hub_bridge.schedule_sync_kitty_state()
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")

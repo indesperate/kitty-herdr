@@ -112,11 +112,11 @@ pub fn build_activity_items(
         {
             continue;
         }
-        let machine = entry_machine(entry);
-        let host_label = if machine.is_empty() { "local" } else { machine };
-        let (_, short_sess) = split_session_display(&entry.session);
-        let host_slug = format!("{host_label}:{short_sess}");
         if !raw_query.trim().is_empty() {
+            let machine = entry_machine(entry);
+            let host_label = if machine.is_empty() { "local" } else { machine };
+            let (_, short_sess) = split_session_display(&entry.session);
+            let host_slug = format!("{host_label}:{short_sess}");
             let short_cwd = if entry.cwd.is_empty() {
                 String::new()
             } else {

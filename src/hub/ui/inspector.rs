@@ -1,5 +1,4 @@
 use super::{FrameView, chrome::scroll_indicator_spans, format_elapsed};
-use crate::hub::ansi::parse_ansi_line;
 use crate::hub::model::{
     HitMap, LeftRow, Mode, inspector_pane_rank, resolve_pane_program_icon, sub_agents_for,
 };
@@ -221,13 +220,14 @@ impl PeekStyle {
 
 fn push_peek_tail(
     out: &mut Vec<Vec<Span<'static>>>,
-    preview_lines: Option<&[String]>,
-    is_open: bool,
-    max_lines: usize,
-    requested_scroll: usize,
-    content_w: usize,
+    ctx: &InspectorCtx<'_>,
     style: PeekStyle,
 ) -> PeekScrollMeta {
+    let preview_lines = ctx.preview_lines;
+    let is_open = ctx.is_open;
+    let max_lines = ctx.layout.max_lines;
+    let requested_scroll = ctx.peek_scroll;
+    let content_w = ctx.content_w;
     let card_bg = style.card_bg;
     if let Some(lines) = preview_lines
         && !lines.is_empty()
@@ -252,9 +252,16 @@ fn push_peek_tail(
         let scroll = requested_scroll.min(max_scroll);
         let end = lines.len() - scroll;
         let start = end.saturating_sub(rows);
-        for raw in &lines[start..end] {
+        let ctrl = ctx.view.ctrl;
+        for (offset, raw) in lines[start..end].iter().enumerate() {
             let mut segs = style.prefix();
-            segs.extend(parse_ansi_line(raw, content_w, card_bg));
+            segs.extend(ctrl.render_preview_line(
+                ctx.inspected_wid,
+                start + offset,
+                raw,
+                content_w,
+                card_bg,
+            ));
             out.push(segs);
         }
         for _ in (end - start)..rows {
@@ -359,6 +366,7 @@ struct InspectorCtx<'a> {
     width: usize,
     inner_w: usize,
     content_w: usize,
+    inspected_wid: Option<i64>,
     is_open: bool,
     preview_lines: Option<&'a [String]>,
     has_live_preview: bool,
@@ -370,11 +378,7 @@ fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorView {
     let mut out = Vec::new();
     let meta = push_peek_tail(
         &mut out,
-        ctx.preview_lines,
-        ctx.is_open,
-        ctx.layout.max_lines,
-        ctx.peek_scroll,
-        ctx.content_w,
+        &ctx,
         PeekStyle {
             bar_col: T::SURFACE2,
             card_bg: T::TILE_BG,
@@ -625,15 +629,7 @@ fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView 
 
     push_sub_agent_rows(&mut out, e, &ctx, style);
 
-    let meta = push_peek_tail(
-        &mut out,
-        ctx.preview_lines,
-        ctx.is_open,
-        ctx.layout.max_lines,
-        ctx.peek_scroll,
-        ctx.content_w,
-        style,
-    );
+    let meta = push_peek_tail(&mut out, &ctx, style);
 
     InspectorView {
         header_spans: ctx.header_spans,
@@ -690,6 +686,7 @@ fn build_inspector(
         width,
         inner_w: width.saturating_sub(2).max(4),
         content_w: width.saturating_sub(5).max(4),
+        inspected_wid,
         is_open,
         preview_lines,
         has_live_preview: preview_lines.is_some_and(|l| !l.is_empty()),
