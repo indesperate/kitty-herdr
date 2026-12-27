@@ -5,7 +5,7 @@ use super::{
     palette::{clamp_grouped_scroll, render_compact_input_bar},
 };
 use crate::hub::model::{
-    Hit, HitMap, MACHINE_LOCAL, SearchState, entry_machine, host_visual, resolve_pane_program_icon,
+    Hit, HitMap, MACHINE_LOCAL, SearchState, host_visual, resolve_pane_program_icon,
     session_highest_status, tucked_hidden_total,
 };
 use crate::hub::search::{CreateSpec, HighlightStyle, SearchItem, SearchTarget};
@@ -26,7 +26,6 @@ enum VisualLine<'a> {
     HostHeader {
         machine_key: &'a str,
         label: &'a str,
-        is_current: bool,
     },
     Item {
         abs_idx: usize,
@@ -76,7 +75,6 @@ fn draw_host_header(
     area: Rect,
     machine_key: &str,
     label: &str,
-    is_current: bool,
     query: &str,
     view: &FrameView<'_>,
 ) {
@@ -103,9 +101,6 @@ fn draw_host_header(
             .borrow_mut()
             .highlight_spans(query, label, false, style),
     );
-    if is_current {
-        spans.push(T::span_fg(" · current", T::OV0));
-    }
     T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
@@ -118,6 +113,28 @@ fn build_state_right_spans(
     frame: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
+    if is_current_session {
+        let pill_bg = T::SURFACE0;
+        spans.push(T::span_styled(" ", None, Some(bg), false));
+        spans.push(T::span_styled(
+            T::VG_BTN_L.to_string(),
+            Some(pill_bg),
+            Some(bg),
+            false,
+        ));
+        spans.push(T::span_styled(
+            "current",
+            Some(T::SUB0),
+            Some(pill_bg),
+            false,
+        ));
+        spans.push(T::span_styled(
+            T::VG_BTN_R.to_string(),
+            Some(pill_bg),
+            Some(bg),
+            false,
+        ));
+    }
     if T::is_program_status(raw_st) {
         let (glyph, mut col) = T::state_glyph_with_progress(raw_st, progress, frame);
         if is_tucked && raw_st == "working" {
@@ -129,24 +146,6 @@ fn build_state_right_spans(
             Some(col),
             Some(bg),
             bold,
-        ));
-        if raw_st == "working"
-            && let Some(pct) = progress
-        {
-            spans.push(T::span_styled(
-                format!("{pct}%"),
-                Some(T::SUB0),
-                Some(bg),
-                false,
-            ));
-        }
-    }
-    if is_current_session {
-        spans.push(T::span_styled(
-            format!(" {}", T::ICON_CHECK),
-            Some(T::GREEN),
-            Some(bg),
-            true,
         ));
     }
     if !spans.is_empty() {
@@ -238,11 +237,7 @@ fn finish_match_row(
     });
 }
 
-fn build_match_prefix(
-    sess: &StatusEntry,
-    is_sel: bool,
-    bg: Color,
-) -> Vec<Span<'static>> {
+fn build_match_prefix(sess: &StatusEntry, is_sel: bool, bg: Color) -> Vec<Span<'static>> {
     let mut left = vec![
         if is_sel {
             T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
@@ -280,18 +275,6 @@ fn draw_session_match_row(
     let progress = osc
         .and_then(|o| o.progress)
         .or_else(|| item.preview_pane.as_ref().and_then(|p| p.progress));
-    let urgent_msg = if matches!(raw_st, "error" | "blocked") {
-        osc.map(|o| {
-            if !o.msg.is_empty() {
-                o.msg.as_str()
-            } else {
-                o.title.as_str()
-            }
-        })
-        .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
 
     let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
     let mut left = build_match_prefix(sess, is_sel, bg);
@@ -329,19 +312,6 @@ fn draw_session_match_row(
             .borrow_mut()
             .highlight_session_under_host(query, machine_opt.unwrap_or("local"), &truncated, style),
     );
-    if let Some(msg) = urgent_msg {
-        let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 4);
-        if rem >= 6 {
-            let msg_col = if raw_st == "error" { T::RED } else { T::YELLOW };
-            left.push(T::span_styled(" · ", Some(msg_col), Some(bg), false));
-            left.push(T::span_styled(
-                T::truncate(msg, rem),
-                Some(msg_col),
-                Some(bg),
-                false,
-            ));
-        }
-    }
     finish_match_row(buf, area, item, left, right, bg, hit_map);
 }
 
@@ -423,6 +393,37 @@ fn draw_pane_match_row(
     finish_match_row(buf, area, item, left, right, bg, hit_map);
 }
 
+fn draw_new_on_machine_row(
+    buf: &mut Buffer,
+    area: Rect,
+    item: &SearchItem,
+    is_sel: bool,
+    hit_map: &mut HitMap,
+) {
+    let bg = card_surface_bg("", false, is_sel, true, false, 0);
+    let left = vec![
+        if is_sel {
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
+        } else {
+            T::span_styled(" ", None, Some(bg), false)
+        },
+        T::span_styled(" ", None, Some(bg), false),
+        T::span_styled(
+            format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
+            Some(T::GREEN),
+            Some(bg),
+            is_sel,
+        ),
+        T::span_styled(
+            "new session",
+            Some(if is_sel { T::TEXT } else { T::SUB1 }),
+            Some(bg),
+            is_sel,
+        ),
+    ];
+    finish_match_row(buf, area, item, left, Vec::new(), bg, hit_map);
+}
+
 fn draw_search_row(
     buf: &mut Buffer,
     area: Rect,
@@ -435,6 +436,9 @@ fn draw_search_row(
     let query = search.input.value();
     match &item.target {
         SearchTarget::Create(spec) => draw_create_row(buf, area, item, spec, is_sel, view, hit_map),
+        SearchTarget::NewOnMachine { .. } => {
+            draw_new_on_machine_row(buf, area, item, is_sel, hit_map)
+        }
         SearchTarget::Session { .. } => {
             draw_session_match_row(buf, area, item, is_sel, query, view, hit_map)
         }
@@ -464,12 +468,8 @@ fn draw_footer(
         ),
     };
 
-    let (pill, pill_w) = build_host_target_pill(
-        target_key,
-        false,
-        ctrl.hover.search_host_pill,
-        None,
-    );
+    let (pill, pill_w) =
+        build_host_target_pill(target_key, false, ctrl.hover.search_host_pill, None);
     let label_fg = if ctrl.hover.search_footer_create {
         T::GREEN
     } else {
@@ -524,15 +524,7 @@ pub(super) fn render_search_pane(
     let body = area.inner(Margin::new(1, 1));
     hit_map.search_box = body;
 
-    let cur_machine = if ctrl.snapshot.current_session.is_empty() {
-        MACHINE_LOCAL
-    } else {
-        split_session_display(&ctrl.snapshot.current_session)
-            .0
-            .unwrap_or(MACHINE_LOCAL)
-    };
-
-    // Build visual lines: machine headers + 1-row session/pane items + optional inline create row.
+    // Build visual lines: machine headers + 1-row session/pane/empty-host items + optional inline create row.
     let mut lines: Vec<VisualLine<'_>> = Vec::with_capacity(search.results.len() + 4);
     let mut last_host: Option<&str> = None;
     let mut sel_line_idx: Option<usize> = None;
@@ -544,13 +536,12 @@ pub(super) fn render_search_pane(
             lines.push(VisualLine::Item { abs_idx: idx, item });
             continue;
         }
-        let m_key = entry_machine(&item.session_entry);
+        let m_key = item.machine_key();
         if last_host != Some(m_key) {
             let label = if m_key.is_empty() { "local" } else { m_key };
             lines.push(VisualLine::HostHeader {
                 machine_key: m_key,
                 label,
-                is_current: m_key == cur_machine,
             });
             last_host = Some(m_key);
         }
@@ -672,20 +663,8 @@ pub(super) fn render_search_pane(
             for (vi, line) in lines.iter().skip(scroll).take(list_h).enumerate() {
                 let row_rect = Rect::new(body.x, list_y + vi as u16, body.width, 1);
                 match line {
-                    VisualLine::HostHeader {
-                        machine_key,
-                        label,
-                        is_current,
-                    } => {
-                        draw_host_header(
-                            buf,
-                            row_rect,
-                            machine_key,
-                            label,
-                            *is_current,
-                            query,
-                            view,
-                        );
+                    VisualLine::HostHeader { machine_key, label } => {
+                        draw_host_header(buf, row_rect, machine_key, label, query, view);
                     }
                     VisualLine::Item { abs_idx, item } => {
                         draw_search_row(

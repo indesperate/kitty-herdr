@@ -16,7 +16,7 @@ Single-column glass frame (`66×22`) with no side Peek split and no destructive 
 
 - **Top border**: `ICON_SEARCH sessions` on the left; `idx/total` counter and clickable `👻 N` hidden-daemon indicator on the right (plus `↑`/`↓` scroll hints when overflowing).
 - **Input bar**: 1-row `SURFACE0` filter box (`filter or create (host:name)…`) with clickable `×` clear button.
-- **Machine-grouped 1-row list**: Groups results by machine (`local · current`, then connected remote hosts), displaying attached/detached/ghost icons, Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, `ICON_CHECK` on the current session, and full-color `ICON_PROG_*` icons on deep-pane match rows.
+- **Machine-grouped 1-row list**: Groups results by machine (`local`, then connected remote hosts), displaying attached/detached/ghost icons, a rounded `current` pill on the active session, color + status icon only (Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, `ICON_CHECK` on `done`), and full-color `ICON_PROG_*` icons on deep-pane match rows. Any connected machine with `0` visible sessions still appears under its host header with a selectable `+ new session` row (`Enter` or click creates and opens a new session on that machine).
 - **Inline + Host Pill Create-by-Typing**:
   - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` row with a clickable target-host pill defaulting to the current OS window's machine (`Tab` or clicking the pill cycles connected machines; auto-selected when 0 existing matches).
   - Typing explicit `host:name` (e.g. `remote:gpu-run` or `local:scratch`) locks the target-host pill to that machine.
@@ -33,7 +33,7 @@ Identical `66×22` single-column glass frame with no side Peek split and no dele
 - **Top border**: `ICON_INBOX activity` on the left; compact global status counts (or `✓ quiet` in green) on the right.
 - **Input bar**: 1-row `SURFACE0` filter box (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_CHECK`, unseen first).
-- **Dense 1-row items**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session (`session` on current machine, `host:session` on other machines); right-aligned `current` pill + `%` + unseen `●` + elapsed time.
+- **Dense 1-row items**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session name (`session` only; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned `%` + unseen `●` + elapsed time.
 - **Empty state**: Centered `✓ All quiet` message.
 - **Bottom action bar**: Fixed 1-row bar displaying only `[ctrl+o peek]` when an item is selected.
 

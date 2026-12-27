@@ -5,9 +5,7 @@ use super::{
     palette::{clamp_grouped_scroll, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
-use crate::hub::model::{
-    Hit, HitMap, MACHINE_LOCAL, counts_from_primary, resolve_pane_program_icon,
-};
+use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
 use crate::hub::search::HighlightStyle;
 use crate::session::split_session_display;
 use crate::theme as T;
@@ -59,26 +57,13 @@ fn draw_activity_row(
     hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
-    let cur_machine = split_session_display(&ctrl.snapshot.current_session)
-        .0
-        .unwrap_or(MACHINE_LOCAL);
     let e = &item.entry;
     let st = e.state.as_str();
     let tw = area.width as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
-    // Right side first: optional `current` pill + `%` + unseen `●` + elapsed time.
+    // Right side first: `%` + unseen `●` + elapsed time.
     let mut right: Vec<Span<'static>> = Vec::new();
-    if item.is_current_session && tw >= 44 {
-        let pill_bg = T::SURFACE0;
-        right.push(T::span_styled(" ", None, Some(bg), false));
-        right.push(T::span_styled(
-            " current ",
-            Some(T::SUB0),
-            Some(pill_bg),
-            false,
-        ));
-    }
     if st == "working"
         && let Some(pct) = e.progress
     {
@@ -151,29 +136,13 @@ fn draw_activity_row(
     let app_trunc = T::truncate(app_label, 12);
     left.extend(engine.highlight_spans(query, &app_trunc, false, hl(T::PEACH, true)));
 
-    // Session suffix (`session` on current host, `host:session` on other hosts).
+    // Session suffix (`session` name only; host stays searchable and visible in Ctrl+O Peek).
     let (mach_opt, short_sess) = split_session_display(&e.session);
-    let same_host = item.machine == cur_machine;
     let host_label = mach_opt.unwrap_or("local");
     let sess_spans = if !short_sess.is_empty() {
         let mut s = vec![T::span_styled(" ", None, Some(bg), false)];
-        if same_host {
-            let stxt = T::truncate(short_sess, 16);
-            s.extend(engine.highlight_spans(query, &stxt, false, hl(T::OV1, false)));
-        } else {
-            let host_col = if mach_opt.is_none() {
-                T::CYAN
-            } else {
-                T::MAUVE
-            };
-            s.extend(engine.highlight_host_and_session(
-                query,
-                Some((&T::truncate(host_label, 10), host_col, false)),
-                T::SURFACE2,
-                &T::truncate(short_sess, 14),
-                hl(T::OV1, false),
-            ));
-        }
+        let stxt = T::truncate(short_sess, 16);
+        s.extend(engine.highlight_session_under_host(query, host_label, &stxt, hl(T::OV1, false)));
         s
     } else {
         Vec::new()

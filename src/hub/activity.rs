@@ -49,7 +49,6 @@ pub struct ActivityItem {
     pub key: String,
     pub entry: StatusEntry,
     pub machine: String,
-    pub is_current_session: bool,
     pub group: ActivityGroupKind,
 }
 
@@ -138,13 +137,10 @@ pub fn build_activity_items(
                 continue;
             }
         }
-        let is_current_session =
-            !snapshot.current_session.is_empty() && entry.session == snapshot.current_session;
         buckets[group as usize].push(ActivityItem {
             key: entry.key.clone(),
             entry: entry.clone(),
             machine: machine.to_owned(),
-            is_current_session,
             group,
         });
     }
@@ -212,8 +208,6 @@ mod tests {
         let items = build_activity_items(&mut engine, "", &snap);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, vec!["e1", "b1", "w1", "d2", "d1"]);
-        assert!(items[3].is_current_session);
-        assert!(!items[0].is_current_session);
     }
 
     #[test]

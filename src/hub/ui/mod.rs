@@ -212,6 +212,7 @@ fn render_search_frame(
     let (is_create_unlocked, has_hc) = match search_state.selected() {
         Some(it) => match &it.target {
             SearchTarget::Create(spec) => (can_cycle_host && !spec.explicit_host, false),
+            SearchTarget::NewOnMachine { .. } => (false, false),
             SearchTarget::Session { .. } | SearchTarget::Pane { .. } => (
                 false,
                 it.preview_pane

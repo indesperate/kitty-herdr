@@ -1918,3 +1918,61 @@ fn full_hub_session_right_click_peeks_default_pane_and_wheel_clears_last_mouse_p
     tucked_shown.show_hidden = true;
     assert!(crate::hub::model::has_animated_entries(&tucked_shown));
 }
+
+#[test]
+fn session_switcher_empty_machine_new_session_creates_on_that_host() {
+    let snap = SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries: vec![StatusEntry {
+                key: "session:box:still-cedar".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "box:still-cedar".into(),
+                ..Default::default()
+            }],
+            machines: vec![
+                ("box".into(), "connected".into()),
+                ("remote".into(), "connected".into()),
+            ],
+            current_session: "box:still-cedar".into(),
+            ..Default::default()
+        },
+        shown: true,
+        view: Some("search".into()),
+    };
+
+    // 1. Opening Alt+K with empty local + active box + empty remote selects `new:` (local) first;
+    //    Enter creates and opens a random local session.
+    let mut ctrl = HubController::new("search");
+    assert!(ctrl.apply_snapshot(snap.clone()));
+    render_and_commit(&mut ctrl, 66, 22);
+    ctrl.take_actions();
+    assert!(!ctrl.handle_key(KeyEvent {
+        code: KeyCode::Enter,
+        mods: Modifiers::default(),
+    }));
+    assert!(ctrl.hiding);
+    assert!(ctrl.take_actions().iter().any(|a| matches!(
+        &a.action,
+        HubAction::Create { session, open: true } if !session.contains(':') && !session.is_empty()
+    )));
+
+    // 2. Clicking the empty `remote` machine's `new:remote` row creates and opens a `remote:<name>` session.
+    let mut c2 = HubController::new("search");
+    assert!(c2.apply_snapshot(snap));
+    render_and_commit(&mut c2, 66, 22);
+    c2.take_actions();
+    let remote_new = c2
+        .hit_map
+        .search_rows
+        .iter()
+        .find(|h| h.target == "new:remote")
+        .expect("expected new:remote row hitbox")
+        .rect;
+    assert!(!c2.handle_click(remote_new.x + 2, remote_new.y, false));
+    assert!(c2.hiding);
+    assert!(c2.take_actions().iter().any(|a| matches!(
+        &a.action,
+        HubAction::Create { session, open: true } if session.starts_with("remote:")
+    )));
+}

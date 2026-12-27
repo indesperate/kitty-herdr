@@ -162,31 +162,40 @@ impl HubController {
         true
     }
 
-    pub fn create_from_search(&mut self) -> bool {
-        let (spec, target_machine) = match &self.mode {
-            Mode::Search(s) => (s.create_spec.clone(), s.target_machine.clone()),
-            _ => return false,
-        };
-        let full = if let Some(spec) = spec {
-            spec.full_session()
-        } else {
-            let machine = (!target_machine.is_empty()).then_some(target_machine.as_str());
-            if self.is_machine_offline(machine) {
-                self.set_toast(format!("{} is offline", machine.unwrap_or("")), true);
-                return true;
-            }
-            let short =
-                unused_session_name(|name| self.session_exists(&display_session(machine, name)));
-            display_session(machine, &short)
-        };
+    fn create_random_session_on(&mut self, machine: Option<&str>) -> bool {
+        if self.is_machine_offline(machine) {
+            self.set_toast(format!("{} is offline", machine.unwrap_or("")), true);
+            return true;
+        }
+        let short =
+            unused_session_name(|name| self.session_exists(&display_session(machine, name)));
         self.run_action(
             HubAction::Create {
-                session: full,
+                session: display_session(machine, &short),
                 open: true,
             },
             "",
         );
         false
+    }
+
+    pub fn create_from_search(&mut self) -> bool {
+        let (spec, target_machine) = match &self.mode {
+            Mode::Search(s) => (s.create_spec.clone(), s.target_machine.clone()),
+            _ => return false,
+        };
+        if let Some(spec) = spec {
+            self.run_action(
+                HubAction::Create {
+                    session: spec.full_session(),
+                    open: true,
+                },
+                "",
+            );
+            return false;
+        }
+        let machine = (!target_machine.is_empty()).then_some(target_machine.as_str());
+        self.create_random_session_on(machine)
     }
 
     pub(super) fn edit_search(&mut self, request: InputRequest) -> bool {
@@ -218,6 +227,9 @@ impl HubController {
             }
             SearchTarget::Pane { session, pane } => {
                 self.activate_pane(&pane, &session);
+            }
+            SearchTarget::NewOnMachine { machine } => {
+                return self.create_random_session_on(machine.as_deref());
             }
             SearchTarget::Create(spec) => {
                 self.run_action(

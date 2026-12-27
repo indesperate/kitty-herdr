@@ -40,6 +40,10 @@ pub enum SearchTarget {
         session: String,
         pane: Box<StatusEntry>,
     },
+    /// Empty connected machine placeholder row: creates and opens a new random session on `machine`.
+    NewOnMachine {
+        machine: Option<String>,
+    },
     Create(CreateSpec),
 }
 
@@ -56,7 +60,18 @@ impl SearchItem {
     pub fn session_name(&self) -> &str {
         match &self.target {
             SearchTarget::Session { session } | SearchTarget::Pane { session, .. } => session,
+            SearchTarget::NewOnMachine { .. } => "",
             SearchTarget::Create(spec) => &spec.name,
+        }
+    }
+
+    pub fn machine_key(&self) -> &str {
+        match &self.target {
+            SearchTarget::Session { .. } | SearchTarget::Pane { .. } => {
+                entry_machine(&self.session_entry)
+            }
+            SearchTarget::NewOnMachine { machine } => machine.as_deref().unwrap_or(MACHINE_LOCAL),
+            SearchTarget::Create(spec) => spec.machine_key(),
         }
     }
 
@@ -491,6 +506,8 @@ impl SearchEngine {
 
     /// Machine-grouped search results (`local`, then connected remote hosts) followed by an
     /// optional inline `SearchTarget::Create` row when `raw_query` names a non-existent session.
+    /// Connected machines with zero visible sessions emit a `SearchTarget::NewOnMachine` row so
+    /// every online host stays visible and actionable with at least one entry.
     pub fn search_grouped(
         &mut self,
         raw_query: &str,
@@ -506,13 +523,40 @@ impl SearchEngine {
             .collect();
 
         let mut grouped = raw_items;
+        let query_empty = raw_query.trim().is_empty();
+        let mut present_machines: HashSet<String> = grouped
+            .iter()
+            .map(|it| it.machine_key().to_owned())
+            .collect();
+        for m in machines.iter().filter(|m| m.state == "connected") {
+            if present_machines.contains(m.key.as_str()) {
+                continue;
+            }
+            let include = query_empty
+                || self
+                    .eval_query_on_fields(raw_query, &[(16, m.label.as_str(), false)])
+                    .is_some();
+            if include {
+                present_machines.insert(m.key.clone());
+                grouped.push(SearchItem {
+                    key: format!("new:{}", m.key),
+                    target: SearchTarget::NewOnMachine {
+                        machine: (!m.key.is_empty()).then(|| m.key.clone()),
+                    },
+                    session_entry: StatusEntry::default(),
+                    preview_pane: None,
+                    score: 0,
+                });
+            }
+        }
+
         grouped.sort_by(|a, b| {
             let ma = machine_order
-                .get(entry_machine(&a.session_entry))
+                .get(a.machine_key())
                 .copied()
                 .unwrap_or(usize::MAX);
             let mb = machine_order
-                .get(entry_machine(&b.session_entry))
+                .get(b.machine_key())
                 .copied()
                 .unwrap_or(usize::MAX);
             let ta = u8::from(a.session_entry.is_tucked_hidden());
@@ -574,19 +618,21 @@ impl SearchEngine {
         spans_from_hit_indices(text, &self.idx_buf, style)
     }
 
-    fn host_and_session_hit_indices(
+    /// Highlight `sess` displayed without an inline `host:` prefix (under a machine header or in
+    /// compact Activity rows) so single-slug queries spanning `host:session` (e.g. `"vapi"` on
+    /// `vps:api`) still highlight `api`.
+    pub fn highlight_session_under_host(
         &mut self,
         raw_query: &str,
         host_txt: &str,
         sess: &str,
-    ) -> (Vec<u32>, bool, Vec<u32>) {
+        sess_style: HighlightStyle,
+    ) -> Vec<Span<'static>> {
         let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
         self.matcher.config = Config::DEFAULT;
         let host_chars = host_txt.chars().count() as u32;
         let combined = format!("{host_txt}:{sess}");
-        let mut host_hits: Vec<u32> = Vec::new();
         let mut sess_hits: Vec<u32> = Vec::new();
-        let mut colon_hit = false;
 
         for atom in pattern.atoms.iter().filter(|a| !a.negative) {
             self.idx_buf.clear();
@@ -594,9 +640,6 @@ impl SearchEngine {
             let h_ok = atom
                 .indices(h_hay, &mut self.matcher, &mut self.idx_buf)
                 .is_some();
-            if h_ok {
-                host_hits.extend_from_slice(&self.idx_buf);
-            }
 
             self.idx_buf.clear();
             let s_hay = Utf32Str::new(sess, &mut self.char_buf);
@@ -615,11 +658,7 @@ impl SearchEngine {
                     .is_some()
                 {
                     for &idx in &self.idx_buf {
-                        if idx < host_chars {
-                            host_hits.push(idx);
-                        } else if idx == host_chars {
-                            colon_hit = true;
-                        } else {
+                        if idx > host_chars {
                             sess_hits.push(idx - host_chars - 1);
                         }
                     }
@@ -627,60 +666,9 @@ impl SearchEngine {
             }
         }
 
-        host_hits.sort_unstable();
-        host_hits.dedup();
         sess_hits.sort_unstable();
         sess_hits.dedup();
-        (host_hits, colon_hit, sess_hits)
-    }
-
-    /// Highlight `sess` displayed underneath a separate machine section header (`host_txt`) so
-    /// single-slug queries spanning `host:session` (e.g. `"vapi"` on `vps:api`) still highlight `api`.
-    pub fn highlight_session_under_host(
-        &mut self,
-        raw_query: &str,
-        host_txt: &str,
-        sess: &str,
-        sess_style: HighlightStyle,
-    ) -> Vec<Span<'static>> {
-        let (_, _, sess_hits) = self.host_and_session_hit_indices(raw_query, host_txt, sess);
         spans_from_hit_indices(sess, &sess_hits, sess_style)
-    }
-
-    /// Highlight `(optional host + ":")` and `session` together so both multi-token (`"vps api"`, `"^api"`)
-    /// and single-slug (`"vapi"`, `"vps:api"`) queries highlight every matched character accurately.
-    pub fn highlight_host_and_session(
-        &mut self,
-        raw_query: &str,
-        host: Option<(&str, Color, bool)>,
-        colon_fg: Color,
-        sess: &str,
-        sess_style: HighlightStyle,
-    ) -> Vec<Span<'static>> {
-        let Some((host_txt, host_fg, host_bold)) = host else {
-            return self.highlight_spans(raw_query, sess, false, sess_style);
-        };
-        let (host_hits, colon_hit, sess_hits) =
-            self.host_and_session_hit_indices(raw_query, host_txt, sess);
-        let host_style = HighlightStyle {
-            normal_fg: host_fg,
-            match_fg: sess_style.match_fg,
-            bg: sess_style.bg,
-            base_bold: host_bold,
-        };
-        let mut out = spans_from_hit_indices(host_txt, &host_hits, host_style);
-        out.push(T::span_styled(
-            ":",
-            Some(if colon_hit {
-                sess_style.match_fg
-            } else {
-                colon_fg
-            }),
-            sess_style.bg,
-            colon_hit,
-        ));
-        out.extend(spans_from_hit_indices(sess, &sess_hits, sess_style));
-        out
     }
 }
 
@@ -1113,5 +1101,57 @@ mod tests {
             SearchTarget::Create(s)
                 if s.machine.as_deref() == Some("vps") && s.name == "new-job" && s.explicit_host
         ));
+    }
+
+    #[test]
+    fn search_grouped_emits_new_session_row_for_empty_connected_machines_only() {
+        // Local has 0 sessions, `box` has `still-cedar`, `gpu` is connected & empty, `down` is offline & empty.
+        let snap = StatusSnapshot {
+            entries: vec![StatusEntry {
+                key: "session:box:still-cedar".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "box:still-cedar".into(),
+                ..Default::default()
+            }],
+            machines: vec![
+                ("box".into(), "connected".into()),
+                ("gpu".into(), "connected".into()),
+                ("down".into(), "disconnected".into()),
+            ],
+            current_session: "box:still-cedar".into(),
+            ..Default::default()
+        };
+        let machines = crate::hub::model::build_machine_items(&snap);
+        let mut engine = SearchEngine::default();
+
+        // Empty query shows `new:` for empty local, `sess:box:still-cedar`, and `new:gpu`; omits offline `down`.
+        let (items, spec) = engine.search_grouped("", "box", &machines, &snap);
+        assert!(spec.is_none());
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["new:", "sess:box:still-cedar", "new:gpu"]);
+        assert_eq!(
+            items[0].target,
+            SearchTarget::NewOnMachine { machine: None }
+        );
+        assert_eq!(
+            items[2].target,
+            SearchTarget::NewOnMachine {
+                machine: Some("gpu".into())
+            }
+        );
+
+        // Typing empty host name `"gpu"` keeps `new:gpu` first alongside inline create.
+        let (q_gpu, _) = engine.search_grouped("gpu", "box", &machines, &snap);
+        assert_eq!(q_gpu[0].key, "new:gpu");
+
+        // Typing unrelated `"still"` omits empty machines completely.
+        let (q_still, _) = engine.search_grouped("still", "box", &machines, &snap);
+        assert!(
+            q_still
+                .iter()
+                .all(|i| !matches!(i.target, SearchTarget::NewOnMachine { .. }))
+        );
+        assert_eq!(q_still[0].key, "sess:box:still-cedar");
     }
 }

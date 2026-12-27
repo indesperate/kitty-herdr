@@ -142,9 +142,7 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
     for y in 1..area.height - 2 {
         for x in layout.hit_map.left.right() + 1..area.width - 1 {
             let cell = &buf[(x, y)];
-            if cell.symbol() == "●"
-                && cell.fg == T::GREEN
-                && cell.modifier.contains(Modifier::BOLD)
+            if cell.symbol() == "●" && cell.fg == T::GREEN && cell.modifier.contains(Modifier::BOLD)
             {
                 found_green_unseen_dot = true;
             }
@@ -1727,12 +1725,20 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "header missing sessions:\n{text}"
     );
     assert!(
-        text.contains("local"),
-        "missing local machine header:\n{text}"
+        text.contains("local") && !text.contains("· current"),
+        "machine headers must not render '· current':\n{text}"
     );
     assert!(
         text.contains("vps"),
         "missing remote machine header:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("{}current{}", T::VG_BTN_L, T::VG_BTN_R)),
+        "current session row must render rounded current pill:\n{text}"
+    );
+    assert!(
+        !text.contains("Fix OAuth"),
+        "session rows must stay color + icon only (no inline urgent message text):\n{text}"
     );
     assert!(
         text.contains("new random session"),
@@ -1792,7 +1798,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
 }
 
 #[test]
-fn activity_float_renders_status_groups_icons_current_badge_and_empty_state() {
+fn activity_float_renders_status_groups_icons_and_empty_state() {
     let now_ms = 2_000_000_000u64;
     let area = Rect::new(0, 0, 66, 22);
     let mut ctrl = HubController::new(HUB_VIEW_ACTIVITY);
@@ -1857,8 +1863,11 @@ fn activity_float_renders_status_groups_icons_current_badge_and_empty_state() {
         "activity rows must render full-color program icons:\n{text}"
     );
     assert!(
-        text.contains("current") && text.contains("vps:api") && text.contains("75%"),
-        "activity rows must show current pill, remote host:session, and progress %:\n{text}"
+        !text.contains("current")
+            && !text.contains("vps:api")
+            && text.contains("api")
+            && text.contains("75%"),
+        "activity rows must show session name only (no host: prefix or current pill) and progress %:\n{text}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
     assert!(
@@ -1930,7 +1939,10 @@ fn full_hub_session_card_shows_progress_donut_and_create_pill_inherits_row_bg() 
             },
         ],
         session_panes: panes,
-        machines: vec![("".into(), "connected".into()), ("vps".into(), "connected".into())],
+        machines: vec![
+            ("".into(), "connected".into()),
+            ("vps".into(), "connected".into()),
+        ],
         ..Default::default()
     };
 
@@ -1978,4 +1990,64 @@ fn full_hub_session_card_shows_progress_donut_and_create_pill_inherits_row_bg() 
     let expected_row_bg = T::blend(T::GREEN, 0.22);
     assert_eq!(s_buf[(pill.x, pill.y)].bg, expected_row_bg);
     assert_eq!(s_buf[(pill.right() - 1, pill.y)].bg, expected_row_bg);
+}
+
+#[test]
+fn session_switcher_renders_new_session_row_under_empty_connected_machine() {
+    let now_ms = 2_000_000_000u64;
+    let area = Rect::new(0, 0, 66, 22);
+    let mut ctrl = HubController::new(HUB_VIEW_SEARCH);
+    ctrl.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries: vec![StatusEntry {
+                key: "session:box:still-cedar".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "box:still-cedar".into(),
+                ..Default::default()
+            }],
+            machines: vec![
+                ("box".into(), "connected".into()),
+                ("remote".into(), "connected".into()),
+            ],
+            current_session: "box:still-cedar".into(),
+            ..Default::default()
+        },
+        shown: true,
+        view: Some(HUB_VIEW_SEARCH.into()),
+    });
+
+    let mut buf = Buffer::empty(area);
+    let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+    let text = buf_text(&buf, area);
+    assert!(
+        text.contains("local"),
+        "empty local header missing:\n{text}"
+    );
+    assert!(
+        text.contains("box") && text.contains("still-cedar"),
+        "active box session missing:\n{text}"
+    );
+    assert!(
+        text.contains("remote") && text.contains("new session"),
+        "empty machine new session row missing:\n{text}"
+    );
+    // Selected `new:` row under empty local renders CYAN col-0 gutter bar and hides ctrl+o / tab host.
+    let local_new = layout
+        .hit_map
+        .search_rows
+        .iter()
+        .find(|h| h.target == "new:")
+        .expect("expected new: hitbox")
+        .rect;
+    assert_eq!(
+        buf[(local_new.x, local_new.y)].symbol(),
+        T::VG_GUTTER_BAR.to_string()
+    );
+    assert_eq!(buf[(local_new.x, local_new.y)].fg, T::CYAN);
+    let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
+    assert!(
+        !bar.contains("ctrl+o") && !bar.contains("tab") && bar.contains("alt+n"),
+        "bar on empty-machine new session row: {bar:?}"
+    );
 }
