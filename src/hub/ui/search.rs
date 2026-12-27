@@ -1,8 +1,8 @@
 use super::{
     FrameView,
-    card::{card_surface_bg, push_session_attach_icon},
+    card::{card_surface_bg, draw_rounded_card, push_session_attach_icon},
     chrome::scroll_indicator_spans,
-    palette::{clamp_grouped_scroll, render_compact_input_bar},
+    palette::{layout_grouped_lines, render_compact_input_bar},
 };
 use crate::hub::model::{
     Hit, HitMap, MACHINE_LOCAL, SearchState, host_visual, resolve_pane_program_icon,
@@ -81,7 +81,7 @@ fn draw_host_header(
     let is_local = machine_key.is_empty();
     let (icon, col) = host_visual(is_local, false);
     let mut spans = vec![
-        Span::raw(" "),
+        Span::raw("  "),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(col),
@@ -104,22 +104,25 @@ fn draw_host_header(
     T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
-fn build_state_right_spans(
-    raw_st: &str,
+struct SearchBadgeSpec<'a> {
+    raw_st: &'a str,
     progress: Option<i64>,
     is_tucked: bool,
     is_current_session: bool,
+    has_unseen: bool,
     bg: Color,
     frame: usize,
-) -> Vec<Span<'static>> {
+}
+
+fn build_state_right_spans(spec: SearchBadgeSpec<'_>) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    if is_current_session {
+    if spec.is_current_session {
         let pill_bg = T::SURFACE0;
-        spans.push(T::span_styled(" ", None, Some(bg), false));
+        spans.push(T::span_styled(" ", None, Some(spec.bg), false));
         spans.push(T::span_styled(
             T::VG_BTN_L.to_string(),
             Some(pill_bg),
-            Some(bg),
+            Some(spec.bg),
             false,
         ));
         spans.push(T::span_styled(
@@ -131,25 +134,33 @@ fn build_state_right_spans(
         spans.push(T::span_styled(
             T::VG_BTN_R.to_string(),
             Some(pill_bg),
-            Some(bg),
+            Some(spec.bg),
             false,
         ));
     }
-    if T::is_program_status(raw_st) {
-        let (glyph, mut col) = T::state_glyph_with_progress(raw_st, progress, frame);
-        if is_tucked && raw_st == "working" {
+    if T::is_program_status(spec.raw_st) {
+        if spec.has_unseen {
+            spans.push(T::span_styled(
+                format!(" {}", T::ICON_UNSEEN),
+                Some(T::pulse_color(spec.raw_st, spec.frame)),
+                Some(spec.bg),
+                true,
+            ));
+        }
+        let (glyph, mut col) = T::state_glyph_with_progress(spec.raw_st, spec.progress, spec.frame);
+        if spec.is_tucked && spec.raw_st == "working" {
             col = T::SURFACE2;
         }
-        let bold = matches!(raw_st, "error" | "blocked");
+        let bold = matches!(spec.raw_st, "error" | "blocked");
         spans.push(T::span_styled(
             format!(" {glyph}"),
             Some(col),
-            Some(bg),
+            Some(spec.bg),
             bold,
         ));
     }
     if !spans.is_empty() {
-        spans.push(T::span_styled(" ", None, Some(bg), false));
+        spans.push(T::span_styled(" ", None, Some(spec.bg), false));
     }
     spans
 }
@@ -163,7 +174,7 @@ fn draw_create_row(
     view: &FrameView<'_>,
     hit_map: &mut HitMap,
 ) {
-    let tw = area.width as usize;
+    let cw = area.width.saturating_sub(2) as usize;
     let bg = if is_sel {
         T::blend(T::GREEN, 0.22)
     } else {
@@ -175,7 +186,13 @@ fn draw_create_row(
         } else {
             T::span_styled(" ", None, Some(bg), false)
         },
-        T::span_styled(" + ", Some(T::GREEN), Some(bg), true),
+        T::span_styled(" ", None, Some(bg), false),
+        T::span_styled(
+            format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
+            Some(T::GREEN),
+            Some(bg),
+            true,
+        ),
         T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
     ];
     let (pill, pill_w) = build_host_target_pill(
@@ -184,27 +201,33 @@ fn draw_create_row(
         view.ctrl.hover.search_host_pill,
         Some(bg),
     );
-    let name_budget = tw.saturating_sub(T::spans_width(&left) + pill_w + 4).max(2);
+    let mut right = pill;
+    right.push(T::span_styled(" ", None, Some(bg), false));
+    let right_w = T::spans_width(&right);
+
+    let name_budget = cw
+        .saturating_sub(T::spans_width(&left) + right_w + 3)
+        .max(2);
     left.push(T::span_styled(
         format!("\"{}\"", T::truncate(&spec.name, name_budget)),
         Some(T::GREEN),
         Some(bg),
         true,
     ));
-    let gap = tw.saturating_sub(T::spans_width(&left) + pill_w + 1);
-    if gap > 0 {
-        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
-    }
-    let pill_x = area.x + T::spans_width(&left) as u16;
-    left.extend(pill);
-    left.push(T::span_styled(" ", None, Some(bg), false));
-    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
-    if !spec.explicit_host && pill_x < area.right() {
+
+    let card_x = area.x + 1;
+    let inner_w = cw.max(4);
+    let left_w = T::spans_width(&left);
+    let pill_x = card_x + left_w.max(inner_w.saturating_sub(right_w)) as u16;
+
+    let mid_y = area.y + area.height / 2;
+    draw_rounded_card(buf, area, left, right, bg);
+    if !spec.explicit_host && pill_x < area.right().saturating_sub(1) {
         hit_map.search_host_pills.push(Hit {
             rect: Rect::new(
                 pill_x,
-                area.y,
-                (pill_w as u16).min(area.right() - pill_x),
+                mid_y,
+                (pill_w as u16).min(area.right().saturating_sub(1).saturating_sub(pill_x)),
                 1,
             ),
             target: (),
@@ -220,17 +243,12 @@ fn finish_match_row(
     buf: &mut Buffer,
     area: Rect,
     item: &SearchItem,
-    mut left: Vec<Span<'static>>,
+    left: Vec<Span<'static>>,
     right: Vec<Span<'static>>,
     bg: Color,
     hit_map: &mut HitMap,
 ) {
-    let gap = (area.width as usize).saturating_sub(T::spans_width(&left) + T::spans_width(&right));
-    if gap > 0 {
-        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
-    }
-    left.extend(right);
-    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
+    draw_rounded_card(buf, area, left, right, bg);
     hit_map.search_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
@@ -260,7 +278,7 @@ fn draw_session_match_row(
     hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
-    let tw = area.width as usize;
+    let cw = area.width.saturating_sub(2) as usize;
     let sess = &item.session_entry;
     let is_open = sess.is_open();
     let is_tucked = sess.is_tucked_hidden();
@@ -278,14 +296,16 @@ fn draw_session_match_row(
 
     let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
     let mut left = build_match_prefix(sess, is_sel, bg);
-    let right = build_state_right_spans(
+    let has_unseen = view.unseen_sessions.contains(sess.session.as_str());
+    let right = build_state_right_spans(SearchBadgeSpec {
         raw_st,
         progress,
         is_tucked,
         is_current_session,
+        has_unseen,
         bg,
-        ctrl.anim_frame,
-    );
+        frame: ctrl.anim_frame,
+    });
     let right_w = T::spans_width(&right);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -303,7 +323,7 @@ fn draw_session_match_row(
         base_bold: (is_open || is_sel) && !is_tucked,
     };
 
-    let sess_budget = tw
+    let sess_budget = cw
         .saturating_sub(T::spans_width(&left) + right_w + 1)
         .max(2);
     let truncated = T::truncate(short_sess, sess_budget);
@@ -328,7 +348,7 @@ fn draw_pane_match_row(
         return;
     };
     let ctrl = view.ctrl;
-    let tw = area.width as usize;
+    let cw = area.width.saturating_sub(2) as usize;
     let sess = &item.session_entry;
     let is_open = sess.is_open();
     let is_tucked = sess.is_tucked_hidden();
@@ -339,10 +359,19 @@ fn draw_pane_match_row(
         None => (pane.state.as_str(), pane.progress),
     };
     let raw_st = if T::is_program_status(st) { st } else { "" };
+    let has_unseen = osc.map_or(pane.is_unseen_attention(), StatusEntry::is_unseen_attention);
 
     let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
     let mut left = build_match_prefix(sess, is_sel, bg);
-    let right = build_state_right_spans(raw_st, progress, is_tucked, false, bg, ctrl.anim_frame);
+    let right = build_state_right_spans(SearchBadgeSpec {
+        raw_st,
+        progress,
+        is_tucked,
+        is_current_session: false,
+        has_unseen,
+        bg,
+        frame: ctrl.anim_frame,
+    });
     let right_w = T::spans_width(&right);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -361,12 +390,12 @@ fn draw_pane_match_row(
     };
 
     let mut engine = ctrl.search_engine.borrow_mut();
-    let sess_budget = tw
+    let sess_budget = cw
         .saturating_sub(T::spans_width(&left) + right_w + 1)
         .clamp(2, 18);
     let truncated = T::truncate(short_sess, sess_budget);
     left.extend(engine.highlight_spans(query, &truncated, false, hl(sess_fg, true)));
-    let rem = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+    let rem = cw.saturating_sub(T::spans_width(&left) + right_w + 1);
     if rem >= 8 {
         let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
         left.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
@@ -376,7 +405,7 @@ fn draw_pane_match_row(
             Some(bg),
             false,
         ));
-        let label_budget = tw.saturating_sub(T::spans_width(&left) + right_w + 1);
+        let label_budget = cw.saturating_sub(T::spans_width(&left) + right_w + 1);
         if label_budget >= 3 {
             let raw_label = format_pane_tile_label(pane, machine_opt.is_some(), label_budget);
             let label = T::truncate(&raw_label, label_budget);
@@ -456,7 +485,12 @@ fn draw_footer(
     hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
-    let tw = area.width as usize;
+    let x = area.x + 1;
+    let w = area.width.saturating_sub(2);
+    let tw = w as usize;
+    if tw < 6 {
+        return;
+    }
     let (target_key, label_txt): (&str, String) = match &search.create_spec {
         Some(CreateSpec { machine, name, .. }) => (
             machine.as_deref().unwrap_or(MACHINE_LOCAL),
@@ -476,43 +510,39 @@ fn draw_footer(
         T::TEXT
     };
     let mut spans = vec![
-        T::span_styled(" + ", Some(T::GREEN), None, true),
+        Span::raw(" "),
         T::span_styled(
-            T::truncate(&label_txt, tw.saturating_sub(pill_w + 5).max(4)),
+            format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
+            Some(T::GREEN),
+            None,
+            true,
+        ),
+        T::span_styled(
+            T::truncate(&label_txt, tw.saturating_sub(pill_w + 6).max(4)),
             Some(label_fg),
             None,
             ctrl.hover.search_footer_create,
         ),
     ];
     let left_w = T::spans_width(&spans);
-    hit_map.search_footer_create = Some(Rect::new(
-        area.x,
-        area.y,
-        (left_w as u16).min(area.width),
-        1,
-    ));
+    hit_map.search_footer_create = Some(Rect::new(x, area.y, (left_w as u16).min(w), 1));
 
-    let gap = tw.saturating_sub(left_w + pill_w + 1);
+    let gap = tw.saturating_sub(left_w + pill_w);
     if gap > 0 {
         spans.push(Span::raw(" ".repeat(gap)));
     }
-    let pill_x = area.x + T::spans_width(&spans) as u16;
+    let pill_x = x + T::spans_width(&spans) as u16;
     spans.extend(pill);
-    T::render_spans(buf, area.x, area.y, area.width, spans, None);
-    if pill_x < area.right() {
+    T::render_spans(buf, x, area.y, w, spans, None);
+    if pill_x < x + w {
         hit_map.search_host_pills.push(Hit {
-            rect: Rect::new(
-                pill_x,
-                area.y,
-                (pill_w as u16).min(area.right() - pill_x),
-                1,
-            ),
+            rect: Rect::new(pill_x, area.y, (pill_w as u16).min((x + w) - pill_x), 1),
             target: (),
         });
     }
 }
 
-/// Render the compact single-column `Alt+K` Session Switcher float (no side Peek pane).
+/// Render the compact single-column `Alt+K` Session Switcher float using Hub's 3-row rounded cards.
 pub(super) fn render_search_pane(
     buf: &mut Buffer,
     area: Rect,
@@ -524,7 +554,7 @@ pub(super) fn render_search_pane(
     let body = area.inner(Margin::new(1, 1));
     hit_map.search_box = body;
 
-    // Build visual lines: machine headers + 1-row session/pane/empty-host items + optional inline create row.
+    // Build visual lines: machine headers + Hub rounded session/pane/empty-host/create cards.
     let mut lines: Vec<VisualLine<'_>> = Vec::with_capacity(search.results.len() + 4);
     let mut last_host: Option<&str> = None;
     let mut sel_line_idx: Option<usize> = None;
@@ -551,50 +581,44 @@ pub(super) fn render_search_pane(
         lines.push(VisualLine::Item { abs_idx: idx, item });
     }
 
-    let show_footer = body.height >= 6;
+    let input_h: u16 = if body.height >= 10 { 3 } else { 1 };
+    let show_footer = body.height >= input_h + 5;
     let footer_rows: u16 = if show_footer { 2 } else { 0 };
-    let input_rows: u16 = if body.height >= 2 { 2 } else { 1 };
-    let list_y = body.y + input_rows;
-    let list_h = body.height.saturating_sub(input_rows + footer_rows) as usize;
+    let list_y = body.y + input_h;
+    let list_h = body.height.saturating_sub(input_h + footer_rows) as usize;
+    let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
-    let (scroll, max_scroll) = clamp_grouped_scroll(
+    let line_height = |l: &VisualLine<'_>| match l {
+        VisualLine::HostHeader { .. } => 1,
+        VisualLine::Item { .. } => card_h,
+    };
+    let vp = layout_grouped_lines(
         &lines,
         list_h,
         search.scroll,
         search.reveal_selection,
         sel_line_idx,
+        line_height,
         |l| matches!(l, VisualLine::HostHeader { .. }),
     );
-    hit_map.search_max_scroll = max_scroll;
-    hit_map.search_page_step = list_h.saturating_sub(1).max(1);
+    hit_map.search_max_scroll = vp.max_scroll;
+    hit_map.search_page_step = vp.visible_items.max(1);
 
-    // Top glass border: `ICON_SEARCH sessions` on left, `N/M` + clickable `👻 K` + scroll arrows on right.
+    // Top glass border: `ICON_SEARCH sessions` on left, clickable `👻 K` + scroll arrows on right.
     let left_hdr = vec![
         T::span_styled(T::ICON_SEARCH, Some(T::CYAN), None, true),
-        T::span_styled("sessions", Some(T::CYAN), None, true),
+        T::span_styled(
+            format!("{}sessions", T::icon_gap(T::ICON_SEARCH)),
+            Some(T::CYAN),
+            None,
+            true,
+        ),
     ];
     let mut right_hdr = Vec::new();
-    let count_txt = if search.results.is_empty() {
-        "0".to_owned()
-    } else {
-        format!("{}/{}", search.sel_idx + 1, search.results.len())
-    };
-    right_hdr.push(T::span_fg(
-        count_txt,
-        if search.results.is_empty() {
-            T::OV0
-        } else {
-            T::SUB0
-        },
-    ));
-
     let tucked = tucked_hidden_total(&ctrl.snapshot);
     let show_hidden = ctrl.snapshot.show_hidden;
-    let mut ghost_offset_from_right_start = 0usize;
     let mut ghost_w = 0usize;
     if tucked > 0 || show_hidden {
-        right_hdr.push(Span::raw(" "));
-        ghost_offset_from_right_start = T::spans_width(&right_hdr);
         let (col, bold) = if show_hidden {
             (T::CYAN, true)
         } else {
@@ -609,32 +633,29 @@ pub(super) fn render_search_pane(
         ghost_w = T::display_width(ghost.content.as_ref());
         right_hdr.push(ghost);
     }
-    let scroll_hint = scroll_indicator_spans(scroll > 0, scroll < max_scroll, true);
+    let scroll_hint = scroll_indicator_spans(vp.scroll > 0, vp.visible_end < lines.len(), true);
     if !scroll_hint.is_empty() {
-        right_hdr.push(Span::raw(" "));
+        if !right_hdr.is_empty() {
+            right_hdr.push(Span::raw(" "));
+        }
         right_hdr.extend(scroll_hint);
     }
     if ghost_w > 0
         && let Some(rx) =
             T::frame_header_right_x(area, T::spans_width(&left_hdr), T::spans_width(&right_hdr))
     {
-        hit_map.hidden_toggle = Some(Rect::new(
-            rx + ghost_offset_from_right_start as u16,
-            area.y,
-            ghost_w as u16,
-            1,
-        ));
+        hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
     }
 
     T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);
 
     if body.is_empty() {
-        return (scroll, None);
+        return (vp.scroll, None);
     }
 
     let cursor_xy = render_compact_input_bar(
         buf,
-        Rect::new(body.x, body.y, body.width, 1),
+        Rect::new(body.x, body.y, body.width, input_h),
         &search.input,
         SEARCH_PLACEHOLDER,
         ctrl.hover.search_clear,
@@ -660,8 +681,10 @@ pub(super) fn render_search_pane(
             );
         } else {
             let query = search.input.value();
-            for (vi, line) in lines.iter().skip(scroll).take(list_h).enumerate() {
-                let row_rect = Rect::new(body.x, list_y + vi as u16, body.width, 1);
+            let mut y = list_y;
+            for line in &lines[vp.scroll..vp.visible_end] {
+                let h = line_height(line) as u16;
+                let row_rect = Rect::new(body.x, y, body.width, h);
                 match line {
                     VisualLine::HostHeader { machine_key, label } => {
                         draw_host_header(buf, row_rect, machine_key, label, query, view);
@@ -678,20 +701,25 @@ pub(super) fn render_search_pane(
                         );
                     }
                 }
+                y += h;
             }
         }
     }
 
     if show_footer {
         let div_y = body.bottom() - 2;
-        T::render_spans(
-            buf,
-            body.x,
-            div_y,
-            body.width,
-            vec![T::span_fg("─".repeat(body.width as usize), T::DIVIDER)],
-            None,
-        );
+        let div_x = body.x + 1;
+        let div_w = body.width.saturating_sub(2);
+        if div_w > 0 {
+            T::render_spans(
+                buf,
+                div_x,
+                div_y,
+                div_w,
+                vec![T::span_fg("─".repeat(div_w as usize), T::DIVIDER)],
+                None,
+            );
+        }
         draw_footer(
             buf,
             Rect::new(body.x, body.bottom() - 1, body.width, 1),
@@ -701,5 +729,5 @@ pub(super) fn render_search_pane(
         );
     }
 
-    (scroll, cursor_xy)
+    (vp.scroll, cursor_xy)
 }

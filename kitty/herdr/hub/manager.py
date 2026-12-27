@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 _HUB_WIDTH_PCT = 80
 _HUB_HEIGHT_PCT = 65
 _PALETTE_WIDTH = 66
-_PALETTE_HEIGHT = 22
+_PALETTE_HEIGHT = 26
 _GLASS_FLOAT_CHROME = (
     "opacity=0.95 border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"

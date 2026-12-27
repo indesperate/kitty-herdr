@@ -97,14 +97,17 @@ pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
-// 14. Hidden / Daemon session Ghost icon (U+1000A8) & Search magnifying glass (U+1000A9).
+// 14. Hidden / Daemon session Ghost icon (U+1000A8), Search magnifying glass (U+1000A9),
+//     and Unseen attention Eye icon (U+1000AA).
 pub const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
 pub const VG_SEARCH: char = '\u{1000A9}';
 pub const ICON_SEARCH: &str = "\u{1000A9} ";
+pub const VG_EYE: char = '\u{1000AA}';
+pub const ICON_UNSEEN: &str = "\u{1000AA} ";
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_SEARCH as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_EYE as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -704,6 +707,15 @@ pub fn vg_ui_glyph_registrations() -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M3 11a8 8 0 1 0 16 0a8 8 0 1 0-16 0|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M21 21l-4.3-4.3",
     );
 
+    // 16. Unseen attention Eye icon (U+1000AA, Lucide 24x24 mapped to vb=0,0,100,145).
+    push_vg(
+        &mut out,
+        VG_EYE as u32,
+        ICON_VB,
+        "contain",
+        "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+    );
+
     out
 }
 
@@ -743,16 +755,26 @@ mod tests {
                 dot_layers.iter().all(|l| l.starts_with("fill=nonzero,fg@")),
                 "dots frame {i} must use filled fg@alpha layers: {dots}"
             );
-            assert!(!dots.contains(';'), "dots frame {i} contains ';' in vg payload");
+            assert!(
+                !dots.contains(';'),
+                "dots frame {i} contains ';' in vg payload"
+            );
 
             let orb = spinner_vg_layers(i, true);
             let orb_layers: Vec<&str> = orb.split('|').collect();
-            assert_eq!(orb_layers.len(), 3, "orbital frame {i} must have 3 stroke arcs");
+            assert_eq!(
+                orb_layers.len(),
+                3,
+                "orbital frame {i} must have 3 stroke arcs"
+            );
             assert!(
                 orb_layers.iter().all(|l| l.starts_with("stroke=")),
                 "orbital frame {i} must use stroke layers: {orb}"
             );
-            assert!(!orb.contains(';'), "orbital frame {i} contains ';' in vg payload");
+            assert!(
+                !orb.contains(';'),
+                "orbital frame {i} contains ';' in vg payload"
+            );
         }
         // Adjacent frames must animate (differ in opacity/radius).
         assert_ne!(spinner_vg_layers(0, false), spinner_vg_layers(4, false));

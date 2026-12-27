@@ -1,8 +1,9 @@
 use super::{
     FrameView,
+    card::draw_rounded_card,
     chrome::scroll_indicator_spans,
     format_elapsed,
-    palette::{clamp_grouped_scroll, render_compact_input_bar},
+    palette::{layout_grouped_lines, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
 use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
@@ -35,7 +36,7 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
     };
     let col = kind.color();
     let spans = vec![
-        Span::raw(" "),
+        Span::raw("  "),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(&icon)),
             Some(col),
@@ -59,10 +60,10 @@ fn draw_activity_row(
     let ctrl = view.ctrl;
     let e = &item.entry;
     let st = e.state.as_str();
-    let tw = area.width as usize;
+    let cw = area.width.saturating_sub(2) as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
-    // Right side first: `%` + unseen `●` + elapsed time.
+    // Right side first: `%` + unseen eye icon + elapsed time.
     let mut right: Vec<Span<'static>> = Vec::new();
     if st == "working"
         && let Some(pct) = e.progress
@@ -76,7 +77,7 @@ fn draw_activity_row(
     }
     if e.is_unseen_attention() {
         right.push(T::span_styled(
-            " ●",
+            format!(" {}", T::ICON_UNSEEN),
             Some(T::pulse_color(st, ctrl.anim_frame)),
             Some(bg),
             true,
@@ -158,7 +159,7 @@ fn draw_activity_row(
         ""
     };
     let used = T::spans_width(&left);
-    let msg_budget = tw.saturating_sub(used + sess_w + right_w + 2);
+    let msg_budget = cw.saturating_sub(used + sess_w + right_w + 2);
     if !body_raw.is_empty() && msg_budget >= 4 {
         let msg_fg = match st {
             "error" => T::RED,
@@ -171,23 +172,18 @@ fn draw_activity_row(
     }
     drop(engine);
 
-    if tw.saturating_sub(T::spans_width(&left) + right_w) >= sess_w {
+    if cw.saturating_sub(T::spans_width(&left) + right_w) >= sess_w {
         left.extend(sess_spans);
     }
 
-    let gap = tw.saturating_sub(T::spans_width(&left) + right_w);
-    if gap > 0 {
-        left.push(T::span_styled(" ".repeat(gap), None, Some(bg), false));
-    }
-    left.extend(right);
-    T::render_spans(buf, area.x, area.y, area.width, left, Some(bg));
+    draw_rounded_card(buf, area, left, right, bg);
     hit_map.activity_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
     });
 }
 
-/// Render the compact single-column `Alt+.` Activity float (identical geometry to `Alt+K` Session).
+/// Render the compact single-column `Alt+.` Activity float using Hub's 3-row rounded cards.
 pub(super) fn render_activity_pane(
     buf: &mut Buffer,
     area: Rect,
@@ -214,38 +210,49 @@ pub(super) fn render_activity_pane(
         lines.push(ActivityLine::Item { abs_idx: idx, item });
     }
 
-    let input_rows: u16 = if body.height >= 2 { 2 } else { 1 };
-    let list_y = body.y + input_rows;
-    let list_h = body.height.saturating_sub(input_rows) as usize;
+    let input_h: u16 = if body.height >= 10 { 3 } else { 1 };
+    let list_y = body.y + input_h;
+    let list_h = body.height.saturating_sub(input_h) as usize;
+    let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
-    let (scroll, max_scroll) = clamp_grouped_scroll(
+    let line_height = |l: &ActivityLine<'_>| match l {
+        ActivityLine::SectionHeader(_) => 1,
+        ActivityLine::Item { .. } => card_h,
+    };
+    let vp = layout_grouped_lines(
         &lines,
         list_h,
         activity.scroll,
         activity.reveal_selection,
         sel_line_idx,
+        line_height,
         |l| matches!(l, ActivityLine::SectionHeader(_)),
     );
-    hit_map.activity_max_scroll = max_scroll;
-    hit_map.activity_page_step = list_h.saturating_sub(1).max(1);
+    hit_map.activity_max_scroll = vp.max_scroll;
+    hit_map.activity_page_step = vp.visible_items.max(1);
 
     // Top glass border: `ICON_INBOX activity` left; compact status counts or `✓ quiet` right.
     let left_hdr = vec![
         T::span_styled(T::ICON_INBOX, Some(T::CYAN), None, true),
-        T::span_styled("activity", Some(T::CYAN), None, true),
+        T::span_styled(
+            format!("{}activity", T::icon_gap(T::ICON_INBOX)),
+            Some(T::CYAN),
+            None,
+            true,
+        ),
     ];
     let refs: Vec<&_> = activity.items.iter().map(|it| &it.entry).collect();
     let counts = counts_from_primary(&refs);
     let mut right_hdr = counts.spans(ctrl.anim_frame, None, false);
     if right_hdr.is_empty() {
         right_hdr.push(T::span_styled(
-            format!("{}quiet", T::ICON_CHECK),
+            format!("{}{}quiet", T::ICON_CHECK, T::icon_gap(T::ICON_CHECK)),
             Some(T::GREEN),
             None,
             false,
         ));
     }
-    let scroll_hint = scroll_indicator_spans(scroll > 0, scroll < max_scroll, true);
+    let scroll_hint = scroll_indicator_spans(vp.scroll > 0, vp.visible_end < lines.len(), true);
     if !scroll_hint.is_empty() {
         right_hdr.push(Span::raw(" "));
         right_hdr.extend(scroll_hint);
@@ -254,12 +261,12 @@ pub(super) fn render_activity_pane(
     T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);
 
     if body.is_empty() {
-        return (scroll, None);
+        return (vp.scroll, None);
     }
 
     let cursor_xy = render_compact_input_bar(
         buf,
-        Rect::new(body.x, body.y, body.width, 1),
+        Rect::new(body.x, body.y, body.width, input_h),
         &activity.input,
         ACTIVITY_PLACEHOLDER,
         ctrl.hover.activity_clear,
@@ -270,15 +277,28 @@ pub(super) fn render_activity_pane(
         if lines.is_empty() {
             let cy = list_y + (list_h as u16) / 3;
             let title = vec![
-                T::span_styled(T::ICON_CHECK, Some(T::GREEN), None, true),
-                T::span_styled("All quiet", Some(T::GREEN), None, true),
+                T::span_styled(
+                    format!("{}{}", T::ICON_CHECK, T::icon_gap(T::ICON_CHECK)),
+                    Some(T::GREEN),
+                    Some(T::TILE_BG),
+                    true,
+                ),
+                T::span_styled("All quiet", Some(T::GREEN), Some(T::TILE_BG), true),
             ];
-            let pad1 = (body.width as usize).saturating_sub(T::spans_width(&title)) / 2;
-            let mut l1 = vec![Span::raw(" ".repeat(pad1))];
+            let card_rect = Rect::new(body.x, cy, body.width, card_h as u16);
+            let inner_w = body.width.saturating_sub(2) as usize;
+            let pad1 = inner_w.saturating_sub(T::spans_width(&title)) / 2;
+            let mut l1 = vec![T::span_styled(
+                " ".repeat(pad1),
+                None,
+                Some(T::TILE_BG),
+                false,
+            )];
             l1.extend(title);
-            T::render_spans(buf, body.x, cy, body.width, l1, None);
+            draw_rounded_card(buf, card_rect, l1, Vec::new(), T::TILE_BG);
 
-            if cy + 1 < body.bottom() {
+            let sub_y = cy + card_h as u16;
+            if sub_y < body.bottom() {
                 let sub = if activity.input.value().trim().is_empty() {
                     "No active agents or alerts.".to_owned()
                 } else {
@@ -289,7 +309,7 @@ pub(super) fn render_activity_pane(
                 T::render_spans(
                     buf,
                     body.x,
-                    cy + 1,
+                    sub_y,
                     body.width,
                     vec![Span::raw(" ".repeat(pad2)), T::span_fg(trunc, T::OV1)],
                     None,
@@ -297,8 +317,10 @@ pub(super) fn render_activity_pane(
             }
         } else {
             let query = activity.input.value();
-            for (vi, line) in lines.iter().skip(scroll).take(list_h).enumerate() {
-                let row_rect = Rect::new(body.x, list_y + vi as u16, body.width, 1);
+            let mut y = list_y;
+            for line in &lines[vp.scroll..vp.visible_end] {
+                let h = line_height(line) as u16;
+                let row_rect = Rect::new(body.x, y, body.width, h);
                 match line {
                     ActivityLine::SectionHeader(kind) => {
                         draw_section_header(buf, row_rect, *kind, ctrl.anim_frame);
@@ -315,9 +337,10 @@ pub(super) fn render_activity_pane(
                         );
                     }
                 }
+                y += h;
             }
         }
     }
 
-    (scroll, cursor_xy)
+    (vp.scroll, cursor_xy)
 }

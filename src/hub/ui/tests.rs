@@ -138,29 +138,32 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         "expected 12s sub-agent elapsed in:\n{text}"
     );
 
-    let mut found_green_unseen_dot = false;
+    let eye_sym = T::VG_EYE.to_string();
+    let mut found_green_unseen_eye = false;
     for y in 1..area.height - 2 {
         for x in layout.hit_map.left.right() + 1..area.width - 1 {
             let cell = &buf[(x, y)];
-            if cell.symbol() == "●" && cell.fg == T::GREEN && cell.modifier.contains(Modifier::BOLD)
+            if cell.symbol() == eye_sym
+                && cell.fg == T::GREEN
+                && cell.modifier.contains(Modifier::BOLD)
             {
-                found_green_unseen_dot = true;
+                found_green_unseen_eye = true;
             }
         }
     }
     assert!(
-        found_green_unseen_dot,
-        "expected bold green unseen dot in detail pane:\n{text}"
+        found_green_unseen_eye,
+        "expected bold green unseen eye icon in detail pane:\n{text}"
     );
 
-    // 2. Activity float renders 1h (error) and 3m (done) elapsed + unseen indicators.
+    // 2. Activity float renders 1h (error) and 3m (done) elapsed + unseen eye icons.
     let mut act = HubController::new(HUB_VIEW_ACTIVITY);
     act.apply_snapshot(SnapshotMessage {
         snapshot,
         shown: true,
         view: Some(HUB_VIEW_ACTIVITY.into()),
     });
-    let act_area = Rect::new(0, 0, 66, 22);
+    let act_area = Rect::new(0, 0, 66, 26);
     let mut act_buf = Buffer::empty(act_area);
     let _ = render_frame_at(&mut act_buf, act_area, &act, now_ms, Instant::now());
     let act_text = buf_text(&act_buf, act_area);
@@ -171,6 +174,10 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
     assert!(
         act_text.contains("3m"),
         "expected 3m in activity:\n{act_text}"
+    );
+    assert!(
+        act_text.contains(T::VG_EYE),
+        "expected unseen eye icon in activity:\n{act_text}"
     );
 
     // Narrow viewport degrades gracefully without panicking.
@@ -259,8 +266,8 @@ fn idle_entry_suppresses_elapsed_and_unseen_dot() {
         .find(|l| l.contains("idle"))
         .expect("detail pane renders idle status chip");
     assert!(
-        !idle_line.contains('●'),
-        "idle status line must not show unseen dot:\n{idle_line}"
+        !idle_line.contains(T::VG_EYE) && !idle_line.contains('●'),
+        "idle status line must not show unseen indicator:\n{idle_line}"
     );
 }
 
@@ -1719,11 +1726,12 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     assert!(layout.hit_map.search_footer_create.is_some());
     assert!(!layout.hit_map.search_host_pills.is_empty());
 
-    let text = buf_text(&buf, area);
+    let top_row = buf_text(&buf, Rect::new(0, 0, area.width, 1));
     assert!(
-        text.contains("sessions"),
-        "header missing sessions:\n{text}"
+        top_row.contains("sessions") && !top_row.contains("1/2"),
+        "sessions top border should omit idx/total counter:\n{top_row}"
     );
+    let text = buf_text(&buf, area);
     assert!(
         text.contains("local") && !text.contains("· current"),
         "machine headers must not render '· current':\n{text}"
@@ -1779,16 +1787,27 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     let layout_match = render_frame_at(&mut buf_match, area, &ctrl, now_ms, Instant::now());
     let row_rect = layout_match.hit_map.search_rows[0].rect;
     assert_eq!(
-        row_rect.height, 1,
-        "compact session rows must be 1-row dense"
+        row_rect.height, 3,
+        "session cards must use Hub's 3-row rounded glass-rim cards"
     );
+    assert_eq!(
+        buf_match[(row_rect.x + 1, row_rect.y)].symbol(),
+        T::VG_CAP_TL.to_string(),
+        "top row of session card must render inset VG_CAP_TL glass rim"
+    );
+    assert_eq!(
+        buf_match[(row_rect.x + 1, row_rect.y + 2)].symbol(),
+        T::VG_CAP_BL.to_string(),
+        "bottom row of session card must render inset VG_CAP_BL shadow cap"
+    );
+    let mid_y = row_rect.y + 1;
     let has_cyan_bold = (row_rect.x..row_rect.right()).any(|x| {
-        let cell = &buf_match[(x, row_rect.y)];
+        let cell = &buf_match[(x, mid_y)];
         cell.fg == T::CYAN && cell.modifier.contains(Modifier::BOLD) && cell.symbol() == "a"
     });
     assert!(
         has_cyan_bold,
-        "matched char 'a' must highlight in bold CYAN"
+        "matched char 'a' must highlight in bold CYAN on middle card row"
     );
     let bar_match = buf_text(&buf_match, Rect::new(0, area.height - 1, area.width, 1));
     assert!(
@@ -1800,7 +1819,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
 #[test]
 fn activity_float_renders_status_groups_icons_and_empty_state() {
     let now_ms = 2_000_000_000u64;
-    let area = Rect::new(0, 0, 66, 22);
+    let area = Rect::new(0, 0, 66, 26);
     let mut ctrl = HubController::new(HUB_VIEW_ACTIVITY);
     ctrl.apply_snapshot(SnapshotMessage {
         snapshot: StatusSnapshot {
@@ -1846,6 +1865,23 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     assert_eq!(layout.inspected_window_id, None);
     assert!(layout.cursor_xy.is_some());
     assert_eq!(layout.hit_map.activity_rows.len(), 2);
+    let act_card = layout.hit_map.activity_rows[0].rect;
+    assert_eq!(
+        act_card.height, 3,
+        "activity items must use Hub's 3-row rounded glass-rim cards"
+    );
+    assert_eq!(
+        buf[(act_card.x + 1, act_card.y)].symbol(),
+        T::VG_CAP_TL.to_string()
+    );
+    assert_eq!(
+        buf[(act_card.x + 1, act_card.y + 1)].symbol(),
+        T::VG_GUTTER_BAR.to_string()
+    );
+    assert_eq!(
+        buf[(act_card.x + 1, act_card.y + 2)].symbol(),
+        T::VG_CAP_BL.to_string()
+    );
 
     let text = buf_text(&buf, area);
     assert!(text.contains("activity"), "missing activity title:\n{text}");
@@ -1980,11 +2016,12 @@ fn full_hub_session_card_shows_progress_donut_and_create_pill_inherits_row_bg() 
         .find(|h| h.target.starts_with("create:"))
         .expect("inline create row rendered")
         .rect;
+    let create_mid_y = create_row.y + create_row.height / 2;
     let pill = s_layout
         .hit_map
         .search_host_pills
         .iter()
-        .find(|h| h.rect.y == create_row.y)
+        .find(|h| h.rect.y == create_mid_y)
         .expect("inline create target-host pill rendered")
         .rect;
     let expected_row_bg = T::blend(T::GREEN, 0.22);
@@ -2032,7 +2069,7 @@ fn session_switcher_renders_new_session_row_under_empty_connected_machine() {
         text.contains("remote") && text.contains("new session"),
         "empty machine new session row missing:\n{text}"
     );
-    // Selected `new:` row under empty local renders CYAN col-0 gutter bar and hides ctrl+o / tab host.
+    // Selected `new:` card under empty local renders 3-row Hub rounded caps + inset CYAN gutter bar.
     let local_new = layout
         .hit_map
         .search_rows
@@ -2040,11 +2077,20 @@ fn session_switcher_renders_new_session_row_under_empty_connected_machine() {
         .find(|h| h.target == "new:")
         .expect("expected new: hitbox")
         .rect;
+    assert_eq!(local_new.height, 3);
     assert_eq!(
-        buf[(local_new.x, local_new.y)].symbol(),
+        buf[(local_new.x + 1, local_new.y)].symbol(),
+        T::VG_CAP_TL.to_string()
+    );
+    assert_eq!(
+        buf[(local_new.x + 1, local_new.y + 1)].symbol(),
         T::VG_GUTTER_BAR.to_string()
     );
-    assert_eq!(buf[(local_new.x, local_new.y)].fg, T::CYAN);
+    assert_eq!(buf[(local_new.x + 1, local_new.y + 1)].fg, T::CYAN);
+    assert_eq!(
+        buf[(local_new.x + 1, local_new.y + 2)].symbol(),
+        T::VG_CAP_BL.to_string()
+    );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
     assert!(
         !bar.contains("ctrl+o") && !bar.contains("tab") && bar.contains("alt+n"),

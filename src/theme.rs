@@ -124,7 +124,7 @@ fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000A9
+        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000AA
     ) || crate::icons::is_vg_icon_cp(c)
 }
 
@@ -1734,10 +1734,12 @@ mod tests {
                 && is_vg_wide_icon(VG_DETACHED)
                 && is_vg_wide_icon(VG_GHOST)
                 && is_vg_wide_icon(VG_SEARCH)
+                && is_vg_wide_icon(VG_EYE)
         );
         assert_eq!(icon_gap(ICON_ATTACHED), " ");
         assert_eq!(icon_gap(ICON_DETACHED), " ");
         assert_eq!(icon_gap(ICON_GHOST), " ");
         assert_eq!(icon_gap(ICON_SEARCH), " ");
+        assert_eq!(icon_gap(ICON_UNSEEN), " ");
     }
 }

@@ -447,9 +447,9 @@ fn push_sub_agent_rows(
         if !pct_v.is_empty() {
             segs.push(T::span_styled(pct_v, Some(sgc), Some(card_bg), false));
         }
-        if sub.is_unseen_attention() && T::spans_width(&segs) + 2 <= ctx.width.saturating_sub(1) {
+        if sub.is_unseen_attention() && T::spans_width(&segs) + 3 <= ctx.width.saturating_sub(1) {
             segs.push(T::span_styled(
-                " ●",
+                format!(" {}", T::ICON_UNSEEN),
                 Some(T::pulse_color(&sub.state, ctrl.anim_frame)),
                 Some(card_bg),
                 true,
@@ -533,7 +533,7 @@ fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView 
     let mut right_meta: Vec<Span<'static>> = Vec::new();
     if unseen {
         right_meta.push(T::span_styled(
-            "●",
+            T::ICON_UNSEEN,
             Some(T::pulse_color(&e.state, ctrl.anim_frame)),
             Some(card_bg),
             true,

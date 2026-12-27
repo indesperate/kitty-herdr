@@ -4,37 +4,37 @@
 
 | Shortcut | CLI View | Float Spec | Purpose |
 |---|---|---|---|
-| `Alt+K` | `--view search` | `size=66x22 anchor=center` | Compact **Session Switcher** — fuzzy jump, inline `host:name` session creation, hidden toggle, and `Ctrl+O` interactive Peek |
-| `Alt+.` | `--view activity` | `size=66x22 anchor=center` | Compact **Activity** — status-grouped alerts (`Error → Blocked → Working → Done`) across all machines with live fuzzy filter and `Ctrl+O` Peek |
+| `Alt+K` | `--view search` | `size=66x26 anchor=center` | Compact **Session Switcher** — fuzzy jump, inline `host:name` session creation, hidden toggle, and `Ctrl+O` interactive Peek |
+| `Alt+.` | `--view activity` | `size=66x26 anchor=center` | Compact **Activity** — status-grouped alerts (`Error → Blocked → Working → Done`) across all machines with live fuzzy filter and `Ctrl+O` Peek |
 | `Ctrl+.` | `--view sessions` (default) | `size=80%x65% anchor=center` | Full 3-pane **Sessions Hub** — Host Bar tabs, full-height Sessions cards, proportional 2D split-layout Panes tiles, and live scrollable Peek |
 
 All three surfaces share live view-switching (pressing another surface's shortcut resizes and swaps the float in place; pressing the active surface's shortcut closes it), silent `Ctrl+N`/`Ctrl+P` navigation, and zero live preview polling while in compact floats (`HubAction::Inspect { window_id: None }`).
 
 ## 1. Compact Session Switcher (`Alt+K`)
 
-Single-column glass frame (`66×22`) with no side Peek split and no destructive delete actions:
+Single-column glass frame (`66×26`) using the same 3-row rounded glass-rim cards (`draw_rounded_card`) as the Sessions Hub, with no side Peek split and no destructive delete actions:
 
-- **Top border**: `ICON_SEARCH sessions` on the left; `idx/total` counter and clickable `👻 N` hidden-daemon indicator on the right (plus `↑`/`↓` scroll hints when overflowing).
-- **Input bar**: 1-row `SURFACE0` filter box (`filter or create (host:name)…`) with clickable `×` clear button.
-- **Machine-grouped 1-row list**: Groups results by machine (`local`, then connected remote hosts), displaying attached/detached/ghost icons, a rounded `current` pill on the active session, color + status icon only (Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, `ICON_CHECK` on `done`), and full-color `ICON_PROG_*` icons on deep-pane match rows. Any connected machine with `0` visible sessions still appears under its host header with a selectable `+ new session` row (`Enter` or click creates and opens a new session on that machine).
+- **Top border**: `ICON_SEARCH sessions` on the left; clickable `👻 N` hidden-daemon indicator (when hidden sessions exist) and `↑`/`↓` scroll hints (when overflowing) on the right.
+- **Input card**: 3-row rounded `SURFACE0` filter card (`filter or create (host:name)…`, inset 1 cell horizontally) with glowing cyan gutter rail and clickable `×` clear button.
+- **Machine-grouped Hub cards**: Groups results by machine (`local`, then connected remote hosts), rendering each item as a 3-row rounded glass-rim card with attached/detached/ghost icons, a rounded `current` pill on the active session, color + status icon only (Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, `ICON_CHECK` on `done`), and full-color `ICON_PROG_*` icons on deep-pane match cards. Any connected machine with `0` visible sessions still appears under its host header with a selectable `+ new session` card (`Enter` or click creates and opens a new session on that machine).
 - **Inline + Host Pill Create-by-Typing**:
-  - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` row with a clickable target-host pill defaulting to the current OS window's machine (`Tab` or clicking the pill cycles connected machines; auto-selected when 0 existing matches).
+  - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` card with a clickable target-host pill defaulting to the current OS window's machine (`Tab` or clicking the pill cycles connected machines; auto-selected when 0 existing matches).
   - Typing explicit `host:name` (e.g. `remote:gpu-run` or `local:scratch`) locks the target-host pill to that machine.
-  - Pressing `Enter` on a create row (or `Alt+N` / clicking the footer `+ new random session` row) emits `HubAction::Create { session, open: true }`, closing the float and immediately creating + opening the new session.
+  - Pressing `Enter` on a create card (or `Alt+N` / clicking the footer `+ new random session` row) emits `HubAction::Create { session, open: true }`, closing the float and immediately creating + opening the new session.
 - **Hidden (`👻`) Daemon Sessions**:
   - On empty query, detached hidden sessions stay tucked unless `show_hidden` is toggled on (`Alt+H` or clicking `👻 N`).
   - On non-empty query, positive tokens match hidden sessions immediately so you can jump to or `Ctrl+O` peek background services without toggling `Alt+H` first.
-- **Bottom action bar**: Minimal `[ctrl+o peek]` (or `[tab host]` when an unlocked create row is focused), `[alt+n new]`, and right-aligned `[alt+h hidden]` (no `↵ jump`, `esc`, `Ctrl+N`/`Ctrl+P`, or delete hints).
+- **Bottom action bar**: Minimal `[ctrl+o peek]` (or `[tab host]` when an unlocked create card is focused), `[alt+n new]`, and right-aligned `[alt+h hidden]` (no `↵ jump`, `esc`, `Ctrl+N`/`Ctrl+P`, or delete hints).
 
 ## 2. Compact Activity Float (`Alt+.`)
 
-Identical `66×22` single-column glass frame with no side Peek split and no delete actions:
+Identical `66×26` single-column glass frame using Hub's 3-row rounded glass-rim cards, with no side Peek split and no delete actions:
 
 - **Top border**: `ICON_INBOX activity` on the left; compact global status counts (or `✓ quiet` in green) on the right.
-- **Input bar**: 1-row `SURFACE0` filter box (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
+- **Input card**: 3-row rounded `SURFACE0` filter card (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_CHECK`, unseen first).
-- **Dense 1-row items**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session name (`session` only; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned `%` + unseen `●` + elapsed time.
-- **Empty state**: Centered `✓ All quiet` message.
+- **Hub rounded activity cards**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session name (`session` only; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned `%` + unseen eye icon (`ICON_UNSEEN`) + elapsed time.
+- **Empty state**: Centered rounded `✓ All quiet` card.
 - **Bottom action bar**: Fixed 1-row bar displaying only `[ctrl+o peek]` when an item is selected.
 
 ## 3. Multi-Token Field-Scoped Fuzzy Matching

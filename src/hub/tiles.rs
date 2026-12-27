@@ -286,20 +286,16 @@ fn draw_tile(
             let (glyph, gcol) =
                 T::state_glyph_with_progress(&tile.entry.state, tile.entry.progress, frame);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
-            let unseen_dot = tile.entry.is_unseen_attention();
+            let unseen_eye = tile.entry.is_unseen_attention();
+            let show_compact_eye = !show_word && unseen_eye && tw >= 22;
             let badge_txt = if show_word {
                 let word = match tile.entry.progress {
                     Some(p) if tile.entry.state == "working" => format!("{p}%"),
                     _ => tile.entry.state.clone(),
                 };
-                let tail_word = if unseen_dot {
-                    format!("{word} ● ")
-                } else {
-                    format!("{word} ")
-                };
-                format!(" {}", T::icon_text(&glyph, &tail_word))
-            } else if unseen_dot && tw >= 20 {
-                format!(" {}", T::icon_text(&glyph, "● "))
+                format!(" {}", T::icon_text(&glyph, &format!("{word} ")))
+            } else if show_compact_eye {
+                format!(" {glyph} ")
             } else {
                 format!(" {glyph}")
             };
@@ -309,6 +305,14 @@ fn draw_tile(
                 Some(bg),
                 tile.entry.state != "working",
             )];
+            if (show_word && unseen_eye) || show_compact_eye {
+                v.push(T::span_styled(
+                    T::ICON_UNSEEN,
+                    Some(T::pulse_color(&tile.entry.state, frame)),
+                    Some(bg),
+                    true,
+                ));
+            }
             if !include_close_slot {
                 v.push(T::span_styled(" ", None, Some(bg), false));
             }
