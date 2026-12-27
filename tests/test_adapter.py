@@ -180,19 +180,19 @@ class PasteTests(unittest.TestCase):
             )
         )
         spec_mid = compute_transfer_float_spec(mid_win)
-        self.assertIn("size=46x3", spec_mid)
+        self.assertIn("size=48x4", spec_mid)
         self.assertIn("anchor=top-left", spec_mid)
         self.assertIn("offset=10,6", spec_mid)
         self.assertIn("focusable=no", spec_mid)
 
-        # Near bottom row (y=22 on 24-row screen) -> flips cleanly above cursor (y=19).
+        # Near bottom row (y=22 on 24-row screen) -> flips cleanly above cursor (y=18).
         bot_win = SimpleNamespace(
             screen=SimpleNamespace(
                 columns=100, lines=24, cursor=SimpleNamespace(x=80, y=22)
             )
         )
         spec_bot = compute_transfer_float_spec(bot_win)
-        self.assertIn("offset=54,19", spec_bot)
+        self.assertIn("offset=52,18", spec_bot)
 
         # Narrow pane clamps width cleanly.
         narrow_win = SimpleNamespace(
@@ -201,7 +201,7 @@ class PasteTests(unittest.TestCase):
             )
         )
         spec_narrow = compute_transfer_float_spec(narrow_win)
-        self.assertIn("size=28x3", spec_narrow)
+        self.assertIn("size=28x4", spec_narrow)
         self.assertIn("offset=2,3", spec_narrow)
 
     def test_small_and_clipboard_transfers_stay_quiet_while_large_files_open_float_and_cancel(
@@ -934,15 +934,31 @@ class BarSplitAndToastTests(unittest.TestCase):
         )
         ctrl._ready_wids.add(77)
 
-        with patch("herdr.toast.schedule_kitty_timer", return_value=1):
+        with (
+            patch("herdr.toast.schedule_kitty_timer", return_value=1) as sched_mock,
+            patch("herdr.toast.cancel_kitty_timer") as cancel_mock,
+        ):
             ctrl.on_attention({"addr": "t1", "state": "blocked", "unseen_count": 3})
             sent_blocked = windows.boss.child_monitor.needs_write.call_args.args[1]
-            self.assertIn(b'"duration_ms":6000', sent_blocked)
+            self.assertIn(b'"duration_ms":10000', sent_blocked)
             self.assertIn(b'"extra_count":2', sent_blocked)
 
             ctrl.on_attention({"addr": "t2", "state": "done", "unseen_count": 1})
             sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
-            self.assertIn(b'"duration_ms":3500', sent_done)
+            self.assertIn(b'"duration_ms":6000', sent_done)
+
+            # Hovering pauses Python's auto-hide timer; leaving rearms with remaining_ms.
+            cancel_mock.reset_mock()
+            sched_mock.reset_mock()
+            ctrl.handle_osc(toast_win, {"action": "toast_hover", "hovered": True})
+            cancel_mock.assert_called_once_with(1)
+            self.assertIsNone(ctrl._hide_timer)
+
+            ctrl.handle_osc(
+                toast_win,
+                {"action": "toast_hover", "hovered": False, "remaining_ms": 2400},
+            )
+            self.assertEqual(sched_mock.call_args.args[0], 2.4)
 
     def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_meta(self) -> None:
         from herdr.bar.bridge import BarBridge
@@ -1338,14 +1354,14 @@ class RemoteFileControllerTests(unittest.TestCase):
             screen=SimpleNamespace(columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2))
         )
         mid = compute_remote_file_float_spec(win, anchor_cell=(15, 10))
-        self.assertIn("size=54x4", mid)
+        self.assertIn("size=54x5", mid)
         self.assertIn("offset=15,11", mid)
         self.assertIn("focusable=yes", mid)
 
         bottom = compute_remote_file_float_spec(win, anchor_cell=(80, 28))
-        self.assertIn("size=54x4", bottom)
-        # Flips above click (28 - 4 = 24) and clamps x to 100 - 54 = 46.
-        self.assertIn("offset=46,24", bottom)
+        self.assertIn("size=54x5", bottom)
+        # Flips above click (28 - 5 = 23) and clamps x to 100 - 54 = 46.
+        self.assertIn("offset=46,23", bottom)
 
     def test_click_flow_file_open_folder_save_cancel_and_focus_dismiss(self) -> None:
         import os

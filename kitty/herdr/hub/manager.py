@@ -49,14 +49,14 @@ _PEEK_FLOAT_SPEC = (
 )
 _BAR_DOCK_SPEC = "edge=top size=2 focusable=no"
 _TOAST_FLOAT_SPEC = (
-    f"size=46x3 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
+    f"size=48x4 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
 )
-_TRANSFER_FLOAT_WIDTH = 46
+_TRANSFER_FLOAT_WIDTH = 48
 _TRANSFER_FLOAT_MIN_WIDTH = 24
-_TRANSFER_FLOAT_HEIGHT = 3
+_TRANSFER_FLOAT_HEIGHT = 4
 _REMOTE_FILE_FLOAT_WIDTH = 54
 _REMOTE_FILE_FLOAT_MIN_WIDTH = 30
-_REMOTE_FILE_FLOAT_HEIGHT = 4
+_REMOTE_FILE_FLOAT_HEIGHT = 5
 
 
 def _compute_pane_float_spec(

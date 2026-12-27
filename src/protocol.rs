@@ -56,8 +56,15 @@ pub enum BarAction {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ToastAction {
     ToastReady,
-    JumpAttention { addr: String },
+    JumpAttention {
+        addr: String,
+    },
     DismissToast,
+    ToastHover {
+        hovered: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remaining_ms: Option<u64>,
+    },
 }
 
 /// Outgoing Transfer float actions sent to Kitty Boss via OSC 1337.

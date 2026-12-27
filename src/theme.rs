@@ -334,11 +334,10 @@ pub fn route_badge(route: &str) -> Option<(&'static str, Color)> {
     }
 }
 
-/// Rounded glass pill spans for transport route (`SSH` in `CYAN`, `hc` in `MAUVE`),
-/// matching Toast's rounded top-border badge pills.
-pub fn route_pill_spans(route: &str) -> Option<Vec<Span<'static>>> {
+/// Rounded glass pill spans for transport route (`SSH` in `CYAN`, `hc` in `MAUVE`) painted over `outer_bg`.
+pub fn route_pill_spans_on(route: &str, outer_bg: Option<Color>) -> Option<Vec<Span<'static>>> {
     let (tag, col) = route_badge(route)?;
-    Some(badge_pill_spans(tag, col, blend(col, 0.20), None, true))
+    Some(badge_pill_spans(tag, col, blend(col, 0.20), outer_bg, true))
 }
 
 /// Format a `"host:session"` or `"session"` label truncated to `max_cols` using Hub's canonical
@@ -599,61 +598,15 @@ pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option
     Some(rect.right().saturating_sub(3 + right_w as u16))
 }
 
-/// Append the shared top-right glass-frame close (`×`) glyph (`OV1` idle, bold `RED` hovered).
-pub fn push_frame_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool) {
-    let fg = if hovered { RED } else { OV1 };
-    right.push(span_styled("×", Some(fg), None, hovered));
-}
-
-/// Compute the 3-cell padded clickable column range `[x0, x1)` for a trailing 1-cell `×` glyph
-/// at the right end of `header_right` inside a `draw_glass_frame*` top border.
-pub fn frame_header_close_range(rect: Rect, left_w: usize, right_w: usize) -> Option<(u16, u16)> {
-    frame_header_right_x(rect, left_w, right_w).map(|rx| {
-        let x_col = rx + (right_w as u16).saturating_sub(1);
-        (x_col.saturating_sub(1), (x_col + 2).min(rect.right()))
-    })
-}
-
-/// Build the bottom border row of a precision glass frame with an optional sub-cell hairline
-/// countdown bar (`remaining_frac` in `0.0..=1.0`, rendered via `VG_TOAST_BAR_BASE..+8`).
-fn frame_bottom_countdown_row(
-    inner: usize,
-    border_col: Color,
-    remaining_frac: Option<f64>,
-) -> Vec<Span<'static>> {
-    let mut s = String::with_capacity((inner + 2) * 4);
-    s.push(VG_FRAME_BL);
-    match remaining_frac {
-        None => {
-            for _ in 0..inner {
-                s.push(VG_FRAME_H);
-            }
-        }
-        Some(frac) => {
-            let total_eighths = (inner * 8) as f64;
-            let filled = (frac.clamp(0.0, 1.0) * total_eighths).round() as usize;
-            for i in 0..inner {
-                let cell_start = i * 8;
-                let e = filled.saturating_sub(cell_start).min(8) as u32;
-                s.push(char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_FRAME_H));
-            }
-        }
-    }
-    s.push(VG_FRAME_BR);
-    vec![span_fg(s, border_col)]
-}
-
-/// Draw the shared Catppuccin Glass Minimal precision SVG rounded frame on Kitty's native
-/// `Color::Reset` translucent canvas, optionally replacing the bottom border with a sub-cell
-/// hairline countdown bar (`countdown_frac` in `0.0..=1.0`).
-pub fn draw_glass_frame_with_countdown(
+/// Draw the shared Catppuccin Glass Minimal precision rounded frame
+/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, floats, and modals).
+pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
     border_col: Color,
     header_left: Vec<Span<'static>>,
     header_right: Vec<Span<'static>>,
     inner_bg: Option<Color>,
-    countdown_frac: Option<f64>,
 ) {
     if rect.width < 3 || rect.height < 3 {
         return;
@@ -695,27 +648,18 @@ pub fn draw_glass_frame_with_countdown(
     }
 
     let bot_y = rect.bottom() - 1;
-    let bot = frame_bottom_countdown_row(inner, border_col, countdown_frac);
-    render_spans(buf, rect.x, bot_y, rect.width, bot, None);
-}
-
-/// Draw the shared Catppuccin Glass Minimal precision rounded frame
-/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, modals, and Toast).
-pub fn draw_glass_frame(
-    buf: &mut Buffer,
-    rect: Rect,
-    border_col: Color,
-    header_left: Vec<Span<'static>>,
-    header_right: Vec<Span<'static>>,
-    inner_bg: Option<Color>,
-) {
-    draw_glass_frame_with_countdown(
+    let mut bot = String::with_capacity((inner + 2) * 4);
+    bot.push(VG_FRAME_BL);
+    for _ in 0..inner {
+        bot.push(VG_FRAME_H);
+    }
+    bot.push(VG_FRAME_BR);
+    render_spans(
         buf,
-        rect,
-        border_col,
-        header_left,
-        header_right,
-        inner_bg,
+        rect.x,
+        bot_y,
+        rect.width,
+        vec![span_fg(bot, border_col)],
         None,
     );
 }
@@ -744,6 +688,117 @@ pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
     build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
 }
 
+/// Bottom rounded half-block cap with an integrated sub-cell countdown bar (`frac` in `0.0..=1.0`,
+/// rendered via `VG_CAP_BL` + `VG_TOAST_BAR_BASE..+8` + `VG_CAP_BR`).
+pub fn card_cap_bot_countdown(
+    width: usize,
+    card_bg: Color,
+    bar_col: Color,
+    frac: f64,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if width == 1 {
+        let e = if frac >= 0.5 { 8 } else { 0 };
+        let ch = char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_CAP_BOT);
+        return vec![span_fg(ch.to_string(), bar_col)];
+    }
+    let inner = width - 2;
+    let total_eighths = (inner * 8) as f64;
+    let filled = (frac.clamp(0.0, 1.0) * total_eighths).round() as usize;
+    let mut mid = String::with_capacity(inner * 4);
+    for i in 0..inner {
+        let cell_start = i * 8;
+        let e = filled.saturating_sub(cell_start).min(8) as u32;
+        mid.push(char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_CAP_BOT));
+    }
+    vec![
+        span_fg(VG_CAP_BL.to_string(), card_bg),
+        span_fg(mid, bar_col),
+        span_fg(VG_CAP_BR.to_string(), card_bg),
+    ]
+}
+
+/// Append the shared top-right Style A card close (`×`) slot (`" × "`, `OV1` idle / bold `RED` hovered).
+pub fn push_card_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool, card_bg: Color) {
+    let fg = if hovered { RED } else { OV1 };
+    right.push(span_styled(" × ", Some(fg), Some(card_bg), hovered));
+}
+
+pub type ToastCardRow = (Vec<Span<'static>>, Vec<Span<'static>>);
+
+/// Draw a Style A rounded Glass-Rim Card (`VG_CAP_TOP` + `1..N` body rows with col-0 glowing
+/// `VG_RAIL_*` / `VG_GUTTER_BAR` accent rail + `VG_CAP_BOT` or `card_cap_bot_countdown`),
+/// returning the 3-cell clickable `×` `Rect` at the top-right of the first body row when `area.width >= 10`.
+pub fn draw_glass_toast_card(
+    buf: &mut Buffer,
+    area: Rect,
+    rail_col: Color,
+    card_bg: Color,
+    rows: Vec<ToastCardRow>,
+    countdown: Option<(f64, Color)>,
+) -> Option<Rect> {
+    if area.width == 0 || area.height == 0 || rows.is_empty() {
+        return None;
+    }
+    clear_rect(buf, area);
+    let w = area.width as usize;
+    let has_top_cap = area.height as usize >= rows.len() + 2 && w >= 4;
+    let reserve_bot_cap = if has_top_cap {
+        true
+    } else {
+        countdown.is_some() && area.height >= 2 && w >= 4
+    };
+    let y0 = if has_top_cap {
+        render_spans(
+            buf,
+            area.x,
+            area.y,
+            area.width,
+            vec![card_cap_top(w, card_bg)],
+            None,
+        );
+        area.y + 1
+    } else {
+        area.y
+    };
+    let max_body_rows =
+        (area.bottom().saturating_sub(y0) as usize).saturating_sub(usize::from(reserve_bot_cap));
+    let total = rows.len().min(max_body_rows);
+    for (idx, (left, right)) in rows.into_iter().take(total).enumerate() {
+        let y = y0 + idx as u16;
+        let rail = rail_char(idx, total);
+        let mut line = Vec::with_capacity(left.len() + 2);
+        line.push(span_styled(
+            rail.to_string(),
+            Some(rail_col),
+            Some(card_bg),
+            true,
+        ));
+        line.push(span_styled(" ", None, Some(card_bg), false));
+        line.extend(left);
+        let right_w = spans_width(&right).min(w.saturating_sub(2));
+        let left_max = area.width.saturating_sub(right_w as u16);
+        render_spans(buf, area.x, y, left_max, line, Some(card_bg));
+        if right_w > 0 {
+            let rx = area.right() - right_w as u16;
+            render_spans(buf, rx, y, right_w as u16, right, Some(card_bg));
+        }
+    }
+    if reserve_bot_cap {
+        let bot_y = y0 + total as u16;
+        if bot_y < area.bottom() {
+            let bot_spans = match countdown {
+                Some((frac, bar_col)) => card_cap_bot_countdown(w, card_bg, bar_col, frac),
+                None => vec![card_cap_bot(w, card_bg)],
+            };
+            render_spans(buf, area.x, bot_y, area.width, bot_spans, None);
+        }
+    }
+    (total > 0 && area.width >= 10).then(|| Rect::new(area.right() - 3, y0, 3, 1))
+}
+
 /// Paint the top (`mid_y - 1`) and bottom (`mid_y + 1`) half-block rounded glass-rim caps
 /// for a 3-row card or input field of `width` cells starting at `x`.
 pub fn draw_card_caps(buf: &mut Buffer, x: u16, mid_y: u16, width: u16, bg: Color) {
@@ -767,9 +822,14 @@ pub fn pill_left(bg: Color) -> Span<'static> {
     pill_left_on(bg, None)
 }
 
+/// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail painted over `outer_bg`.
+pub fn pill_left_rail_on(bg: Color, outer_bg: Option<Color>) -> Span<'static> {
+    span_styled(VG_BTN_L_RAIL.to_string(), Some(bg), outer_bg, false)
+}
+
 /// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail (matches Hub's `VG_GUTTER_BAR`).
 pub fn pill_left_rail(bg: Color) -> Span<'static> {
-    span_fg(VG_BTN_L_RAIL.to_string(), bg)
+    pill_left_rail_on(bg, None)
 }
 
 /// Left outer rounded-rect endcap with calm `GREEN` accent (expanded to `VG_TAB_*_GREEN` top bar in 2-row mode).
@@ -1249,7 +1309,12 @@ pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
     ]
 }
 
-pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'static>> {
+pub fn button_spans_on(
+    btn: ActionBtn,
+    hovered: bool,
+    compact: bool,
+    outer_bg: Option<Color>,
+) -> Vec<Span<'static>> {
     let (k_fg, k_bg, b_bg, ic_fg, bold) = if hovered {
         (BASE, btn.color, blend(btn.color, 0.42), TEXT, true)
     } else if btn.primary {
@@ -1271,14 +1336,14 @@ pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'s
     };
     if compact {
         return vec![
-            pill_left(k_bg),
+            pill_left_on(k_bg, outer_bg),
             span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
             span_styled(format!(" {}", btn.label), Some(TEXT), Some(b_bg), bold),
-            pill_right(b_bg),
+            pill_right_on(b_bg, outer_bg),
         ];
     }
     vec![
-        pill_left(k_bg),
+        pill_left_on(k_bg, outer_bg),
         span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
         span_styled(format!(" {}", btn.icon), Some(ic_fg), Some(b_bg), false),
         span_styled(
@@ -1287,8 +1352,12 @@ pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'s
             Some(b_bg),
             bold,
         ),
-        pill_right(b_bg),
+        pill_right_on(b_bg, outer_bg),
     ]
+}
+
+pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'static>> {
+    button_spans_on(btn, hovered, compact, None)
 }
 
 fn fish_shorten_segment(seg: &str, length: usize) -> String {
@@ -1778,41 +1847,58 @@ mod tests {
         assert_eq!(s100[5], VG_PROG_R_FULL);
         assert!(s100[1..5].contains(&VG_PROG_SHIMMER));
 
-        // Hairline Toast countdown bottom border.
-        let bot_full = frame_bottom_countdown_row(4, YELLOW, Some(1.0));
-        let bf: Vec<char> = bot_full[0].content.chars().collect();
-        assert_eq!(bf[0], VG_FRAME_BL);
-        assert_eq!(bf[5], VG_FRAME_BR);
-        assert!(bf[1..5].iter().all(|&c| c as u32 == VG_TOAST_BAR_BASE + 8));
-
-        let bot_half = frame_bottom_countdown_row(4, YELLOW, Some(0.5));
-        let bh: Vec<char> = bot_half[0].content.chars().collect();
-        assert_eq!(bh[1] as u32, VG_TOAST_BAR_BASE + 8);
-        assert_eq!(bh[2] as u32, VG_TOAST_BAR_BASE + 8);
-        assert_eq!(bh[3] as u32, VG_TOAST_BAR_BASE);
-        assert_eq!(bh[4] as u32, VG_TOAST_BAR_BASE);
-
-        // Glass frame with countdown draws VG_FRAME_* and countdown bottom row.
-        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 3));
-        draw_glass_frame_with_countdown(
-            &mut buf,
-            Rect::new(0, 0, 8, 3),
-            YELLOW,
-            vec![],
-            vec![],
-            None,
-            Some(0.0),
+        // Style A Glass-Rim Card bottom-cap countdown segments.
+        let bot_full = card_cap_bot_countdown(6, TILE_BG, YELLOW, 1.0);
+        assert_eq!(bot_full[0].content.as_ref(), VG_CAP_BL.to_string());
+        assert_eq!(bot_full[0].style.fg, Some(TILE_BG));
+        assert_eq!(bot_full[2].content.as_ref(), VG_CAP_BR.to_string());
+        assert!(
+            bot_full[1]
+                .content
+                .chars()
+                .all(|c| c as u32 == VG_TOAST_BAR_BASE + 8)
         );
-        assert_eq!(buf[(0, 0)].symbol(), VG_FRAME_TL.to_string());
-        assert_eq!(buf[(7, 0)].symbol(), VG_FRAME_TR.to_string());
-        assert_eq!(buf[(0, 1)].symbol(), VG_FRAME_V.to_string());
-        assert_eq!(buf[(7, 1)].symbol(), VG_FRAME_V.to_string());
-        assert_eq!(buf[(0, 2)].symbol(), VG_FRAME_BL.to_string());
+
+        let bot_half = card_cap_bot_countdown(6, TILE_BG, YELLOW, 0.5);
+        let bh: Vec<char> = bot_half[1].content.chars().collect();
+        assert_eq!(bh[0] as u32, VG_TOAST_BAR_BASE + 8);
+        assert_eq!(bh[1] as u32, VG_TOAST_BAR_BASE + 8);
+        assert_eq!(bh[2] as u32, VG_TOAST_BAR_BASE);
+        assert_eq!(bh[3] as u32, VG_TOAST_BAR_BASE);
+
+        // Style A 4-row glass toast card paints top cap, multi-row rail, right-aligned close, and countdown cap.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 14, 4));
+        let mut r1_right = Vec::new();
+        push_card_close_glyph(&mut r1_right, false, TILE_BG);
+        let close_rect = draw_glass_toast_card(
+            &mut buf,
+            Rect::new(0, 0, 14, 4),
+            YELLOW,
+            TILE_BG,
+            vec![
+                (
+                    vec![span_styled("claude", Some(PEACH), Some(TILE_BG), true)],
+                    r1_right,
+                ),
+                (
+                    vec![span_styled("ready", Some(TEXT), Some(TILE_BG), false)],
+                    Vec::new(),
+                ),
+            ],
+            Some((0.0, YELLOW)),
+        );
+        assert_eq!(close_rect, Some(Rect::new(11, 1, 3, 1)));
+        assert_eq!(buf[(0, 0)].symbol(), VG_CAP_TL.to_string());
+        assert_eq!(buf[(13, 0)].symbol(), VG_CAP_TR.to_string());
+        assert_eq!(buf[(0, 1)].symbol(), VG_RAIL_TOP.to_string());
+        assert_eq!(buf[(0, 2)].symbol(), VG_RAIL_BOT.to_string());
+        assert_eq!(buf[(12, 1)].symbol(), "×");
+        assert_eq!(buf[(0, 3)].symbol(), VG_CAP_BL.to_string());
         assert_eq!(
-            buf[(1, 2)].symbol(),
+            buf[(1, 3)].symbol(),
             char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string()
         );
-        assert_eq!(buf[(7, 2)].symbol(), VG_FRAME_BR.to_string());
+        assert_eq!(buf[(13, 3)].symbol(), VG_CAP_BR.to_string());
 
         // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.
         let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, VG_GUTTER_BAR);
@@ -1865,7 +1951,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_pills_hosts_frame_close_and_card_caps_stay_consistent() {
+    fn shared_pills_hosts_card_close_and_card_caps_stay_consistent() {
         assert_eq!(host_visual(true, false), (ICON_LOCAL, CYAN));
         assert_eq!(host_visual(false, false), (ICON_REMOTE, MAUVE));
         assert_eq!(host_visual(false, true), (ICON_OFFLINE, RED));
@@ -1884,28 +1970,33 @@ mod tests {
         assert_eq!(cur[0].style.bg, Some(TILE_BG));
         assert_eq!(cur[2].style.bg, Some(TILE_BG));
 
-        let ssh = route_pill_spans("ssh").expect("ssh route pill");
+        let ssh = route_pill_spans_on("ssh", Some(TILE_BG)).expect("ssh route pill");
         assert_eq!(spans_width(&ssh), 5);
+        assert_eq!(ssh[0].style.bg, Some(TILE_BG));
         assert_eq!(ssh[1].content.as_ref(), "SSH");
         assert_eq!(ssh[1].style.fg, Some(CYAN));
-        assert!(route_pill_spans("local").is_none());
+        assert!(route_pill_spans_on("local", None).is_none());
 
-        let sess = session_label_spans("vps:dev", 20, None);
+        let btn = button_spans_on(
+            ActionBtn {
+                key: "o",
+                icon: ICON_TAB,
+                label: "open",
+                color: CYAN,
+                primary: true,
+            },
+            false,
+            false,
+            Some(TILE_BG),
+        );
+        assert_eq!(btn.first().unwrap().style.bg, Some(TILE_BG));
+        assert_eq!(btn.last().unwrap().style.bg, Some(TILE_BG));
+
+        let sess = session_label_spans("vps:dev", 20, Some(TILE_BG));
         assert_eq!(spans_width(&sess), 7);
         assert_eq!(sess[0].style.fg, Some(MAUVE));
         assert_eq!(sess[1].style.fg, Some(SURFACE2));
         assert_eq!(sess[2].style.fg, Some(SUB0));
-
-        let area = Rect::new(0, 0, 46, 3);
-        let mut right = route_pill_spans("ssh").unwrap();
-        right.push(Span::raw(" "));
-        push_frame_close_glyph(&mut right, false);
-        assert_eq!(right.last().unwrap().style.fg, Some(OV1));
-        // Trailing `×` sits 4 cells from right edge (`col 42` in a 46-col frame), padded by 1 cell each side.
-        assert_eq!(
-            frame_header_close_range(area, 10, spans_width(&right)),
-            Some((41, 44))
-        );
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
         draw_card_caps(&mut buf, 1, 1, 8, SURFACE0);

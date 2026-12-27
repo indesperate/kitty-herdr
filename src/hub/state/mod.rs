@@ -27,7 +27,7 @@ use tui_input::Input;
 pub const TOAST_SLIDE_MS: u64 = 120;
 pub const TOAST_SLIDE_STEP_MS: u64 = 30;
 pub const TOAST_OK_TTL_MS: u64 = 2_600;
-pub const TOAST_ERR_TTL_MS: u64 = 4_200;
+pub const TOAST_ERR_TTL_MS: u64 = 4_500;
 pub const TOAST_PENDING_TTL_MS: u64 = 10_000;
 
 #[derive(Debug, Clone)]

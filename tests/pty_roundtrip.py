@@ -480,7 +480,7 @@ def test_hub(bin_path: str) -> None:
 
 def test_toast(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "toast"], rows=3, cols=46, xpx=460, ypx=60
+        [bin_path, "toast"], rows=4, cols=48, xpx=480, ypx=80
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -490,19 +490,19 @@ def test_toast(bin_path: str) -> None:
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
         # Drain the initial frame before pushing the toast payload.
-        vg_frame_tl = "\U00100008".encode()
-        vg_frame_bl = "\U0010000A".encode()
-        vg_frame_br = "\U0010000B".encode()
-        vg_frame_h = "\U0010000C".encode()
+        vg_cap_tl = "\U00100000".encode()
+        vg_cap_bl = "\U00100002".encode()
+        vg_cap_br = "\U00100003".encode()
+        vg_rail_top = "\U00100059".encode()
         vg_toast_full = "\U00100058".encode()
         initial = raw
-        if vg_frame_br not in initial:
-            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
-        assert vg_frame_bl in initial and vg_frame_br in initial, (
-            f"toast bottom border missing: {initial!r}"
+        if vg_cap_br not in initial:
+            initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
+        assert vg_cap_tl in initial and vg_cap_bl in initial and vg_cap_br in initial, (
+            f"toast glass-rim caps missing: {initial!r}"
         )
 
-        # Send Boss toast DCS via real encode_toast_dcs and verify glass-framed 3-row render.
+        # Send Boss toast DCS via real encode_toast_dcs and verify Style A 4-row glass-rim card render.
         os.write(
             fd,
             encode_toast_dcs(
@@ -515,18 +515,18 @@ def test_toast(bin_path: str) -> None:
                     "title": "Need approval",
                     "msg": "Run cargo test?",
                     "extra_count": 2,
-                    "duration_ms": 6000,
+                    "duration_ms": 10000,
                 }
             ),
         )
         rendered = read_until_bytes(fd, b"Run cargo test?", timeout=1.5)
         if vg_toast_full not in rendered:
             rendered += read_until_bytes(fd, vg_toast_full, timeout=1.0)
-        assert (vg_frame_tl + vg_frame_h) in rendered, (
-            f"toast glass top frame missing: {rendered!r}"
+        assert vg_cap_tl in rendered and vg_rail_top in rendered, (
+            f"toast Style A cap/rail missing: {rendered!r}"
         )
         assert vg_toast_full in rendered, (
-            f"toast hairline countdown bar missing: {rendered!r}"
+            f"toast bottom-cap countdown bar missing: {rendered!r}"
         )
         assert "\U00100074".encode() in rendered, (
             f"toast Claude full-color icon missing: {rendered!r}"
@@ -539,18 +539,24 @@ def test_toast(bin_path: str) -> None:
             f"toast body missing: {rendered!r}"
         )
 
-        # Hover enables pointer hand; left-click emits jump_attention; right-click emits dismiss_toast.
+        # Hover enables pointer hand and emits toast_hover pause OSC.
         os.write(fd, b"\x1b[<35;100;30M")
-        hover_out = read_until_bytes(fd, b"\x1b]22;>pointer\x1b\\", timeout=1.0)
+        hover_out, hover_acts = read_osc_actions(fd, wait_count=1)
         assert b"\x1b]22;>pointer\x1b\\" in hover_out, (
             f"expected pointer hand OSC on hover: {hover_out!r}"
         )
+        assert hover_acts == [{"action": "toast_hover", "hovered": True}], (
+            f"expected toast_hover pause action: {hover_acts!r}"
+        )
 
+        # Left-click card body jumps; left-click top-right × (col 46 -> xpx 465, row 1 -> ypx 30) dismisses; right-click dismisses.
         os.write(fd, b"\x1b[<0;100;30M\x1b[<0;100;30m")
+        os.write(fd, b"\x1b[<0;465;30M\x1b[<0;465;30m")
         os.write(fd, b"\x1b[<2;100;30M\x1b[<2;100;30m")
-        _, acts = read_osc_actions(fd, wait_count=2)
+        _, acts = read_osc_actions(fd, wait_count=3)
         assert acts == [
             {"action": "jump_attention", "addr": "vps/t7"},
+            {"action": "dismiss_toast"},
             {"action": "dismiss_toast"},
         ], f"unexpected toast click actions: {acts!r}"
 
@@ -574,7 +580,7 @@ def test_toast(bin_path: str) -> None:
 
 def test_transfer(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "transfer"], rows=3, cols=46, xpx=460, ypx=60
+        [bin_path, "transfer"], rows=4, cols=48, xpx=480, ypx=80
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -583,15 +589,15 @@ def test_transfer(bin_path: str) -> None:
         )
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
-        vg_frame_tl = "\U00100008".encode()
-        vg_frame_br = "\U0010000B".encode()
-        vg_frame_h = "\U0010000C".encode()
+        vg_cap_tl = "\U00100000".encode()
+        vg_cap_br = "\U00100003".encode()
+        vg_rail_top = "\U00100059".encode()
         vg_toast_full = "\U00100058".encode()
         initial = raw
-        if vg_frame_br not in initial:
-            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
-        assert (vg_frame_tl + vg_frame_h) in initial, (
-            f"transfer glass top frame missing: {initial!r}"
+        if vg_cap_br not in initial:
+            initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
+        assert vg_cap_tl in initial and vg_rail_top in initial, (
+            f"transfer Style A glass-rim card missing: {initial!r}"
         )
         assert b"\xc3\x97" in initial, f"transfer cancel × missing: {initial!r}"
 
@@ -614,13 +620,13 @@ def test_transfer(bin_path: str) -> None:
                 }
             ),
         )
-        rendered = read_until_bytes(fd, b"50%", timeout=1.5)
+        rendered = read_until_bytes(fd, b"48.0M/s", timeout=1.5)
         assert b"bundle.zip" in rendered, f"transfer label missing: {rendered!r}"
         assert b"SSH" in rendered, f"transfer route tag missing: {rendered!r}"
-        assert b"48.0M/s" in rendered, f"transfer speed missing: {rendered!r}"
+        assert b"50%" in rendered, f"transfer pct missing: {rendered!r}"
 
-        # Click × on Row 0 (col 42 -> xpx ~425, row 0 -> ypx 10) emits cancel_transfer.
-        os.write(fd, b"\x1b[<0;425;10M\x1b[<0;425;10m")
+        # Click × on Row 1 (col 46 -> xpx 465, row 1 -> ypx 30) emits cancel_transfer.
+        os.write(fd, b"\x1b[<0;465;30M\x1b[<0;465;30m")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [{"action": "cancel_transfer", "req_id": 42}], (
             f"unexpected transfer cancel action: {acts!r}"
@@ -651,7 +657,7 @@ def test_transfer(bin_path: str) -> None:
             f"unexpected toast countdown glyph on done transfer: {done_out!r}"
         )
 
-        os.write(fd, b"\x1b[<0;120;30M\x1b[<0;120;30m")
+        os.write(fd, b"\x1b[<0;120;50M\x1b[<0;120;50m")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [{"action": "dismiss_transfer", "req_id": 42}], (
             f"unexpected transfer dismiss action: {acts!r}"
@@ -669,7 +675,7 @@ def test_transfer(bin_path: str) -> None:
 
 def test_remote_file(bin_path: str) -> None:
     proc, fd = spawn_in_pty(
-        [bin_path, "remote-file"], rows=4, cols=54, xpx=540, ypx=80
+        [bin_path, "remote-file"], rows=5, cols=54, xpx=540, ypx=100
     )
     try:
         raw, acts = read_osc_actions(fd, wait_count=1)
@@ -678,14 +684,14 @@ def test_remote_file(bin_path: str) -> None:
         )
         assert b"\x1b[?1016h" in raw, "expected SGR pixel mouse mode"
 
-        vg_frame_tl = "\U00100008".encode()
-        vg_frame_br = "\U0010000B".encode()
-        vg_frame_h = "\U0010000C".encode()
+        vg_cap_tl = "\U00100000".encode()
+        vg_cap_br = "\U00100003".encode()
+        vg_rail_top = "\U00100059".encode()
         initial = raw
-        if vg_frame_br not in initial:
-            initial += read_until_bytes(fd, vg_frame_br, timeout=1.0)
-        assert (vg_frame_tl + vg_frame_h) in initial, (
-            f"remote_file glass top frame missing: {initial!r}"
+        if vg_cap_br not in initial:
+            initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
+        assert vg_cap_tl in initial and vg_rail_top in initial, (
+            f"remote_file Style A glass-rim card missing: {initial!r}"
         )
 
         # Push probed file payload -> Open + Save render; pressing `o` emits remote_file_open.

@@ -9,6 +9,7 @@ use path::{
     byte_index_at_grapheme, default_save_input, find_path_candidates, graphemes,
     longest_common_prefix,
 };
+use ratatui::layout::Rect;
 use std::io;
 use std::time::Instant;
 use ui::render_remote_file;
@@ -29,7 +30,7 @@ enum BtnKind {
 
 #[derive(Debug, Default, Clone)]
 struct HitMap {
-    cancel_x: Option<(u16, u16)>,
+    cancel_hit: Option<Rect>,
     buttons: Vec<(BtnKind, u16, u16, u16)>,
 }
 
@@ -264,11 +265,9 @@ impl RemoteFileController {
     }
 
     fn hit_cancel(&self, x: u16, y: u16) -> bool {
-        y == 0
-            && self
-                .hit_map
-                .cancel_x
-                .is_some_and(|(x0, x1)| x >= x0 && x < x1)
+        self.hit_map
+            .cancel_hit
+            .is_some_and(|r| r.contains((x, y).into()))
     }
 
     fn hit_button(&self, x: u16, y: u16) -> Option<BtnKind> {
@@ -563,7 +562,7 @@ mod tests {
 
     #[test]
     fn file_shows_open_and_save_while_folder_shows_save_only() {
-        let area = Rect::new(0, 0, 52, 4);
+        let area = Rect::new(0, 0, 54, 5);
         let mut ctrl = RemoteFileController::new();
         assert!(ctrl.is_animating(), "probing animates spinner");
 
@@ -576,12 +575,21 @@ mod tests {
         let (hits, cursor) = render_remote_file(&mut buf, area, &ctrl);
         assert!(cursor.is_none());
         let r0 = row_text(&buf, 0);
-        assert!(r0.contains("vps"), "row0: {r0:?}");
-        assert!(r0.contains("SSH"), "row0: {r0:?}");
-        let r2 = row_text(&buf, 2);
-        assert!(r2.contains("open"), "row2: {r2:?}");
-        assert!(r2.contains("save"), "row2: {r2:?}");
+        assert!(
+            r0.starts_with(crate::theme::VG_CAP_TL) && r0.ends_with(crate::theme::VG_CAP_TR),
+            "row0 cap: {r0:?}"
+        );
+        let r1 = row_text(&buf, 1);
+        assert!(r1.starts_with(crate::theme::VG_RAIL_TOP), "row1: {r1:?}");
+        assert!(r1.contains("report.pdf"), "row1: {r1:?}");
+        assert!(r1.contains("vps"), "row1: {r1:?}");
+        assert!(r1.contains("SSH"), "row1: {r1:?}");
+        let r3 = row_text(&buf, 3);
+        assert!(r3.starts_with(crate::theme::VG_RAIL_BOT), "row3: {r3:?}");
+        assert!(r3.contains("open"), "row3: {r3:?}");
+        assert!(r3.contains("save"), "row3: {r3:?}");
         assert_eq!(hits.buttons.len(), 2);
+        assert_eq!(hits.cancel_hit, Some(Rect::new(51, 1, 3, 1)));
 
         // Pressing 'o' emits Open.
         ctrl.handle_event(TermEvent::Key(KeyEvent {
@@ -602,9 +610,9 @@ mod tests {
         ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::RemoteFile(dir_msg))));
         let mut dir_buf = Buffer::empty(area);
         let (dir_hits, _) = render_remote_file(&mut dir_buf, area, &ctrl);
-        let dr2 = row_text(&dir_buf, 2);
-        assert!(!dr2.contains("open"), "folder must not show open: {dr2:?}");
-        assert!(dr2.contains("save"), "folder must show save: {dr2:?}");
+        let dr3 = row_text(&dir_buf, 3);
+        assert!(!dr3.contains("open"), "folder must not show open: {dr3:?}");
+        assert!(dr3.contains("save"), "folder must show save: {dr3:?}");
         assert_eq!(dir_hits.buttons.len(), 1);
         assert_eq!(dir_hits.buttons[0].0, BtnKind::Save);
 
@@ -624,10 +632,12 @@ mod tests {
         let mut save_buf = Buffer::empty(area);
         let (_, save_cur) = render_remote_file(&mut save_buf, area, &ctrl);
         let (cx, cy) = save_cur.expect("save prompt cursor");
+        assert_eq!(cy, 2);
         assert_eq!(
             save_buf[(2, cy)].symbol(),
             crate::theme::VG_BTN_L_RAIL.to_string()
         );
+        assert_eq!(save_buf[(2, cy)].bg, crate::theme::TILE_BG);
         assert_eq!(save_buf[(cx, cy)].bg, crate::theme::SURFACE0);
 
         // Enter emits Save with expanded path.

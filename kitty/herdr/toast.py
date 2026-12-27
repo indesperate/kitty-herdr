@@ -17,8 +17,9 @@ if TYPE_CHECKING:
     from .hub import HubWindowManager
     from .windows import WindowRegistry
 
-_TOAST_URGENT_DURATION_SECONDS = 6.0
-_TOAST_DONE_DURATION_SECONDS = 3.5
+_TOAST_URGENT_DURATION_SECONDS = 10.0
+_TOAST_DONE_DURATION_SECONDS = 6.0
+_TOAST_HOVER_RESUME_MIN_SECONDS = 2.0
 
 
 def _duration_for_state(state: str) -> float:
@@ -142,6 +143,24 @@ class ToastController:
             else:
                 self._write_to_toast(toast_wid, encode_hub_hidden_dcs())
                 self._hub.hide_toast_in_os_window(os_wid)
+            return
+
+        if action == "toast_hover":
+            if self._active_os_wid != os_wid:
+                return
+            if bool(payload.get("hovered")):
+                self._cancel_hide_timer()
+            else:
+                try:
+                    rem_ms = int(payload.get("remaining_ms") or 0)
+                except (TypeError, ValueError):
+                    rem_ms = 0
+                delay = (
+                    max(0.2, rem_ms / 1000.0)
+                    if rem_ms > 0
+                    else _TOAST_HOVER_RESUME_MIN_SECONDS
+                )
+                self._arm_hide_timer(delay)
             return
 
         if action == "jump_attention":

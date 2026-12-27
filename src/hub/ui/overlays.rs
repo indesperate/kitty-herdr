@@ -376,11 +376,15 @@ pub(super) fn render_toast(
         "done"
     };
     let accent = T::state_color(st);
-    let cap_bg = T::blend(accent, 0.36);
-    let bg = T::blend(accent, 0.20);
+    let card_bg = if is_error {
+        T::blend(T::RED, 0.16)
+    } else {
+        T::SURFACE0
+    };
+    let txt_fg = if is_error { T::RED } else { T::TEXT };
     let (glyph, gcol) = T::state_glyph(st, ctrl.anim_frame);
-    let pad = if glyph.ends_with(' ') { "" } else { " " };
-    let chrome_w = 1 + T::display_width(&format!("{glyph}{pad}")) + 1 + 1;
+    let icon_seg = format!(" {glyph}{}", T::icon_gap(&glyph));
+    let chrome_w = 2 + T::display_width(&icon_seg) + 2;
     let max_txt = (peek_inner.width as usize)
         .saturating_sub(chrome_w + 1)
         .min(46);
@@ -389,15 +393,16 @@ pub(super) fn render_toast(
     }
     let txt = T::truncate(&clean, max_txt);
     let segs = vec![
-        T::pill_left(cap_bg),
+        T::pill_left(card_bg),
         T::span_styled(
-            format!("{glyph}{pad}"),
-            Some(gcol),
-            Some(cap_bg),
-            st != "working",
+            T::VG_GUTTER_BAR.to_string(),
+            Some(accent),
+            Some(card_bg),
+            true,
         ),
-        T::span_styled(format!(" {txt}"), Some(T::TEXT), Some(bg), true),
-        T::pill_right(bg),
+        T::span_styled(icon_seg, Some(gcol), Some(card_bg), st != "working"),
+        T::span_styled(format!("{txt} "), Some(txt_fg), Some(card_bg), true),
+        T::pill_right(card_bg),
     ];
     let toast_w = T::spans_width(&segs) as u16;
     let right_limit = peek_inner.right();

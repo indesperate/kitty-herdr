@@ -515,18 +515,18 @@ pub fn vg_ui_glyph_registrations() -> String {
         push_vg(&mut out, ch as u32, ICON_VB, "contain", &layers.join("|"));
     }
 
-    // 9. Hairline Floating Toast bottom-border countdown segments (U+100050..=U+100058).
-    // Aligns seamlessly with VG_FRAME_BL/BR at y=186..214, with active countdown slightly bolder (y=172..228).
+    // 9. Glass-Rim Card bottom-cap countdown segments (U+100050..=U+100058).
+    // Joins seamlessly with VG_CAP_BL/BR at y=0..200 + soft drop shadow at y=200..290,
+    // embedding a crisp sub-cell countdown track (y=144..200) and active bar (y=132..200) along the bottom rim.
+    let cap_base = "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 200 H100 V290 H0 Z|fill=nonzero,#181825:M0 0 H100 V200 H0 Z|fill=nonzero,fg@0.10:M0 0 H100 V200 H0 Z|fill=nonzero,fg@0.24:M0 144 H100 V200 H0 Z";
     for e in 0..=8u32 {
         let layers = if e == 0 {
-            "fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z".to_owned()
+            cap_base.to_owned()
         } else if e == 8 {
-            "fill=nonzero,fg:M0 172 H100 V228 H0 Z".to_owned()
+            format!("{cap_base}|fill=nonzero,fg:M0 132 H100 V200 H0 Z")
         } else {
             let x = (e as f64) * 12.5;
-            format!(
-                "fill=nonzero,fg@0.26:M0 186 H100 V214 H0 Z|fill=nonzero,fg:M0 172 H{x:.1} V228 H0 Z"
-            )
+            format!("{cap_base}|fill=nonzero,fg:M0 132 H{x:.1} V200 H0 Z")
         };
         push_vg(
             &mut out,
