@@ -178,9 +178,10 @@ fn draw_create_row(
         ),
         T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
     ];
+    let locked = !view.ctrl.can_cycle_search_host(Some(spec));
     let (pill, pill_w) = build_host_target_pill(
         spec.machine_key(),
-        spec.explicit_host,
+        locked,
         view.ctrl.hover.search_host_pill,
         Some(bg),
     );
@@ -205,7 +206,7 @@ fn draw_create_row(
 
     let mid_y = area.y + area.height / 2;
     draw_rounded_card(buf, area, left, right, bg);
-    if !spec.explicit_host && pill_x < area.right().saturating_sub(1) {
+    if !locked && pill_x < area.right().saturating_sub(1) {
         hit_map.search_host_pills.push(Hit {
             rect: Rect::new(
                 pill_x,
@@ -485,8 +486,9 @@ fn draw_footer(
         ),
     };
 
+    let locked = !ctrl.can_cycle_search_host(search.create_spec.as_ref());
     let (pill, pill_w) =
-        build_host_target_pill(target_key, false, ctrl.hover.search_host_pill, None);
+        build_host_target_pill(target_key, locked, ctrl.hover.search_host_pill, None);
     let label_fg = if ctrl.hover.search_footer_create {
         T::GREEN
     } else {
@@ -517,7 +519,7 @@ fn draw_footer(
     let pill_x = x + T::spans_width(&spans) as u16;
     spans.extend(pill);
     T::render_spans(buf, x, area.y, w, spans, None);
-    if pill_x < x + w {
+    if !locked && pill_x < x + w {
         hit_map.search_host_pills.push(Hit {
             rect: Rect::new(pill_x, area.y, (pill_w as u16).min((x + w) - pill_x), 1),
             target: (),

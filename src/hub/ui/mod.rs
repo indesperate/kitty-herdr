@@ -203,15 +203,9 @@ fn render_search_frame(
     let (search_scroll, cursor_xy) =
         render_search_pane(buf, frame_rect, search_state, view, &mut hit_map);
 
-    let can_cycle_host = ctrl
-        .machines
-        .iter()
-        .filter(|m| m.state == "connected")
-        .count()
-        > 1;
     let (is_create_unlocked, has_hc) = match search_state.selected() {
         Some(it) => match &it.target {
-            SearchTarget::Create(spec) => (can_cycle_host && !spec.explicit_host, false),
+            SearchTarget::Create(spec) => (ctrl.can_cycle_search_host(Some(spec)), false),
             SearchTarget::NewOnMachine { .. } => (false, false),
             SearchTarget::Session { .. } | SearchTarget::Pane { .. } => (
                 false,

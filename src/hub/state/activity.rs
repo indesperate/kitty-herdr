@@ -101,6 +101,36 @@ impl HubController {
         self.select_activity_index(next_idx)
     }
 
+    /// Jump across visible status sections (`Error <-> Blocked <-> Working <-> Done`).
+    pub fn cycle_activity_group(&mut self, delta: isize) -> bool {
+        let next_idx = {
+            let Mode::Activity(a) = &self.mode else {
+                return false;
+            };
+            if a.items.is_empty() {
+                return false;
+            }
+            let mut group_starts = Vec::with_capacity(4);
+            let mut last_group = None;
+            for (idx, item) in a.items.iter().enumerate() {
+                if last_group != Some(item.group) {
+                    group_starts.push(idx);
+                    last_group = Some(item.group);
+                }
+            }
+            if group_starts.len() <= 1 {
+                return false;
+            }
+            let sel = a.sel_idx.min(a.items.len() - 1);
+            let cur_g = group_starts
+                .partition_point(|&start| start <= sel)
+                .saturating_sub(1);
+            let next_g = (cur_g as isize + delta).rem_euclid(group_starts.len() as isize) as usize;
+            group_starts[next_g]
+        };
+        self.select_activity_index(next_idx)
+    }
+
     pub(super) fn edit_activity(&mut self, request: InputRequest) -> bool {
         let changed = {
             let Mode::Activity(a) = &mut self.mode else {
@@ -144,8 +174,10 @@ impl HubController {
             KeyCode::Escape => return self.exit_activity(),
             _ if !self.has_snapshot => return false,
             KeyCode::Enter => return self.activate_activity_selection(),
-            KeyCode::Up | KeyCode::BackTab => return self.move_activity(-1),
-            KeyCode::Down | KeyCode::Tab => return self.move_activity(1),
+            KeyCode::Up => return self.move_activity(-1),
+            KeyCode::Down => return self.move_activity(1),
+            KeyCode::Tab if !ev.mods.has_non_shift() => return self.cycle_activity_group(1),
+            KeyCode::BackTab if !ev.mods.has_non_shift() => return self.cycle_activity_group(-1),
             KeyCode::Char('k' | 'K' | 'p' | 'P') if ev.mods.ctrl && !ev.mods.alt => {
                 return self.move_activity(-1);
             }

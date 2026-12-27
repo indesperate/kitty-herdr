@@ -18,7 +18,7 @@ Single-column glass frame (`66×26`) using the same 3-row rounded glass-rim card
 - **Input card**: 3-row rounded `SURFACE0` filter card (`filter or create (host:name)…`, inset 1 cell horizontally) with glowing cyan gutter rail and clickable `×` clear button.
 - **Machine-grouped Hub cards**: Groups results by machine (`local`, then connected remote hosts), rendering each item as a 3-row rounded glass-rim card with attached/detached/ghost icons, a rounded `current` pill on the active session, color + status icon only (Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, `ICON_CHECK` on `done`), and full-color `ICON_PROG_*` icons on deep-pane match cards. Any connected machine with `0` visible sessions still appears under its host header with a selectable `+ new session` card (`Enter` or click creates and opens a new session on that machine).
 - **Inline + Host Pill Create-by-Typing**:
-  - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` card with a clickable target-host pill defaulting to the current OS window's machine (`Tab` or clicking the pill cycles connected machines; auto-selected when 0 existing matches).
+  - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` card with a clickable target-host pill defaulting to the current OS window's machine (`Tab` / `Shift+Tab` or clicking the pill cycles eligible connected machines that do not already have that session name; auto-selected when 0 existing matches, and wrapping cleanly across match groups when existing matches are also present).
   - Typing explicit `host:name` (e.g. `remote:gpu-run` or `local:scratch`) locks the target-host pill to that machine.
   - Pressing `Enter` on a create card (or `Alt+N` / clicking the footer `+ new random session` row) emits `HubAction::Create { session, open: true }`, closing the float and immediately creating + opening the new session.
 - **Hidden (`👻`) Daemon Sessions**:
@@ -55,16 +55,17 @@ Compact floats (`Alt+K` and `Alt+.`) use **last-input-wins** pointer + keyboard 
 
 - Moving the mouse to a new cell directly focuses the hovered row (single highlight — no dual focus/hover clutter).
 - Stationary/duplicate pointer coordinates are ignored so keyboard navigation (`↑`/`↓`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K`) is never hijacked by a parked cursor; `MouseLeave` resets pointer tracking.
-- Single left-click activates the row immediately (jump or create); right-click opens Kitty's interactive overlay Peek (`_PEEK_FLOAT_SPEC`, restoring `66×22` on close).
+- Single left-click activates the row immediately (jump or create); right-click opens Kitty's interactive overlay Peek (`_PEEK_FLOAT_SPEC`, restoring `66×26` on close).
 
 | Input | Session Switcher (`Alt+K`) | Activity (`Alt+.`) |
 |---|---|---|
 | Printable characters / Paste | Filter or type new `name` / `host:name` | Filter activity items |
 | `↑`/`↓`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K` | Move selection up / down | Move selection up / down |
+| `Tab` / `Shift+Tab` | Jump across machine sections (`local` ↔ remote), and cycle eligible target hosts forward / backward on an unlocked `+ create` row | Jump across visible status sections (`Error` ↔ `Blocked` ↔ `Working` ↔ `Done`) |
 | `PageUp` / `PageDown` | Page list | Page list |
 | `Enter` / Left-click | Jump to session/pane, or create & open | Jump to terminal (`Focus` / `Attach`) |
 | `Ctrl+O` / Right-click | Open interactive overlay Peek | Open interactive overlay Peek |
-| `Tab` / Click host pill | Cycle target host on unlocked create row | — |
+| Click host pill | Cycle target host on unlocked create / footer pill | — |
 | `Alt+N` / Click footer | Create typed name or new random session (`open: true`) | — |
 | `Alt+H` / Click `👻 N` | Toggle hidden daemon sessions | — |
 | `Ctrl+U` / `Ctrl+W` / `Ctrl+A` / `Ctrl+E` | Readline input editing | Readline input editing |

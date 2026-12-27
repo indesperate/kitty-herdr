@@ -1988,3 +1988,257 @@ fn session_switcher_empty_machine_new_session_creates_on_that_host() {
         HubAction::Create { session, open: true } if session.starts_with("remote:")
     )));
 }
+
+#[test]
+fn tab_and_shift_tab_cycle_groups_hosts_and_hub_columns_symmetrically() {
+    let tab_ev = KeyEvent {
+        code: KeyCode::Tab,
+        mods: Modifiers::default(),
+    };
+    let backtab_ev = KeyEvent {
+        code: KeyCode::BackTab,
+        mods: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    };
+
+    // 1. Session Switcher (`Alt+K`):
+    //    - No search: Tab / Shift+Tab jump across machine groups (`local` <-> `vps` <-> `gpu`) and sync target_machine.
+    //    - Search with matches + create row: Tab visits each machine group, cycles eligible create hosts, then wraps back to group 0; Shift+Tab is the exact inverse.
+    //    - Search with duplicate on one host (`vps:api` exists): create row skips `vps` so `+ create` never vanishes.
+    let mut s_snap = sample_snapshot(true, Some("search"));
+    s_snap.snapshot.entries.push(StatusEntry {
+        key: "session:notes".into(),
+        section: "session".into(),
+        state: "detached".into(),
+        session: "notes".into(),
+        ..Default::default()
+    });
+    s_snap.snapshot.entries.push(StatusEntry {
+        key: "session:vps:deploy".into(),
+        section: "session".into(),
+        state: "detached".into(),
+        session: "vps:deploy".into(),
+        ..Default::default()
+    });
+    s_snap.snapshot.entries.push(StatusEntry {
+        key: "session:vps:api".into(),
+        section: "session".into(),
+        state: "detached".into(),
+        session: "vps:api".into(),
+        ..Default::default()
+    });
+    s_snap.snapshot.machines = vec![
+        ("vps".into(), "connected".into()),
+        ("gpu".into(), "connected".into()),
+    ];
+
+    let mut search = HubController::new("search");
+    assert!(search.apply_snapshot(s_snap.clone()));
+    // Groups on empty query: local (`sess:dev`, `sess:notes`), vps (`sess:vps:api`, `sess:vps:deploy`, `sess:vps:prod`), gpu (`new:gpu`).
+    let cur_key = |c: &HubController| match &c.mode {
+        Mode::Search(s) => (s.selected().unwrap().key.clone(), s.target_machine.clone()),
+        _ => panic!("expected Mode::Search"),
+    };
+    assert_eq!(cur_key(&search), ("sess:dev".into(), "".into()));
+
+    // Step down within `local` to `sess:notes`, then press Tab -> jumps directly to `vps` group head and syncs target_machine.
+    assert!(search.move_search(1));
+    assert_eq!(cur_key(&search), ("sess:notes".into(), "".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("sess:vps:api".into(), "vps".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("new:gpu".into(), "gpu".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("sess:dev".into(), "".into()));
+
+    // Shift+Tab reverses across machine groups (`local -> gpu -> vps -> local`).
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("new:gpu".into(), "gpu".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("sess:vps:api".into(), "vps".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("sess:dev".into(), "".into()));
+
+    // Typing `"de"` matches `sess:dev` (local) and `sess:vps:deploy` (vps), plus `+ create "de"` across 3 connected hosts.
+    assert!(search.handle_text("de", false));
+    assert_eq!(cur_key(&search).0, "sess:dev");
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search).0, "sess:vps:deploy");
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:de".into(), "".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:vps:de".into(), "vps".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:gpu:de".into(), "gpu".into()));
+    // Next Tab wraps back to first match group (`sess:dev`).
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("sess:dev".into(), "".into()));
+
+    // Shift+Tab from `sess:dev` enters `+ create "de"` at last host (`gpu`) and reverses cleanly back up.
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("create:gpu:de".into(), "gpu".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("create:vps:de".into(), "vps".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search), ("create:de".into(), "".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search).0, "sess:vps:deploy");
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(cur_key(&search).0, "sess:dev");
+
+    // Duplicate-safe create cycling: `"api"` already exists on `vps` (`vps:api`), so create cycles `"" <-> "gpu"` only.
+    assert!(search.exit_search());
+    assert!(search.handle_text("api", false));
+    assert_eq!(cur_key(&search).0, "sess:vps:api");
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:api".into(), "".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:gpu:api".into(), "gpu".into()));
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("sess:vps:api".into(), "".into()));
+
+    // 0-match create query (`"brandnew"`): Tab and Shift+Tab cycle hosts forward and backward at row 0.
+    assert!(search.exit_search());
+    assert!(search.handle_text("brandnew", false));
+    assert_eq!(cur_key(&search), ("create:brandnew".into(), "".into()));
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(
+        cur_key(&search),
+        ("create:gpu:brandnew".into(), "gpu".into())
+    );
+    assert!(search.handle_key(backtab_ev));
+    assert_eq!(
+        cur_key(&search),
+        ("create:vps:brandnew".into(), "vps".into())
+    );
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(
+        cur_key(&search),
+        ("create:gpu:brandnew".into(), "gpu".into())
+    );
+    assert!(search.handle_key(tab_ev));
+    assert_eq!(cur_key(&search), ("create:brandnew".into(), "".into()));
+
+    // 2. Activity float (`Alt+.`): Tab / Shift+Tab jump across status groups (`Error <-> Blocked <-> Working <-> Done`).
+    let mut act_snap = sample_snapshot(true, Some("activity"));
+    act_snap.snapshot.entries.extend([
+        StatusEntry {
+            key: "osc:e1:".into(),
+            section: "osc".into(),
+            state: "error".into(),
+            app: "cargo".into(),
+            session: "dev".into(),
+            hc_id: "e1".into(),
+            unseen: true,
+            ..Default::default()
+        },
+        StatusEntry {
+            key: "osc:e2:".into(),
+            section: "osc".into(),
+            state: "error".into(),
+            app: "rustc".into(),
+            session: "dev".into(),
+            hc_id: "e2".into(),
+            unseen: true,
+            ..Default::default()
+        },
+        StatusEntry {
+            key: "osc:w1:".into(),
+            section: "osc".into(),
+            state: "working".into(),
+            app: "claude".into(),
+            session: "dev".into(),
+            hc_id: "w1".into(),
+            ..Default::default()
+        },
+        StatusEntry {
+            key: "osc:d1:".into(),
+            section: "osc".into(),
+            state: "done".into(),
+            app: "pytest".into(),
+            session: "dev".into(),
+            hc_id: "d1".into(),
+            unseen: true,
+            ..Default::default()
+        },
+    ]);
+    let mut act = HubController::new("activity");
+    assert!(act.apply_snapshot(act_snap));
+    let act_key = |c: &HubController| match &c.mode {
+        Mode::Activity(a) => a.selected().unwrap().key.clone(),
+        _ => panic!("expected Mode::Activity"),
+    };
+    assert_eq!(act_key(&act), "osc:e1:");
+    assert!(act.move_activity(1));
+    assert_eq!(act_key(&act), "osc:e2:");
+    // Tab skips the rest of Error and jumps to Blocked -> Working -> Done -> Error[0].
+    assert!(act.handle_key(tab_ev));
+    assert_eq!(act_key(&act), "osc:10:");
+    assert!(act.handle_key(tab_ev));
+    assert_eq!(act_key(&act), "osc:w1:");
+    assert!(act.handle_key(tab_ev));
+    assert_eq!(act_key(&act), "osc:d1:");
+    assert!(act.handle_key(tab_ev));
+    assert_eq!(act_key(&act), "osc:e1:");
+    // Shift+Tab reverses (`Error -> Done -> Working -> Blocked -> Error`).
+    assert!(act.handle_key(backtab_ev));
+    assert_eq!(act_key(&act), "osc:d1:");
+    assert!(act.handle_key(backtab_ev));
+    assert_eq!(act_key(&act), "osc:w1:");
+
+    // When filtered down to a single status group (`error`), Tab / Shift+Tab is a no-op while Down moves within it.
+    assert!(act.handle_text("error", false));
+    assert_eq!(act_key(&act), "osc:e1:");
+    assert!(!act.handle_key(tab_ev));
+    assert!(!act.handle_key(backtab_ev));
+    assert!(act.move_activity(1));
+    assert_eq!(act_key(&act), "osc:e2:");
+
+    // 3. Full Sessions Hub (`Ctrl+.`, no search): Tab / Shift+Tab cycle `Sessions <-> Panes <-> Peek`
+    //    (skipping `Panes` when empty) and never dismiss `ConfirmRm`.
+    let mut hub = HubController::new("sessions");
+    assert!(hub.apply_snapshot(sample_snapshot(true, Some("sessions"))));
+    render_and_commit(&mut hub, 136, 28);
+    assert_eq!(hub.focus_col, FocusCol::Left);
+    assert_eq!(hub.hit_map.tiles.len(), 2);
+
+    // Tab: Left -> Panes -> Peek -> Left (one keystroke out of multi-tile Panes!).
+    assert!(hub.handle_key(tab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Panes);
+    assert!(hub.handle_char('l')); // move to 2nd tile (`detail_sel_idx = 1`)
+    assert_eq!(hub.detail_sel_idx, 1);
+    assert!(hub.handle_key(tab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Peek);
+    assert!(hub.tile_selected);
+    // Shift+Tab from Peek returns to Panes preserving tile 1, then Shift+Tab returns to Left!
+    assert!(hub.handle_key(backtab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Panes);
+    assert_eq!(hub.detail_sel_idx, 1);
+    assert!(hub.handle_key(backtab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Left);
+    assert!(!hub.tile_selected);
+
+    // ConfirmRm ignores Tab / Shift+Tab rather than silently cancelling.
+    assert!(hub.handle_char('x'));
+    assert!(matches!(hub.mode, Mode::ConfirmRm(_)));
+    assert!(!hub.handle_key(tab_ev));
+    assert!(!hub.handle_key(backtab_ev));
+    assert!(matches!(hub.mode, Mode::ConfirmRm(_)));
+    assert!(hub.confirm_delete(false));
+
+    // Switch to `vps` (`vps:prod` has 0 tiles) -> Tab and Shift+Tab skip `Panes` (`Left <-> Peek`).
+    assert!(hub.handle_char(']'));
+    render_and_commit(&mut hub, 136, 28);
+    assert!(hub.hit_map.tiles.is_empty());
+    assert_eq!(hub.focus_col, FocusCol::Left);
+    assert!(hub.handle_key(tab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Peek);
+    assert!(hub.handle_key(tab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Left);
+    assert!(hub.handle_key(backtab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Peek);
+    assert!(hub.handle_key(backtab_ev));
+    assert_eq!(hub.focus_col, FocusCol::Left);
+}

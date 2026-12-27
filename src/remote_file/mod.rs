@@ -218,13 +218,16 @@ impl RemoteFileController {
         self.dirty = true;
     }
 
-    fn handle_tab_complete(&mut self) {
+    fn handle_tab_complete(&mut self, forward: bool) {
         if let Some(tab) = self.tab_state.as_mut()
             && tab.candidates.len() > 1
         {
-            let next = match tab.index {
-                None => 0,
-                Some(i) => (i + 1) % tab.candidates.len(),
+            let n = tab.candidates.len();
+            let next = match (tab.index, forward) {
+                (None, true) => 0,
+                (None, false) => n - 1,
+                (Some(i), true) => (i + 1) % n,
+                (Some(i), false) => (i + n - 1) % n,
             };
             tab.index = Some(next);
             self.input = format!("{}{}", tab.base_dir_display, tab.candidates[next]);
@@ -253,12 +256,13 @@ impl RemoteFileController {
                 index: None,
             });
         } else {
-            self.input = format!("{dir_display}{}", candidates[0]);
+            let start = if forward { 0 } else { candidates.len() - 1 };
+            self.input = format!("{dir_display}{}", candidates[start]);
             self.cursor = graphemes(&self.input).len();
             self.tab_state = Some(TabCompletion {
                 base_dir_display: dir_display,
                 candidates,
-                index: Some(0),
+                index: Some(start),
             });
         }
         self.dirty = true;
@@ -303,7 +307,7 @@ impl RemoteFileController {
                     self.dirty = true;
                 }
             }
-            KeyCode::BackTab => {
+            KeyCode::BackTab if !key.mods.has_non_shift() => {
                 if !buttons.is_empty() {
                     self.selected = (self.selected + buttons.len() - 1) % buttons.len();
                     self.dirty = true;
@@ -329,7 +333,8 @@ impl RemoteFileController {
                 self.dirty = true;
             }
             KeyCode::Enter => self.emit_save(),
-            KeyCode::Tab => self.handle_tab_complete(),
+            KeyCode::Tab if !key.mods.has_non_shift() => self.handle_tab_complete(true),
+            KeyCode::BackTab if !key.mods.has_non_shift() => self.handle_tab_complete(false),
             KeyCode::Backspace => self.delete_prev_grapheme(),
             KeyCode::Delete => self.delete_next_grapheme(),
             KeyCode::Left if !key.mods.has_non_shift() => {
@@ -692,6 +697,21 @@ mod tests {
         assert!(ctrl.input.ends_with("/alpha_"), "got {}", ctrl.input);
 
         // Second Tab cycles to `alpha_dir/`.
+        ctrl.handle_event(TermEvent::Key(KeyEvent {
+            code: KeyCode::Tab,
+            mods: Modifiers::default(),
+        }));
+        assert!(ctrl.input.ends_with("/alpha_dir/"), "got {}", ctrl.input);
+
+        // Shift+Tab (`BackTab`) wraps backward to `alpha_two/`, and Tab returns to `alpha_dir/`.
+        ctrl.handle_event(TermEvent::Key(KeyEvent {
+            code: KeyCode::BackTab,
+            mods: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        }));
+        assert!(ctrl.input.ends_with("/alpha_two/"), "got {}", ctrl.input);
         ctrl.handle_event(TermEvent::Key(KeyEvent {
             code: KeyCode::Tab,
             mods: Modifiers::default(),

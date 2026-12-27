@@ -450,7 +450,7 @@ def test_hub(bin_path: str) -> None:
             {"action": "focus", "window_id": 10},
         ], f"expected focus window 10 from Session Switcher: {acts!r}"
 
-        # Re-show in compact Session Switcher, type a new name `gpu-run` + Enter -> emits `create` with `open: True`.
+        # Re-show in compact Session Switcher, type `gpu-run`, press Tab -> `vps`, Shift+Tab -> `local`, Tab -> `vps`, Enter -> `vps:gpu-run`.
         time.sleep(0.03)
         os.write(
             fd,
@@ -459,14 +459,14 @@ def test_hub(bin_path: str) -> None:
             ),
         )
         _ = read_until_bytes(fd, b"new random session", timeout=1.5)
-        os.write(fd, b"gpu-run\x1b[13u")
+        os.write(fd, b"gpu-run\x1b[9u\x1b[9;2u\x1b[9u\x1b[13u")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert (
             len(acts) == 1
             and acts[0]["action"] == "create"
-            and acts[0]["session"] == "gpu-run"
+            and acts[0]["session"] == "vps:gpu-run"
             and acts[0].get("open") is True
-        ), f"expected create+open for gpu-run from Session Switcher: {acts!r}"
+        ), f"expected create+open for vps:gpu-run after Tab/Shift+Tab/Tab: {acts!r}"
 
         # Clean exit on SIGTERM.
         proc.send_signal(signal.SIGTERM)

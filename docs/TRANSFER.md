@@ -75,7 +75,7 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
    - Clicking outside the float or pressing `Esc` cancels cleanly and restores focus to the terminal pane.
 3. **Catppuccin Floating Save Path Prompt (No OS Dialog)**:
    - Pressing `s` (or clicking `Save`) switches the float **in-place** to an editable path input prefilled with `<last-used-dir or ~/Downloads>/<name>` (abbreviated with `~`).
-   - Supports full readline-style editing (`Ctrl+A`/`E`/`U`/`W`, bracketed paste), **`Tab` local filesystem path completion** (longest common prefix + candidate cycling), and live collision preview (`Exists → name-2.ext`).
+   - Supports full readline-style editing (`Ctrl+A`/`E`/`U`/`W`, bracketed paste), **`Tab` / `Shift+Tab` local filesystem path completion** (longest common prefix + forward/backward candidate cycling), and live collision preview (`Exists → name-2.ext`).
    - Remembers the last chosen directory in `$XDG_CACHE_HOME/kitty-herdr/download-dir.txt`.
 4. **Download Progress & Transport**:
    - **SSH machines (`!via && !network`)**:

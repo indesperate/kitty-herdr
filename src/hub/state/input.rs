@@ -216,6 +216,53 @@ impl HubController {
         false
     }
 
+    /// Cycle focus across Full Hub columns (`Sessions -> Panes -> Peek -> Sessions`, or reverse),
+    /// skipping `Panes` when empty or collapsed.
+    pub fn cycle_focus_col(&mut self, forward: bool) -> bool {
+        if self.current_row().is_none() {
+            return false;
+        }
+        let has_tiles = !self.hit_map.tiles.is_empty();
+        let target = match (self.focus_col, forward, has_tiles) {
+            (FocusCol::Left, true, true) => FocusCol::Panes,
+            (FocusCol::Left, true, false) | (FocusCol::Left, false, _) => FocusCol::Peek,
+            (FocusCol::Panes, true, _) => FocusCol::Peek,
+            (FocusCol::Panes, false, _) => FocusCol::Left,
+            (FocusCol::Peek, true, _) | (FocusCol::Peek, false, false) => FocusCol::Left,
+            (FocusCol::Peek, false, true) => FocusCol::Panes,
+        };
+        match target {
+            FocusCol::Left => {
+                self.focus_col = FocusCol::Left;
+                self.tile_selected = false;
+                self.peek_tile_key.clear();
+                self.clear_hover();
+                true
+            }
+            FocusCol::Panes => {
+                if self.tile_selected
+                    && self.peek_tile_key.is_empty()
+                    && self.detail_sel_idx < self.hit_map.tiles.len()
+                {
+                    self.focus_col = FocusCol::Panes;
+                    self.clear_hover();
+                    return true;
+                }
+                let entry = if self.focus_col == FocusCol::Peek {
+                    self.hit_map.inspected_entry.as_ref()
+                } else {
+                    self.current_row().map(|row| &row.entry)
+                };
+                self.select_tile(self.preferred_tile(entry), true)
+            }
+            FocusCol::Peek => {
+                self.focus_col = FocusCol::Peek;
+                self.clear_hover();
+                true
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
         if self.hiding {
             return false;
@@ -230,6 +277,9 @@ impl HubController {
             return self.handle_prompt_key(ev);
         }
         if matches!(self.mode, Mode::ConfirmRm(_)) {
+            if matches!(ev.code, KeyCode::Tab | KeyCode::BackTab) {
+                return false;
+            }
             let yes = matches!(ev.code, KeyCode::Char('y' | 'Y')) && !ev.mods.has_non_shift();
             return self.confirm_delete(yes);
         }
@@ -241,6 +291,8 @@ impl HubController {
             }
             _ if !self.has_snapshot => false,
             KeyCode::Enter => self.trigger_action("↵"),
+            KeyCode::Tab if !ev.mods.has_non_shift() => self.cycle_focus_col(true),
+            KeyCode::BackTab if !ev.mods.has_non_shift() => self.cycle_focus_col(false),
             KeyCode::Left => self.handle_char('h'),
             KeyCode::Down => self.handle_char('j'),
             KeyCode::Up => self.handle_char('k'),
@@ -427,6 +479,7 @@ impl HubController {
                 }
                 Mode::Search(search) => {
                     insert_clean_paste(&mut search.input, &clean);
+                    search.create_host_origin = search.target_machine.clone();
                     self.clear_hover();
                     self.refresh_search_results(true);
                     return true;
@@ -450,6 +503,7 @@ impl HubController {
                 dirty |= match ch {
                     '\r' | '\n' => self.activate_search_selection(),
                     '\x1b' => self.exit_search(),
+                    '\t' => self.handle_search_tab(true),
                     c if !c.is_control() => self.edit_search(InputRequest::InsertChar(c)),
                     _ => false,
                 };
@@ -457,6 +511,7 @@ impl HubController {
                 dirty |= match ch {
                     '\r' | '\n' => self.activate_activity_selection(),
                     '\x1b' => self.exit_activity(),
+                    '\t' => self.cycle_activity_group(1),
                     c if !c.is_control() => self.edit_activity(InputRequest::InsertChar(c)),
                     _ => false,
                 };
@@ -467,6 +522,8 @@ impl HubController {
                     c if !c.is_control() => self.edit_prompt(InputRequest::InsertChar(c)),
                     _ => false,
                 };
+            } else if matches!(self.mode, Mode::Normal) && self.has_snapshot && ch == '\t' {
+                dirty |= self.cycle_focus_col(true);
             } else if matches!(self.mode, Mode::Normal)
                 && self.has_snapshot
                 && matches!(self.focus_col, FocusCol::Left | FocusCol::Peek)
