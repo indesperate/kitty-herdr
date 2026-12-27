@@ -154,15 +154,17 @@ fn build_header_spans(
     icon_col: Color,
     icon: &str,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-    let badge_text = (state.extra_count > 0).then(|| format!("+{}", state.extra_count));
-    let badge_spans = badge_text.as_ref().map_or_else(Vec::new, |b| {
-        let bg = T::blend(accent, 0.24);
-        vec![
-            T::pill_left(bg),
-            T::span_styled(b.clone(), Some(accent), Some(bg), true),
-            T::pill_right(bg),
-        ]
-    });
+    let badge_spans = if state.extra_count > 0 {
+        T::badge_pill_spans(
+            format!("+{}", state.extra_count),
+            accent,
+            T::blend(accent, 0.24),
+            None,
+            true,
+        )
+    } else {
+        Vec::new()
+    };
     let badge_reserve = if badge_spans.is_empty() {
         0
     } else {
@@ -202,8 +204,8 @@ fn build_header_spans(
             let s_w = T::display_width(&session);
             if p_w + sep_w + s_w <= text_budget {
                 left.push(T::span_styled(primary, Some(T::TEXT), None, true));
-                left.push(T::span_fg(sep, T::OV1));
-                left.push(T::span_fg(session, T::SUB0));
+                left.push(T::span_fg(sep, T::SURFACE2));
+                left.extend(T::session_label_spans(&session, s_w, None));
             } else {
                 let p_max =
                     (text_budget.saturating_sub(sep_w + 3)).min(p_w.min((text_budget / 2).max(4)));
@@ -212,8 +214,8 @@ fn build_header_spans(
                 let s_budget = text_budget.saturating_sub(p_fit_w + sep_w);
                 left.push(T::span_styled(p_fit, Some(T::TEXT), None, true));
                 if s_budget >= 2 {
-                    left.push(T::span_fg(sep, T::OV1));
-                    left.push(T::span_fg(T::truncate(&session, s_budget), T::SUB0));
+                    left.push(T::span_fg(sep, T::SURFACE2));
+                    left.extend(T::session_label_spans(&session, s_budget, None));
                 }
             }
         } else {
@@ -240,16 +242,11 @@ fn build_body_spans(
     let kind = collapse_ws(&state.kind);
     let msg = collapse_ws(&state.msg);
     let title = collapse_ws(&state.title);
-    let prog_src = if !state.app.is_empty() {
-        state.app.as_str()
-    } else {
-        title.as_str()
-    };
 
     let mut spans = Vec::new();
     let mut used = 0usize;
 
-    let (pi, pc) = T::program_icon(prog_src);
+    let (pi, pc) = T::program_icon_for(&state.app, &title);
     let prog_prefix = format!("{pi}{}", T::icon_gap(pi));
     let prog_w = T::display_width(&prog_prefix);
     if prog_w + 2 <= content_w {
@@ -471,6 +468,15 @@ mod tests {
         assert!(r0.contains("claude"), "row0 missing app: {r0:?}");
         assert!(r0.contains("vps:dev"), "row0 missing session: {r0:?}");
         assert!(r0.contains("+2"), "row0 missing +2 badge: {r0:?}");
+        let vps_col = (0..area.width)
+            .find(|&x| {
+                buf[(x, 0)].symbol() == "v"
+                    && x + 2 < area.width
+                    && buf[(x + 1, 0)].symbol() == "p"
+                    && buf[(x + 2, 0)].symbol() == "s"
+            })
+            .expect("vps host cell");
+        assert_eq!(buf[(vps_col, 0)].fg, T::MAUVE);
 
         assert!(
             r1.starts_with(T::VG_FRAME_V) && r1.ends_with(T::VG_FRAME_V),

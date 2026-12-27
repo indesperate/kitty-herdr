@@ -15,11 +15,12 @@ fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span
     let (machine, short) = split_session_display(&state.session);
     let host = machine.filter(|_| max_w >= 11);
     let (icon, default_fg, cap, body) = if host.is_some() {
+        let (remote_icon, remote_col) = T::host_visual(false, false);
         (
-            T::ICON_REMOTE,
-            T::MAUVE,
-            T::blend(T::MAUVE, 0.30),
-            T::blend(T::MAUVE, 0.14),
+            remote_icon,
+            remote_col,
+            T::blend(remote_col, 0.30),
+            T::blend(remote_col, 0.14),
         )
     } else {
         (T::ICON_HUB, T::SUB1, T::SURFACE0, T::TILE_BG)
@@ -110,7 +111,7 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
         ),
         T::span_styled(" ", None, Some(body_bg), false),
     ];
-    segs.extend(counts.spans(frame, Some(body_bg), hovered));
+    segs.extend(counts.spans(frame, Some(body_bg)));
     segs.push(T::pill_right(body_bg));
     segs
 }
@@ -258,11 +259,7 @@ fn center_strip(
         };
         let fg = if hovered { T::GREEN } else { T::OV1 };
         line.push(
-            vec![
-                T::pill_left(bg),
-                T::span_styled("+", Some(fg), Some(bg), hovered),
-                T::pill_right(bg),
-            ],
+            T::badge_pill_spans("+", fg, bg, None, hovered),
             HitKind::NewTab,
             0,
             false,
@@ -431,6 +428,18 @@ mod tests {
         );
         assert!(hits1.iter().any(|h| h.kind == HitKind::NewTab));
         assert!(hits1.iter().any(|h| h.kind == HitKind::Alerts));
+        let tab2_hit = hits1
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+            .unwrap();
+        let tab2_str: String = (tab2_hit.x0..tab2_hit.x1)
+            .map(|x| buf1[(x, 0)].symbol())
+            .collect();
+        assert!(
+            tab2_str.contains(T::ICON_UNSEEN.trim()),
+            "inactive needs_attention tab should show ICON_UNSEEN eye glyph: {tab2_str:?}"
+        );
+        assert!(!tab2_str.contains('•'));
 
         let mut buf2 = Buffer::empty(area);
         let hits2 = render_bar(
@@ -580,10 +589,15 @@ mod tests {
         assert_eq!(buf[(close2.x0, 0)].fg, T::SURFACE1);
         assert_eq!(buf[(close2.x1 - 1, 0)].symbol(), T::VG_BTN_R.to_string());
 
-        // Done-only alerts pill uses GREEN cap accent.
+        // Done-only alerts pill uses GREEN cap accent and bold GREEN count digit.
         let alerts = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
         assert_eq!(buf[(alerts.x0, 0)].symbol(), T::VG_BTN_L.to_string());
         assert_eq!(buf[(alerts.x0 + 1, 0)].fg, T::GREEN);
+        let done_digit_x = (alerts.x0..alerts.x1)
+            .find(|&x| buf[(x, 0)].symbol() == "4")
+            .expect("alerts done digit 4");
+        assert_eq!(buf[(done_digit_x, 0)].fg, T::GREEN);
+        assert!(buf[(done_digit_x, 0)].modifier.contains(Modifier::BOLD));
 
         // When all counts (including unseen done) are 0, alerts pill collapses to compact 4-cell chip.
         state.done = 0;
@@ -920,9 +934,10 @@ mod tests {
             "t5 missing 3-dot running wave: {t5:?}"
         );
         assert!(
-            !t5.chars()
-                .any(|c| (T::VG_DONUT_BASE..=T::VG_DONUT_BASE + T::VG_DONUT_STEPS as u32)
-                    .contains(&(c as u32))),
+            !t5.chars().any(
+                |c| (T::VG_DONUT_BASE..=T::VG_DONUT_BASE + T::VG_DONUT_STEPS as u32)
+                    .contains(&(c as u32))
+            ),
             "t5 without progress should not show donut: {t5:?}"
         );
     }
@@ -1021,10 +1036,7 @@ mod tests {
         assert!(t1.contains("Fix push"), "t1: {t1:?}");
 
         let t2 = tab_text(2);
-        assert!(
-            t2.contains(T::program_icon("btop").0.trim()),
-            "t2: {t2:?}"
-        );
+        assert!(t2.contains(T::program_icon("btop").0.trim()), "t2: {t2:?}");
         assert!(t2.contains("btop"), "t2: {t2:?}");
         assert!(
             !t2.contains("bash"),
@@ -1032,25 +1044,16 @@ mod tests {
         );
 
         let t3 = tab_text(3);
-        assert!(
-            t3.contains(T::program_icon("git").0.trim()),
-            "t3: {t3:?}"
-        );
+        assert!(t3.contains(T::program_icon("git").0.trim()), "t3: {t3:?}");
         assert!(t3.contains("gitui"), "t3: {t3:?}");
 
         let t4 = tab_text(4);
-        assert!(
-            t4.contains(T::program_icon("codex").0.trim()),
-            "t4: {t4:?}"
-        );
+        assert!(t4.contains(T::program_icon("codex").0.trim()), "t4: {t4:?}");
         assert!(t4.contains("ops"), "t4: {t4:?}");
         assert!(!t4.contains("Approve"), "pinned tab name must win: {t4:?}");
 
         let t5 = tab_text(5);
-        assert!(
-            t5.contains(T::program_icon("fish").0.trim()),
-            "t5: {t5:?}"
-        );
+        assert!(t5.contains(T::program_icon("fish").0.trim()), "t5: {t5:?}");
         assert!(
             !t5.contains(T::program_icon("go").0.trim()),
             "t5 must not false-match Go: {t5:?}"
@@ -1065,20 +1068,14 @@ mod tests {
         assert!(t6.contains("my-cli"), "t6: {t6:?}");
 
         let t7 = tab_text(7);
-        assert!(
-            t7.contains(T::program_icon("btop").0.trim()),
-            "t7: {t7:?}"
-        );
+        assert!(t7.contains(T::program_icon("btop").0.trim()), "t7: {t7:?}");
         assert!(
             t7.contains("btop"),
             "unmanaged running btop should show btop, not cwd: {t7:?}"
         );
 
         let t8 = tab_text(8);
-        assert!(
-            t8.contains(T::program_icon("fish").0.trim()),
-            "t8: {t8:?}"
-        );
+        assert!(t8.contains(T::program_icon("fish").0.trim()), "t8: {t8:?}");
         assert!(
             t8.contains("/srv/repo"),
             "unmanaged idle fish should show cwd: {t8:?}"

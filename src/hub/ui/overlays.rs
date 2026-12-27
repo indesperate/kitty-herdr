@@ -128,7 +128,12 @@ pub(super) fn render_prompt_modal(
     if mw >= 36 {
         header.push(T::span_fg(" · ", T::SURFACE2));
         header.push(T::span_fg(format!("{vi}{}", T::icon_gap(vi)), vc));
-        header.push(T::span_fg(T::truncate(host_lbl, 14), T::SUB1));
+        let host_fg = if pr.machine.is_none() {
+            T::SUB1
+        } else {
+            T::MAUVE
+        };
+        header.push(T::span_fg(T::truncate(host_lbl, 14), host_fg));
     }
 
     T::draw_glass_frame(buf, modal, ring, header, Vec::new(), None);
@@ -177,21 +182,55 @@ pub(super) fn render_prompt_modal(
         }
     }
 
+    let input_bg = T::SURFACE0;
     let field_w = content_w.saturating_sub(2);
-    T::render_spans(
-        buf,
-        content_x,
-        field_y,
-        content_w,
-        Vec::new(),
-        Some(T::TILE_BG),
-    );
+    if modal.height >= 7 {
+        T::draw_card_caps(buf, content_x, field_y, content_w, input_bg);
+        T::render_spans(
+            buf,
+            content_x,
+            field_y,
+            content_w,
+            vec![T::span_styled(
+                T::VG_GUTTER_BAR.to_string(),
+                Some(ring),
+                Some(input_bg),
+                true,
+            )],
+            Some(input_bg),
+        );
+    } else {
+        T::render_spans(
+            buf,
+            content_x,
+            field_y,
+            1,
+            vec![T::pill_left_rail(input_bg)],
+            None,
+        );
+        T::render_spans(
+            buf,
+            content_x + 1,
+            field_y,
+            field_w,
+            Vec::new(),
+            Some(input_bg),
+        );
+        T::render_spans(
+            buf,
+            content_x + content_w - 1,
+            field_y,
+            1,
+            vec![T::pill_right(input_bg)],
+            None,
+        );
+    }
     let cursor = render_text_input_field(
         buf,
         Rect::new(content_x + 1, field_y, field_w, 1),
         &pr.input,
         ph,
-        T::TILE_BG,
+        input_bg,
     );
 
     if btn_y + 1 < modal.bottom() {

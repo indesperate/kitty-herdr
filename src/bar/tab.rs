@@ -167,7 +167,7 @@ impl TabPill {
             badges.push((Cow::Owned(split_g), split_col));
         }
         if tab.needs_attention && !tab.active && tab.status != "done" {
-            badges.push((Cow::Borrowed("•"), T::YELLOW));
+            badges.push((Cow::Borrowed(T::ICON_UNSEEN), T::YELLOW));
         }
 
         let badges = badges

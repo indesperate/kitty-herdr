@@ -123,22 +123,7 @@ pub(super) fn draw_rounded_card(
     }
     let x = area.x + 1;
     if area.height == 3 {
-        T::render_spans(
-            buf,
-            x,
-            area.y,
-            width,
-            vec![T::card_cap_top(width as usize, bg)],
-            None,
-        );
-        T::render_spans(
-            buf,
-            x,
-            y + 1,
-            width,
-            vec![T::card_cap_bot(width as usize, bg)],
-            None,
-        );
+        T::draw_card_caps(buf, x, y, width, bg);
     }
     T::render_spans(buf, x, y, width, content, Some(bg));
 }

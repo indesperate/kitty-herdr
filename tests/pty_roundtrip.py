@@ -532,7 +532,8 @@ def test_toast(bin_path: str) -> None:
             f"toast Claude full-color icon missing: {rendered!r}"
         )
         assert b"claude" in rendered, f"toast app missing: {rendered!r}"
-        assert b"vps:dev" in rendered, f"toast session missing: {rendered!r}"
+        plain_rendered = re.sub(rb"\x1b\[[0-9;:]*m", b"", rendered)
+        assert b"vps:dev" in plain_rendered, f"toast session missing: {rendered!r}"
         assert b"+2" in rendered, f"toast extra_count badge missing: {rendered!r}"
         assert b"permission" in rendered and b"Run cargo test?" in rendered, (
             f"toast body missing: {rendered!r}"
@@ -705,8 +706,8 @@ def test_remote_file(bin_path: str) -> None:
                 }
             ),
         )
-        rendered = read_until_bytes(fd, b"Save", timeout=1.5)
-        assert b"Open" in rendered, f"file Open button missing: {rendered!r}"
+        rendered = read_until_bytes(fd, b"save", timeout=1.5)
+        assert b"open" in rendered, f"file open button missing: {rendered!r}"
         assert b"SSH" in rendered, f"route tag missing: {rendered!r}"
 
         os.write(fd, b"o")
@@ -715,7 +716,7 @@ def test_remote_file(bin_path: str) -> None:
             f"unexpected remote_file_open action: {acts!r}"
         )
 
-        # Push probed folder payload -> Save only; pressing `s` enters path prompt, Enter emits save.
+        # Push probed folder payload -> save only; pressing `s` enters path prompt, Enter emits save.
         os.write(
             fd,
             encode_remote_file_dcs(
@@ -734,10 +735,10 @@ def test_remote_file(bin_path: str) -> None:
             ),
         )
         dir_out = read_until_bytes(fd, b"folder", timeout=1.5)
-        assert b"Open" not in dir_out, f"folder must not show Open: {dir_out!r}"
+        assert b"open" not in dir_out, f"folder must not show open: {dir_out!r}"
 
         os.write(fd, b"s")
-        prompt_out = read_until_bytes(fd, b"Tab complete", timeout=1.5)
+        prompt_out = read_until_bytes(fd, b"tab complete", timeout=1.5)
         assert b"/tmp/builds" in prompt_out, f"default save path missing: {prompt_out!r}"
 
         os.write(fd, b"\r")

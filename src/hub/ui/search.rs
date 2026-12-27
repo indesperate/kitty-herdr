@@ -48,7 +48,7 @@ fn build_host_target_pill(
         T::blend(col, 0.18)
     };
     let mut spans = vec![
-        T::span_styled(T::VG_BTN_L.to_string(), Some(bg), outer_bg, false),
+        T::pill_left_on(bg, outer_bg),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(col),
@@ -60,12 +60,7 @@ fn build_host_target_pill(
     if !locked {
         spans.push(T::span_styled(" ⇄", Some(T::OV1), Some(bg), false));
     }
-    spans.push(T::span_styled(
-        T::VG_BTN_R.to_string(),
-        Some(bg),
-        outer_bg,
-        false,
-    ));
+    spans.push(T::pill_right_on(bg, outer_bg));
     let w = T::spans_width(&spans);
     (spans, w)
 }
@@ -117,23 +112,11 @@ struct SearchBadgeSpec<'a> {
 fn build_state_right_spans(spec: SearchBadgeSpec<'_>) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if spec.is_current_session {
-        let pill_bg = T::SURFACE0;
         spans.push(T::span_styled(" ", None, Some(spec.bg), false));
-        spans.push(T::span_styled(
-            T::VG_BTN_L.to_string(),
-            Some(pill_bg),
-            Some(spec.bg),
-            false,
-        ));
-        spans.push(T::span_styled(
+        spans.extend(T::badge_pill_spans(
             "current",
-            Some(T::SUB0),
-            Some(pill_bg),
-            false,
-        ));
-        spans.push(T::span_styled(
-            T::VG_BTN_R.to_string(),
-            Some(pill_bg),
+            T::SUB0,
+            T::SURFACE0,
             Some(spec.bg),
             false,
         ));

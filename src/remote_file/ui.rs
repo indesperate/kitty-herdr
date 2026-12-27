@@ -11,26 +11,20 @@ fn build_header(
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let state = &ctrl.state;
     let mut right = Vec::new();
-    if let Some((tag, col)) = T::route_badge(&state.route)
-        && inner_w >= 26
+    if inner_w >= 28
+        && let Some(route_pill) = T::route_pill_spans(&state.route)
     {
-        if !state.machine.is_empty() && inner_w >= 38 {
+        if !state.machine.is_empty() && inner_w >= 40 {
             right.push(T::span_fg(
                 T::truncate(&collapse_ws(&state.machine), 12),
-                T::SUB0,
+                T::MAUVE,
             ));
-            right.push(T::span_fg(" · ", T::OV0));
+            right.push(T::span_fg(" · ", T::SURFACE2));
         }
-        right.push(T::span_styled(tag.to_owned(), Some(col), None, false));
+        right.extend(route_pill);
         right.push(Span::raw(" "));
     }
-    let x_col = if ctrl.cancel_hovered { T::RED } else { T::SUB0 };
-    right.push(T::span_styled(
-        "×".to_owned(),
-        Some(x_col),
-        None,
-        ctrl.cancel_hovered,
-    ));
+    T::push_frame_close_glyph(&mut right, ctrl.cancel_hovered);
     let right_w = T::spans_width(&right);
     let left_budget = inner_w.saturating_sub(3 + right_w + 4);
     if left_budget == 0 {
@@ -40,12 +34,12 @@ fn build_header(
     let mut left = Vec::new();
     let mut used = 0usize;
     let (icon, icon_col, prefix_word) = match ctrl.mode {
-        PromptMode::SavePath => (T::ICON_FOLDER.to_owned(), T::CYAN, "Save "),
+        PromptMode::SavePath => (T::ICON_FOLDER.to_owned(), T::GREEN, "save "),
         PromptMode::Menu => match state.kind.as_str() {
             "probing" => (T::spinner_glyph(ctrl.anim_frame), T::BLUE, ""),
             "dir" => (T::ICON_FOLDER.to_owned(), T::PEACH, ""),
             "error" | "missing" => (T::ICON_ERR.to_owned(), T::RED, ""),
-            _ => (T::ICON_REMOTE.to_owned(), T::CYAN, ""),
+            _ => (T::ICON_REMOTE.to_owned(), T::MAUVE, ""),
         },
     };
     let icon_prefix = format!("{icon}{}", T::icon_gap(&icon));
@@ -57,7 +51,7 @@ fn build_header(
     if !prefix_word.is_empty() && used + T::display_width(prefix_word) + 3 <= left_budget {
         left.push(T::span_styled(
             prefix_word.to_owned(),
-            Some(T::CYAN),
+            Some(T::GREEN),
             None,
             true,
         ));
@@ -90,12 +84,12 @@ fn render_input_row(
     input: &str,
     cursor_g: usize,
 ) -> Option<(u16, u16)> {
-    if width < 4 {
+    if width < 5 {
         return None;
     }
-    let prefix = "→ ";
-    let prefix_w = 2u16;
-    let field_w = width.saturating_sub(prefix_w) as usize;
+    let bg = T::SURFACE0;
+    let prefix_w = 2u16; // pill_left_rail + leading space
+    let field_w = width.saturating_sub(prefix_w + 1) as usize;
     let gs = graphemes(input);
     let cursor = cursor_g.min(gs.len());
 
@@ -129,10 +123,16 @@ fn render_input_row(
         cursor_x_offset = vis_w.min(field_w.saturating_sub(1));
     }
 
-    let spans = vec![
-        T::span_styled(prefix.to_owned(), Some(T::CYAN), None, true),
-        T::span_styled(visible, Some(T::TEXT), None, false),
+    let pad_w = field_w.saturating_sub(vis_w);
+    let mut spans = vec![
+        T::pill_left_rail(bg),
+        T::span_styled(" ", None, Some(bg), false),
+        T::span_styled(visible, Some(T::TEXT), Some(bg), true),
     ];
+    if pad_w > 0 {
+        spans.push(T::span_styled(" ".repeat(pad_w), None, Some(bg), false));
+    }
+    spans.push(T::pill_right(bg));
     T::render_spans(buf, x, y, width, spans, None);
     Some((
         x + prefix_w + (cursor_x_offset as u16).min(field_w.saturating_sub(1) as u16),
@@ -151,6 +151,7 @@ fn render_menu_rows(
 ) {
     let state = &ctrl.state;
     let cw = content_w as usize;
+    let compact_btns = cw < 38;
 
     // Row 1: left-truncated remote path + right-aligned size / kind badge.
     let right_meta = match state.kind.as_str() {
@@ -183,9 +184,9 @@ fn render_menu_rows(
     }
     T::render_spans(buf, content_x, row1, content_w, r1, None);
 
-    // Row 2: rounded SVG pill actions (File: Open + Save; Folder: Save only).
+    // Row 2: rounded SVG pill actions (File: open + save; Folder: save only).
     if state.kind == "probing" {
-        let spans = vec![T::span_fg("Checking remote path…", T::SUB0)];
+        let spans = vec![T::span_fg("checking remote path…", T::OV1)];
         T::render_spans(buf, content_x, row2, content_w, spans, None);
         return;
     }
@@ -193,20 +194,20 @@ fn render_menu_rows(
     if !state.can_download || matches!(state.kind.as_str(), "error" | "missing") {
         let err_msg = collapse_ws(&state.error);
         let msg = if err_msg.is_empty() {
-            "Cannot download remote path".to_owned()
+            "cannot download remote path".to_owned()
         } else {
             err_msg
         };
         let close_pill = T::button_spans(
             T::ActionBtn {
-                key: "Esc",
-                icon: "",
-                label: "Close",
+                key: "esc",
+                icon: T::ICON_CLOSE,
+                label: "close",
                 color: T::RED,
                 primary: true,
             },
             ctrl.hovered_btn == Some(BtnKind::Close),
-            true,
+            compact_btns,
         );
         let pill_w = T::spans_width(&close_pill);
         let mut r2 = Vec::new();
@@ -241,33 +242,33 @@ fn render_menu_rows(
         }
         let is_sel = idx == ctrl.selected.min(buttons.len().saturating_sub(1));
         let is_hov = ctrl.hovered_btn == Some(kind);
-        let (key, label, col) = match kind {
-            BtnKind::Open => ("o", "Open", T::CYAN),
-            BtnKind::Save => ("s", "Save", T::GREEN),
-            _ => ("", "", T::SUB0),
+        let (key, icon, label, col) = match kind {
+            BtnKind::Open => ("o", T::ICON_TAB, "open", T::CYAN),
+            BtnKind::Save => ("s", T::ICON_FOLDER, "save", T::GREEN),
+            _ => ("", "", "", T::SUB0),
         };
         let spans = T::button_spans(
             T::ActionBtn {
                 key,
-                icon: "",
+                icon,
                 label,
                 color: col,
                 primary: is_sel,
             },
             is_hov,
-            true,
+            compact_btns,
         );
         let w = T::spans_width(&spans) as u16;
         hit_map.buttons.push((kind, row2, cur_x, cur_x + w));
         cur_x += w;
         r2.extend(spans);
     }
-    let hint = "Esc cancel";
+    let hint = "esc cancel";
     let hint_w = T::display_width(hint);
     let used = (cur_x - content_x) as usize;
     if cw >= used + hint_w + 2 {
         r2.push(Span::raw(" ".repeat(cw - used - hint_w)));
-        r2.push(T::span_fg(hint, T::SUB0));
+        r2.push(T::span_fg(hint, T::OV1));
     }
     T::render_spans(buf, content_x, row2, content_w, r2, None);
 }
@@ -284,20 +285,20 @@ fn render_save_rows(
     let state = &ctrl.state;
     let cw = content_w as usize;
 
-    // Row 1: editable local destination path with hardware cursor.
+    // Row 1: editable local destination path inside a rounded SURFACE0 input pill.
     let cursor_pos = render_input_row(buf, content_x, row1, content_w, &ctrl.input, ctrl.cursor);
 
-    // Row 2: live Tab/collision hint + clickable Save pill.
+    // Row 2: live tab/collision hint + clickable save pill.
     let save_pill = T::button_spans(
         T::ActionBtn {
-            key: "⏎",
-            icon: "",
-            label: "Save",
+            key: "↵",
+            icon: T::ICON_CHECK,
+            label: "save",
             color: T::GREEN,
             primary: true,
         },
         ctrl.hovered_btn == Some(BtnKind::ConfirmSave),
-        true,
+        cw < 38,
     );
     let pill_w = T::spans_width(&save_pill);
     let hint_budget = cw.saturating_sub(pill_w + 2);
@@ -312,13 +313,13 @@ fn render_save_rows(
             .cloned()
             .collect::<Vec<_>>()
             .join("  ");
-        (format!("Tab: {preview}"), T::SUB1)
+        (format!("tab: {preview}"), T::SUB1)
     } else if let Some(renamed) =
         preview_collision_name(&ctrl.input, &state.name, state.kind == "dir")
     {
-        (format!("Exists → {renamed}"), T::YELLOW)
+        (format!("exists → {renamed}"), T::YELLOW)
     } else {
-        ("Tab complete · Esc back".to_owned(), T::SUB0)
+        ("tab complete · esc back".to_owned(), T::OV1)
     };
 
     let mut r2 = Vec::new();
@@ -376,12 +377,8 @@ pub(super) fn render_remote_file(
     let (header_left, header_right) = build_header(ctrl, inner_w);
     let left_w = T::spans_width(&header_left);
     let right_w = T::spans_width(&header_right);
-    let right_x = T::frame_header_right_x(area, left_w, right_w);
+    hit_map.cancel_x = T::frame_header_close_range(area, left_w, right_w);
     T::draw_glass_frame(buf, area, border_col, header_left, header_right, None);
-    if let Some(rx) = right_x {
-        let x_col = rx + (right_w as u16).saturating_sub(1);
-        hit_map.cancel_x = Some((x_col.saturating_sub(1), (x_col + 2).min(area.right())));
-    }
 
     let content_x = area.x + 2;
     let content_w = area.width.saturating_sub(4);

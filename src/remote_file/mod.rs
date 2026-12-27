@@ -311,7 +311,8 @@ impl RemoteFileController {
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if !key.mods.has_non_shift() => {
-                if let Some(&btn) = buttons.get(self.selected.min(buttons.len().saturating_sub(1))) {
+                if let Some(&btn) = buttons.get(self.selected.min(buttons.len().saturating_sub(1)))
+                {
                     self.trigger_button(btn);
                 }
             }
@@ -542,9 +543,7 @@ mod tests {
     use std::fs;
 
     fn row_text(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect()
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
     fn sample_file_msg() -> RemoteFileMessage {
@@ -576,9 +575,12 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let (hits, cursor) = render_remote_file(&mut buf, area, &ctrl);
         assert!(cursor.is_none());
+        let r0 = row_text(&buf, 0);
+        assert!(r0.contains("vps"), "row0: {r0:?}");
+        assert!(r0.contains("SSH"), "row0: {r0:?}");
         let r2 = row_text(&buf, 2);
-        assert!(r2.contains("Open"), "row2: {r2:?}");
-        assert!(r2.contains("Save"), "row2: {r2:?}");
+        assert!(r2.contains("open"), "row2: {r2:?}");
+        assert!(r2.contains("save"), "row2: {r2:?}");
         assert_eq!(hits.buttons.len(), 2);
 
         // Pressing 'o' emits Open.
@@ -601,8 +603,8 @@ mod tests {
         let mut dir_buf = Buffer::empty(area);
         let (dir_hits, _) = render_remote_file(&mut dir_buf, area, &ctrl);
         let dr2 = row_text(&dir_buf, 2);
-        assert!(!dr2.contains("Open"), "folder must not show Open: {dr2:?}");
-        assert!(dr2.contains("Save"), "folder must show Save: {dr2:?}");
+        assert!(!dr2.contains("open"), "folder must not show open: {dr2:?}");
+        assert!(dr2.contains("save"), "folder must show save: {dr2:?}");
         assert_eq!(dir_hits.buttons.len(), 1);
         assert_eq!(dir_hits.buttons[0].0, BtnKind::Save);
 
@@ -619,6 +621,14 @@ mod tests {
         }));
         assert_eq!(ctrl.mode, PromptMode::SavePath);
         assert!(ctrl.input.ends_with("/logs"));
+        let mut save_buf = Buffer::empty(area);
+        let (_, save_cur) = render_remote_file(&mut save_buf, area, &ctrl);
+        let (cx, cy) = save_cur.expect("save prompt cursor");
+        assert_eq!(
+            save_buf[(2, cy)].symbol(),
+            crate::theme::VG_BTN_L_RAIL.to_string()
+        );
+        assert_eq!(save_buf[(cx, cy)].bg, crate::theme::SURFACE0);
 
         // Enter emits Save with expanded path.
         ctrl.handle_event(TermEvent::Key(KeyEvent {

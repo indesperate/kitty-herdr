@@ -243,7 +243,7 @@ pub(super) fn render_activity_pane(
     ];
     let refs: Vec<&_> = activity.items.iter().map(|it| &it.entry).collect();
     let counts = counts_from_primary(&refs);
-    let mut right_hdr = counts.spans(ctrl.anim_frame, None, false);
+    let mut right_hdr = counts.spans(ctrl.anim_frame, None);
     if right_hdr.is_empty() {
         right_hdr.push(T::span_styled(
             format!("{}{}quiet", T::ICON_CHECK, T::icon_gap(T::ICON_CHECK)),

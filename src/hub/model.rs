@@ -266,23 +266,7 @@ pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
     }
 }
 
-pub fn host_visual(is_local: bool, offline: bool) -> (&'static str, Color) {
-    let icon = if is_local {
-        T::ICON_LOCAL
-    } else if offline {
-        T::ICON_OFFLINE
-    } else {
-        T::ICON_REMOTE
-    };
-    let color = if offline {
-        T::RED
-    } else if is_local {
-        T::CYAN
-    } else {
-        T::MAUVE
-    };
-    (icon, color)
-}
+pub use crate::theme::host_visual;
 
 fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     match state {
@@ -379,10 +363,8 @@ pub fn resolve_pane_program_icon(
     }
     for entry in [pane, osc].into_iter().flatten() {
         let title = collapse_ws(&entry.title);
-        if !title.is_empty()
-            && title != entry.hc_id
-            && !T::is_title_dir_path(&title)
-            && let Some(icon) = T::program_icon_match_title(&title)
+        if title != entry.hc_id
+            && let Some(icon) = T::title_program_icon(&title)
         {
             return icon;
         }

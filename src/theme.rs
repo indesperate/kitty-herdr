@@ -146,6 +146,43 @@ pub fn session_icon(is_open: bool, is_hidden: bool) -> (&'static str, Color) {
     }
 }
 
+/// Canonical machine icon + accent color (`local` = `CYAN`, `remote` = `MAUVE`, `offline` = `RED`).
+pub fn host_visual(is_local: bool, offline: bool) -> (&'static str, Color) {
+    let icon = if is_local {
+        ICON_LOCAL
+    } else if offline {
+        ICON_OFFLINE
+    } else {
+        ICON_REMOTE
+    };
+    let color = if offline {
+        RED
+    } else if is_local {
+        CYAN
+    } else {
+        MAUVE
+    };
+    (icon, color)
+}
+
+/// Path-safe title-to-program icon matcher (`None` for empty or directory-path titles).
+pub fn title_program_icon(title: &str) -> Option<(&'static str, Color)> {
+    let t = title.trim();
+    (!t.is_empty() && !is_title_dir_path(t))
+        .then(|| program_icon_match_title(t))
+        .flatten()
+}
+
+/// Path-safe program icon resolver shared by Hub, Floats, and Toast:
+/// prefers explicit `app`, then `title_program_icon`, falling back to `(ICON_TERM, OV1)`.
+pub fn program_icon_for(app: &str, title: &str) -> (&'static str, Color) {
+    let app_trimmed = app.trim();
+    if !app_trimmed.is_empty() {
+        return program_icon(app_trimmed);
+    }
+    title_program_icon(title).unwrap_or((ICON_TERM, OV1))
+}
+
 pub fn is_pua(c: char) -> bool {
     matches!(
         c as u32,
@@ -295,6 +332,39 @@ pub fn route_badge(route: &str) -> Option<(&'static str, Color)> {
         "hc" => Some(("hc", MAUVE)),
         _ => None,
     }
+}
+
+/// Rounded glass pill spans for transport route (`SSH` in `CYAN`, `hc` in `MAUVE`),
+/// matching Toast's rounded top-border badge pills.
+pub fn route_pill_spans(route: &str) -> Option<Vec<Span<'static>>> {
+    let (tag, col) = route_badge(route)?;
+    Some(badge_pill_spans(tag, col, blend(col, 0.20), None, true))
+}
+
+/// Format a `"host:session"` or `"session"` label truncated to `max_cols` using Hub's canonical
+/// remote-host accent (`MAUVE` host + `SURFACE2` `:` + `SUB0` session).
+pub fn session_label_spans(
+    session: &str,
+    max_cols: usize,
+    bg: Option<Color>,
+) -> Vec<Span<'static>> {
+    let fit = truncate(session, max_cols);
+    if fit.is_empty() {
+        return Vec::new();
+    }
+    if let Some((host, short)) = fit.split_once(':')
+        && !host.is_empty()
+    {
+        let mut out = vec![
+            span_styled(host.to_owned(), Some(MAUVE), bg, false),
+            span_styled(":", Some(SURFACE2), bg, false),
+        ];
+        if !short.is_empty() {
+            out.push(span_styled(short.to_owned(), Some(SUB0), bg, false));
+        }
+        return out;
+    }
+    vec![span_styled(fit, Some(SUB0), bg, false)]
 }
 
 /// Render a list of styled spans into `buf` at `(x, y)` clipped to `width`,
@@ -529,6 +599,21 @@ pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option
     Some(rect.right().saturating_sub(3 + right_w as u16))
 }
 
+/// Append the shared top-right glass-frame close (`×`) glyph (`OV1` idle, bold `RED` hovered).
+pub fn push_frame_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool) {
+    let fg = if hovered { RED } else { OV1 };
+    right.push(span_styled("×", Some(fg), None, hovered));
+}
+
+/// Compute the 3-cell padded clickable column range `[x0, x1)` for a trailing 1-cell `×` glyph
+/// at the right end of `header_right` inside a `draw_glass_frame*` top border.
+pub fn frame_header_close_range(rect: Rect, left_w: usize, right_w: usize) -> Option<(u16, u16)> {
+    frame_header_right_x(rect, left_w, right_w).map(|rx| {
+        let x_col = rx + (right_w as u16).saturating_sub(1);
+        (x_col.saturating_sub(1), (x_col + 2).min(rect.right()))
+    })
+}
+
 /// Build the bottom border row of a precision glass frame with an optional sub-cell hairline
 /// countdown bar (`remaining_frac` in `0.0..=1.0`, rendered via `VG_TOAST_BAR_BASE..+8`).
 fn frame_bottom_countdown_row(
@@ -659,9 +744,27 @@ pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
     build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
 }
 
-/// Left outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
+/// Paint the top (`mid_y - 1`) and bottom (`mid_y + 1`) half-block rounded glass-rim caps
+/// for a 3-row card or input field of `width` cells starting at `x`.
+pub fn draw_card_caps(buf: &mut Buffer, x: u16, mid_y: u16, width: u16, bg: Color) {
+    if width == 0 {
+        return;
+    }
+    let w = width as usize;
+    if mid_y > 0 {
+        render_spans(buf, x, mid_y - 1, width, vec![card_cap_top(w, bg)], None);
+    }
+    render_spans(buf, x, mid_y + 1, width, vec![card_cap_bot(w, bg)], None);
+}
+
+/// Left outer rounded-rect endcap painted over an explicit `outer_bg` (or `None` for `Color::Reset`).
+pub fn pill_left_on(bg: Color, outer_bg: Option<Color>) -> Span<'static> {
+    span_styled(VG_BTN_L.to_string(), Some(bg), outer_bg, false)
+}
+
+/// Left outer rounded-rect endcap for a 1-row button, chip, pill, or tab on `Color::Reset`.
 pub fn pill_left(bg: Color) -> Span<'static> {
-    span_fg(VG_BTN_L.to_string(), bg)
+    pill_left_on(bg, None)
 }
 
 /// Left outer rounded-rect endcap with flush glowing `CYAN` selection rail (matches Hub's `VG_GUTTER_BAR`).
@@ -674,9 +777,30 @@ pub fn pill_left_done(bg: Color) -> Span<'static> {
     span_fg(VG_BTN_L_DONE.to_string(), bg)
 }
 
-/// Right outer rounded-rect endcap for a 1-row button, chip, pill, or tab.
+/// Right outer rounded-rect endcap painted over an explicit `outer_bg` (or `None` for `Color::Reset`).
+pub fn pill_right_on(bg: Color, outer_bg: Option<Color>) -> Span<'static> {
+    span_styled(VG_BTN_R.to_string(), Some(bg), outer_bg, false)
+}
+
+/// Right outer rounded-rect endcap for a 1-row button, chip, pill, or tab on `Color::Reset`.
 pub fn pill_right(bg: Color) -> Span<'static> {
-    span_fg(VG_BTN_R.to_string(), bg)
+    pill_right_on(bg, None)
+}
+
+/// Single-tone rounded glass badge pill (`[pill_left_on, label, pill_right_on]`) shared across
+/// Hub (`current` badge), Bar (`+` new-tab button), Toast (`+N` count), Transfer, and RemoteFile (`SSH`/`hc`).
+pub fn badge_pill_spans(
+    label: impl Into<String>,
+    fg: Color,
+    pill_bg: Color,
+    outer_bg: Option<Color>,
+    bold: bool,
+) -> Vec<Span<'static>> {
+    vec![
+        pill_left_on(pill_bg, outer_bg),
+        span_styled(label, Some(fg), Some(pill_bg), bold),
+        pill_right_on(pill_bg, outer_bg),
+    ]
 }
 
 pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
@@ -1080,20 +1204,19 @@ impl StatusCounts {
         .filter(|&(_, n)| n > 0)
     }
 
-    pub fn spans(self, frame: usize, bg: Option<Color>, hovered: bool) -> Vec<Span<'static>> {
+    pub fn spans(self, frame: usize, bg: Option<Color>) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
         for (state, count) in self.nonzero() {
             if !spans.is_empty() {
                 spans.push(span_styled("  ", None, bg, false));
             }
-            let fg = if hovered { TEXT } else { SUB1 };
             spans.extend(state_spans(
                 state,
                 frame,
                 &count.to_string(),
-                fg,
+                state_color(state),
                 bg,
-                hovered,
+                true,
             ));
         }
         spans
@@ -1189,7 +1312,7 @@ fn truncate_segment(seg: &str, max_len: usize) -> String {
     format!("{prefix}…")
 }
 
-/// 5-tier Starship-style CWD shortening.
+/// 4-tier Starship-style CWD shortening (2-char shortened parent segments).
 pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
     if cwd.is_empty() {
         return String::new();
@@ -1271,29 +1394,19 @@ pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
     // 2. Fold earlier tail segments into 2-char fish parents, keep leaf full.
     let leaf = raw_tail[raw_tail.len() - 1];
     let all_raw_parents = &parts[..parts.len() - 1];
+    let parents_2_all: Vec<String> = all_raw_parents
+        .iter()
+        .map(|p| fish_shorten_segment(p, 2))
+        .collect();
     if raw_tail.len() > 1 {
-        let parents_2_all: Vec<String> = all_raw_parents
-            .iter()
-            .map(|p| fish_shorten_segment(p, 2))
-            .collect();
         result = join(&parents_2_all, &[leaf], false);
         if result.chars().count() <= max_len {
             return result;
         }
     }
 
-    // 3. Tighten ancestor segments to 1-char fish style.
-    let parents_1: Vec<String> = all_raw_parents
-        .iter()
-        .map(|p| fish_shorten_segment(p, 1))
-        .collect();
-    result = join(&parents_1, &[leaf], false);
-    if result.chars().count() <= max_len {
-        return result;
-    }
-
-    // 4. Drop leftmost parents with `…/` while it shortens the path.
-    let mut trimmed_parents = parents_1;
+    // 3. Drop leftmost 2-char parents with `…/` while it shortens the path.
+    let mut trimmed_parents = parents_2_all;
     while !trimmed_parents.is_empty() {
         let cand = join(&trimmed_parents[1..], &[leaf], true);
         if cand.chars().count() >= result.chars().count() && trimmed_parents.len() == 1 {
@@ -1306,7 +1419,7 @@ pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
         }
     }
 
-    // 5. Truncate the leaf itself to fit within max_len.
+    // 4. Truncate the leaf itself to fit within max_len.
     let leaf_len = leaf.chars().count();
     let res_len = result.chars().count();
     let prefix_chars = res_len.saturating_sub(leaf_len);
@@ -1367,7 +1480,15 @@ mod tests {
             short_cwd("/home/alice/work/foo/bar", 32, true),
             "~/wo/foo/bar"
         );
-        assert_eq!(short_cwd("/home/alice/work/foo/bar", 10, true), "~/w/f/bar");
+        assert_eq!(
+            short_cwd("/home/alice/work/foo/bar", 11, true),
+            "~/wo/fo/bar"
+        );
+        assert_eq!(
+            short_cwd("/home/alice/work/foo/bar", 10, true),
+            "~/…/fo/bar"
+        );
+        assert_eq!(short_cwd("/home/alice/work/foo/bar", 9, true), "~/…/bar");
         assert_eq!(short_cwd("/", 10, false), "/");
     }
 
@@ -1741,5 +1862,72 @@ mod tests {
         assert_eq!(icon_gap(ICON_GHOST), " ");
         assert_eq!(icon_gap(ICON_SEARCH), " ");
         assert_eq!(icon_gap(ICON_UNSEEN), " ");
+    }
+
+    #[test]
+    fn shared_pills_hosts_frame_close_and_card_caps_stay_consistent() {
+        assert_eq!(host_visual(true, false), (ICON_LOCAL, CYAN));
+        assert_eq!(host_visual(false, false), (ICON_REMOTE, MAUVE));
+        assert_eq!(host_visual(false, true), (ICON_OFFLINE, RED));
+
+        // Path-like title never false-matches Go, while explicit app or command title resolves cleanly.
+        assert_eq!(program_icon_for("", "/srv/go"), (ICON_TERM, OV1));
+        assert_eq!(
+            program_icon_for("claude", "/srv/go"),
+            program_icon("claude")
+        );
+        assert_eq!(program_icon_for("", "gitui ~/repo"), program_icon("git"));
+
+        let cur = badge_pill_spans("current", SUB0, SURFACE0, Some(TILE_BG), false);
+        assert_eq!(spans_width(&cur), 9);
+        assert_eq!(cur[0].style.fg, Some(SURFACE0));
+        assert_eq!(cur[0].style.bg, Some(TILE_BG));
+        assert_eq!(cur[2].style.bg, Some(TILE_BG));
+
+        let ssh = route_pill_spans("ssh").expect("ssh route pill");
+        assert_eq!(spans_width(&ssh), 5);
+        assert_eq!(ssh[1].content.as_ref(), "SSH");
+        assert_eq!(ssh[1].style.fg, Some(CYAN));
+        assert!(route_pill_spans("local").is_none());
+
+        let sess = session_label_spans("vps:dev", 20, None);
+        assert_eq!(spans_width(&sess), 7);
+        assert_eq!(sess[0].style.fg, Some(MAUVE));
+        assert_eq!(sess[1].style.fg, Some(SURFACE2));
+        assert_eq!(sess[2].style.fg, Some(SUB0));
+
+        let area = Rect::new(0, 0, 46, 3);
+        let mut right = route_pill_spans("ssh").unwrap();
+        right.push(Span::raw(" "));
+        push_frame_close_glyph(&mut right, false);
+        assert_eq!(right.last().unwrap().style.fg, Some(OV1));
+        // Trailing `×` sits 4 cells from right edge (`col 42` in a 46-col frame), padded by 1 cell each side.
+        assert_eq!(
+            frame_header_close_range(area, 10, spans_width(&right)),
+            Some((41, 44))
+        );
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
+        draw_card_caps(&mut buf, 1, 1, 8, SURFACE0);
+        assert_eq!(buf[(1, 0)].symbol(), VG_CAP_TL.to_string());
+        assert_eq!(buf[(8, 0)].symbol(), VG_CAP_TR.to_string());
+        assert_eq!(buf[(1, 2)].symbol(), VG_CAP_BL.to_string());
+        assert_eq!(buf[(8, 2)].symbol(), VG_CAP_BR.to_string());
+
+        let counts = StatusCounts {
+            errors: 2,
+            blocked: 3,
+            working: 4,
+            done: 5,
+        };
+        let count_spans = counts.spans(0, Some(TILE_BG));
+        for (digit, col) in [("2", RED), ("3", YELLOW), ("4", BLUE), ("5", GREEN)] {
+            let sp = count_spans
+                .iter()
+                .find(|s| s.content.trim() == digit)
+                .expect("count digit span");
+            assert_eq!(sp.style.fg, Some(col));
+            assert!(sp.style.add_modifier.contains(Modifier::BOLD));
+        }
     }
 }

@@ -1088,7 +1088,19 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert_eq!(buf[(modal.x + 1, modal.y + 1)].bg, Color::Reset);
     let cur = layout.cursor_xy.expect("prompt cursor");
     assert!(cur.0 > modal.x && cur.0 < modal.right() && cur.1 > modal.y && cur.1 < modal.bottom());
-    assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::TILE_BG);
+    assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::SURFACE0);
+    assert_eq!(
+        buf[(modal.x + 2, cur.1 - 1)].symbol(),
+        crate::theme::VG_CAP_TL.to_string()
+    );
+    assert_eq!(
+        buf[(modal.x + 2, cur.1)].symbol(),
+        crate::theme::VG_GUTTER_BAR.to_string()
+    );
+    assert_eq!(
+        buf[(modal.x + 2, cur.1 + 1)].symbol(),
+        crate::theme::VG_CAP_BL.to_string()
+    );
     ctrl.commit_render(layout);
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));

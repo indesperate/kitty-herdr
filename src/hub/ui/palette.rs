@@ -25,22 +25,7 @@ pub(super) fn render_compact_input_bar(
     let bg = T::SURFACE0;
 
     if area.height >= 3 {
-        T::render_spans(
-            buf,
-            x,
-            area.y,
-            w,
-            vec![T::card_cap_top(w as usize, bg)],
-            None,
-        );
-        T::render_spans(
-            buf,
-            x,
-            mid_y + 1,
-            w,
-            vec![T::card_cap_bot(w as usize, bg)],
-            None,
-        );
+        T::draw_card_caps(buf, x, mid_y, w, bg);
     }
 
     let prefix = vec![

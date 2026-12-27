@@ -88,10 +88,7 @@ impl TransferController {
     }
 
     fn is_cancel_hit(&self, x: u16, y: u16) -> bool {
-        y == 0
-            && self
-                .cancel_range
-                .is_some_and(|(x0, x1)| x >= x0 && x < x1)
+        y == 0 && self.cancel_range.is_some_and(|(x0, x1)| x >= x0 && x < x1)
     }
 
     /// Process a single terminal event; returns `true` if the loop should exit.
@@ -158,7 +155,8 @@ impl TransferController {
                     };
                     if trigger && req_id != 0 {
                         if is_active_phase(&self.state.phase) {
-                            self.outgoing.push(TransferAction::CancelTransfer { req_id });
+                            self.outgoing
+                                .push(TransferAction::CancelTransfer { req_id });
                         } else {
                             self.outgoing
                                 .push(TransferAction::DismissTransfer { req_id });
@@ -190,17 +188,14 @@ fn build_header_spans(
     icon_col: Color,
     cancel_hovered: bool,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-    let route_tag = T::route_badge(&state.route);
-
     let mut right = Vec::new();
-    if let Some((tag, col)) = route_tag
-        && inner_w >= 28
+    if inner_w >= 28
+        && let Some(pill) = T::route_pill_spans(&state.route)
     {
-        right.push(T::span_styled(tag.to_owned(), Some(col), None, false));
+        right.extend(pill);
         right.push(Span::raw(" "));
     }
-    let x_col = if cancel_hovered { T::RED } else { T::SUB0 };
-    right.push(T::span_styled("×".to_owned(), Some(x_col), None, cancel_hovered));
+    T::push_frame_close_glyph(&mut right, cancel_hovered);
     let right_w = T::spans_width(&right);
     let right_reserve = right_w + 4;
     let left_budget = inner_w.saturating_sub(3 + right_reserve);
@@ -486,7 +481,7 @@ fn render_transfer(
         build_header_spans(state, inner_w, &icon, icon_col, cancel_hovered);
     let left_w = T::spans_width(&header_left);
     let right_w = T::spans_width(&header_right);
-    let right_x = T::frame_header_right_x(area, left_w, right_w);
+    let close_range = T::frame_header_close_range(area, left_w, right_w);
 
     T::draw_glass_frame(buf, area, border_col, header_left, header_right, inner_bg);
 
@@ -496,11 +491,7 @@ fn render_transfer(
     let body_spans = build_body_spans(state, content_w as usize, inner_bg, frame);
     T::render_spans(buf, content_x, body_y, content_w, body_spans, inner_bg);
 
-    right_x.map(|rx| {
-        // `×` is the last cell of `header_right` at `rx + right_w - 1`; pad by 1 cell on each side.
-        let x_col = rx + (right_w as u16).saturating_sub(1);
-        (x_col.saturating_sub(1), (x_col + 2).min(area.right()))
-    })
+    close_range
 }
 
 pub fn run() -> io::Result<()> {
@@ -569,9 +560,7 @@ mod tests {
     use super::*;
 
     fn row_text(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect()
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
     fn sample_uploading() -> TransferMessage {
@@ -634,9 +623,11 @@ mod tests {
         let mut ctrl = TransferController::new();
         assert!(!ctrl.is_animating(), "empty transfer idles at 0 FPS");
 
-        assert!(!ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Transfer(
-            sample_uploading()
-        )))));
+        assert!(
+            !ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Transfer(
+                sample_uploading()
+            ))))
+        );
         assert!(ctrl.is_animating());
 
         let area = Rect::new(0, 0, 46, 3);
