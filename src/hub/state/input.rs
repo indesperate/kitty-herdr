@@ -335,17 +335,7 @@ impl HubController {
         readline_input_request(ev, true).is_some_and(|r| self.edit_prompt(r))
     }
 
-    pub fn handle_char(&mut self, ch: char) -> bool {
-        if matches!(self.mode, Mode::Search(_)) {
-            return (ch as u32) >= 0x20
-                && ch != '\x7f'
-                && self.edit_search(InputRequest::InsertChar(ch));
-        }
-        if matches!(self.mode, Mode::Activity(_)) {
-            return (ch as u32) >= 0x20
-                && ch != '\x7f'
-                && self.edit_activity(InputRequest::InsertChar(ch));
-        }
+    pub(crate) fn handle_char(&mut self, ch: char) -> bool {
         if matches!(self.mode, Mode::ConfirmRm(_)) {
             return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
         }

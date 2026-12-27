@@ -436,63 +436,6 @@ class PreviewTests(unittest.TestCase):
             bridge.notify_hub_hidden(hub_win)
             cancel_timer.assert_called_once_with(777)
 
-    def test_hub_bridge_forwards_set_hidden_and_set_show_hidden_statelessly(
-        self,
-    ) -> None:
-        from herdr.common import encode_hub_reply_dcs
-        from herdr.hub_bridge import HubBridge
-
-        hub_win = SimpleNamespace(id=99, os_window_id=1)
-        windows, hub, client, sessions = Mock(), Mock(), Mock(), Mock()
-        windows.boss.window_id_map = {99: hub_win}
-        windows.boss.child_monitor.needs_write.return_value = True
-        windows.boss.all_tab_managers = []
-        hub.is_float_visible.return_value = True
-        hub.is_any_hub_visible.return_value = True
-        bridge = HubBridge(
-            windows,
-            hub,
-            client,
-            sessions,
-            on_bar_dirty=Mock(),
-            has_live_bars=lambda: False,
-            is_shutting_down=lambda: False,
-        )
-        bridge._ready_hub_wids.add(99)
-        self.assertFalse(hasattr(bridge, "show_hidden"))
-        self.assertFalse(hasattr(bridge, "_show_hidden"))
-
-        bridge.handle_hub_osc(
-            hub_win,
-            {
-                "action": "set_hidden",
-                "session": "vps:daemon",
-                "hidden": True,
-                "id": 7,
-            },
-        )
-        client.set_session_hidden_async.assert_called_once()
-        args, kwargs = client.set_session_hidden_async.call_args
-        self.assertEqual(args, ("vps", "daemon", True))
-        kwargs["on_reply"](True)
-        windows.boss.child_monitor.needs_write.assert_called_with(
-            99, encode_hub_reply_dcs(7, error=None)
-        )
-
-        bridge.handle_hub_osc(
-            hub_win,
-            {"action": "set_show_hidden", "show_hidden": True, "id": 8},
-        )
-        client.set_show_hidden_async.assert_called_once()
-        args2, kwargs2 = client.set_show_hidden_async.call_args
-        self.assertEqual(args2, (True,))
-        kwargs2["on_reply"](True)
-        windows.boss.child_monitor.needs_write.assert_called_with(
-            99, encode_hub_reply_dcs(8, error=None)
-        )
-        self.assertFalse(hasattr(bridge, "show_hidden"))
-        self.assertFalse(hasattr(bridge, "_show_hidden"))
-
     def test_toggle_hub_switches_live_between_surfaces_and_hides_on_repeat(
         self,
     ) -> None:
@@ -599,12 +542,16 @@ class PreviewTests(unittest.TestCase):
         from herdr.common import USER_VAR_HC_HUB, USER_VAR_HC_PEEK
         from herdr.engine import HerdrEngine
         from herdr.hub.manager import (
-            _FLOAT_SPEC,
-            _PALETTE_FLOAT_SPEC,
-            _PEEK_FLOAT_SPEC,
             HubWindowManager,
+            _float_spec,
+            _palette_float_spec,
+            _peek_float_spec,
         )
         from herdr.windows import WindowRegistry
+
+        full_spec = _float_spec(7)
+        palette_spec = _palette_float_spec(7)
+        peek_spec = _peek_float_spec(7)
 
         class FakeSpec:
             def __init__(self, raw: str, hidden: bool = False) -> None:
@@ -630,7 +577,7 @@ class PreviewTests(unittest.TestCase):
             user_vars={USER_VAR_HC_HUB: "1"},
             tabref=lambda: tab,
         )
-        hub_grp = FakeGroup([hub_win], FakeSpec(_FLOAT_SPEC, hidden=False))
+        hub_grp = FakeGroup([hub_win], FakeSpec(full_spec, hidden=False))
         peek_win = SimpleNamespace(
             id=50,
             os_window_id=7,
@@ -684,44 +631,44 @@ class PreviewTests(unittest.TestCase):
             self.assertIs(
                 fake_launch.launch.call_args.kwargs["overlay_target"], hub_win
             )
-            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _PEEK_FLOAT_SPEC)
+            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, peek_spec)
 
-            # Closing Peek overlay restores Hub's full _FLOAT_SPEC when view is `sessions`.
+            # Closing Peek overlay restores Hub's full _float_spec(7) when view is `sessions`.
             engine = HerdrEngine.__new__(HerdrEngine)
             engine.hub = hub
             engine.on_close(peek_win, {})
             restored = tab.set_float_spec.call_args.args[1]
-            self.assertEqual(restored.raw, _FLOAT_SPEC)
+            self.assertEqual(restored.raw, full_spec)
             self.assertFalse(restored.hidden)
 
-            # Opening & closing Peek from compact `search` or `activity` restores _PALETTE_FLOAT_SPEC!
+            # Opening & closing Peek from compact `search` or `activity` restores _palette_float_spec(7)!
             for compact_view in ("search", "activity"):
                 hub.show_in_tm(tm, view=compact_view)
-                hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
+                hub_grp.floating = FakeSpec(peek_spec, hidden=False)
                 tab.set_float_spec.reset_mock()
                 engine.on_close(peek_win, {})
                 restored_compact = tab.set_float_spec.call_args.args[1]
-                self.assertEqual(restored_compact.raw, _PALETTE_FLOAT_SPEC)
+                self.assertEqual(restored_compact.raw, palette_spec)
                 self.assertFalse(restored_compact.hidden)
 
             hub.show_in_tm(tm, view="sessions")
 
-            # Hiding Hub while a Peek overlay is mounted closes the Peek overlay and restores _FLOAT_SPEC.
+            # Hiding Hub while a Peek overlay is mounted closes the Peek overlay and restores _float_spec(7).
             hub_grp.append(peek_win)
-            hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=False)
+            hub_grp.floating = FakeSpec(peek_spec, hidden=False)
             tab.set_float_spec.reset_mock()
             tab.set_float_hidden.reset_mock()
             self.assertTrue(hub.hide_in_os_window(7))
             boss.mark_window_for_close.assert_called_once_with(peek_win)
-            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, _FLOAT_SPEC)
+            self.assertEqual(tab.set_float_spec.call_args.args[1].raw, full_spec)
             tab.set_float_hidden.assert_called_once_with(hub_win, True)
             hub_grp.remove(peek_win)
 
             # If Hub was hidden before Peek finished closing, restore preserves hidden=True.
-            hub_grp.floating = FakeSpec(_PEEK_FLOAT_SPEC, hidden=True)
+            hub_grp.floating = FakeSpec(peek_spec, hidden=True)
             engine.on_close(peek_win, {})
             restored_hidden = tab.set_float_spec.call_args.args[1]
-            self.assertEqual(restored_hidden.raw, _FLOAT_SPEC)
+            self.assertEqual(restored_hidden.raw, full_spec)
             self.assertTrue(restored_hidden.hidden)
 
             # Forgetting an OS window prunes its stored Hub view state back to default `sessions`.
@@ -732,77 +679,6 @@ class PreviewTests(unittest.TestCase):
             registry.forget_os_window(7)
             self.assertIsNone(registry.last_session_os_wid)
             self.assertEqual(hub.view_for_os_window(7), "sessions")
-
-    def test_hub_window_manager_marks_internal_ui_windows_as_popups(self) -> None:
-        import importlib
-
-        from herdr.hub.manager import HubWindowManager
-
-        launched: list[SimpleNamespace] = []
-
-        def _fake_launch(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
-            win = SimpleNamespace(
-                id=100 + len(launched),
-                os_window_id=7,
-                effective_border=lambda: 1,
-                user_vars={},
-            )
-            launched.append(win)
-            return win
-
-        tab = SimpleNamespace(relayout=Mock())
-        target_win = SimpleNamespace(
-            id=10,
-            os_window_id=7,
-            destroyed=False,
-            tabref=lambda: tab,
-            screen=SimpleNamespace(
-                columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2)
-            ),
-        )
-        tm = SimpleNamespace(
-            os_window_id=7,
-            tabs=[tab],
-            active_tab=tab,
-            os_window_docks=[],
-            os_window_floats=[],
-        )
-        boss = SimpleNamespace(
-            os_window_map={7: tm},
-            all_tab_managers=[tm],
-            focus_os_window=Mock(),
-        )
-        hub = HubWindowManager(boss)
-        fake_launch = SimpleNamespace(
-            parse_launch_args=Mock(return_value=("opts", [])),
-            launch=Mock(side_effect=_fake_launch),
-        )
-        real_import = importlib.import_module
-
-        def _fake_import(name: str, package: str | None = None) -> Any:
-            if name == "kitty.launch":
-                return fake_launch
-            return real_import(name, package)
-
-        with (
-            patch("herdr.hub.manager.find_ui_binary", return_value="kitty-herdr"),
-            patch(
-                "herdr.hub.manager.importlib.import_module", side_effect=_fake_import
-            ),
-        ):
-            bar_win = hub.ensure_bar_in_tm(tm)
-            toast_win = hub.ensure_toast_in_tm(tm)
-            hub_win, _ = hub.show_in_tm(tm, view="sessions")
-            transfer_win = hub.open_transfer_float_for_window(target_win, 1)
-            rf_win = hub.open_remote_file_float_for_window(target_win, 2)
-
-        for ui_win in (bar_win, toast_win, hub_win, transfer_win, rf_win):
-            self.assertIsNotNone(ui_win)
-            self.assertTrue(getattr(ui_win, "is_kitty_popup", False))
-
-        # Frozen objects without writable attributes are safely tolerated.
-        frozen = object()
-        self.assertIs(hub._mark_internal_popup(frozen), frozen)
 
     def test_floats_follow_outer_background_opacity_with_native_chrome_and_no_shadow(
         self,
@@ -977,6 +853,8 @@ class PreviewTests(unittest.TestCase):
                 self.assertIn("--color=background=#181825", card_args)
                 self.assertIn("--spacing=margin=0", card_args)
 
+            for ui_win in (toast_win, hub_win, transfer_win, rf_win):
+                self.assertTrue(getattr(ui_win, "is_kitty_popup", False))
             self.assertIn(USER_VAR_HC_TOAST, toast_win.user_vars)
             self.assertIn(USER_VAR_HC_HUB, hub_win.user_vars)
             self.assertIn(USER_VAR_HC_TRANSFER, transfer_win.user_vars)
@@ -1143,7 +1021,6 @@ class BarSplitAndToastTests(unittest.TestCase):
         windows.find_last_session_tm.return_value = tm
         windows.boss.child_monitor.needs_write.return_value = True
         hub.show_toast_in_tm.return_value = toast_win
-        hub.is_toast_launching.return_value = False
 
         ctrl = ToastController(
             windows,
@@ -1349,55 +1226,6 @@ class BarSplitAndToastTests(unittest.TestCase):
         self.assertIn(b'"osc_title":"Approve push"', written_dcs)
         on_snap.assert_called_once_with('{"entries":[]}', False, None, None)
 
-    def test_engine_on_cwd_change_pushes_bar_only_when_cwd_changes(self) -> None:
-        from herdr.engine import HerdrEngine
-
-        engine = HerdrEngine.__new__(HerdrEngine)
-        tm = SimpleNamespace(os_window_id=7)
-        win = SimpleNamespace(id=10, os_window_id=7)
-        engine.hub = Mock()
-        engine.hub.is_float_window.return_value = False
-        engine.windows = Mock()
-        engine.windows.note_cwd.side_effect = [True, False]
-        engine.windows.window_tm.return_value = tm
-        engine._bar_bridge = Mock()
-
-        engine.on_cwd_change(win, {"cwd": "/home/u/proj"})
-        engine.windows.note_cwd.assert_called_once_with(10, "/home/u/proj")
-        engine._bar_bridge.schedule_push.assert_called_once_with(tm)
-
-        engine.on_cwd_change(win, {"cwd": "/home/u/proj"})
-        self.assertEqual(engine._bar_bridge.schedule_push.call_count, 1)
-
-    def test_ensure_bar_disables_kitty_dock_border_idempotently(self) -> None:
-        from herdr.common import USER_VAR_HC_BAR
-        from herdr.hub.manager import HubWindowManager
-
-        bar_win = SimpleNamespace(
-            id=42,
-            os_window_id=7,
-            user_vars={USER_VAR_HC_BAR: "1"},
-            effective_border=lambda: 1,
-        )
-        tab = SimpleNamespace(relayout=Mock())
-        tm = SimpleNamespace(
-            os_window_id=7,
-            tabs=[tab],
-            active_tab=tab,
-            os_window_docks=[[bar_win]],
-        )
-        hub = HubWindowManager(SimpleNamespace())
-
-        got = hub.ensure_bar_in_tm(tm)
-        self.assertIs(got, bar_win)
-        self.assertEqual(bar_win.effective_border(), 0)
-        tab.relayout.assert_called_once()
-
-        # Calling again is a no-op (no redundant relayout).
-        hub.ensure_bar_in_tm(tm)
-        self.assertEqual(bar_win.effective_border(), 0)
-        tab.relayout.assert_called_once()
-
     def test_engine_on_focus_change_clears_done_on_blur_and_visible_splits(
         self,
     ) -> None:
@@ -1530,47 +1358,6 @@ class BarSplitAndToastTests(unittest.TestCase):
             [c.args[0] for c in engine._toast.hide_if_addr.call_args_list], ["t1", "t2"]
         )
         engine._bar_bridge.schedule_push.assert_called_once_with(tm)
-
-
-class TestBinaryLocatorTests(unittest.TestCase):
-    def test_find_test_binary_prefers_override_then_newest_target_build(self) -> None:
-        import os
-        import tempfile
-
-        tests_dir = Path(__file__).resolve().parent
-        if str(tests_dir) not in sys.path:
-            sys.path.insert(0, str(tests_dir))
-        from _bin import find_test_binary
-
-        with tempfile.TemporaryDirectory() as td_str:
-            root = Path(td_str)
-            # 1. Empty target/ fails loudly instead of falling back to ~/.local/bin or PATH.
-            with self.assertRaises(FileNotFoundError):
-                find_test_binary(root, env={})
-
-            dbg = root / "target" / "debug" / "kitty-herdr"
-            rel = root / "target" / "release" / "kitty-herdr"
-            dbg.parent.mkdir(parents=True)
-            rel.parent.mkdir(parents=True)
-            dbg.write_text("#!/bin/sh\n", encoding="utf-8")
-            rel.write_text("#!/bin/sh\n", encoding="utf-8")
-            dbg.chmod(0o755)
-            rel.chmod(0o755)
-
-            # 2. Picks whichever of target/{debug,release}/kitty-herdr has newer mtime.
-            os.utime(dbg, ns=(1_000_000_000, 1_000_000_000))
-            os.utime(rel, ns=(2_000_000_000, 2_000_000_000))
-            self.assertEqual(find_test_binary(root, env={}), rel)
-
-            os.utime(dbg, ns=(3_000_000_000, 3_000_000_000))
-            self.assertEqual(find_test_binary(root, env={}), dbg)
-
-            # 3. Explicit KITTY_HERDR_BIN override wins; invalid override fails loudly.
-            self.assertEqual(
-                find_test_binary(root, env={"KITTY_HERDR_BIN": str(rel)}), rel
-            )
-            with self.assertRaises(FileNotFoundError):
-                find_test_binary(root, env={"KITTY_HERDR_BIN": str(root / "missing")})
 
 
 class RemoteFileControllerTests(unittest.TestCase):

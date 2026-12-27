@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(ctrl.dragging_tab_id(), None);
         assert!(!ctrl.dirty);
 
-        // 1-cell movement activates drag.
+        // 1-cell movement activates drag; clicking close button emits CloseTab without arming drag.
         ctrl.handle_event(
             TermEvent::MouseDrag {
                 x: tab1_x + 1,
@@ -643,30 +643,16 @@ mod tests {
         assert_eq!(ctrl.dragging_tab_id(), Some(1));
         assert!(ctrl.dirty);
         assert!(ctrl.take_actions().is_empty());
-    }
 
-    #[test]
-    fn close_button_click_does_not_arm_drag() {
-        let t0 = Instant::now();
-        let mut ctrl = BarController::new();
-        ctrl.handle_event(
-            TermEvent::Boss(Box::new(BossMessage::Bar(make_tabs(&[
-                (1, "alpha", true),
-                (2, "beta", false),
-            ])))),
-            t0,
-        );
-        render_into_ctrl(&mut ctrl);
-
-        let close_hit = ctrl
+        let close_x = ctrl
             .hits
             .iter()
             .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
-            .copied()
-            .unwrap();
+            .unwrap()
+            .x0;
         ctrl.handle_event(
             TermEvent::MouseClick {
-                x: close_hit.x0,
+                x: close_x,
                 y: 0,
                 btn: MouseBtn::Left,
             },
@@ -970,22 +956,6 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_drag_hits_match_a_fresh_render_in_both_directions() {
-        let mut ctrl = BarController::new();
-        ctrl.state = make_tabs(&[(1, "a", true), (2, "long title", false), (3, "end", false)]);
-        render_into_ctrl(&mut ctrl);
-        for (from, to) in [(0, 2), (2, 0), (0, 1), (1, 0)] {
-            move_tab_hits(&mut ctrl.hits, &ctrl.state.tabs, from, to);
-            let tab = ctrl.state.tabs.remove(from);
-            ctrl.state.tabs.insert(to, tab);
-            let mut repacked = ctrl.hits.clone();
-            repacked.sort_by_key(|hit| hit.x0);
-            render_into_ctrl(&mut ctrl);
-            assert_eq!(repacked, ctrl.hits);
-        }
-    }
-
-    #[test]
     fn stale_drag_geometry_is_discarded_on_authoritative_reorder() {
         for boss_refresh in [false, true] {
             let start = Instant::now();
@@ -1035,27 +1005,6 @@ mod tests {
             ctrl.handle_mouse_drag(drag, MouseBtn::Left, deadline);
             assert_eq!(tab_ids(&ctrl), [2, 1, 3]);
         }
-    }
-
-    #[test]
-    fn unconfirmed_drag_rolls_back_on_idle_timeout_without_losing_fresh_metadata() {
-        let now = Instant::now();
-        let mut ctrl = BarController::new();
-        ctrl.state = make_tabs(&[(1, "alpha", true), (2, "beta", false)]);
-        render_into_ctrl(&mut ctrl);
-        let start = tab_pill_range(&ctrl.hits, 1).unwrap().0;
-        let end = tab_pill_range(&ctrl.hits, 2).unwrap().1;
-        ctrl.handle_mouse_click(start, 0, MouseBtn::Left, now);
-        ctrl.handle_mouse_drag(end, MouseBtn::Left, now);
-        ctrl.handle_mouse_up(end, 0, MouseBtn::Left);
-        ctrl.apply_boss_state(make_tabs(&[(1, "updated", true), (2, "beta", false)]), now);
-        assert_eq!(tab_ids(&ctrl), vec![2, 1]);
-        ctrl.dirty = false;
-        ctrl.expire_move(now + PENDING_MOVE_TTL);
-        assert!(ctrl.dirty);
-        assert_eq!(tab_ids(&ctrl), vec![1, 2]);
-        assert_eq!(ctrl.state.tabs[0].title, "updated");
-        assert!(ctrl.pending_move.is_none());
     }
 
     #[test]

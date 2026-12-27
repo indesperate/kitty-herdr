@@ -12,7 +12,7 @@ use nucleo_matcher::{
 use ratatui::{style::Color, text::Span};
 use std::collections::{HashMap, HashSet};
 
-pub const MAX_SEARCH_RESULTS: usize = 32;
+const MAX_SEARCH_RESULTS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSpec {
@@ -53,11 +53,11 @@ pub struct SearchItem {
     pub target: SearchTarget,
     pub session_entry: StatusEntry,
     pub preview_pane: Option<StatusEntry>,
-    pub score: i64,
+    score: i64,
 }
 
 impl SearchItem {
-    pub fn session_name(&self) -> &str {
+    fn session_name(&self) -> &str {
         match &self.target {
             SearchTarget::Session { session } | SearchTarget::Pane { session, .. } => session,
             SearchTarget::NewOnMachine { .. } => "",
@@ -90,7 +90,7 @@ impl SearchItem {
 /// Supports either explicit `host:name` (locking the host when `host` matches `local` or any
 /// connected machine) or plain `name` (targeting `target_machine`). Returns `None` when empty,
 /// negative filter syntax (`!...`), invalid name, offline target machine, or exact duplicate.
-pub fn parse_create_spec(
+fn parse_create_spec(
     raw_query: &str,
     target_machine: &str,
     machines: &[MachineItem],
@@ -303,7 +303,7 @@ impl SearchEngine {
         !text.is_empty() && self.score_atom_on_field(atom, text, is_path).is_none()
     }
 
-    pub fn search(&mut self, raw_query: &str, snapshot: &StatusSnapshot) -> Vec<SearchItem> {
+    fn search(&mut self, raw_query: &str, snapshot: &StatusSnapshot) -> Vec<SearchItem> {
         let pattern = Pattern::parse(raw_query, CaseMatching::Smart, Normalization::Smart);
         let offline_machines: HashSet<&str> = snapshot
             .machines
@@ -405,34 +405,6 @@ impl SearchEngine {
             }
 
             // Otherwise, evaluate deep panes across {Identity ∪ app ∪ title ∪ msg ∪ short_cwd}.
-            if ordered_panes.is_empty() {
-                let short_cwd = if sess.cwd.is_empty() {
-                    String::new()
-                } else {
-                    T::short_cwd(&sess.cwd, 64, is_remote)
-                };
-                let fallback_fields = [
-                    (24, short_name, false),
-                    (20, host_slug.as_str(), false),
-                    (16, host_label, false),
-                    (4, short_cwd.as_str(), true),
-                ];
-                if let Some(fscore) = self.eval_atoms_on_fields(atoms, &fallback_fields) {
-                    let open_bonus = if is_open { 12 } else { 0 };
-                    let hidden_offset = if is_tucked_hidden { -8 } else { 0 };
-                    items.push(SearchItem {
-                        key: format!("sess:{}", sess.session),
-                        target: SearchTarget::Session {
-                            session: sess.session.clone(),
-                        },
-                        session_entry: sess.clone(),
-                        preview_pane: None,
-                        score: fscore + sess_urg + open_bonus + hidden_offset,
-                    });
-                }
-                continue;
-            }
-
             for (pane, _) in ordered_panes {
                 let osc = osc_index.by_hc.get(pane.hc_id.as_str()).copied();
                 let eff_app = effective_pane_app(pane);

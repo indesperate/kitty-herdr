@@ -322,7 +322,6 @@ class BarBridge:
     def on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
         had_bars = bool(self._ready_wids)
-        self._hub.note_bar_ready(int(bar_win.os_window_id))
         self._ready_wids.add(bar_wid)
         self._last_sent.pop(bar_wid, None)
         if not had_bars and self._on_bars_changed is not None:

@@ -1,4 +1,4 @@
-use crate::hub::model::{Hit, HitMap, MACHINE_LOCAL, MachineItem, host_visual};
+use crate::hub::model::{Hit, HitMap, MACHINE_LOCAL, MachineItem};
 use crate::hub::state::HubController;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
@@ -23,7 +23,7 @@ fn build_host_pill(
     anim_frame: usize,
 ) -> Vec<Span<'static>> {
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
-    let (icon, icon_col) = host_visual(m.key == MACHINE_LOCAL, offline);
+    let (icon, icon_col) = T::host_visual(m.key == MACHINE_LOCAL, offline);
     let (cap_bg, bg) = if is_sel {
         (T::blend(icon_col, 0.28), T::blend(icon_col, 0.14))
     } else if is_hov {

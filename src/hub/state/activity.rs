@@ -11,14 +11,13 @@ impl HubController {
     pub(super) fn reset_for_fresh_activity(&mut self) {
         self.hiding = false;
         self.anim_frame = 0;
-        self.peek_scroll = 0;
         self.last_mouse_pos = None;
         self.mode = Mode::Activity(ActivityState::new());
         self.clear_toast();
         self.clear_hover();
     }
 
-    pub fn exit_activity(&mut self) -> bool {
+    pub(super) fn exit_activity(&mut self) -> bool {
         let cleared = if let Mode::Activity(a) = &mut self.mode
             && !a.input.value().is_empty()
         {
@@ -69,7 +68,7 @@ impl HubController {
         }
     }
 
-    pub fn select_activity_index(&mut self, idx: usize) -> bool {
+    fn select_activity_index(&mut self, idx: usize) -> bool {
         let changed = {
             let Mode::Activity(a) = &mut self.mode else {
                 return false;
@@ -88,21 +87,21 @@ impl HubController {
         changed
     }
 
-    pub fn move_activity(&mut self, delta: isize) -> bool {
+    pub(super) fn move_activity(&mut self, delta: isize) -> bool {
         let next_idx = {
             let Mode::Activity(a) = &self.mode else {
                 return false;
             };
             if a.items.is_empty() {
                 return false;
-            }
+            };
             (a.sel_idx as isize + delta).clamp(0, a.items.len() as isize - 1) as usize
         };
         self.select_activity_index(next_idx)
     }
 
     /// Jump across visible status sections (`Error <-> Blocked <-> Working <-> Done`).
-    pub fn cycle_activity_group(&mut self, delta: isize) -> bool {
+    pub(super) fn cycle_activity_group(&mut self, delta: isize) -> bool {
         let next_idx = {
             let Mode::Activity(a) = &self.mode else {
                 return false;
@@ -146,7 +145,7 @@ impl HubController {
         true
     }
 
-    pub fn activate_activity_selection(&mut self) -> bool {
+    pub(super) fn activate_activity_selection(&mut self) -> bool {
         let entry = match &self.mode {
             Mode::Activity(a) => a.selected().map(|it| it.entry.clone()),
             _ => None,
@@ -158,7 +157,7 @@ impl HubController {
         false
     }
 
-    pub fn peek_activity_selection(&mut self) -> bool {
+    fn peek_activity_selection(&mut self) -> bool {
         let hc_id = match &self.mode {
             Mode::Activity(a) => a
                 .selected()
@@ -188,36 +187,17 @@ impl HubController {
                 return self.peek_activity_selection();
             }
             KeyCode::PageUp => {
-                let step = self.hit_map.activity_page_step.max(1) as isize;
+                let step = self.hit_map.palette_page_step.max(1) as isize;
                 return self.move_activity(-step);
             }
             KeyCode::PageDown => {
-                let step = self.hit_map.activity_page_step.max(1) as isize;
+                let step = self.hit_map.palette_page_step.max(1) as isize;
                 return self.move_activity(step);
             }
             _ => {}
         }
 
         readline_input_request(ev, false).is_some_and(|r| self.edit_activity(r))
-    }
-
-    pub(super) fn step_activity_scroll(&mut self, up: bool) -> bool {
-        let max_s = self.hit_map.activity_max_scroll;
-        let Mode::Activity(a) = &mut self.mode else {
-            return false;
-        };
-        let cur = a.scroll.min(max_s);
-        let next = if up {
-            cur.saturating_sub(1)
-        } else {
-            cur.saturating_add(1).min(max_s)
-        };
-        if next != a.scroll {
-            a.scroll = next;
-            a.reveal_selection = false;
-            return true;
-        }
-        false
     }
 
     pub(super) fn handle_activity_click(&mut self, pos: Position, right: bool) -> bool {
@@ -227,7 +207,7 @@ impl HubController {
                 self.clear_toast();
                 return true;
             }
-            if hit.activity_clear {
+            if hit.palette_clear {
                 let cleared = if let Mode::Activity(a) = &mut self.mode
                     && !a.input.value().is_empty()
                 {
@@ -250,9 +230,9 @@ impl HubController {
                 };
             }
         }
-        if !hit.activity_row.is_empty() {
+        if !hit.palette_row.is_empty() {
             let found = match &self.mode {
-                Mode::Activity(a) => a.items.iter().position(|it| it.key == hit.activity_row),
+                Mode::Activity(a) => a.items.iter().position(|it| it.key == hit.palette_row),
                 _ => None,
             };
             let Some(idx) = found else {

@@ -128,12 +128,11 @@ pub struct Hover {
     pub host: Option<String>,
     pub left: String,
     pub tile: String,
-    pub search_row: String,
-    pub search_clear: bool,
-    pub search_host_pill: bool,
+    pub palette_row: String,
+    pub palette_clear: bool,
+    pub search_inline_host_pill: bool,
+    pub search_footer_host_pill: bool,
     pub search_footer_create: bool,
-    pub activity_row: String,
-    pub activity_clear: bool,
     pub button: &'static str,
     pub delete: Option<DeleteTarget>,
 }
@@ -142,8 +141,7 @@ pub struct Hover {
 pub struct FrameLayout {
     pub hit_map: HitMap,
     pub sessions_scroll: usize,
-    pub search_scroll: usize,
-    pub activity_scroll: usize,
+    pub palette_scroll: usize,
     pub panes_scroll: u16,
     pub peek_scroll: usize,
     pub cursor_xy: Option<(u16, u16)>,
@@ -155,25 +153,20 @@ pub struct HitMap {
     pub host_pills: Vec<Hit<String>>,
     pub left_rows: Vec<Hit<String>>,
     pub sessions_max_scroll: usize,
-    pub search_rows: Vec<Hit<String>>,
-    pub search_clear: Option<Rect>,
-    pub search_host_pills: Vec<Hit<()>>,
+    pub palette_rows: Vec<Hit<String>>,
+    pub palette_clear: Option<Rect>,
+    pub palette_box: Rect,
+    pub palette_max_scroll: usize,
+    pub palette_page_step: usize,
+    pub search_inline_host_pill: Option<Rect>,
+    pub search_footer_host_pill: Option<Rect>,
     pub search_footer_create: Option<Rect>,
-    pub search_box: Rect,
-    pub search_max_scroll: usize,
-    pub search_page_step: usize,
-    pub activity_rows: Vec<Hit<String>>,
-    pub activity_clear: Option<Rect>,
-    pub activity_box: Rect,
-    pub activity_max_scroll: usize,
-    pub activity_page_step: usize,
     pub tiles: Vec<Tile>,
     pub panes_snap_ys: Vec<u16>,
     pub peek_max_scroll: usize,
     pub peek_page_step: usize,
     pub peek_bottom_anchored: bool,
     pub inspected_entry: Option<StatusEntry>,
-    pub inspected_session: String,
     pub buttons: Vec<Hit<&'static str>>,
     pub hidden_toggle: Option<Rect>,
     pub delete_hits: Vec<Hit<DeleteTarget>>,
@@ -227,16 +220,17 @@ impl HitMap {
                 .find(|tile| tile.rect.contains(pos))
                 .map(|tile| tile.key.clone())
                 .unwrap_or_default(),
-            search_row: target_at(&self.search_rows, pos)
+            palette_row: target_at(&self.palette_rows, pos)
                 .cloned()
                 .unwrap_or_default(),
-            search_clear: self.search_clear.is_some_and(|r| r.contains(pos)),
-            search_host_pill: target_at(&self.search_host_pills, pos).is_some(),
+            palette_clear: self.palette_clear.is_some_and(|r| r.contains(pos)),
+            search_inline_host_pill: self
+                .search_inline_host_pill
+                .is_some_and(|r| r.contains(pos)),
+            search_footer_host_pill: self
+                .search_footer_host_pill
+                .is_some_and(|r| r.contains(pos)),
             search_footer_create: self.search_footer_create.is_some_and(|r| r.contains(pos)),
-            activity_row: target_at(&self.activity_rows, pos)
-                .cloned()
-                .unwrap_or_default(),
-            activity_clear: self.activity_clear.is_some_and(|r| r.contains(pos)),
             delete: target_at(&self.delete_hits, pos).cloned(),
             ..Hover::default()
         }
@@ -268,8 +262,6 @@ pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
     }
 }
 
-pub use crate::theme::host_visual;
-
 fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     match state {
         "error" => Some((4, "error")),
@@ -280,7 +272,7 @@ fn summary_rank(state: &str) -> Option<(u8, &'static str)> {
     }
 }
 
-pub fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
+fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
     states
         .into_iter()
         .filter_map(summary_rank)

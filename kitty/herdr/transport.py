@@ -24,23 +24,14 @@ DEFAULT_FALLBACK_POLL_INTERVAL = 0.05
 _NOTIFY_ACCEPT_TIMEOUT = 5.0
 
 
-class HerdrRPCError(RuntimeError):
-    def __init__(self, kind: str, message: str, hint: str = "") -> None:
-        self.kind = kind
-        self.rpc_message = message
-        self.hint = hint
-        super().__init__(f"{message} ({hint})" if hint else message)
-
-
 def _decode_daemon_error(raw: Any) -> Exception:
     if not isinstance(raw, dict):
         return RuntimeError(str(raw))
     cls = str(raw.get("class") or "")
     msg = str(raw.get("message") or "unknown daemon error")
     if cls == "rpc":
-        return HerdrRPCError(
-            str(raw.get("kind") or ""), msg, str(raw.get("hint") or "")
-        )
+        hint = str(raw.get("hint") or "")
+        return RuntimeError(f"{msg} ({hint})" if hint else msg)
     if cls == "timeout":
         return TimeoutError(msg)
     if cls == "connection":

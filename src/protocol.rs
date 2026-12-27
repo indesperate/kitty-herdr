@@ -11,7 +11,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-pub const USER_VAR_HC_ACTION: &str = "hc_act";
+const USER_VAR_HC_ACTION: &str = "hc_act";
 pub const HUB_VIEW_ACTIVITY: &str = "activity";
 pub const HUB_VIEW_SESSIONS: &str = "sessions";
 pub const HUB_VIEW_SEARCH: &str = "search";
@@ -511,7 +511,7 @@ pub fn addr_machine(address: &str) -> Option<&str> {
     }
 }
 
-pub const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
+const WRAPPER_BIN_NAMES: [&str; 4] = ["hc", "herdr-core", "herdr-hc-wrap", "kitty-herdr"];
 
 pub fn path_basename(path: &str) -> &str {
     std::path::Path::new(path)
@@ -531,7 +531,7 @@ pub fn collapse_ws(raw: &str) -> String {
     out
 }
 
-pub fn argv_program_title<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+fn argv_program_title<S: AsRef<str>>(argv: &[S]) -> Option<String> {
     let parts: Vec<&str> = argv
         .iter()
         .map(|s| s.as_ref().trim())

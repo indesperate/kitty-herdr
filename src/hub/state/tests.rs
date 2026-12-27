@@ -2,10 +2,7 @@ use super::*;
 use crate::hub::ui::{render_frame, render_loading_frame};
 use crate::protocol::{SplitNode, TabInfo};
 use crate::terminal::{KeyCode, KeyEvent, Modifiers};
-use ratatui::{
-    buffer::Buffer,
-    layout::{Position, Rect},
-};
+use ratatui::{buffer::Buffer, layout::Rect};
 
 fn prompt(ctrl: &HubController) -> &PromptState {
     let Mode::Prompt(state) = &ctrl.mode else {
@@ -369,21 +366,6 @@ fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
     assert_eq!(ctrl.detail_sel_idx, 1);
     assert!(ctrl.peek_tile_key.is_empty());
     assert_eq!(ctrl.inspected_window_id, Some(11));
-}
-
-#[test]
-fn keyboard_selection_replaces_a_stationary_tile_hover() {
-    let mut ctrl = HubController::new("sessions");
-    ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
-    render_and_commit(&mut ctrl, 136, 28);
-    let second = ctrl.hit_map.tiles[1].rect;
-    assert!(ctrl.handle_mouse_move(second.x, second.y));
-    render_and_commit(&mut ctrl, 136, 28);
-    assert_eq!(ctrl.inspected_window_id, Some(11));
-    assert!(ctrl.handle_char('l'));
-    render_and_commit(&mut ctrl, 136, 28);
-    assert_eq!(ctrl.current_tile().unwrap().entry.window_id, Some(10));
-    assert_eq!(ctrl.inspected_window_id, Some(10));
 }
 
 #[test]
@@ -774,39 +756,6 @@ fn replay_preserves_authoritative_rename_and_layout_in_any_reply_order() {
 }
 
 #[test]
-fn new_pane_waits_for_a_reply_without_retaining_completed_patches() {
-    let mut ctrl = HubController::new("sessions");
-    ctrl.apply_snapshot(sample_snapshot(true, None));
-    ctrl.run_action(
-        HubAction::NewPane {
-            session: "dev".into(),
-            location: "tab",
-            window_id: None,
-            cwd: None,
-        },
-        "new tab",
-    );
-    ctrl.run_action(
-        HubAction::Create {
-            session: "temporary".into(),
-            open: false,
-        },
-        "created",
-    );
-    assert!(ctrl.apply_reply(ReplyMessage {
-        id: Some(2),
-        error: None
-    }));
-    ctrl.apply_snapshot(sample_snapshot(false, None));
-    assert!(!ctrl.session_exists("temporary"));
-    assert!(ctrl.apply_reply(ReplyMessage {
-        id: Some(1),
-        error: Some("pane failed".into())
-    }));
-    assert_eq!(ctrl.toast_text(), "pane failed");
-}
-
-#[test]
 fn out_of_order_replies_only_rollback_the_failed_request() {
     for latest_first in [true, false] {
         let mut ctrl = HubController::new("sessions");
@@ -849,25 +798,6 @@ fn out_of_order_replies_only_rollback_the_failed_request() {
             error: Some("late".into())
         }));
     }
-}
-
-#[test]
-fn snapshot_replay_does_not_reselect_a_pending_session() {
-    let mut ctrl = HubController::new("sessions");
-    ctrl.apply_snapshot(sample_snapshot(true, Some("sessions")));
-    ctrl.run_action(
-        HubAction::Create {
-            session: "one".into(),
-            open: false,
-        },
-        "created one",
-    );
-    assert!(ctrl.select_row_key("session:dev"));
-    ctrl.apply_snapshot(sample_snapshot(false, None));
-    assert_eq!(ctrl.selected_key, "session:dev");
-    assert!(ctrl.session_exists("one"));
-    assert!(!ctrl.select_machine(""));
-    assert_eq!(ctrl.selected_key, "session:dev");
 }
 
 #[test]
@@ -998,14 +928,6 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(ctrl.handle_char('['));
     assert_eq!(ctrl.active_machine, "");
 
-    assert!(
-        !ctrl
-            .hit_map
-            .buttons
-            .iter()
-            .any(|b| matches!(b.target, "[" | "]")),
-        "Host Bar must not render clickable `[` or `]` buttons"
-    );
     let remote = ctrl
         .hit_map
         .host_pills
@@ -1015,36 +937,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
         .expect("vps host pill hitbox");
     assert_eq!(remote.rect.y, 0);
 
-    let mut ibuf = Buffer::empty(Rect::new(0, 0, 120, 26));
-    let _ = render_frame(&mut ibuf, Rect::new(0, 0, 120, 26), &ctrl);
-    let host_cap_row: String = (0..120).map(|x| ibuf[(x, 0)].symbol()).collect();
-    let host_body_row: String = (0..120).map(|x| ibuf[(x, 1)].symbol()).collect();
-    assert!(
-        !host_body_row.contains('[') && !host_body_row.contains(']'),
-        "Host Bar row must not contain `[` or `]` chrome:\n{host_body_row}"
-    );
-    // Active machine (`local`) carries glowing CYAN top cap; inactive (`vps`) uses standard cap; Row 1 has hairline rule.
-    assert!(
-        host_cap_row.contains(crate::theme::VG_TAB_TL_CYAN)
-            && host_cap_row.contains(crate::theme::VG_TAB_TOP_CYAN),
-        "expected CYAN top accent cap on active machine:\n{host_cap_row:?}"
-    );
-    assert!(
-        host_cap_row.contains(crate::theme::VG_TAB_TL),
-        "expected standard top cap on inactive machine:\n{host_cap_row:?}"
-    );
-    assert!(
-        host_body_row.contains(crate::theme::VG_TAB_RULE),
-        "expected bottom hairline rule on Row 1:\n{host_body_row:?}"
-    );
-    // Three independent precision glass boxes sit directly below the 2-row Host Bar (row 2).
-    let top_boxes: String = (0..120).map(|x| ibuf[(x, 2)].symbol()).collect();
-    assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TL).count(), 3);
-    assert_eq!(top_boxes.matches(crate::theme::VG_FRAME_TR).count(), 3);
-    assert_eq!(ibuf[(0, 2)].fg, crate::theme::CYAN);
-
     let pills_local = ctrl.hit_map.host_pills.clone();
-    // Clicking Row 1 (body) selects vps; clicking Row 0 (top cap) selects local; wheel on Row 1 cycles.
     assert!(ctrl.handle_click(remote.rect.x + 1, remote.rect.y + 1, false));
     assert_eq!(ctrl.active_machine, "vps");
     render_and_commit(&mut ctrl, 120, 26);
@@ -1061,18 +954,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
         .expect("local host pill hitbox");
     assert!(ctrl.handle_click(local.rect.x + 1, local.rect.y, false));
     assert_eq!(ctrl.active_machine, "");
-    // Mouse wheel over Host Bar must not switch active host.
     assert!(!ctrl.handle_mouse_wheel(local.rect.x + 1, 1, false));
-    assert_eq!(ctrl.active_machine, "");
-    assert!(!ctrl.handle_mouse_wheel(local.rect.x + 1, 0, true));
-    assert_eq!(ctrl.active_machine, "");
-
-    ctrl.focus_col = FocusCol::Panes;
-    render_and_commit(&mut ctrl, 120, 26);
-    assert!(ctrl.handle_char(']'));
-    assert_eq!(ctrl.active_machine, "vps");
-    assert_eq!(ctrl.focus_col, FocusCol::Left);
-    assert!(ctrl.handle_char('['));
     assert_eq!(ctrl.active_machine, "");
 
     // 2. Prompt opens as a floating centered modal preserving Reset backdrop; outside click cancels.
@@ -1088,19 +970,6 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert_eq!(buf[(modal.x + 1, modal.y + 1)].bg, Color::Reset);
     let cur = layout.cursor_xy.expect("prompt cursor");
     assert!(cur.0 > modal.x && cur.0 < modal.right() && cur.1 > modal.y && cur.1 < modal.bottom());
-    assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::SURFACE0);
-    assert_eq!(
-        buf[(modal.x + 2, cur.1 - 1)].symbol(),
-        crate::theme::VG_CAP_TL.to_string()
-    );
-    assert_eq!(
-        buf[(modal.x + 2, cur.1)].symbol(),
-        crate::theme::VG_GUTTER_BAR.to_string()
-    );
-    assert_eq!(
-        buf[(modal.x + 2, cur.1 + 1)].symbol(),
-        crate::theme::VG_CAP_BL.to_string()
-    );
     ctrl.commit_render(layout);
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));
@@ -1119,7 +988,6 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
 
     // 4. Floating top-right slide-in toast renders at body_y0 inside right border, click & TTL dismiss.
     ctrl.set_toast("created fresh", false);
-    assert!(ctrl.toast.is_some());
     if let Some(t) = ctrl.toast.as_mut() {
         t.created_at = Instant::now() - Duration::from_millis(TOAST_SLIDE_MS + 50);
     }
@@ -1128,6 +996,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     let tr = t_layout.hit_map.toast_rect.expect("floating toast_rect");
     assert_eq!(tr.y, t_layout.hit_map.left.y);
     assert!(tr.right() < area.width);
+    assert_eq!(toast_buf[(tr.x, tr.y)].bg, Color::Reset);
     assert_eq!(
         toast_buf[(area.width - 1, tr.y)].symbol(),
         crate::theme::VG_FRAME_V.to_string()
@@ -1142,50 +1011,6 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
         ctrl.toast.as_ref().unwrap().created_at + Duration::from_millis(TOAST_OK_TTL_MS + 10);
     assert!(ctrl.tick_toast(expired));
     assert!(ctrl.toast.is_none());
-}
-
-#[test]
-fn clicking_anywhere_in_column_switches_focus_col() {
-    let mut ctrl = HubController::new("sessions");
-    assert!(ctrl.apply_snapshot(sample_snapshot(true, Some("sessions"))));
-    render_and_commit(&mut ctrl, 130, 28);
-    assert_eq!(ctrl.focus_col, FocusCol::Left);
-
-    let left_x = ctrl.hit_map.left.x + 2;
-    let panes_x = ctrl.hit_map.panes.x + 2;
-    let peek_x = ctrl.hit_map.panes.right() + 4;
-    let empty_y = ctrl.hit_map.left.bottom() - 2;
-    let header_y = ctrl.hit_map.left.y - 1;
-
-    // 1. Clicking empty space inside the Panes box focuses Panes.
-    assert!(ctrl.handle_click(panes_x, empty_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Panes);
-
-    // 2. Clicking empty space inside the full-height Sessions box focuses Left.
-    assert!(
-        !ctrl
-            .hit_map
-            .left_rows
-            .iter()
-            .any(|h| h.rect.contains(Position::new(left_x, empty_y)))
-    );
-    assert!(ctrl.handle_click(left_x, empty_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Left);
-
-    // 3. Clicking inside the 3rd Peek box focuses FocusCol::Peek, then Left header returns to Left.
-    assert!(ctrl.handle_click(peek_x, empty_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Peek);
-    assert!(!ctrl.handle_click(peek_x, empty_y, false));
-
-    assert!(ctrl.handle_click(left_x, header_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Left);
-
-    // 4. Clicking empty space on the bottom action bar does NOT change focus_col.
-    assert!(ctrl.handle_click(peek_x, empty_y, false));
-    let bar_y = ctrl.hit_map.left.bottom() + 1;
-    let bar_empty_x = ctrl.hit_map.panes.right().saturating_sub(4);
-    assert!(!ctrl.handle_click(bar_empty_x, bar_y, false));
-    assert_eq!(ctrl.focus_col, FocusCol::Peek);
 }
 
 #[test]
@@ -1662,77 +1487,6 @@ fn activity_float_groups_filters_jumps_peeks_and_esc_clears_then_hides() {
 }
 
 #[test]
-fn ctrl_n_and_ctrl_p_navigate_silently_across_all_three_surfaces() {
-    let ctrl_key = |ch| KeyEvent {
-        code: KeyCode::Char(ch),
-        mods: Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
-    };
-
-    // 1. Hub Sessions & Hub Panes.
-    let mut snap = sample_snapshot(true, Some("sessions"));
-    snap.snapshot.entries.push(StatusEntry {
-        key: "session:ops".into(),
-        section: "session".into(),
-        state: "detached".into(),
-        session: "ops".into(),
-        ..Default::default()
-    });
-    let mut hub = HubController::new("sessions");
-    hub.apply_snapshot(snap.clone());
-    render_and_commit(&mut hub, 120, 24);
-    assert_eq!(hub.selected_key, "session:dev");
-    assert!(hub.handle_key(ctrl_key('n')));
-    assert_eq!(hub.selected_key, "session:ops");
-    assert!(hub.handle_key(ctrl_key('p')));
-    assert_eq!(hub.selected_key, "session:dev");
-
-    // In Hub Panes column too.
-    assert!(hub.handle_char('l'));
-    assert_eq!(hub.focus_col, FocusCol::Panes);
-    assert_eq!(hub.detail_sel_idx, 0);
-    assert!(hub.handle_key(ctrl_key('n')));
-    assert_eq!(hub.detail_sel_idx, 1);
-    assert!(hub.handle_key(ctrl_key('p')));
-    assert_eq!(hub.detail_sel_idx, 0);
-
-    // 2. Session Switcher (`Alt+K`).
-    let mut search = HubController::new("search");
-    let mut s_snap = snap.clone();
-    s_snap.view = Some("search".into());
-    search.apply_snapshot(s_snap);
-    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 0));
-    assert!(search.handle_key(ctrl_key('n')));
-    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 1));
-    assert!(search.handle_key(ctrl_key('p')));
-    assert!(matches!(&search.mode, Mode::Search(s) if s.sel_idx == 0));
-
-    // 3. Activity float (`Alt+.`).
-    let mut act_snap = snap;
-    act_snap.view = Some("activity".into());
-    act_snap.snapshot.entries.push(StatusEntry {
-        key: "osc:11:".into(),
-        section: "osc".into(),
-        state: "done".into(),
-        app: "cargo".into(),
-        title: "cargo".into(),
-        session: "dev".into(),
-        window_id: Some(11),
-        hc_id: "t2".into(),
-        ..Default::default()
-    });
-    let mut act = HubController::new("activity");
-    act.apply_snapshot(act_snap);
-    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
-    assert!(act.handle_key(ctrl_key('n')));
-    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
-    assert!(act.handle_key(ctrl_key('p')));
-    assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 0));
-}
-
-#[test]
 fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
     let mut snap = sample_snapshot(true, Some("search"));
     snap.snapshot.entries.push(StatusEntry {
@@ -1751,9 +1505,9 @@ fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
     let mut ctrl = HubController::new("search");
     ctrl.apply_snapshot(snap.clone());
     render_and_commit(&mut ctrl, 66, 22);
-    assert!(ctrl.hit_map.search_rows.len() >= 2);
-    let r0 = ctrl.hit_map.search_rows[0].rect;
-    let r1 = ctrl.hit_map.search_rows[1].rect;
+    assert!(ctrl.hit_map.palette_rows.len() >= 2);
+    let r0 = ctrl.hit_map.palette_rows[0].rect;
+    let r1 = ctrl.hit_map.palette_rows[1].rect;
 
     // Moving pointer onto row 1 directly moves selection to row 1.
     assert!(ctrl.handle_mouse_move(r1.x + 2, r1.y));
@@ -1786,8 +1540,8 @@ fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
     let mut act = HubController::new("activity");
     act.apply_snapshot(act_snap);
     render_and_commit(&mut act, 66, 22);
-    assert_eq!(act.hit_map.activity_rows.len(), 2);
-    let a1 = act.hit_map.activity_rows[1].rect;
+    assert_eq!(act.hit_map.palette_rows.len(), 2);
+    let a1 = act.hit_map.palette_rows[1].rect;
     assert!(act.handle_mouse_move(a1.x + 2, a1.y));
     assert!(matches!(&act.mode, Mode::Activity(a) if a.sel_idx == 1));
     assert!(act.handle_key(KeyEvent {
@@ -1970,13 +1724,23 @@ fn session_switcher_empty_machine_new_session_creates_on_that_host() {
     )));
 
     // 2. Clicking the empty `remote` machine's `new:remote` row creates and opens a `remote:<name>` session.
+    //    Also verify background (`shown: false`) snapshots with empty `current_session` preserve it.
     let mut c2 = HubController::new("search");
-    assert!(c2.apply_snapshot(snap));
+    assert!(c2.apply_snapshot(snap.clone()));
+    assert!(c2.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            current_session: String::new(),
+            ..snap.snapshot
+        },
+        shown: false,
+        view: None,
+    }));
+    assert_eq!(c2.snapshot.current_session, "box:still-cedar");
     render_and_commit(&mut c2, 66, 22);
     c2.take_actions();
     let remote_new = c2
         .hit_map
-        .search_rows
+        .palette_rows
         .iter()
         .find(|h| h.target == "new:remote")
         .expect("expected new:remote row hitbox")

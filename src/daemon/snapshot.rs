@@ -8,7 +8,6 @@ use crate::protocol::{
     is_attention_state, path_basename,
 };
 use crate::session::{display_session, split_session_display};
-use crate::theme::short_cwd;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -257,37 +256,6 @@ fn build_osc_group(
     }
 
     (bucket_ord, urg, entries)
-}
-
-fn session_cwd(panes: &[StatusEntry]) -> String {
-    type CwdRank = (i32, usize, usize);
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut best: HashMap<String, (CwdRank, String)> = HashMap::new();
-
-    for (idx, pane) in panes.iter().enumerate() {
-        let short = short_cwd(&pane.cwd, 32, pane.session.contains(':'));
-        if short.is_empty() {
-            continue;
-        }
-        *counts.entry(short.clone()).or_insert(0) += 1;
-        let rank = (
-            if pane.is_open() { 0 } else { 1 },
-            pane.cwd.trim_end_matches('/').len(),
-            idx,
-        );
-        match best.get(&short) {
-            Some((cur_rank, _)) if rank >= *cur_rank => {}
-            _ => {
-                best.insert(short, (rank, pane.cwd.clone()));
-            }
-        }
-    }
-
-    counts
-        .into_iter()
-        .min_by(|(s1, c1), (s2, c2)| c2.cmp(c1).then_with(|| best[s1].0.cmp(&best[s2].0)))
-        .map(|(winner, _)| best[&winner].1.clone())
-        .unwrap_or_default()
 }
 
 fn resolve_term_session(
@@ -654,10 +622,6 @@ pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
             .collect();
         let has_urgent = blocked > 0 || errors > 0;
         let (machine_key, _) = split_session_display(&sname);
-        let scwd = session_panes
-            .get(&sname)
-            .map(|p| session_cwd(p))
-            .unwrap_or_default();
 
         ranked_sessions.push((
             (
@@ -673,7 +637,6 @@ pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
                 section: "session".to_owned(),
                 state: if is_open { "open" } else { "detached" }.to_owned(),
                 session: sname,
-                cwd: scwd,
                 status_counts,
                 hidden: is_hidden,
                 ..Default::default()

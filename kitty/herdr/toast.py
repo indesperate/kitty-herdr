@@ -125,8 +125,17 @@ class ToastController:
         }
 
         os_wid = int(tm.os_window_id)
+        if self._active_os_wid is not None and self._active_os_wid != os_wid:
+            for wid in list(self._ready_wids):
+                win = self._windows.boss.window_id_map.get(wid)
+                if (
+                    win is not None
+                    and getattr(win, "os_window_id", None) != os_wid
+                    and self._hub.is_float_visible(win)
+                ):
+                    self._write_to_toast(wid, encode_hub_hidden_dcs())
         toast_win = self._hub.show_toast_in_tm(tm)
-        if toast_win is None and not self._hub.is_toast_launching(os_wid):
+        if toast_win is None:
             return
 
         self._active_addr = addr
@@ -138,8 +147,7 @@ class ToastController:
             self._hub.set_toast_border_color(toast_win, _border_color_for_state(state))
 
         if (
-            toast_win is None
-            or (toast_wid := int(toast_win.id)) not in self._ready_wids
+            (toast_wid := int(toast_win.id)) not in self._ready_wids
             or not self._write_to_toast(toast_wid, encode_toast_dcs(payload))
         ):
             self._pending_payload_by_os_wid[os_wid] = payload
@@ -152,7 +160,6 @@ class ToastController:
         toast_wid = int(toast_win.id)
 
         if action == "toast_ready":
-            self._hub.note_toast_ready(os_wid)
             self._ready_wids.add(toast_wid)
             pending = self._pending_payload_by_os_wid.pop(os_wid, None)
             if pending is not None and self._active_os_wid == os_wid:

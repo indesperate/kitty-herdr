@@ -9,7 +9,7 @@ from .common import (
     SessionSnapshot,
     log_kitty_error,
 )
-from .transport import DaemonTransport, HerdrRPCError
+from .transport import DaemonTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 __all__ = [
     "HcEventSubscriber",
     "HerdrClient",
-    "HerdrRPCError",
 ]
 
 _EVENT_STATE_TIMEOUT = 2.0

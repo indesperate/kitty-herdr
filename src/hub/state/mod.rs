@@ -24,11 +24,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tui_input::Input;
 
-pub const TOAST_SLIDE_MS: u64 = 120;
-pub const TOAST_SLIDE_STEP_MS: u64 = 30;
-pub const TOAST_OK_TTL_MS: u64 = 2_600;
-pub const TOAST_ERR_TTL_MS: u64 = 4_500;
-pub const TOAST_PENDING_TTL_MS: u64 = 10_000;
+const TOAST_SLIDE_MS: u64 = 120;
+const TOAST_SLIDE_STEP_MS: u64 = 30;
+const TOAST_OK_TTL_MS: u64 = 2_600;
+const TOAST_ERR_TTL_MS: u64 = 4_500;
+const TOAST_PENDING_TTL_MS: u64 = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct ToastState {
@@ -195,10 +195,7 @@ impl HubController {
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
-        self.set_toast_at(text, is_error, Instant::now());
-    }
-
-    pub fn set_toast_at(&mut self, text: impl Into<String>, is_error: bool, now: Instant) {
+        let now = Instant::now();
         let text = text.into();
         if text.is_empty() {
             self.toast = None;
@@ -354,20 +351,20 @@ impl HubController {
         }
         match &mut self.mode {
             Mode::Search(s) => {
-                s.scroll = layout.search_scroll;
+                s.scroll = layout.palette_scroll;
                 s.reveal_selection = false;
             }
             Mode::Activity(a) => {
-                a.scroll = layout.activity_scroll;
+                a.scroll = layout.palette_scroll;
                 a.reveal_selection = false;
             }
             _ => {
                 self.sessions_scroll = layout.sessions_scroll;
                 self.panes_scroll = layout.panes_scroll;
+                self.peek_scroll = layout.peek_scroll;
                 self.reveal_selection = false;
             }
         }
-        self.peek_scroll = layout.peek_scroll;
         if !self.hiding && self.inspected_window_id != layout.inspected_window_id {
             self.inspected_window_id = layout.inspected_window_id;
             self.peek_scroll = 0;
@@ -430,8 +427,6 @@ impl HubController {
             self.rebuild_rows(false, false, select);
             if matches!(self.mode, Mode::Search(_)) {
                 self.refresh_search_results(false);
-            } else if matches!(self.mode, Mode::Activity(_)) {
-                self.refresh_activity_items(false);
             }
         }
         self.outgoing.push(HubOutgoing {
@@ -619,6 +614,9 @@ impl HubController {
             view,
         } = msg;
         snapshot.machines.retain(|(name, _)| !name.is_empty());
+        if !shown && snapshot.current_session.is_empty() {
+            snapshot.current_session = std::mem::take(&mut self.snapshot.current_session);
+        }
         let prev_err = std::mem::take(&mut self.snapshot.error);
         self.has_snapshot = true;
         self.snapshot = snapshot;
@@ -686,8 +684,6 @@ impl HubController {
             self.rebuild_rows(false, false, None);
             if matches!(self.mode, Mode::Search(_)) {
                 self.refresh_search_results(false);
-            } else if matches!(self.mode, Mode::Activity(_)) {
-                self.refresh_activity_items(false);
             }
         }
         self.set_toast(error.unwrap_or(note), failed);
@@ -709,7 +705,7 @@ impl HubController {
         if entry.hc_id.is_empty() {
             return false;
         }
-        let name = if entry.section == "osc" && !entry.app.is_empty() {
+        let name = if !entry.app.is_empty() {
             &entry.app
         } else if !entry.title.is_empty() {
             &entry.title
@@ -825,8 +821,7 @@ impl HubController {
                 if self.focus_col == FocusCol::Peek
                     && let Some(entry) = self.hit_map.inspected_entry.clone()
                 {
-                    let sess = self.hit_map.inspected_session.clone();
-                    self.activate_pane(&entry, &sess);
+                    self.activate_pane(&entry, &row.entry.session);
                 } else if let Some(t) = tile {
                     self.activate_pane(&t.entry, &t.session);
                 } else {

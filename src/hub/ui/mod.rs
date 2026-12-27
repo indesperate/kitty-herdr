@@ -169,7 +169,6 @@ fn render_right_details(
     if let Some(ins) = inspected {
         params.highlight_hc_id = ins.hc_id;
         hit_map.inspected_entry = ins.pane.or(ins.osc).cloned();
-        hit_map.inspected_session = row.entry.session.clone();
     }
     if !expanded {
         draw_panes_frame(buf, Vec::new());
@@ -188,6 +187,20 @@ fn render_right_details(
     (inspected_wid, plan.scroll_y, peek_scroll)
 }
 
+fn palette_toast_anchor(palette_box: Rect) -> Rect {
+    let input_h: u16 = if palette_box.height >= 10 { 3 } else { 1 };
+    if palette_box.height > input_h {
+        Rect::new(
+            palette_box.x,
+            palette_box.y + input_h,
+            palette_box.width,
+            palette_box.height - input_h,
+        )
+    } else {
+        palette_box
+    }
+}
+
 fn render_search_frame(
     buf: &mut Buffer,
     cols: u16,
@@ -200,7 +213,7 @@ fn render_search_frame(
     let ctrl = view.ctrl;
     let mut hit_map = HitMap::default();
     let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
-    let (search_scroll, cursor_xy) =
+    let (palette_scroll, cursor_xy) =
         render_search_pane(buf, frame_rect, search_state, view, &mut hit_map);
 
     let (is_create_unlocked, has_hc) = match search_state.selected() {
@@ -226,13 +239,18 @@ fn render_search_frame(
         ctrl.hover.button,
         &mut hit_map,
     );
-    render_toast(buf, hit_map.search_box, ctrl, now, &mut hit_map);
+    render_toast(
+        buf,
+        palette_toast_anchor(hit_map.palette_box),
+        ctrl,
+        now,
+        &mut hit_map,
+    );
 
     FrameLayout {
         hit_map,
         sessions_scroll: ctrl.sessions_scroll,
-        search_scroll,
-        activity_scroll: 0,
+        palette_scroll,
         panes_scroll: ctrl.panes_scroll,
         peek_scroll: ctrl.peek_scroll,
         cursor_xy,
@@ -252,7 +270,7 @@ fn render_activity_frame(
     let ctrl = view.ctrl;
     let mut hit_map = HitMap::default();
     let frame_rect = Rect::new(0, 0, cols, bar_y.max(3));
-    let (activity_scroll, cursor_xy) =
+    let (palette_scroll, cursor_xy) =
         render_activity_pane(buf, frame_rect, activity_state, view, &mut hit_map);
 
     let has_hc = activity_state
@@ -268,13 +286,18 @@ fn render_activity_frame(
         false,
         &mut hit_map,
     );
-    render_toast(buf, hit_map.activity_box, ctrl, now, &mut hit_map);
+    render_toast(
+        buf,
+        palette_toast_anchor(hit_map.palette_box),
+        ctrl,
+        now,
+        &mut hit_map,
+    );
 
     FrameLayout {
         hit_map,
         sessions_scroll: ctrl.sessions_scroll,
-        search_scroll: 0,
-        activity_scroll,
+        palette_scroll,
         panes_scroll: ctrl.panes_scroll,
         peek_scroll: ctrl.peek_scroll,
         cursor_xy,
@@ -322,6 +345,7 @@ fn render_frame_at(
 ) -> FrameLayout {
     let cols = area.width.max(7);
     let term_rows = area.height.max(HUB_MIN_ROWS);
+    let frame_area = Rect::new(0, 0, cols, term_rows);
     let bar_y = term_rows.saturating_sub(1);
     let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
 
@@ -397,9 +421,9 @@ fn render_frame_at(
     );
 
     let cursor_xy = match &ctrl.mode {
-        Mode::Prompt(prompt) => render_prompt_modal(buf, area, ctrl, prompt, &mut hit_map),
+        Mode::Prompt(prompt) => render_prompt_modal(buf, frame_area, ctrl, prompt, &mut hit_map),
         Mode::ConfirmRm(confirm) => {
-            render_confirm_modal(buf, area, ctrl, confirm, &mut hit_map);
+            render_confirm_modal(buf, frame_area, ctrl, confirm, &mut hit_map);
             None
         }
         Mode::Normal => {
@@ -412,8 +436,7 @@ fn render_frame_at(
     FrameLayout {
         hit_map,
         sessions_scroll,
-        search_scroll: 0,
-        activity_scroll: 0,
+        palette_scroll: 0,
         panes_scroll,
         peek_scroll,
         cursor_xy,

@@ -1,4 +1,4 @@
-use crate::hub::model::{ConfirmState, HitMap, PromptKind, PromptState, host_visual};
+use crate::hub::model::{ConfirmState, HitMap, PromptKind, PromptState};
 use crate::hub::state::HubController;
 use crate::protocol::collapse_ws;
 use crate::theme::{self as T, ActionBtn};
@@ -83,7 +83,7 @@ pub(super) fn render_prompt_modal(
     hit_map.delete_hits.clear();
     dim_buffer(buf, area);
 
-    let (vi, vc) = host_visual(pr.machine.is_none(), false);
+    let (vi, vc) = T::host_visual(pr.machine.is_none(), false);
     let host_lbl = pr.machine.as_deref().unwrap_or("local");
     let (accent, icon, lbl, ok_lbl, ph, sub_hint) = match pr.kind {
         PromptKind::New => (
@@ -186,45 +186,20 @@ pub(super) fn render_prompt_modal(
     let field_w = content_w.saturating_sub(2);
     if modal.height >= 7 {
         T::draw_card_caps(buf, content_x, field_y, content_w, input_bg);
-        T::render_spans(
-            buf,
-            content_x,
-            field_y,
-            content_w,
-            vec![T::span_styled(
-                T::VG_GUTTER_BAR.to_string(),
-                Some(ring),
-                Some(input_bg),
-                true,
-            )],
-            Some(input_bg),
-        );
-    } else {
-        T::render_spans(
-            buf,
-            content_x,
-            field_y,
-            1,
-            vec![T::pill_left_rail(input_bg)],
-            None,
-        );
-        T::render_spans(
-            buf,
-            content_x + 1,
-            field_y,
-            field_w,
-            Vec::new(),
-            Some(input_bg),
-        );
-        T::render_spans(
-            buf,
-            content_x + content_w - 1,
-            field_y,
-            1,
-            vec![T::pill_right(input_bg)],
-            None,
-        );
     }
+    T::render_spans(
+        buf,
+        content_x,
+        field_y,
+        content_w,
+        vec![T::span_styled(
+            T::VG_GUTTER_BAR.to_string(),
+            Some(ring),
+            Some(input_bg),
+            true,
+        )],
+        Some(input_bg),
+    );
     let cursor = render_text_input_field(
         buf,
         Rect::new(content_x + 1, field_y, field_w, 1),

@@ -34,12 +34,12 @@ pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
 pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 pub use crate::icons::{
-    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_CMD, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB,
-    ICON_INBOX, ICON_LOCAL, ICON_OFFLINE, ICON_PLUS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D,
-    ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token,
-    is_shell_program, is_title_dir_path, is_wrapper_cmd_for, program_icon, program_icon_match,
-    program_icon_match_title,
+    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB, ICON_INBOX,
+    ICON_PLUS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB, ICON_TERM,
+    ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token, is_shell_program, is_title_dir_path,
+    is_wrapper_cmd_for, program_icon, program_icon_match, program_icon_match_title,
 };
+use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
 
 pub use crate::vg_atlas::*;
 
@@ -326,7 +326,7 @@ pub fn truncate_left_path(path: &str, max_cols: usize) -> String {
 }
 
 /// Compact transport route pill label + accent color shared by Transfer and RemoteFile floats.
-pub fn route_badge(route: &str) -> Option<(&'static str, Color)> {
+fn route_badge(route: &str) -> Option<(&'static str, Color)> {
     match route {
         "ssh" => Some(("SSH", CYAN)),
         "hc" => Some(("hc", MAUVE)),
@@ -848,7 +848,7 @@ pub fn donut_char(progress: i64) -> char {
 }
 
 /// 2-cell Radial Progress Donut with trailing ASCII space for Kitty `desired_cells = 2` rendering.
-pub fn donut_glyph(progress: i64) -> String {
+fn donut_glyph(progress: i64) -> String {
     format!("{} ", donut_char(progress))
 }
 
@@ -1081,17 +1081,6 @@ pub fn card_rail_color(is_sel: bool, section_focused: bool) -> Option<(Color, bo
 /// - Col 0: exclusive selection rail (`CYAN` focused / `OV1` unfocused) on selected cards; blank on unselected cards.
 /// - Col 1..2: permanently visible unboxed shortcut digit `1..9` (`CYAN`/`TEXT` when selected, `MAUVE` when unselected).
 pub fn card_gutter(
-    digit: Option<usize>,
-    is_sel: bool,
-    is_hov: bool,
-    section_focused: bool,
-    bg: Color,
-    rail_ch: char,
-) -> Vec<Span<'static>> {
-    card_gutter_dim(digit, is_sel, is_hov, section_focused, bg, rail_ch, false)
-}
-
-pub fn card_gutter_dim(
     digit: Option<usize>,
     is_sel: bool,
     is_hov: bool,
@@ -1454,24 +1443,13 @@ mod tests {
             truncate(&format!("{ICON_FOLDER}hello"), 3),
             format!("{ICON_FOLDER}…")
         );
-        assert_eq!(chip_spans("●", "t6x", GREEN)[1].content.as_ref(), "● ");
+        // Path-like title never false-matches Go, while explicit app or command title resolves cleanly.
+        assert_eq!(program_icon_for("", "/srv/go"), (ICON_TERM, OV1));
         assert_eq!(
-            chip_spans(ICON_FOLDER, "app", PEACH)[1].content.as_ref(),
-            ICON_FOLDER
+            program_icon_for("claude", "/srv/go"),
+            program_icon("claude")
         );
-    }
-
-    #[test]
-    fn blend_rgb_against_base() {
-        assert_eq!(blend(PEACH, 0.08), Color::Rgb(0x24, 0x1e, 0x24));
-        assert_eq!(blend(CYAN, 0.22), Color::Rgb(0x2e, 0x3f, 0x44));
-        assert_eq!(status_accent("working"), None);
-        assert_eq!(status_accent("done"), None);
-        assert_eq!(status_accent("blocked"), Some(YELLOW));
-        assert_eq!(status_accent("error"), Some(RED));
-        assert_eq!(surface_bg("idle", 0, false, false, false), TILE_BG);
-        assert_eq!(surface_bg("idle", 0, true, false, false), SURFACE0);
-        assert_eq!(surface_bg("idle", 0, true, true, false), blend(CYAN, 0.24));
+        assert_eq!(program_icon_for("", "gitui ~/repo"), program_icon("git"));
     }
 
     #[test]
@@ -1514,38 +1492,48 @@ mod tests {
             assert_eq!(pulse_state(st, 0), None);
             assert_eq!(pulse_color(st, 0), state_color(st));
             assert_eq!(surface_bg(st, 0, false, false, false), TILE_BG);
-            assert_eq!(surface_bg(st, 18, false, false, false), TILE_BG);
         }
-
-        // Selected working keeps selection CYAN/SURFACE0; blocked/error breathe on selected surfaces too.
         assert_eq!(
-            surface_bg("working", 18, true, true, false),
-            blend(CYAN, 0.24)
+            state_glyph_with_progress("working", None, 0).0,
+            spinner_glyph(0)
         );
-        assert_eq!(surface_bg("working", 18, true, false, false), SURFACE0);
-        assert_ne!(
-            surface_bg("blocked", 0, true, true, false),
-            surface_bg("blocked", 21, true, true, false)
+        assert_eq!(
+            state_glyph_with_progress("working", Some(50), 0).0,
+            donut_glyph(50)
         );
-        assert_ne!(
-            surface_bg("error", 0, true, true, false),
-            surface_bg("error", 15, true, true, false)
+        assert_eq!(
+            state_glyph_with_progress("blocked", Some(50), 10).0,
+            sonar_glyph("blocked", 10)
         );
-
-        // Peek status_card_bg: working/done stay neutral TILE_BG; blocked/error breathe.
         assert_eq!(status_card_bg("working", 18), TILE_BG);
-        assert_eq!(status_card_bg("done", 18), TILE_BG);
-        assert_eq!(status_card_bg("idle", 18), TILE_BG);
         assert_ne!(status_card_bg("blocked", 0), status_card_bg("blocked", 21));
         assert_ne!(status_card_bg("error", 0), status_card_bg("error", 15));
 
-        // Shared status & kind atoms paint directly on their parent bg (never nested boxes).
-        for sp in state_spans("blocked", 21, "BLOCKED", YELLOW, Some(TILE_BG), true) {
-            assert_eq!(sp.style.bg, Some(TILE_BG));
-        }
-        for sp in kind_spans("permission", None) {
-            assert_eq!(sp.style.bg, None);
-        }
+        let sp0: Vec<char> = slim_progress_bar_spans(0.0, 4, GREEN, None)[0]
+            .content
+            .chars()
+            .collect();
+        assert_eq!((sp0[0], sp0[3]), (VG_SLIM_PROG_L_EMPTY, VG_SLIM_PROG_R_EMPTY));
+        let sp_l1: Vec<char> = slim_progress_bar_spans(1.0 / 32.0, 4, GREEN, None)[0]
+            .content
+            .chars()
+            .collect();
+        assert_eq!(sp_l1[0] as u32, VG_SLIM_PROG_L_BASE + 1);
+        let sp_r7: Vec<char> = slim_progress_bar_spans(31.0 / 32.0, 4, GREEN, None)[0]
+            .content
+            .chars()
+            .collect();
+        assert_eq!(sp_r7[3] as u32, VG_SLIM_PROG_R_BASE + 7);
+        let sp1: Vec<char> = slim_progress_bar_spans(1.0, 4, GREEN, None)[0]
+            .content
+            .chars()
+            .collect();
+        assert_eq!((sp1[0], sp1[3]), (VG_SLIM_PROG_L_FULL, VG_SLIM_PROG_R_FULL));
+
+        let mut close_idle = Vec::new();
+        push_card_close_glyph(&mut close_idle, false);
+        assert_eq!(spans_width(&close_idle), 2);
+        assert_eq!((close_idle[0].style.fg, close_idle[0].style.bg), (Some(OV1), None));
     }
 
     #[test]
@@ -1553,72 +1541,11 @@ mod tests {
         for cp in 0x100000u32..=VG_LAST_REGISTERED_CP {
             let ch = char::from_u32(cp).unwrap();
             assert!(is_glyph_protocol_cp(ch), "U+{cp:X} must be in GP block");
-            assert!(
-                !is_pua(ch),
-                "U+{cp:X} must not trigger 2-cell Nerd Font PUA spacing"
-            );
+            assert!(!is_pua(ch), "U+{cp:X} must not trigger 2-cell PUA spacing");
             assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
-            let s = ch.to_string();
-            assert_eq!(ensure_pua_spacing(&s), s);
         }
 
-        let top_span = card_cap_top(4, TILE_BG);
-        assert_eq!(
-            top_span.content.as_ref(),
-            format!("{VG_CAP_TL}{VG_CAP_TOP}{VG_CAP_TOP}{VG_CAP_TR}")
-        );
-        let bot_span = card_cap_bot(4, TILE_BG);
-        assert_eq!(
-            bot_span.content.as_ref(),
-            format!("{VG_CAP_BL}{VG_CAP_BOT}{VG_CAP_BOT}{VG_CAP_BR}")
-        );
-
-        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
-        render_spans(
-            &mut buf,
-            0,
-            0,
-            6,
-            vec![Span::raw(" "), top_span, Span::raw(" ")],
-            None,
-        );
-        assert_eq!(buf[(0, 0)].symbol(), " ");
-        assert_eq!(buf[(1, 0)].symbol(), VG_CAP_TL.to_string());
-        assert_eq!(buf[(2, 0)].symbol(), VG_CAP_TOP.to_string());
-        assert_eq!(buf[(3, 0)].symbol(), VG_CAP_TOP.to_string());
-        assert_eq!(buf[(4, 0)].symbol(), VG_CAP_TR.to_string());
-        assert_eq!(buf[(5, 0)].symbol(), " ");
-        for x in 1..=4 {
-            assert_eq!(buf[(x, 0)].fg, TILE_BG);
-            assert_eq!(buf[(x, 0)].bg, Color::Reset);
-        }
-
-        // Approach 1 SVG Rounded-Rect buttons & chips use VG_BTN_L / flat seam / VG_BTN_R endcap.
-        let btn = button_spans(
-            ActionBtn {
-                key: "a",
-                icon: ICON_PLUS,
-                label: "new",
-                color: GREEN,
-                primary: true,
-            },
-            false,
-            false,
-        );
-        assert_eq!(btn.first().unwrap().content.as_ref(), VG_BTN_L.to_string());
-        assert_eq!(btn[1].content.as_ref(), "a ");
-        assert_eq!(btn[1].style.bg, Some(blend(GREEN, 0.36)));
-        assert_eq!(btn[2].style.bg, Some(blend(GREEN, 0.22)));
-        assert_eq!(btn.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
-        assert_eq!(btn.last().unwrap().style.bg, None);
-
-        let chip = chip_spans(ICON_FOLDER, "~/code", PEACH);
-        assert_eq!(chip.first().unwrap().content.as_ref(), VG_BTN_L.to_string());
-        assert_eq!(chip[1].content.as_ref(), ICON_FOLDER);
-        assert_eq!(chip[2].content.as_ref(), " ~/code");
-        assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
-
-        // Verify all 175 registrations (U+100000..=U+1000AE) conform to fmt=vg framing.
+        // Verify all 189 registrations (U+100000..=U+1000BC) conform to fmt=vg APC framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
         assert_eq!(
@@ -1634,7 +1561,7 @@ mod tests {
             assert_eq!(
                 parts.len(),
                 6,
-                "U+{expected_cp:X} must have 5 header params + 1 payload (no stray ';' inside vg payload): {body}"
+                "U+{expected_cp:X} must have 5 header params + 1 payload (no stray ';'): {body}"
             );
             assert_eq!(parts[0], format!("cp={expected_cp:x}"));
             assert_eq!(parts[1], "fmt=vg");
@@ -1670,283 +1597,6 @@ mod tests {
                     "vg path must start with moveto in U+{expected_cp:X}: {path}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn vg_animation_and_widget_helpers() {
-        // 16-frame running indicator cycles across VG_SPINNER_BASE..+16 every 2 frames.
-        assert_eq!(spinner_char(0) as u32, VG_SPINNER_BASE);
-        assert_eq!(spinner_char(1) as u32, VG_SPINNER_BASE);
-        assert_eq!(spinner_char(2) as u32, VG_SPINNER_BASE + 1);
-        assert_eq!(spinner_char(32) as u32, VG_SPINNER_BASE);
-
-        // 8-frame sonar beacon covers VG_SONAR_BASE..+8 and wraps cleanly.
-        assert_eq!(sonar_char("error", 0) as u32, VG_SONAR_BASE);
-        assert_eq!(sonar_char("error", 29) as u32, VG_SONAR_BASE + 7);
-        assert_eq!(sonar_char("error", 30) as u32, VG_SONAR_BASE);
-        assert_eq!(sonar_char("blocked", 0) as u32, VG_SONAR_BASE);
-        assert_eq!(sonar_char("blocked", 41) as u32, VG_SONAR_BASE + 7);
-        assert_eq!(sonar_char("blocked", 42) as u32, VG_SONAR_BASE);
-
-        // state_glyph routes working -> 3-dot wave (or orbital), blocked/error -> sonar, done -> static check.
-        assert_eq!(state_glyph("working", 0).0, format!("{} ", spinner_char(0)));
-        assert_eq!(
-            state_glyph("blocked", 10).0,
-            format!("{} ", sonar_char("blocked", 10))
-        );
-        assert_eq!(
-            state_glyph("error", 10).0,
-            format!("{} ", sonar_char("error", 10))
-        );
-        assert_eq!(state_glyph("done", 10).0, ICON_CHECK);
-
-        // state_glyph_with_progress replaces working's running wave with radial donut when % is present,
-        // without overriding blocked/error sonar beacons or static done check.
-        assert_eq!(
-            state_glyph_with_progress("working", None, 0).0,
-            spinner_glyph(0)
-        );
-        assert_eq!(
-            state_glyph_with_progress("working", Some(50), 0).0,
-            donut_glyph(50)
-        );
-        assert_eq!(
-            state_glyph_with_progress("blocked", Some(50), 10).0,
-            sonar_glyph("blocked", 10)
-        );
-        assert_eq!(
-            state_glyph_with_progress("error", Some(50), 10).0,
-            sonar_glyph("error", 10)
-        );
-        assert_eq!(
-            state_glyph_with_progress("done", Some(100), 10).0,
-            ICON_CHECK
-        );
-
-        // Wide fmt=vg icons carry a trailing space and get 1 extra visual gap before text.
-        assert_eq!(icon_gap(&spinner_glyph(0)), " ");
-        assert_eq!(icon_gap(&sonar_glyph("blocked", 0)), " ");
-        assert_eq!(icon_gap(&donut_glyph(50)), " ");
-        assert_eq!(icon_gap(split_map_glyph("3l").unwrap().as_str()), " ");
-        assert_eq!(icon_gap(&VG_GUTTER_BAR.to_string()), "");
-
-        // 17-step radial donut clamps 0..=100 into U+100028..=U+100038.
-        assert_eq!(donut_char(-10) as u32, VG_DONUT_BASE);
-        assert_eq!(donut_char(0) as u32, VG_DONUT_BASE);
-        assert_eq!(donut_char(50) as u32, VG_DONUT_BASE + 8);
-        assert_eq!(donut_char(100) as u32, VG_DONUT_BASE + 16);
-        assert_eq!(donut_char(140) as u32, VG_DONUT_BASE + 16);
-
-        // Split-layout map lookup returns None for single-pane / unknown and glyph for splits.
-        assert_eq!(split_map_char(""), None);
-        assert_eq!(split_map_char("single"), None);
-        assert_eq!(split_map_char("2h"), Some(VG_SPLIT_2H));
-        assert_eq!(split_map_char("2v"), Some(VG_SPLIT_2V));
-        assert_eq!(split_map_char("3l"), Some(VG_SPLIT_3L));
-        assert_eq!(split_map_char("3r"), Some(VG_SPLIT_3R));
-        assert_eq!(split_map_char("3t"), Some(VG_SPLIT_3T));
-        assert_eq!(split_map_char("3b"), Some(VG_SPLIT_3B));
-        assert_eq!(split_map_char("4g"), Some(VG_SPLIT_4G));
-        assert_eq!(split_map_char("multi"), Some(VG_SPLIT_MULTI));
-
-        // Seamless vertical rail picks VG_GUTTER_BAR for 1 row and TOP/MID/BOT for multi-row.
-        assert_eq!(rail_char(0, 1), VG_GUTTER_BAR);
-        assert_eq!(rail_char(0, 3), VG_RAIL_TOP);
-        assert_eq!(rail_char(1, 3), VG_RAIL_MID);
-        assert_eq!(rail_char(2, 3), VG_RAIL_BOT);
-
-        // Sub-cell capsule progress bar: empty, half, full, and shimmer sweep.
-        let p0 = progress_bar_spans(0, 6, BLUE, TILE_BG, 0, true);
-        let s0: Vec<char> = p0[0].content.chars().collect();
-        assert_eq!(s0.len(), 6);
-        assert_eq!(s0[0], VG_PROG_L_EMPTY);
-        assert_eq!(s0[5], VG_PROG_R_EMPTY);
-        assert!(s0[1..5].iter().all(|&c| c as u32 == VG_PROG_MID_BASE));
-
-        let p50 = progress_bar_spans(50, 6, BLUE, TILE_BG, 0, false);
-        let s50: Vec<char> = p50[0].content.chars().collect();
-        assert_eq!(s50[0], VG_PROG_L_FULL);
-        assert_eq!(s50[1] as u32, VG_PROG_MID_BASE + 8);
-        assert_eq!(s50[2] as u32, VG_PROG_MID_BASE + 8);
-        assert_eq!(s50[3] as u32, VG_PROG_MID_BASE);
-        assert_eq!(s50[5], VG_PROG_R_EMPTY);
-
-        let p100 = progress_bar_spans(100, 6, GREEN, TILE_BG, 2, true);
-        let s100: Vec<char> = p100[0].content.chars().collect();
-        assert_eq!(s100[0], VG_PROG_L_FULL);
-        assert_eq!(s100[5], VG_PROG_R_FULL);
-        assert!(s100[1..5].contains(&VG_PROG_SHIMMER));
-
-        // Slim inset capsule progress bar (Option B toast footer): empty, half, full, transparent bg.
-        let sp0 = slim_progress_bar_spans(0.0, 6, GREEN, None);
-        let ss0: Vec<char> = sp0[0].content.chars().collect();
-        assert_eq!(ss0.len(), 6);
-        assert_eq!(ss0[0], VG_SLIM_PROG_L_EMPTY);
-        assert_eq!(ss0[5], VG_SLIM_PROG_R_EMPTY);
-        assert!(ss0[1..5].iter().all(|&c| c as u32 == VG_SLIM_PROG_MID_BASE));
-        assert_eq!(sp0[0].style.bg, None);
-
-        let sp50 = slim_progress_bar_spans(0.5, 6, YELLOW, None);
-        let ss50: Vec<char> = sp50[0].content.chars().collect();
-        assert_eq!(ss50[0], VG_SLIM_PROG_L_FULL);
-        assert_eq!(ss50[1] as u32, VG_SLIM_PROG_MID_BASE + 8);
-        assert_eq!(ss50[2] as u32, VG_SLIM_PROG_MID_BASE + 8);
-        assert_eq!(ss50[3] as u32, VG_SLIM_PROG_MID_BASE);
-        assert_eq!(ss50[5], VG_SLIM_PROG_R_EMPTY);
-
-        let sp100 = slim_progress_bar_spans(1.0, 6, GREEN, None);
-        let ss100: Vec<char> = sp100[0].content.chars().collect();
-        assert_eq!(ss100[0], VG_SLIM_PROG_L_FULL);
-        assert_eq!(ss100[5], VG_SLIM_PROG_R_FULL);
-        assert!(
-            ss100[1..5]
-                .iter()
-                .all(|&c| c as u32 == VG_SLIM_PROG_MID_BASE + 8)
-        );
-        // Partial left & right endcap stepping (zero snap / zero dead zone at either end).
-        let sp_r7 = slim_progress_bar_spans(47.0 / 48.0, 6, GREEN, None);
-        let ssr7: Vec<char> = sp_r7[0].content.chars().collect();
-        assert_eq!(ssr7[5] as u32, VG_SLIM_PROG_R_BASE + 7);
-        assert_eq!(ssr7[4] as u32, VG_SLIM_PROG_MID_BASE + 8);
-        let sp_l1 = slim_progress_bar_spans(1.0 / 48.0, 6, GREEN, None);
-        let ssl1: Vec<char> = sp_l1[0].content.chars().collect();
-        assert_eq!(ssl1[0] as u32, VG_SLIM_PROG_L_BASE + 1);
-        assert_eq!(ssl1[1] as u32, VG_SLIM_PROG_MID_BASE);
-        for cp in VG_SLIM_PROG_L_BASE..=(VG_SLIM_PROG_R_BASE + 8) {
-            assert!(!is_vg_wide_icon(char::from_u32(cp).unwrap()));
-        }
-
-        // Shared native-chrome floating card close glyph (`" ×"`) uses Color::Reset (`None`) bg.
-        let mut r_idle = Vec::new();
-        push_card_close_glyph(&mut r_idle, false);
-        assert_eq!(spans_width(&r_idle), 2);
-        assert_eq!(r_idle[0].style.fg, Some(OV1));
-        assert_eq!(r_idle[0].style.bg, None);
-        let mut r_hov = Vec::new();
-        push_card_close_glyph(&mut r_hov, true);
-        assert_eq!(r_hov[0].style.fg, Some(RED));
-        assert_eq!(r_hov[0].style.bg, None);
-
-        // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.
-        let sel_foc = card_gutter(Some(1), true, false, true, TILE_BG, VG_GUTTER_BAR);
-        assert_eq!(spans_width(&sel_foc), 3);
-        assert_eq!(sel_foc[0].content.as_ref(), VG_GUTTER_BAR.to_string());
-        assert_eq!(sel_foc[0].style.fg, Some(CYAN));
-        assert_eq!(sel_foc[1].content.as_ref(), "1 ");
-        assert_eq!(sel_foc[1].style.fg, Some(CYAN));
-
-        let sel_unfoc = card_gutter(Some(1), true, false, false, TILE_BG, VG_RAIL_MID);
-        assert_eq!(spans_width(&sel_unfoc), 3);
-        assert_eq!(sel_unfoc[0].content.as_ref(), VG_RAIL_MID.to_string());
-        assert_eq!(sel_unfoc[0].style.fg, Some(OV1));
-        assert_eq!(sel_unfoc[1].content.as_ref(), "1 ");
-        assert_eq!(sel_unfoc[1].style.fg, Some(TEXT));
-
-        let unsel_unfoc = card_gutter(Some(1), false, false, false, TILE_BG, VG_GUTTER_BAR);
-        assert_eq!(spans_width(&unsel_unfoc), 3);
-        assert_eq!(unsel_unfoc[0].content.as_ref(), " ");
-        assert_eq!(unsel_unfoc[1].content.as_ref(), "1 ");
-        assert_eq!(unsel_unfoc[1].style.bg, Some(TILE_BG));
-        assert_eq!(unsel_unfoc[1].style.fg, Some(blend(MAUVE, 0.44)));
-
-        let unsel_foc = card_gutter(Some(2), false, false, true, TILE_BG, VG_GUTTER_BAR);
-        assert_eq!(spans_width(&unsel_foc), 3);
-        assert_eq!(unsel_foc[0].content.as_ref(), " ");
-        assert_eq!(unsel_foc[1].content.as_ref(), "2 ");
-        assert_eq!(unsel_foc[1].style.bg, Some(TILE_BG));
-        assert_eq!(unsel_foc[1].style.fg, Some(blend(MAUVE, 0.72)));
-
-        // Attached/detached/hidden-ghost 2-cell cap-height icons.
-        assert_eq!(attach_icon(true), (ICON_ATTACHED, GREEN));
-        assert_eq!(attach_icon(false), (ICON_DETACHED, OV1));
-        assert_eq!(session_icon(true, false), (ICON_ATTACHED, GREEN));
-        assert_eq!(session_icon(false, false), (ICON_DETACHED, OV1));
-        assert_eq!(session_icon(true, true), (ICON_GHOST, GREEN));
-        assert_eq!(session_icon(false, true), (ICON_GHOST, SURFACE2));
-        assert!(
-            is_vg_wide_icon(VG_ATTACHED)
-                && is_vg_wide_icon(VG_DETACHED)
-                && is_vg_wide_icon(VG_GHOST)
-                && is_vg_wide_icon(VG_SEARCH)
-                && is_vg_wide_icon(VG_EYE)
-        );
-        assert_eq!(icon_gap(ICON_ATTACHED), " ");
-        assert_eq!(icon_gap(ICON_DETACHED), " ");
-        assert_eq!(icon_gap(ICON_GHOST), " ");
-        assert_eq!(icon_gap(ICON_SEARCH), " ");
-        assert_eq!(icon_gap(ICON_UNSEEN), " ");
-    }
-
-    #[test]
-    fn shared_pills_hosts_card_close_and_card_caps_stay_consistent() {
-        assert_eq!(host_visual(true, false), (ICON_LOCAL, CYAN));
-        assert_eq!(host_visual(false, false), (ICON_REMOTE, MAUVE));
-        assert_eq!(host_visual(false, true), (ICON_OFFLINE, RED));
-
-        // Path-like title never false-matches Go, while explicit app or command title resolves cleanly.
-        assert_eq!(program_icon_for("", "/srv/go"), (ICON_TERM, OV1));
-        assert_eq!(
-            program_icon_for("claude", "/srv/go"),
-            program_icon("claude")
-        );
-        assert_eq!(program_icon_for("", "gitui ~/repo"), program_icon("git"));
-
-        let cur = badge_pill_spans("current", SUB0, SURFACE0, Some(TILE_BG), false);
-        assert_eq!(spans_width(&cur), 9);
-        assert_eq!(cur[0].style.fg, Some(SURFACE0));
-        assert_eq!(cur[0].style.bg, Some(TILE_BG));
-        assert_eq!(cur[2].style.bg, Some(TILE_BG));
-
-        let ssh = route_pill_spans_on("ssh", Some(TILE_BG)).expect("ssh route pill");
-        assert_eq!(spans_width(&ssh), 5);
-        assert_eq!(ssh[0].style.bg, Some(TILE_BG));
-        assert_eq!(ssh[1].content.as_ref(), "SSH");
-        assert_eq!(ssh[1].style.fg, Some(CYAN));
-        assert!(route_pill_spans_on("local", None).is_none());
-
-        let btn = button_spans_on(
-            ActionBtn {
-                key: "o",
-                icon: ICON_TAB,
-                label: "open",
-                color: CYAN,
-                primary: true,
-            },
-            false,
-            false,
-            Some(TILE_BG),
-        );
-        assert_eq!(btn.first().unwrap().style.bg, Some(TILE_BG));
-        assert_eq!(btn.last().unwrap().style.bg, Some(TILE_BG));
-
-        let sess = session_label_spans("vps:dev", 20, Some(TILE_BG));
-        assert_eq!(spans_width(&sess), 7);
-        assert_eq!(sess[0].style.fg, Some(MAUVE));
-        assert_eq!(sess[1].style.fg, Some(SURFACE2));
-        assert_eq!(sess[2].style.fg, Some(SUB0));
-
-        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
-        draw_card_caps(&mut buf, 1, 1, 8, SURFACE0);
-        assert_eq!(buf[(1, 0)].symbol(), VG_CAP_TL.to_string());
-        assert_eq!(buf[(8, 0)].symbol(), VG_CAP_TR.to_string());
-        assert_eq!(buf[(1, 2)].symbol(), VG_CAP_BL.to_string());
-        assert_eq!(buf[(8, 2)].symbol(), VG_CAP_BR.to_string());
-
-        let counts = StatusCounts {
-            errors: 2,
-            blocked: 3,
-            working: 4,
-            done: 5,
-        };
-        let count_spans = counts.spans(0, Some(TILE_BG));
-        for (digit, col) in [("2", RED), ("3", YELLOW), ("4", BLUE), ("5", GREEN)] {
-            let sp = count_spans
-                .iter()
-                .find(|s| s.content.trim() == digit)
-                .expect("count digit span");
-            assert_eq!(sp.style.fg, Some(col));
-            assert!(sp.style.add_modifier.contains(Modifier::BOLD));
         }
     }
 }

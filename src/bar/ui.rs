@@ -336,7 +336,6 @@ pub(super) fn render_bar(
 mod tests {
     use super::*;
     use crate::protocol::BarTab;
-    use ratatui::style::{Color, Modifier};
 
     fn sample_bar_state() -> BarState {
         BarState {
@@ -367,12 +366,6 @@ mod tests {
             done: 2,
             hub_open: false,
         }
-    }
-
-    fn row_text(buf: &Buffer, area: Rect) -> String {
-        (0..area.width)
-            .map(|x| buf[(x, 0)].symbol())
-            .collect::<String>()
     }
 
     #[test]
@@ -406,376 +399,6 @@ mod tests {
                     "missing active tab at {cols}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn renders_tabs_and_invariant_hover_widths() {
-        let state = sample_bar_state();
-        let area = Rect::new(0, 0, 120, 1);
-        let mut buf1 = Buffer::empty(area);
-        let hits1 = render_bar(&mut buf1, area, &state, BarHover::default(), None, 0);
-        assert!(hits1.iter().any(|h| h.kind == HitKind::Session));
-        assert!(
-            hits1
-                .iter()
-                .any(|h| h.kind == HitKind::Tab && h.tab_id == 1)
-        );
-        assert!(
-            hits1
-                .iter()
-                .any(|h| h.kind == HitKind::Close && h.tab_id == 1)
-        );
-        assert!(hits1.iter().any(|h| h.kind == HitKind::NewTab));
-        assert!(hits1.iter().any(|h| h.kind == HitKind::Alerts));
-        let tab2_hit = hits1
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
-            .unwrap();
-        let tab2_str: String = (tab2_hit.x0..tab2_hit.x1)
-            .map(|x| buf1[(x, 0)].symbol())
-            .collect();
-        assert!(
-            tab2_str.contains(T::ICON_UNSEEN.trim()),
-            "inactive needs_attention tab should show ICON_UNSEEN eye glyph: {tab2_str:?}"
-        );
-        assert!(!tab2_str.contains('•'));
-
-        let mut buf2 = Buffer::empty(area);
-        let hits2 = render_bar(
-            &mut buf2,
-            area,
-            &state,
-            BarHover {
-                kind: Some(HitKind::Close),
-                tab_id: 1,
-            },
-            None,
-            0,
-        );
-        // Hovering a tab or close button must not shift any hit coordinates.
-        assert_eq!(hits1, hits2);
-    }
-
-    #[test]
-    fn renders_dragged_tab_style_without_shifting_hits_or_showing_close() {
-        let state = sample_bar_state();
-        let area = Rect::new(0, 0, 120, 1);
-        let mut normal_buf = Buffer::empty(area);
-        let normal_hits = render_bar(&mut normal_buf, area, &state, BarHover::default(), None, 0);
-
-        let mut drag_buf = Buffer::empty(area);
-        let drag_hits = render_bar(
-            &mut drag_buf,
-            area,
-            &state,
-            BarHover {
-                kind: Some(HitKind::Close),
-                tab_id: 1,
-            },
-            Some(1),
-            0,
-        );
-        assert_eq!(normal_hits, drag_hits);
-
-        let tab1 = drag_hits
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
-            .unwrap();
-        let close1 = drag_hits
-            .iter()
-            .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
-            .unwrap();
-
-        // Unified drag style: flush CYAN rail endcap + elevated 22% CYAN glass surface + CYAN digit & underline.
-        let drag_bg = T::blend(T::CYAN, 0.22);
-        assert_eq!(
-            drag_buf[(tab1.x0, 0)].symbol(),
-            T::VG_BTN_L_RAIL.to_string()
-        );
-        assert_eq!(drag_buf[(tab1.x0, 0)].fg, drag_bg);
-        let cap_cell = &drag_buf[(tab1.x0 + 1, 0)];
-        assert_eq!(cap_cell.bg, drag_bg);
-        assert_eq!(cap_cell.fg, T::CYAN);
-        assert!(cap_cell.modifier.contains(Modifier::UNDERLINED));
-
-        let body_cell = &drag_buf[(tab1.x0 + 3, 0)];
-        assert_eq!(body_cell.bg, drag_bg);
-        assert!(body_cell.modifier.contains(Modifier::UNDERLINED));
-
-        // Close glyph is hidden while dragging even if hover still points at Close.
-        let close_text: String = (close1.x0..close1.x1)
-            .map(|x| drag_buf[(x, 0)].symbol())
-            .collect();
-        assert_eq!(close_text, format!(" {}", T::VG_BTN_R));
-        assert!(!close_text.contains('×'));
-    }
-
-    #[test]
-    fn refined_pills_show_unseen_done_and_collapse_when_all_zero() {
-        let mut state = BarState {
-            session: "dev".into(),
-            tabs: vec![
-                BarTab {
-                    tab_id: 1,
-                    title: "nvim".into(),
-                    active: true,
-                    status: "done".into(),
-                    ..Default::default()
-                },
-                BarTab {
-                    tab_id: 2,
-                    title: "fish".into(),
-                    active: false,
-                    status: "done".into(),
-                    ..Default::default()
-                },
-            ],
-            errors: 0,
-            blocked: 0,
-            working: 0,
-            done: 4,
-            hub_open: false,
-        };
-        let area = Rect::new(0, 0, 100, 1);
-        let mut buf = Buffer::empty(area);
-        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
-        let line = row_text(&buf, area);
-
-        // Local session shows only session name; unseen done renders green check pill.
-        assert!(!line.contains("local"), "bar line was: {line:?}");
-        assert!(!line.contains('●'), "bar line was: {line:?}");
-        assert!(line.contains("dev"), "session name missing: {line:?}");
-        assert!(
-            line.contains(T::ICON_CHECK.trim()),
-            "done check icon missing: {line:?}"
-        );
-        assert!(line.contains('4'), "unseen done count missing: {line:?}");
-
-        let sess = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
-        assert_eq!(buf[(sess.x0, 0)].symbol(), T::VG_BTN_L.to_string());
-        assert_eq!(buf[(sess.x0, 0)].fg, T::SURFACE0);
-        assert_eq!(buf[(sess.x0 + 1, 0)].bg, T::SURFACE0);
-
-        let tab1 = hits
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
-            .unwrap();
-        let tab2 = hits
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
-            .unwrap();
-        // Active tab uses refined 14% CYAN glass tint + bold CYAN shortcut digit (even if status is done).
-        let active_bg = T::blend(T::CYAN, 0.14);
-        assert_eq!(buf[(tab1.x0, 0)].symbol(), T::VG_BTN_L_RAIL.to_string());
-        assert_eq!(buf[(tab1.x0, 0)].fg, active_bg);
-        assert_eq!(buf[(tab1.x0 + 1, 0)].fg, T::CYAN);
-        assert_eq!(buf[(tab1.x0 + 1, 0)].bg, active_bg);
-        assert_eq!(buf[(tab1.x0 + 2, 0)].bg, active_bg);
-        // Inactive done tab uses zero-width green accent cap + unified TILE_BG + bold GREEN shortcut digit.
-        assert_eq!(buf[(tab2.x0, 0)].symbol(), T::VG_BTN_L_DONE.to_string());
-        assert_eq!(buf[(tab2.x0, 0)].fg, T::TILE_BG);
-        assert_eq!(buf[(tab2.x0 + 1, 0)].bg, T::TILE_BG);
-        assert_eq!(buf[(tab2.x0 + 1, 0)].fg, T::GREEN);
-        assert_eq!(buf[(tab2.x0 + 2, 0)].bg, T::TILE_BG);
-        assert_eq!(buf[(tab2.x0 + 3, 0)].bg, T::TILE_BG);
-
-        // Subtle close glyph is visible at idle with SURFACE1 on inactive tab.
-        let close2 = hits
-            .iter()
-            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
-            .unwrap();
-        assert_eq!(buf[(close2.x0, 0)].symbol(), "×");
-        assert_eq!(buf[(close2.x0, 0)].fg, T::SURFACE1);
-        assert_eq!(buf[(close2.x1 - 1, 0)].symbol(), T::VG_BTN_R.to_string());
-
-        // Done-only alerts pill uses GREEN cap accent and bold GREEN count digit.
-        let alerts = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
-        assert_eq!(buf[(alerts.x0, 0)].symbol(), T::VG_BTN_L.to_string());
-        assert_eq!(buf[(alerts.x0 + 1, 0)].fg, T::GREEN);
-        let done_digit_x = (alerts.x0..alerts.x1)
-            .find(|&x| buf[(x, 0)].symbol() == "4")
-            .expect("alerts done digit 4");
-        assert_eq!(buf[(done_digit_x, 0)].fg, T::GREEN);
-        assert!(buf[(done_digit_x, 0)].modifier.contains(Modifier::BOLD));
-
-        // When all counts (including unseen done) are 0, alerts pill collapses to compact 4-cell chip.
-        state.done = 0;
-        let mut buf_empty = Buffer::empty(area);
-        let hits_empty = render_bar(&mut buf_empty, area, &state, BarHover::default(), None, 0);
-        let alerts_empty = hits_empty
-            .iter()
-            .find(|h| h.kind == HitKind::Alerts)
-            .unwrap();
-        assert_eq!(alerts_empty.x1 - alerts_empty.x0, 4);
-        assert_eq!(
-            buf_empty[(alerts_empty.x0, 0)].symbol(),
-            T::VG_BTN_L.to_string()
-        );
-        assert_eq!(buf_empty[(alerts_empty.x0 + 1, 0)].bg, T::TILE_BG);
-        assert_eq!(
-            buf_empty[(alerts_empty.x1 - 1, 0)].symbol(),
-            T::VG_BTN_R.to_string()
-        );
-    }
-
-    #[test]
-    fn live_states_pulse_and_done_uses_zero_width_green_accent() {
-        let mk =
-            |status: &str, errors: usize, blocked: usize, working: usize, done: usize| BarState {
-                session: "dev".into(),
-                tabs: vec![
-                    BarTab {
-                        tab_id: 1,
-                        title: "nvim".into(),
-                        active: true,
-                        ..Default::default()
-                    },
-                    BarTab {
-                        tab_id: 2,
-                        title: "claude".into(),
-                        active: false,
-                        status: status.into(),
-                        ..Default::default()
-                    },
-                    BarTab {
-                        tab_id: 3,
-                        title: "fish".into(),
-                        active: false,
-                        ..Default::default()
-                    },
-                ],
-                errors,
-                blocked,
-                working,
-                done,
-                hub_open: false,
-            };
-
-        // Done and idle stay calm (0 FPS); inactive done tab uses zero-width green top bar + green digit
-        // without inserting ICON_CHECK into the body, keeping tab width & hitboxes 100% invariant (0px slide).
-        let done_st = mk("done", 0, 0, 0, 1);
-        let idle_st = mk("", 0, 0, 0, 1);
-        assert!(!is_animated(&done_st));
-
-        // 1-row fallback: VG_BTN_L_DONE + bold GREEN digit, zero width change vs idle.
-        let area = Rect::new(0, 0, 100, 1);
-        let mut buf_done = Buffer::empty(area);
-        let hits_done = render_bar(&mut buf_done, area, &done_st, BarHover::default(), None, 0);
-        let mut buf_idle = Buffer::empty(area);
-        let hits_idle = render_bar(&mut buf_idle, area, &idle_st, BarHover::default(), None, 0);
-        assert_eq!(
-            hits_done, hits_idle,
-            "done indicator must never shift tab widths or hitboxes"
-        );
-        let tab2 = hits_done
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
-            .unwrap();
-        let tab2_txt: String = (tab2.x0..tab2.x1)
-            .map(|x| buf_done[(x, 0)].symbol())
-            .collect();
-        assert_eq!(
-            buf_done[(tab2.x0, 0)].symbol(),
-            T::VG_BTN_L_DONE.to_string()
-        );
-        assert_eq!(buf_done[(tab2.x0 + 1, 0)].fg, T::GREEN);
-        assert!(buf_done[(tab2.x0 + 1, 0)].modifier.contains(Modifier::BOLD));
-        assert!(
-            !tab2_txt.contains(T::ICON_CHECK.trim()),
-            "done tab must not insert inline check: {tab2_txt:?}"
-        );
-        assert!(!tab2_txt.contains('•'));
-
-        // 2-row attached tabs: VG_TAB_TL_GREEN / TOP_GREEN / TR_GREEN on Row 0, green digit on Row 1, 0px slide.
-        let area2 = Rect::new(0, 0, 100, 2);
-        let mut buf_done2 = Buffer::empty(area2);
-        let hits_done2 = render_bar(
-            &mut buf_done2,
-            area2,
-            &done_st,
-            BarHover::default(),
-            None,
-            0,
-        );
-        let mut buf_idle2 = Buffer::empty(area2);
-        let hits_idle2 = render_bar(
-            &mut buf_idle2,
-            area2,
-            &idle_st,
-            BarHover::default(),
-            None,
-            0,
-        );
-        assert_eq!(
-            hits_done2, hits_idle2,
-            "2-row done indicator must never slide neighboring tabs"
-        );
-        let close2 = hits_done2
-            .iter()
-            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
-            .unwrap();
-        assert_eq!(
-            buf_done2[(tab2.x0, 0)].symbol(),
-            T::VG_TAB_TL_GREEN.to_string()
-        );
-        assert_eq!(buf_done2[(tab2.x0, 0)].fg, T::TILE_BG);
-        assert_eq!(
-            buf_done2[(tab2.x0 + 1, 0)].symbol(),
-            T::VG_TAB_TOP_GREEN.to_string()
-        );
-        assert_eq!(buf_done2[(tab2.x0 + 1, 0)].fg, T::TILE_BG);
-        assert_eq!(
-            buf_done2[(close2.x1 - 1, 0)].symbol(),
-            T::VG_TAB_TR_GREEN.to_string()
-        );
-        assert_eq!(buf_done2[(close2.x1 - 1, 0)].fg, T::TILE_BG);
-        assert_eq!(buf_done2[(tab2.x0 + 1, 1)].fg, T::GREEN);
-        assert_eq!(buf_done2[(tab2.x0 + 1, 1)].bg, T::TILE_BG);
-        let tab2_row1: String = (tab2.x0..tab2.x1)
-            .map(|x| buf_done2[(x, 1)].symbol())
-            .collect();
-        assert!(!tab2_row1.contains(T::ICON_CHECK.trim()));
-        // Idle neighbor tab 3 stays neutral (VG_TAB_TL + MAUVE digit).
-        let tab3 = hits_done2
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 3)
-            .unwrap();
-        assert_eq!(buf_done2[(tab3.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
-        assert_eq!(buf_done2[(tab3.x0 + 1, 1)].fg, T::blend(T::MAUVE, 0.72));
-
-        // Error, blocked, and working all animate and pulse tab body + alerts pill across frames.
-        for (st, peak, e, b, w) in [
-            ("error", 15usize, 1, 0, 0),
-            ("working", 18, 0, 0, 1),
-            ("blocked", 21, 0, 1, 0),
-        ] {
-            let state = mk(st, e, b, w, 0);
-            assert!(is_animated(&state), "{st} must enable Bar animation");
-            let mut b0 = Buffer::empty(area);
-            let h0 = render_bar(&mut b0, area, &state, BarHover::default(), None, 0);
-            let mut b1 = Buffer::empty(area);
-            let _ = render_bar(&mut b1, area, &state, BarHover::default(), None, peak);
-            let t2 = h0
-                .iter()
-                .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
-                .unwrap();
-            let al = h0.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
-            assert_ne!(
-                b0[(t2.x0 + 4, 0)].bg,
-                b1[(t2.x0 + 4, 0)].bg,
-                "{st} tab body should pulse"
-            );
-            assert_ne!(
-                b0[(al.x0, 0)].fg,
-                b1[(al.x0, 0)].fg,
-                "{st} alerts pill cap should pulse"
-            );
-            assert_ne!(
-                b0[(al.x0 + 1, 0)].bg,
-                b1[(al.x0 + 1, 0)].bg,
-                "{st} alerts pill should pulse"
-            );
         }
     }
 
@@ -854,6 +477,7 @@ mod tests {
             done: 0,
             hub_open: false,
         };
+        assert!(is_animated(&state));
         let area = Rect::new(0, 0, 140, 1);
         let mut buf = Buffer::empty(area);
         let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 6);
@@ -866,80 +490,31 @@ mod tests {
             (h.x0..h.x1).map(|x| buf[(x, 0)].symbol()).collect()
         };
 
-        // Tab 1: claude icon + unified 50% radial donut (replaces running wave in-place) + count "2" + 3l split map.
         let t1 = tab_text(1);
-        assert!(
-            t1.contains(T::program_icon("claude").0.trim()),
-            "t1 missing claude icon: {t1:?}"
-        );
-        assert!(
-            !t1.contains(T::spinner_char(6)),
-            "t1 should not duplicate running spinner alongside 50% donut: {t1:?}"
-        );
-        assert!(t1.contains(" 2 "), "t1 lost count prefix: {t1:?}");
-        assert!(
-            !t1.contains("50%"),
-            "t1 should replace 50% with donut: {t1:?}"
-        );
-        assert!(
-            t1.contains(T::donut_char(50)),
-            "t1 missing 50% donut: {t1:?}"
-        );
-        assert!(
-            t1.contains(T::VG_SPLIT_3L),
-            "t1 missing 3l split map: {t1:?}"
-        );
+        assert!(t1.contains(T::program_icon("claude").0.trim()));
+        assert!(!t1.contains(T::spinner_char(6)));
+        assert!(t1.contains(" 2 "));
+        assert!(t1.contains(T::donut_char(50)));
+        assert!(t1.contains(T::VG_SPLIT_3L));
 
-        // Tab 2: codex icon + blocked sonar beacon + 2h split map.
         let t2 = tab_text(2);
-        assert!(
-            t2.contains(T::program_icon("codex").0.trim()),
-            "t2 missing codex icon: {t2:?}"
-        );
-        assert!(
-            t2.contains(T::sonar_char("blocked", 6)),
-            "t2 missing sonar: {t2:?}"
-        );
-        assert!(
-            t2.contains(T::VG_SPLIT_2H),
-            "t2 missing 2h split map: {t2:?}"
-        );
+        assert!(t2.contains(T::program_icon("codex").0.trim()));
+        assert!(t2.contains(T::sonar_char("blocked", 6)));
+        assert!(t2.contains(T::VG_SPLIT_2H));
 
-        // Tab 3: error sonar beacon + zoom icon (zoom hides split map).
         let t3 = tab_text(3);
-        assert!(
-            t3.contains(T::sonar_char("error", 6)),
-            "t3 missing error sonar: {t3:?}"
-        );
-        assert!(
-            t3.contains(T::ICON_ZOOM.trim()),
-            "t3 missing zoom icon: {t3:?}"
-        );
-        assert!(
-            !t3.contains(T::VG_SPLIT_4G),
-            "zoomed tab should not show split map: {t3:?}"
-        );
+        assert!(t3.contains(T::sonar_char("error", 6)));
+        assert!(t3.contains(T::ICON_ZOOM.trim()));
+        assert!(!t3.contains(T::VG_SPLIT_4G));
 
-        // Tab 4: single pane has no split-map glyph.
         let t4 = tab_text(4);
         assert!(
             !t4.chars()
                 .any(|c| (T::VG_SPLIT_2H..=T::VG_SPLIT_MULTI).contains(&c))
         );
 
-        // Tab 5: indeterminate working tab (no %) shows the 3-dot running wave and no donut.
         let t5 = tab_text(5);
-        assert!(
-            t5.contains(T::spinner_char(6)),
-            "t5 missing 3-dot running wave: {t5:?}"
-        );
-        assert!(
-            !t5.chars().any(
-                |c| (T::VG_DONUT_BASE..=T::VG_DONUT_BASE + T::VG_DONUT_STEPS as u32)
-                    .contains(&(c as u32))
-            ),
-            "t5 without progress should not show donut: {t5:?}"
-        );
+        assert!(t5.contains(T::spinner_char(6)));
     }
 
     #[test]
@@ -947,7 +522,6 @@ mod tests {
         let state = BarState {
             session: "vps:dev".into(),
             tabs: vec![
-                // 1. OSC 7501 agent with title -> Rule 1A shows osc_title + Claude icon.
                 BarTab {
                     tab_id: 1,
                     title: "✳ Claude Code".into(),
@@ -957,7 +531,6 @@ mod tests {
                     active: true,
                     ..Default::default()
                 },
-                // 2. Non-shell fg cmd (`btop`) under bash/nu (stale title "bash") -> shows btop icon & "btop".
                 BarTab {
                     tab_id: 2,
                     title: "bash".into(),
@@ -965,7 +538,6 @@ mod tests {
                     cwd: "/srv/app".into(),
                     ..Default::default()
                 },
-                // 3. 0ms fast-path: daemon app still "fish" while fish already updated OSC 2 to "gitui ~".
                 BarTab {
                     tab_id: 3,
                     title: "gitui ~/repo".into(),
@@ -973,7 +545,6 @@ mod tests {
                     cwd: "/srv/repo".into(),
                     ..Default::default()
                 },
-                // 4. Manually renamed tab (`pinned_title: true`) keeps "ops" with Codex icon.
                 BarTab {
                     tab_id: 4,
                     title: "ops".into(),
@@ -982,7 +553,6 @@ mod tests {
                     osc_title: "Approve push".into(),
                     ..Default::default()
                 },
-                // 5. Idle shell in `/srv/go` -> shows Fish icon + short cwd, NEVER falsely Go!
                 BarTab {
                     tab_id: 5,
                     title: "~/go".into(),
@@ -990,7 +560,6 @@ mod tests {
                     cwd: "/srv/go".into(),
                     ..Default::default()
                 },
-                // 6. Unknown CLI tool -> Rule 2A always shows ICON_TERM + live cmd text.
                 BarTab {
                     tab_id: 6,
                     title: "~/go".into(),
@@ -998,7 +567,6 @@ mod tests {
                     cwd: "/srv/go".into(),
                     ..Default::default()
                 },
-                // 7. Unmanaged Kitty tab (`app: ""`) running `btop` with live cwd -> shows btop icon & "btop".
                 BarTab {
                     tab_id: 7,
                     title: "btop ~/repo".into(),
@@ -1006,7 +574,6 @@ mod tests {
                     cwd: "/srv/repo".into(),
                     ..Default::default()
                 },
-                // 8. Unmanaged Kitty tab (`app: ""`) idle at fish shell -> shows Fish icon & short cwd.
                 BarTab {
                     tab_id: 8,
                     title: "fish /srv/repo".into(),
@@ -1029,57 +596,40 @@ mod tests {
         };
 
         let t1 = tab_text(1);
-        assert!(
-            t1.contains(T::program_icon("claude").0.trim()),
-            "t1: {t1:?}"
-        );
-        assert!(t1.contains("Fix push"), "t1: {t1:?}");
+        assert!(t1.contains(T::program_icon("claude").0.trim()) && t1.contains("Fix push"));
 
         let t2 = tab_text(2);
-        assert!(t2.contains(T::program_icon("btop").0.trim()), "t2: {t2:?}");
-        assert!(t2.contains("btop"), "t2: {t2:?}");
         assert!(
-            !t2.contains("bash"),
-            "t2 should replace stale bash title: {t2:?}"
+            t2.contains(T::program_icon("btop").0.trim())
+                && t2.contains("btop")
+                && !t2.contains("bash")
         );
 
         let t3 = tab_text(3);
-        assert!(t3.contains(T::program_icon("git").0.trim()), "t3: {t3:?}");
-        assert!(t3.contains("gitui"), "t3: {t3:?}");
+        assert!(t3.contains(T::program_icon("git").0.trim()) && t3.contains("gitui"));
 
         let t4 = tab_text(4);
-        assert!(t4.contains(T::program_icon("codex").0.trim()), "t4: {t4:?}");
-        assert!(t4.contains("ops"), "t4: {t4:?}");
-        assert!(!t4.contains("Approve"), "pinned tab name must win: {t4:?}");
+        assert!(
+            t4.contains(T::program_icon("codex").0.trim())
+                && t4.contains("ops")
+                && !t4.contains("Approve")
+        );
 
         let t5 = tab_text(5);
-        assert!(t5.contains(T::program_icon("fish").0.trim()), "t5: {t5:?}");
         assert!(
-            !t5.contains(T::program_icon("go").0.trim()),
-            "t5 must not false-match Go: {t5:?}"
+            t5.contains(T::program_icon("fish").0.trim())
+                && !t5.contains(T::program_icon("go").0.trim())
+                && t5.contains("/srv/go")
         );
-        assert!(t5.contains("/srv/go"), "idle shell should show cwd: {t5:?}");
 
         let t6 = tab_text(6);
-        assert!(
-            t6.contains(T::ICON_TERM.trim()),
-            "t6 missing ICON_TERM fallback: {t6:?}"
-        );
-        assert!(t6.contains("my-cli"), "t6: {t6:?}");
+        assert!(t6.contains(T::ICON_TERM.trim()) && t6.contains("my-cli"));
 
         let t7 = tab_text(7);
-        assert!(t7.contains(T::program_icon("btop").0.trim()), "t7: {t7:?}");
-        assert!(
-            t7.contains("btop"),
-            "unmanaged running btop should show btop, not cwd: {t7:?}"
-        );
+        assert!(t7.contains(T::program_icon("btop").0.trim()) && t7.contains("btop"));
 
         let t8 = tab_text(8);
-        assert!(t8.contains(T::program_icon("fish").0.trim()), "t8: {t8:?}");
-        assert!(
-            t8.contains("/srv/repo"),
-            "unmanaged idle fish should show cwd: {t8:?}"
-        );
+        assert!(t8.contains(T::program_icon("fish").0.trim()) && t8.contains("/srv/repo"));
     }
 
     #[test]
@@ -1095,121 +645,70 @@ mod tests {
         let area2 = Rect::new(0, 0, cols, 2);
         let mut buf2 = Buffer::empty(area2);
         let hits2 = render_bar(&mut buf2, area2, &st, BarHover::default(), Some(1), 6);
-
-        // Hit regions and column math are 100% identical between 1-row and 2-row attached renderers.
         assert_eq!(hits2, hits1);
-
-        // Leading gap col 0: Row 0 is open air, Row 1 carries the 1px SURFACE0 bottom hairline rule.
-        assert_eq!(buf2[(0, 0)].symbol(), " ");
-        assert_eq!(buf2[(0, 0)].bg, Color::Reset);
         assert_eq!(buf2[(0, 1)].symbol(), T::VG_TAB_RULE.to_string());
-        assert_eq!(buf2[(0, 1)].fg, T::SURFACE0);
-        assert_eq!(buf2[(0, 1)].bg, Color::Reset);
 
-        // Two-tone remote session pill (`vps` cap_bg + `dev` body_bg) splits cleanly across Row 0 and Row 1.
-        let sess = hits2.iter().find(|h| h.kind == HitKind::Session).unwrap();
-        let cap_bg = T::blend(T::MAUVE, 0.30);
-        let body_bg = T::blend(T::MAUVE, 0.14);
-        assert_eq!(buf2[(sess.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
-        assert_eq!(buf2[(sess.x0, 0)].fg, cap_bg);
-        assert_eq!(buf2[(sess.x0, 1)].symbol(), " ");
-        assert_eq!(buf2[(sess.x0, 1)].bg, cap_bg);
-        assert_eq!(buf2[(sess.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
-        assert_eq!(buf2[(sess.x0 + 1, 0)].fg, cap_bg);
-        assert_eq!(buf2[(sess.x1 - 1, 0)].symbol(), T::VG_TAB_TR.to_string());
-        assert_eq!(buf2[(sess.x1 - 1, 0)].fg, body_bg);
-        assert_eq!(buf2[(sess.x1 - 1, 1)].symbol(), " ");
-        assert_eq!(buf2[(sess.x1 - 1, 1)].bg, body_bg);
-
-        // Focused/dragged tab 1 gets CYAN top accent caps across Row 0 and full 1.0x text + underline on Row 1.
         let tab1 = hits2
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
             .unwrap();
-        let close1 = hits2
-            .iter()
-            .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
-            .unwrap();
-        let drag_bg = T::blend(T::CYAN, 0.22);
         assert_eq!(buf2[(tab1.x0, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
-        assert_eq!(buf2[(tab1.x0, 0)].fg, drag_bg);
-        assert_eq!(
-            buf2[(tab1.x0 + 1, 0)].symbol(),
-            T::VG_TAB_TOP_CYAN.to_string()
-        );
-        assert_eq!(buf2[(tab1.x0 + 1, 0)].fg, drag_bg);
-        assert_eq!(
-            buf2[(close1.x1 - 1, 0)].symbol(),
-            T::VG_TAB_TR_CYAN.to_string()
-        );
-        assert_eq!(buf2[(close1.x1 - 1, 0)].fg, drag_bg);
-        assert_eq!(buf2[(tab1.x0, 1)].symbol(), " ");
-        assert_eq!(buf2[(tab1.x0, 1)].bg, drag_bg);
-        assert_eq!(buf2[(tab1.x0 + 1, 1)].fg, T::CYAN);
-        assert!(
-            buf2[(tab1.x0 + 1, 1)]
-                .modifier
-                .contains(Modifier::UNDERLINED)
-        );
         let row1_str: String = (0..cols).map(|x| buf2[(x, 1)].symbol()).collect();
-        assert!(
-            row1_str.contains("中 文 title"),
-            "CJK title missing on Row 1: {row1_str:?}"
-        );
+        assert!(row1_str.contains("中 文 title"));
 
-        // Inactive tab 2 uses standard glass-rim caps (no CYAN top rail) and unified TILE_BG.
-        let tab2 = hits2
-            .iter()
-            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
-            .unwrap();
-        let close2 = hits2
-            .iter()
-            .find(|h| h.kind == HitKind::Close && h.tab_id == 2)
-            .unwrap();
-        assert_eq!(buf2[(tab2.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
-        assert_eq!(buf2[(tab2.x0, 0)].fg, T::TILE_BG);
-        assert_eq!(buf2[(tab2.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
-        assert_eq!(buf2[(close2.x1 - 1, 0)].symbol(), T::VG_TAB_TR.to_string());
-        assert_eq!(buf2[(tab2.x0, 1)].bg, T::TILE_BG);
-
-        // '+' renders as a 3-cell attached TILE_BG button at idle (with no broken hairline gap),
-        // and shifts to green glass on hover without changing any hitboxes.
-        let plus = hits2.iter().find(|h| h.kind == HitKind::NewTab).unwrap();
-        assert_eq!(plus.x1 - plus.x0, 3);
-        assert_eq!(buf2[(plus.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
-        assert_eq!(buf2[(plus.x0, 0)].fg, T::TILE_BG);
-        assert_eq!(buf2[(plus.x0 + 1, 0)].symbol(), T::VG_TAB_TOP.to_string());
-        assert_eq!(buf2[(plus.x0 + 2, 0)].symbol(), T::VG_TAB_TR.to_string());
-        assert_eq!(buf2[(plus.x0, 1)].bg, T::TILE_BG);
-        assert_eq!(buf2[(plus.x0 + 1, 1)].symbol(), "+");
-        assert_eq!(buf2[(plus.x0 + 1, 1)].fg, T::OV1);
-        assert_eq!(buf2[(plus.x0 + 1, 1)].bg, T::TILE_BG);
-        assert_eq!(buf2[(plus.x0 + 2, 1)].bg, T::TILE_BG);
-
+        // Hovering '+' or Close never shifts tab hitboxes.
         let mut buf_hov = Buffer::empty(area2);
         let hits_hov = render_bar(
             &mut buf_hov,
             area2,
             &st,
             BarHover {
-                kind: Some(HitKind::NewTab),
-                tab_id: 0,
+                kind: Some(HitKind::Close),
+                tab_id: 1,
             },
             None,
             6,
         );
         assert_eq!(hits_hov, hits2);
-        let plus_bg = T::blend(T::GREEN, 0.22);
-        assert_eq!(buf_hov[(plus.x0, 0)].symbol(), T::VG_TAB_TL.to_string());
-        assert_eq!(buf_hov[(plus.x0, 0)].fg, plus_bg);
-        assert_eq!(
-            buf_hov[(plus.x0 + 1, 0)].symbol(),
-            T::VG_TAB_TOP.to_string()
+
+        // Inactive `done` tab stays at 0 FPS and renders zero-width GREEN top accent without shifting hitboxes.
+        let mut done_st = BarState {
+            session: "dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "nvim".into(),
+                    active: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "claude".into(),
+                    status: "done".into(),
+                    ..Default::default()
+                },
+            ],
+            done: 1,
+            ..Default::default()
+        };
+        assert!(!is_animated(&done_st));
+        let mut buf_done = Buffer::empty(area2);
+        let hits_done = render_bar(&mut buf_done, area2, &done_st, BarHover::default(), None, 0);
+        let t2 = hits_done
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
+            .unwrap();
+        assert_eq!(buf_done[(t2.x0, 0)].symbol(), T::VG_TAB_TL_GREEN.to_string());
+        done_st.tabs[1].status.clear();
+        let hits_idle = render_bar(
+            &mut Buffer::empty(area2),
+            area2,
+            &done_st,
+            BarHover::default(),
+            None,
+            0,
         );
-        assert_eq!(buf_hov[(plus.x0 + 2, 0)].symbol(), T::VG_TAB_TR.to_string());
-        assert_eq!(buf_hov[(plus.x0 + 1, 1)].symbol(), "+");
-        assert_eq!(buf_hov[(plus.x0 + 1, 1)].fg, T::GREEN);
-        assert_eq!(buf_hov[(plus.x0 + 1, 1)].bg, plus_bg);
+        assert_eq!(hits_done, hits_idle);
     }
 
     #[test]

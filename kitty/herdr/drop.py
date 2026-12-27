@@ -125,25 +125,7 @@ def _paste_quoted_text(window: Any, quoted: str) -> None:
         return
     # Kitty's `Window.paste_text` delegates to C `Screen.paste(bytes)`, which
     # automatically wraps in bracketed paste when `in_bracketed_paste_mode` is set.
-    paste_text = getattr(window, "paste_text", None)
-    if callable(paste_text):
-        paste_text(quoted)
-        return
-    data = quoted.encode("utf-8")
-    screen = getattr(window, "screen", None)
-    screen_paste = getattr(screen, "paste", None) if screen is not None else None
-    if callable(screen_paste):
-        screen_paste(data)
-        return
-    in_bp = bool(getattr(screen, "in_bracketed_paste_mode", False))
-    wire = b"\x1b[200~" + data + b"\x1b[201~" if in_bp else data
-    paste_bytes = getattr(window, "paste_bytes", None)
-    if callable(paste_bytes):
-        paste_bytes(wire)
-        return
-    write_to_child = getattr(window, "write_to_child", None)
-    if callable(write_to_child):
-        write_to_child(wire)
+    window.paste_text(quoted)
 
 
 def _extract_image(

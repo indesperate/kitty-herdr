@@ -15,7 +15,7 @@ pub enum ActivityGroupKind {
 }
 
 impl ActivityGroupKind {
-    pub fn from_state(state: &str) -> Option<Self> {
+    fn from_state(state: &str) -> Option<Self> {
         match state {
             "error" => Some(Self::Error),
             "blocked" => Some(Self::Blocked),
@@ -48,11 +48,10 @@ impl ActivityGroupKind {
 pub struct ActivityItem {
     pub key: String,
     pub entry: StatusEntry,
-    pub machine: String,
     pub group: ActivityGroupKind,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ActivityState {
     pub input: tui_input::Input,
     pub items: Vec<ActivityItem>,
@@ -140,7 +139,6 @@ pub fn build_activity_items(
         buckets[group as usize].push(ActivityItem {
             key: entry.key.clone(),
             entry: entry.clone(),
-            machine: machine.to_owned(),
             group,
         });
     }
@@ -153,7 +151,7 @@ pub fn build_activity_items(
             } else {
                 0
             };
-            let host_rank = u8::from(it.machine != cur_machine);
+            let host_rank = u8::from(entry_machine(&it.entry) != cur_machine);
             (unseen_rank, host_rank)
         });
     }

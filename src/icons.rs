@@ -15,7 +15,7 @@ const VG_ICON_FIRST_CP: u32 = 0x10005E;
 const VG_ICON_LAST_CP: u32 = 0x10009B;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
-pub fn is_vg_icon_cp(c: char) -> bool {
+pub(crate) fn is_vg_icon_cp(c: char) -> bool {
     matches!(c as u32, VG_ICON_FIRST_CP..=VG_ICON_LAST_CP)
 }
 
@@ -219,7 +219,7 @@ const VG_ICON_SPECS: &[(u32, &str)] = &[
 
 /// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for all 62 UI & program
 /// icons (`U+10005E..=U+10009B`) to `out`.
-pub fn append_vg_icon_registrations(out: &mut String) {
+pub(crate) fn append_vg_icon_registrations(out: &mut String) {
     for &(cp, layers) in VG_ICON_SPECS {
         let _ = write!(
             out,

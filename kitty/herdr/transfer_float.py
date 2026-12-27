@@ -117,11 +117,11 @@ class TransferFloatManager:
         )
 
     def _write_to_float(self, wid: int, payload: dict[str, Any]) -> bool:
-        cm = getattr(self._windows.boss, "child_monitor", None)
-        needs_write = getattr(cm, "needs_write", None)
-        if not callable(needs_write):
-            return False
-        return bool(needs_write(wid, encode_transfer_dcs(payload)))
+        return bool(
+            self._windows.boss.child_monitor.needs_write(
+                wid, encode_transfer_dcs(payload)
+            )
+        )
 
     def _push_payload(self, state: TransferState) -> None:
         if state.float_wid is None or not state.float_ready or not state.payload:
@@ -149,13 +149,12 @@ class TransferFloatManager:
         target_win = self._windows.boss.window_id_map.get(state.target_wid)
         if target_win is None or getattr(target_win, "destroyed", False):
             return False
-        opener = getattr(self._hub, "open_transfer_float_for_window", None)
-        if not callable(opener):
-            return False
         float_win = (
-            opener(target_win, state.req_id, anchor_cell=state.anchor_cell)
+            self._hub.open_transfer_float_for_window(
+                target_win, state.req_id, anchor_cell=state.anchor_cell
+            )
             if state.anchor_cell is not None
-            else opener(target_win, state.req_id)
+            else self._hub.open_transfer_float_for_window(target_win, state.req_id)
         )
         if float_win is None:
             return False
@@ -181,9 +180,8 @@ class TransferFloatManager:
             self._float_wid_to_req.pop(float_wid, None)
             if close_float:
                 float_win = self._windows.boss.window_id_map.get(float_wid)
-                closer = getattr(self._hub, "close_pane_float", None)
-                if float_win is not None and callable(closer):
-                    closer(float_win)
+                if float_win is not None:
+                    self._hub.close_pane_float(float_win)
 
     def _schedule_auto_close(self, state: TransferState, delay: float) -> None:
         cancel_kitty_timer(state.close_timer_id)

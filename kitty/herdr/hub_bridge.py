@@ -353,30 +353,21 @@ class HubBridge:
         target_wid: int | None = None,
     ) -> None:
         self._hub_last_snapshot = snapshot_json
-        targets = list(self._ready_hub_wids)
-        if not targets:
-            return
-        plain_frame: bytes | None = None
-        for wid in targets:
+        for wid in list(self._ready_hub_wids):
             is_shown_target = shown and (target_wid is None or wid == target_wid)
             if not is_shown_target:
                 win = self._windows.boss.window_id_map.get(wid)
                 if win is not None and not self._hub.is_float_visible(win):
                     continue
-            if is_shown_target:
-                self._write_to_hub_window(
-                    wid,
-                    encode_hub_snapshot_dcs(
-                        snapshot_json,
-                        shown=True,
-                        view=view,
-                        current_session=self._hub_session_for_wid(wid),
-                    ),
-                )
-            else:
-                if plain_frame is None:
-                    plain_frame = encode_hub_snapshot_dcs(snapshot_json, shown=False)
-                self._write_to_hub_window(wid, plain_frame)
+            self._write_to_hub_window(
+                wid,
+                encode_hub_snapshot_dcs(
+                    snapshot_json,
+                    shown=is_shown_target,
+                    view=view if is_shown_target else None,
+                    current_session=self._hub_session_for_wid(wid),
+                ),
+            )
 
     def on_daemon_snapshot(
         self,

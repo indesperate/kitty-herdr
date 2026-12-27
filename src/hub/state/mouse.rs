@@ -84,22 +84,34 @@ impl HubController {
         false
     }
 
+    fn step_palette_scroll(&mut self, up: bool) -> bool {
+        let max_s = self.hit_map.palette_max_scroll;
+        let (scroll, reveal) = match &mut self.mode {
+            Mode::Search(s) => (&mut s.scroll, &mut s.reveal_selection),
+            Mode::Activity(a) => (&mut a.scroll, &mut a.reveal_selection),
+            _ => return false,
+        };
+        let cur = (*scroll).min(max_s);
+        let next = if up {
+            cur.saturating_sub(1)
+        } else {
+            cur.saturating_add(1).min(max_s)
+        };
+        if next != *scroll {
+            *scroll = next;
+            *reveal = false;
+            return true;
+        }
+        false
+    }
+
     pub fn handle_mouse_wheel(&mut self, cx: u16, cy: u16, up: bool) -> bool {
         if self.hiding || !self.has_snapshot {
             return false;
         }
         let pos = Position::new(cx, cy);
-        if matches!(self.mode, Mode::Search(_)) {
-            if HitMap::box_contains(self.hit_map.search_box, pos) && self.step_search_scroll(up) {
-                self.clear_hover();
-                self.last_mouse_pos = None;
-                return true;
-            }
-            return false;
-        }
-        if matches!(self.mode, Mode::Activity(_)) {
-            if HitMap::box_contains(self.hit_map.activity_box, pos) && self.step_activity_scroll(up)
-            {
+        if matches!(self.mode, Mode::Search(_) | Mode::Activity(_)) {
+            if HitMap::box_contains(self.hit_map.palette_box, pos) && self.step_palette_scroll(up) {
                 self.clear_hover();
                 self.last_mouse_pos = None;
                 return true;
@@ -189,22 +201,22 @@ impl HubController {
 
         let mut sel_changed = false;
         if let Mode::Search(s) = &mut self.mode
-            && !self.hover.search_row.is_empty()
+            && !self.hover.palette_row.is_empty()
             && let Some(idx) = s
                 .results
                 .iter()
-                .position(|it| it.key == self.hover.search_row)
+                .position(|it| it.key == self.hover.palette_row)
             && s.sel_idx != idx
         {
             s.sel_idx = idx;
             s.reveal_selection = false;
             sel_changed = true;
         } else if let Mode::Activity(a) = &mut self.mode
-            && !self.hover.activity_row.is_empty()
+            && !self.hover.palette_row.is_empty()
             && let Some(idx) = a
                 .items
                 .iter()
-                .position(|it| it.key == self.hover.activity_row)
+                .position(|it| it.key == self.hover.palette_row)
             && a.sel_idx != idx
         {
             a.sel_idx = idx;

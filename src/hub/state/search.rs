@@ -12,7 +12,6 @@ impl HubController {
     pub(super) fn reset_for_fresh_search(&mut self) {
         self.hiding = false;
         self.anim_frame = 0;
-        self.peek_scroll = 0;
         self.last_mouse_pos = None;
         let target_machine = self.current_os_machine();
         self.mode = Mode::Search(SearchState::new(target_machine));
@@ -20,7 +19,7 @@ impl HubController {
         self.clear_hover();
     }
 
-    pub fn exit_search(&mut self) -> bool {
+    pub(crate) fn exit_search(&mut self) -> bool {
         let cleared = if let Mode::Search(s) = &mut self.mode
             && !s.input.value().is_empty()
         {
@@ -128,7 +127,7 @@ impl HubController {
         }
     }
 
-    pub fn select_search_index(&mut self, idx: usize) -> bool {
+    fn select_search_index(&mut self, idx: usize) -> bool {
         let changed = {
             let Mode::Search(s) = &mut self.mode else {
                 return false;
@@ -147,7 +146,7 @@ impl HubController {
         changed
     }
 
-    pub fn move_search(&mut self, delta: isize) -> bool {
+    pub(super) fn move_search(&mut self, delta: isize) -> bool {
         let next_idx = {
             let Mode::Search(s) = &self.mode else {
                 return false;
@@ -160,7 +159,7 @@ impl HubController {
         self.select_search_index(next_idx)
     }
 
-    pub fn cycle_search_target_machine_by(&mut self, delta: isize) -> bool {
+    fn cycle_search_target_machine(&mut self) -> bool {
         let create_info = match &self.mode {
             Mode::Search(s) => s.create_spec.clone(),
             _ => return false,
@@ -181,8 +180,7 @@ impl HubController {
                 .iter()
                 .position(|k| k == &s.target_machine)
                 .unwrap_or(0);
-            let next_idx = (idx as isize + delta).rem_euclid(eligible.len() as isize) as usize;
-            let next = eligible[next_idx].clone();
+            let next = eligible[(idx + 1) % eligible.len()].clone();
             if s.target_machine == next {
                 false
             } else {
@@ -198,11 +196,7 @@ impl HubController {
         changed
     }
 
-    pub fn cycle_search_target_machine(&mut self) -> bool {
-        self.cycle_search_target_machine_by(1)
-    }
-
-    fn set_search_target_and_select_create(&mut self, host: &str) -> bool {
+    fn set_search_target_host(&mut self, host: &str) -> bool {
         let host_changed = {
             let Mode::Search(s) = &mut self.mode else {
                 return false;
@@ -218,6 +212,11 @@ impl HubController {
             self.clear_hover();
             self.refresh_search_results(false);
         }
+        host_changed
+    }
+
+    fn set_search_target_and_select_create(&mut self, host: &str) -> bool {
+        let host_changed = self.set_search_target_host(host);
         let create_idx = match &self.mode {
             Mode::Search(s) => s.results.iter().position(SearchItem::is_create),
             _ => None,
@@ -227,21 +226,7 @@ impl HubController {
     }
 
     fn set_search_target_and_select_index(&mut self, host: &str, target_idx: usize) -> bool {
-        let host_changed = {
-            let Mode::Search(s) = &mut self.mode else {
-                return false;
-            };
-            if s.target_machine == host {
-                false
-            } else {
-                s.target_machine = host.to_owned();
-                true
-            }
-        };
-        if host_changed {
-            self.clear_hover();
-            self.refresh_search_results(false);
-        }
+        let host_changed = self.set_search_target_host(host);
         let idx_changed = self.select_search_index(target_idx);
         host_changed || idx_changed
     }
@@ -263,7 +248,7 @@ impl HubController {
 
     /// Jump across machine sections (`local` <-> remote hosts) and cycle eligible target hosts
     /// forward/backward (`Tab` / `Shift+Tab`) when focused on an unlocked `+ create` row.
-    pub fn handle_search_tab(&mut self, forward: bool) -> bool {
+    pub(super) fn handle_search_tab(&mut self, forward: bool) -> bool {
         let (sel_idx, machine_groups, create_info, has_create_spec, origin, cur_target) = {
             let Mode::Search(s) = &self.mode else {
                 return false;
@@ -391,7 +376,7 @@ impl HubController {
         }
     }
 
-    pub fn toggle_search_hidden(&mut self) -> bool {
+    fn toggle_search_hidden(&mut self) -> bool {
         let next = !self.snapshot.show_hidden;
         self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
         true
@@ -414,7 +399,7 @@ impl HubController {
         false
     }
 
-    pub fn create_from_search(&mut self) -> bool {
+    fn create_from_search(&mut self) -> bool {
         let (spec, target_machine) = match &self.mode {
             Mode::Search(s) => (s.create_spec.clone(), s.target_machine.clone()),
             _ => return false,
@@ -452,7 +437,7 @@ impl HubController {
         true
     }
 
-    pub fn activate_search_selection(&mut self) -> bool {
+    pub(super) fn activate_search_selection(&mut self) -> bool {
         let target = match &self.mode {
             Mode::Search(s) => s.selected().map(|it| it.target.clone()),
             _ => None,
@@ -483,7 +468,7 @@ impl HubController {
         false
     }
 
-    pub fn peek_search_selection(&mut self) -> bool {
+    fn peek_search_selection(&mut self) -> bool {
         let hc_id = match &self.mode {
             Mode::Search(s) => s
                 .selected()
@@ -520,36 +505,17 @@ impl HubController {
                 return self.toggle_search_hidden();
             }
             KeyCode::PageUp => {
-                let step = self.hit_map.search_page_step.max(1) as isize;
+                let step = self.hit_map.palette_page_step.max(1) as isize;
                 return self.move_search(-step);
             }
             KeyCode::PageDown => {
-                let step = self.hit_map.search_page_step.max(1) as isize;
+                let step = self.hit_map.palette_page_step.max(1) as isize;
                 return self.move_search(step);
             }
             _ => {}
         }
 
         readline_input_request(ev, false).is_some_and(|r| self.edit_search(r))
-    }
-
-    pub(super) fn step_search_scroll(&mut self, up: bool) -> bool {
-        let max_s = self.hit_map.search_max_scroll;
-        let Mode::Search(s) = &mut self.mode else {
-            return false;
-        };
-        let cur = s.scroll.min(max_s);
-        let next = if up {
-            cur.saturating_sub(1)
-        } else {
-            cur.saturating_add(1).min(max_s)
-        };
-        if next != s.scroll {
-            s.scroll = next;
-            s.reveal_selection = false;
-            return true;
-        }
-        false
     }
 
     pub(super) fn handle_search_click(&mut self, pos: Position, right: bool) -> bool {
@@ -562,7 +528,7 @@ impl HubController {
             if self.hit_map.hidden_toggle.is_some_and(|r| r.contains(pos)) {
                 return self.toggle_search_hidden();
             }
-            if hit.search_clear {
+            if hit.palette_clear {
                 let cleared = if let Mode::Search(s) = &mut self.mode
                     && !s.input.value().is_empty()
                 {
@@ -579,7 +545,7 @@ impl HubController {
                 }
                 return false;
             }
-            if hit.search_host_pill {
+            if hit.search_inline_host_pill || hit.search_footer_host_pill {
                 return self.cycle_search_target_machine();
             }
             if hit.search_footer_create {
@@ -595,9 +561,9 @@ impl HubController {
                 };
             }
         }
-        if !hit.search_row.is_empty() {
+        if !hit.palette_row.is_empty() {
             let found = match &self.mode {
-                Mode::Search(s) => s.results.iter().position(|it| it.key == hit.search_row),
+                Mode::Search(s) => s.results.iter().position(|it| it.key == hit.palette_row),
                 _ => None,
             };
             let Some(idx) = found else {

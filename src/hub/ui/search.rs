@@ -1,12 +1,15 @@
 use super::{
     FrameView,
-    card::{card_surface_bg, draw_rounded_card, push_session_attach_icon},
+    card::{
+        StatusBadgeSpec, build_status_badge, card_surface_bg, draw_rounded_card,
+        push_session_attach_icon,
+    },
     chrome::scroll_indicator_spans,
     palette::{layout_grouped_lines, render_compact_input_bar},
 };
 use crate::hub::model::{
-    Hit, HitMap, MACHINE_LOCAL, SearchState, host_visual, resolve_pane_program_icon,
-    session_highest_status, tucked_hidden_total,
+    Hit, HitMap, MACHINE_LOCAL, SearchState, resolve_pane_program_icon, session_highest_status,
+    tucked_hidden_total,
 };
 use crate::hub::search::{CreateSpec, HighlightStyle, SearchItem, SearchTarget};
 use crate::hub::tiles::format_pane_tile_label;
@@ -41,7 +44,7 @@ fn build_host_target_pill(
 ) -> (Vec<Span<'static>>, usize) {
     let is_local = machine_key.is_empty();
     let label = if is_local { "local" } else { machine_key };
-    let (icon, col) = host_visual(is_local, false);
+    let (icon, col) = T::host_visual(is_local, false);
     let bg = if hovered && !locked {
         T::blend(col, 0.30)
     } else {
@@ -74,7 +77,7 @@ fn draw_host_header(
     view: &FrameView<'_>,
 ) {
     let is_local = machine_key.is_empty();
-    let (icon, col) = host_visual(is_local, false);
+    let (icon, col) = T::host_visual(is_local, false);
     let mut spans = vec![
         Span::raw("  "),
         T::span_styled(
@@ -99,51 +102,26 @@ fn draw_host_header(
     T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
-struct SearchBadgeSpec<'a> {
-    raw_st: &'a str,
-    progress: Option<i64>,
-    is_tucked: bool,
+fn build_state_right_spans(
     is_current_session: bool,
-    has_unseen: bool,
-    bg: Color,
-    frame: usize,
-}
-
-fn build_state_right_spans(spec: SearchBadgeSpec<'_>) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    if spec.is_current_session {
-        spans.push(T::span_styled(" ", None, Some(spec.bg), false));
-        spans.extend(T::badge_pill_spans(
-            "current",
-            T::SUB0,
-            T::SURFACE0,
-            Some(spec.bg),
-            false,
-        ));
+    badge: StatusBadgeSpec<'_>,
+) -> Vec<Span<'static>> {
+    let status_spans = build_status_badge(badge);
+    if !is_current_session {
+        return status_spans;
     }
-    if T::is_program_status(spec.raw_st) {
-        if spec.has_unseen {
-            spans.push(T::span_styled(
-                format!(" {}", T::ICON_UNSEEN),
-                Some(T::pulse_color(spec.raw_st, spec.frame)),
-                Some(spec.bg),
-                true,
-            ));
-        }
-        let (glyph, mut col) = T::state_glyph_with_progress(spec.raw_st, spec.progress, spec.frame);
-        if spec.is_tucked && spec.raw_st == "working" {
-            col = T::SURFACE2;
-        }
-        let bold = matches!(spec.raw_st, "error" | "blocked");
-        spans.push(T::span_styled(
-            format!(" {glyph}"),
-            Some(col),
-            Some(spec.bg),
-            bold,
-        ));
-    }
-    if !spans.is_empty() {
-        spans.push(T::span_styled(" ", None, Some(spec.bg), false));
+    let mut spans = vec![T::span_styled(" ", None, Some(badge.bg), false)];
+    spans.extend(T::badge_pill_spans(
+        "current",
+        T::SUB0,
+        T::SURFACE0,
+        Some(badge.bg),
+        false,
+    ));
+    if status_spans.is_empty() {
+        spans.push(T::span_styled(" ", None, Some(badge.bg), false));
+    } else {
+        spans.extend(status_spans);
     }
     spans
 }
@@ -182,7 +160,7 @@ fn draw_create_row(
     let (pill, pill_w) = build_host_target_pill(
         spec.machine_key(),
         locked,
-        view.ctrl.hover.search_host_pill,
+        view.ctrl.hover.search_inline_host_pill,
         Some(bg),
     );
     let mut right = pill;
@@ -207,17 +185,14 @@ fn draw_create_row(
     let mid_y = area.y + area.height / 2;
     draw_rounded_card(buf, area, left, right, bg);
     if !locked && pill_x < area.right().saturating_sub(1) {
-        hit_map.search_host_pills.push(Hit {
-            rect: Rect::new(
-                pill_x,
-                mid_y,
-                (pill_w as u16).min(area.right().saturating_sub(1).saturating_sub(pill_x)),
-                1,
-            ),
-            target: (),
-        });
+        hit_map.search_inline_host_pill = Some(Rect::new(
+            pill_x,
+            mid_y,
+            (pill_w as u16).min(area.right().saturating_sub(1).saturating_sub(pill_x)),
+            1,
+        ));
     }
-    hit_map.search_rows.push(Hit {
+    hit_map.palette_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
     });
@@ -233,7 +208,7 @@ fn finish_match_row(
     hit_map: &mut HitMap,
 ) {
     draw_rounded_card(buf, area, left, right, bg);
-    hit_map.search_rows.push(Hit {
+    hit_map.palette_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
     });
@@ -280,16 +255,18 @@ fn draw_session_match_row(
 
     let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
     let mut left = build_match_prefix(sess, is_sel, bg);
-    let has_unseen = view.unseen_sessions.contains(sess.session.as_str());
-    let right = build_state_right_spans(SearchBadgeSpec {
-        raw_st,
-        progress,
-        is_tucked,
+    let show_unseen = view.unseen_sessions.contains(sess.session.as_str());
+    let right = build_state_right_spans(
         is_current_session,
-        has_unseen,
-        bg,
-        frame: ctrl.anim_frame,
-    });
+        StatusBadgeSpec {
+            raw_st,
+            progress,
+            is_tucked,
+            show_unseen,
+            bg,
+            anim_frame: ctrl.anim_frame,
+        },
+    );
     let right_w = T::spans_width(&right);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -343,19 +320,21 @@ fn draw_pane_match_row(
         None => (pane.state.as_str(), pane.progress),
     };
     let raw_st = if T::is_program_status(st) { st } else { "" };
-    let has_unseen = osc.map_or(pane.is_unseen_attention(), StatusEntry::is_unseen_attention);
+    let show_unseen = osc.map_or(pane.is_unseen_attention(), StatusEntry::is_unseen_attention);
 
     let bg = card_surface_bg(raw_st, is_tucked, is_sel, true, false, ctrl.anim_frame);
     let mut left = build_match_prefix(sess, is_sel, bg);
-    let right = build_state_right_spans(SearchBadgeSpec {
-        raw_st,
-        progress,
-        is_tucked,
-        is_current_session: false,
-        has_unseen,
-        bg,
-        frame: ctrl.anim_frame,
-    });
+    let right = build_state_right_spans(
+        false,
+        StatusBadgeSpec {
+            raw_st,
+            progress,
+            is_tucked,
+            show_unseen,
+            bg,
+            anim_frame: ctrl.anim_frame,
+        },
+    );
     let right_w = T::spans_width(&right);
 
     let (machine_opt, short_sess) = split_session_display(&sess.session);
@@ -488,7 +467,7 @@ fn draw_footer(
 
     let locked = !ctrl.can_cycle_search_host(search.create_spec.as_ref());
     let (pill, pill_w) =
-        build_host_target_pill(target_key, locked, ctrl.hover.search_host_pill, None);
+        build_host_target_pill(target_key, locked, ctrl.hover.search_footer_host_pill, None);
     let label_fg = if ctrl.hover.search_footer_create {
         T::GREEN
     } else {
@@ -520,10 +499,12 @@ fn draw_footer(
     spans.extend(pill);
     T::render_spans(buf, x, area.y, w, spans, None);
     if !locked && pill_x < x + w {
-        hit_map.search_host_pills.push(Hit {
-            rect: Rect::new(pill_x, area.y, (pill_w as u16).min((x + w) - pill_x), 1),
-            target: (),
-        });
+        hit_map.search_footer_host_pill = Some(Rect::new(
+            pill_x,
+            area.y,
+            (pill_w as u16).min((x + w) - pill_x),
+            1,
+        ));
     }
 }
 
@@ -537,7 +518,7 @@ pub(super) fn render_search_pane(
 ) -> (usize, Option<(u16, u16)>) {
     let ctrl = view.ctrl;
     let body = area.inner(Margin::new(1, 1));
-    hit_map.search_box = body;
+    hit_map.palette_box = body;
 
     // Build visual lines: machine headers + Hub rounded session/pane/empty-host/create cards.
     let mut lines: Vec<VisualLine<'_>> = Vec::with_capacity(search.results.len() + 4);
@@ -586,8 +567,8 @@ pub(super) fn render_search_pane(
         line_height,
         |l| matches!(l, VisualLine::HostHeader { .. }),
     );
-    hit_map.search_max_scroll = vp.max_scroll;
-    hit_map.search_page_step = vp.visible_items.max(1);
+    hit_map.palette_max_scroll = vp.max_scroll;
+    hit_map.palette_page_step = vp.visible_items.max(1);
 
     // Top glass border: `ICON_SEARCH sessions` on left, clickable `👻 K` + scroll arrows on right.
     let left_hdr = vec![
@@ -643,8 +624,8 @@ pub(super) fn render_search_pane(
         Rect::new(body.x, body.y, body.width, input_h),
         &search.input,
         SEARCH_PLACEHOLDER,
-        ctrl.hover.search_clear,
-        &mut hit_map.search_clear,
+        ctrl.hover.palette_clear,
+        &mut hit_map.palette_clear,
     );
 
     if list_h > 0 {

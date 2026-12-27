@@ -101,7 +101,7 @@ fn draw_session_row(
         is_hov,
         ctrl.anim_frame,
     );
-    let mut prefix = T::card_gutter_dim(
+    let mut prefix = T::card_gutter(
         r.digit,
         is_sel,
         is_hov,
@@ -110,14 +110,13 @@ fn draw_session_row(
         T::VG_GUTTER_BAR,
         is_tucked,
     );
-    let progress = default_session_pane(&e.session, &ctrl.snapshot, &view.osc_by_hc).and_then(
-        |pane| {
+    let progress =
+        default_session_pane(&e.session, &ctrl.snapshot, &view.osc_by_hc).and_then(|pane| {
             view.osc_by_hc
                 .get(pane.hc_id.as_str())
                 .and_then(|o| o.progress)
                 .or(pane.progress)
-        },
-    );
+        });
     let has_unseen = view.unseen_sessions.contains(e.session.as_str());
     let mut badge = build_status_badge(StatusBadgeSpec {
         raw_st: sess_st,
@@ -223,8 +222,11 @@ pub(super) fn render_left_pane(
     }
     if ghost_w > 0
         && area.height >= 2
-        && let Some(rx) =
-            T::frame_header_right_x(area, T::spans_width(&left_spans), T::spans_width(&right_spans))
+        && let Some(rx) = T::frame_header_right_x(
+            area,
+            T::spans_width(&left_spans),
+            T::spans_width(&right_spans),
+        )
     {
         hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
     }

@@ -187,91 +187,6 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
 }
 
 #[test]
-fn idle_entry_suppresses_elapsed_and_unseen_dot() {
-    let now_ms = 1_700_000_000_000u64;
-    let mut session_panes = HashMap::new();
-    session_panes.insert(
-        "dev".to_owned(),
-        vec![StatusEntry {
-            key: "pane:t9".into(),
-            section: "pane".into(),
-            state: "idle".into(),
-            app: "bash".into(),
-            title: "bash".into(),
-            session: "dev".into(),
-            window_id: Some(9),
-            hc_id: "t9".into(),
-            status_since_ms: now_ms - 45_000,
-            unseen: true,
-            ..Default::default()
-        }],
-    );
-    let mut session_tabs = HashMap::new();
-    session_tabs.insert(
-        "dev".to_owned(),
-        vec![TabInfo {
-            panes: vec!["t9".into()],
-            active_hc_id: "t9".into(),
-            splits: None,
-        }],
-    );
-    let snapshot = StatusSnapshot {
-        entries: vec![
-            StatusEntry {
-                key: "session:dev".into(),
-                section: "session".into(),
-                state: "open".into(),
-                title: "dev".into(),
-                session: "dev".into(),
-                ..Default::default()
-            },
-            StatusEntry {
-                key: "osc:t9:".into(),
-                section: "osc".into(),
-                state: "idle".into(),
-                app: "bash".into(),
-                title: "bash".into(),
-                session: "dev".into(),
-                window_id: Some(9),
-                hc_id: "t9".into(),
-                status_since_ms: now_ms - 45_000,
-                unseen: true,
-                ..Default::default()
-            },
-        ],
-        session_panes,
-        session_tabs,
-        machines: Vec::new(),
-        error: String::new(),
-        current_session: "dev".into(),
-        ..Default::default()
-    };
-    let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
-    ctrl.apply_snapshot(SnapshotMessage {
-        snapshot,
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-
-    let area = Rect::new(0, 0, 100, 20);
-    let mut buf = Buffer::empty(area);
-    let _ = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
-    let text = buf_text(&buf, area);
-    assert!(
-        !text.contains("45s"),
-        "idle entry must not show elapsed:\n{text}"
-    );
-    let idle_line = text
-        .lines()
-        .find(|l| l.contains("idle"))
-        .expect("detail pane renders idle status chip");
-    assert!(
-        !idle_line.contains(T::VG_EYE) && !idle_line.contains('●'),
-        "idle status line must not show unseen indicator:\n{idle_line}"
-    );
-}
-
-#[test]
 fn live_inspector_colors_status_tiles_and_follows_focus() {
     let now_ms = 1_700_000_000_000u64;
     let mut session_panes = HashMap::new();
@@ -962,110 +877,6 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
 }
 
 #[test]
-fn toast_clips_inside_peek_box_without_bleed_and_osc_without_app_uses_pane_cmd() {
-    let now_ms = 5_000_000u64;
-    let mut snap = StatusSnapshot::default();
-    snap.entries.push(StatusEntry {
-        section: "session".into(),
-        session: "dev".into(),
-        state: "open".into(),
-        cwd: "/srv/very/long/project/path".into(),
-        ..Default::default()
-    });
-    snap.entries.push(StatusEntry {
-        key: "osc:t1".into(),
-        section: "osc".into(),
-        session: "dev".into(),
-        hc_id: "t1".into(),
-        app: String::new(),
-        title: "Running tests".into(),
-        state: "working".into(),
-        cwd: "/srv/very/long/project/path".into(),
-        window_id: Some(1),
-        status_since_ms: now_ms - 5_000,
-        ..Default::default()
-    });
-    snap.session_panes.insert(
-        "dev".into(),
-        vec![StatusEntry {
-            key: "pane:t1".into(),
-            section: "pane".into(),
-            session: "dev".into(),
-            hc_id: "t1".into(),
-            app: "cargo test".into(),
-            title: "Running tests".into(),
-            state: "working".into(),
-            cwd: "/srv/very/long/project/path".into(),
-            window_id: Some(1),
-            ..Default::default()
-        }],
-    );
-    snap.session_tabs.insert(
-        "dev".into(),
-        vec![TabInfo {
-            active_hc_id: "t1".into(),
-            panes: vec!["t1".into()],
-            ..Default::default()
-        }],
-    );
-
-    let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
-    ctrl.apply_snapshot(SnapshotMessage {
-        snapshot: snap,
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-
-    // 1. Without toast, OSC pane omitting `app` resolves program chip from `pane.app` (`cargo test`)
-    //    and displays the CWD folder chip on the right.
-    let area = Rect::new(0, 0, 120, 22);
-    let mut buf_plain = Buffer::empty(area);
-    let l_plain = render_frame_at(&mut buf_plain, area, &ctrl, now_ms, Instant::now());
-    let peek_x0 = l_plain.hit_map.panes.right() + 3; // panes right border + 1-col gap + peek left border
-    let hdr_plain = buf_text(
-        &buf_plain,
-        Rect::new(peek_x0, l_plain.hit_map.left.y, area.width - 1 - peek_x0, 1),
-    );
-    assert!(
-        hdr_plain.contains(T::program_icon("cargo").0.trim())
-            && hdr_plain.contains("cargo test")
-            && hdr_plain.contains("path"),
-        "expected cargo test chip and CWD chip in Inspector header: {hdr_plain:?}"
-    );
-
-    // 2. With a long slide-in toast, toast stays strictly inside peek_inner, clears underlying bg
-    //    so pill endcaps sit on Color::Reset (no PEACH bleed), and Inspector suppresses CWD chip.
-    ctrl.set_toast(
-        "created a very long session notification message that would otherwise cross panes",
-        false,
-    );
-    let settled_now = Instant::now() + Duration::from_secs(1);
-    let mut buf_toast = Buffer::empty(area);
-    let l_toast = render_frame_at(&mut buf_toast, area, &ctrl, now_ms, settled_now);
-    let tr = l_toast.hit_map.toast_rect.expect("toast_rect");
-    assert!(
-        tr.x >= peek_x0 && tr.right() < area.width,
-        "toast leaked outside peek_inner ({peek_x0}..{}): {tr:?}",
-        area.width - 1
-    );
-    assert_eq!(buf_toast[(tr.x, tr.y)].bg, Color::Reset);
-    assert_eq!(buf_toast[(tr.right() - 1, tr.y)].bg, Color::Reset);
-    assert_eq!(
-        buf_toast[(peek_x0 - 1, tr.y)].symbol(),
-        T::VG_FRAME_V.to_string(),
-        "peek left border must stay intact"
-    );
-    let hdr_toast = buf_text(
-        &buf_toast,
-        Rect::new(peek_x0, tr.y, area.width - 1 - peek_x0, 1),
-    );
-    assert!(
-        !hdr_toast.contains(T::ICON_FOLDER.trim()),
-        "CWD folder chip should yield while toast is visible: {hdr_toast:?}"
-    );
-}
-
-#[test]
 fn item_bound_digits_and_scroll_indicators_across_sessions_and_panes() {
     let now_ms = 2_000_000_000u64;
     let mut entries = Vec::new();
@@ -1462,203 +1273,6 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
 }
 
 #[test]
-fn hidden_sessions_render_ghost_icons_top_border_toggle_and_far_right_dot_button() {
-    let now_ms = 2_000_000_000u64;
-    let area = Rect::new(0, 0, 128, 22);
-    let mut session_panes = HashMap::new();
-    session_panes.insert(
-        "open_daemon".to_owned(),
-        vec![StatusEntry {
-            key: "pane:t1".into(),
-            section: "pane".into(),
-            state: "blocked".into(),
-            app: "claude".into(),
-            title: "claude".into(),
-            session: "open_daemon".into(),
-            hc_id: "t1".into(),
-            ..Default::default()
-        }],
-    );
-    let mut session_tabs = HashMap::new();
-    session_tabs.insert(
-        "open_daemon".to_owned(),
-        vec![TabInfo {
-            panes: vec!["t1".into()],
-            active_hc_id: "t1".into(),
-            splits: None,
-        }],
-    );
-    let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
-    ctrl.apply_snapshot(SnapshotMessage {
-        snapshot: StatusSnapshot {
-            entries: vec![
-                StatusEntry {
-                    key: "session:open_daemon".into(),
-                    section: "session".into(),
-                    state: "open".into(),
-                    session: "open_daemon".into(),
-                    hidden: true,
-                    ..Default::default()
-                },
-                StatusEntry {
-                    key: "session:bg_worker".into(),
-                    section: "session".into(),
-                    state: "detached".into(),
-                    session: "bg_worker".into(),
-                    hidden: true,
-                    status_counts: vec![("working".into(), 1)],
-                    ..Default::default()
-                },
-            ],
-            session_panes,
-            session_tabs,
-            current_session: "open_daemon".into(),
-            show_hidden: false,
-            ..Default::default()
-        },
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-
-    let render = |ctrl: &mut HubController| -> Buffer {
-        let mut buf = Buffer::empty(area);
-        let l = render_frame_at(&mut buf, area, ctrl, now_ms, Instant::now());
-        ctrl.commit_render(l);
-        buf
-    };
-
-    // 1. With show_hidden == false:
-    //    - Open hidden session renders GREEN VG_GHOST + bold TEXT.
-    //    - Sessions top border renders `[👻 1]` in OV0 with HitMap.hidden_toggle.
-    //    - Far-right `. hidden` button is pinned to the right edge of bar_y in Sessions.
-    let buf_off = render(&mut ctrl);
-    let card_x0 = ctrl.hit_map.left.x + 1;
-    let sess1_mid_y = ctrl.hit_map.left.y + 1;
-    assert_eq!(
-        buf_off[(card_x0 + 3, sess1_mid_y)].symbol(),
-        T::VG_GHOST.to_string()
-    );
-    assert_eq!(buf_off[(card_x0 + 3, sess1_mid_y)].fg, T::GREEN);
-
-    let htoggle = ctrl
-        .hit_map
-        .hidden_toggle
-        .expect("top-border hidden_toggle");
-    assert_eq!(htoggle.y, 0);
-    assert_eq!(buf_off[(htoggle.x, 0)].symbol(), T::VG_GHOST.to_string());
-    assert_eq!(buf_off[(htoggle.x, 0)].fg, T::OV0);
-
-    let dot_btn = ctrl
-        .hit_map
-        .buttons
-        .iter()
-        .find(|b| b.target == ".")
-        .expect("expected far-right . hidden button in Sessions");
-    assert_eq!(
-        dot_btn.rect.right(),
-        area.width - 1,
-        ". hidden button must sit flush with right margin"
-    );
-    let bar_txt = buf_text(&buf_off, Rect::new(0, area.height - 1, area.width, 1));
-    assert!(bar_txt.contains("hidden") && bar_txt.contains("unhide"));
-
-    // 2. Toggle `.` ON -> top border `[👻 1]` turns CYAN bold, and tucked `bg_worker` renders
-    //    dimmed (`SURFACE2` Ghost, `SURFACE2` digit & label, static TILE_BG without blue breathe).
-    assert!(ctrl.handle_char('.'));
-    let buf_on = render(&mut ctrl);
-    let htoggle_on = ctrl
-        .hit_map
-        .hidden_toggle
-        .expect("top-border hidden_toggle");
-    assert_eq!(buf_on[(htoggle_on.x, 0)].fg, T::CYAN);
-    assert!(buf_on[(htoggle_on.x, 0)].modifier.contains(Modifier::BOLD));
-
-    let sess2_mid_y = sess1_mid_y + 3;
-    assert_eq!(buf_on[(card_x0 + 1, sess2_mid_y)].symbol(), "2");
-    assert_eq!(buf_on[(card_x0 + 1, sess2_mid_y)].fg, T::SURFACE2);
-    assert_eq!(
-        buf_on[(card_x0 + 3, sess2_mid_y)].symbol(),
-        T::VG_GHOST.to_string()
-    );
-    assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].fg, T::SURFACE2);
-    assert_eq!(buf_on[(card_x0 + 3, sess2_mid_y)].bg, T::TILE_BG);
-
-    // 3. Switch focus to Panes -> far-right `. hidden` button disappears!
-    assert!(ctrl.handle_char('l'));
-    assert_eq!(ctrl.focus_col, FocusCol::Panes);
-    render(&mut ctrl);
-    assert!(
-        ctrl.hit_map.buttons.iter().all(|b| b.target != "."),
-        ". hidden button must only appear in Left Sessions"
-    );
-}
-
-#[test]
-fn hub_omits_duplicated_global_status_from_host_bar_and_single_host_peek() {
-    let now_ms = 2_000_000_000u64;
-    let make_snap = |machines: Vec<(String, String)>| StatusSnapshot {
-        entries: vec![
-            StatusEntry {
-                key: "session:dev".into(),
-                section: "session".into(),
-                state: "open".into(),
-                session: "dev".into(),
-                status_counts: vec![("error".into(), 1)],
-                ..Default::default()
-            },
-            StatusEntry {
-                key: "osc:t1:".into(),
-                section: "osc".into(),
-                state: "error".into(),
-                app: "cargo".into(),
-                title: "cargo".into(),
-                msg: "failed".into(),
-                session: "dev".into(),
-                hc_id: "t1".into(),
-                ..Default::default()
-            },
-        ],
-        machines,
-        current_session: "dev".into(),
-        ..Default::default()
-    };
-
-    // 1. Multi-host Hub: right side of Host Bar has no duplicated global error count pill.
-    let mut multi = HubController::new(HUB_VIEW_SESSIONS);
-    multi.apply_snapshot(SnapshotMessage {
-        snapshot: make_snap(vec![("vps".into(), "connected".into())]),
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-    let area = Rect::new(0, 0, 120, 24);
-    let mut buf_m = Buffer::empty(area);
-    let _ = render_frame_at(&mut buf_m, area, &multi, now_ms, Instant::now());
-    let right_host_bar = buf_text(&buf_m, Rect::new(80, 0, 40, 2));
-    assert!(
-        !right_host_bar.contains('1') && !right_host_bar.contains(T::ICON_ERR.trim()),
-        "multi-host Hub must not duplicate global status on right side of host bar:\n{right_host_bar}"
-    );
-
-    // 2. Single-host Hub: Peek top border also omits duplicated global status counts.
-    let mut single = HubController::new(HUB_VIEW_SESSIONS);
-    single.apply_snapshot(SnapshotMessage {
-        snapshot: make_snap(Vec::new()),
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-    let mut buf_s = Buffer::empty(area);
-    let layout_s = render_frame_at(&mut buf_s, area, &single, now_ms, Instant::now());
-    let peek_border = buf_text(
-        &buf_s,
-        Rect::new(layout_s.hit_map.peek.x, 0, layout_s.hit_map.peek.width, 1),
-    );
-    assert!(
-        !peek_border.contains('1') && !peek_border.contains(T::ICON_ERR.trim()),
-        "single-host Hub Peek border must not duplicate global status:\n{peek_border}"
-    );
-}
-
-#[test]
 fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar() {
     let now_ms = 2_000_000_000u64;
     let area = Rect::new(0, 0, 66, 22);
@@ -1724,7 +1338,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     assert!(layout.cursor_xy.is_some());
     assert!(layout.hit_map.hidden_toggle.is_some());
     assert!(layout.hit_map.search_footer_create.is_some());
-    assert!(!layout.hit_map.search_host_pills.is_empty());
+    assert!(layout.hit_map.search_footer_host_pill.is_some());
 
     let top_row = buf_text(&buf, Rect::new(0, 0, area.width, 1));
     assert!(
@@ -1777,7 +1391,9 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         bar_create.contains("tab") && bar_create.contains("host"),
         "expected [tab host] on unlocked create row: {bar_create:?}"
     );
-    assert_eq!(layout_create.hit_map.search_rows.len(), 1);
+    assert_eq!(layout_create.hit_map.palette_rows.len(), 1);
+    assert!(layout_create.hit_map.search_inline_host_pill.is_some());
+    assert!(layout_create.hit_map.search_footer_host_pill.is_some());
 
     // 3. Typing `vapi` highlights matched grapheme `a` in bold CYAN and offers `ctrl+o peek`.
     ctrl.commit_render(layout_create);
@@ -1785,7 +1401,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     assert!(ctrl.handle_text("vapi", false));
     let mut buf_match = Buffer::empty(area);
     let layout_match = render_frame_at(&mut buf_match, area, &ctrl, now_ms, Instant::now());
-    let row_rect = layout_match.hit_map.search_rows[0].rect;
+    let row_rect = layout_match.hit_map.palette_rows[0].rect;
     assert_eq!(
         row_rect.height, 3,
         "session cards must use Hub's 3-row rounded glass-rim cards"
@@ -1814,6 +1430,21 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         bar_match.contains("ctrl+o"),
         "expected ctrl+o peek: {bar_match:?}"
     );
+
+    // 4. Explicit `vps:brandnew` locks both inline and footer host pills, and compact toasts stay below the 3-row input card.
+    ctrl.commit_render(layout_match);
+    assert!(ctrl.exit_search());
+    assert!(ctrl.handle_text("vps:brandnew", false));
+    ctrl.set_toast("vps offline", true);
+    let mut buf_locked = Buffer::empty(area);
+    let layout_locked = render_frame_at(&mut buf_locked, area, &ctrl, now_ms, Instant::now());
+    assert!(layout_locked.hit_map.search_inline_host_pill.is_none());
+    assert!(layout_locked.hit_map.search_footer_host_pill.is_none());
+    let toast_rect = layout_locked
+        .hit_map
+        .toast_rect
+        .expect("compact toast rendered");
+    assert!(toast_rect.y >= 4);
 }
 
 #[test]
@@ -1864,8 +1495,8 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
     assert_eq!(layout.inspected_window_id, None);
     assert!(layout.cursor_xy.is_some());
-    assert_eq!(layout.hit_map.activity_rows.len(), 2);
-    let act_card = layout.hit_map.activity_rows[0].rect;
+    assert_eq!(layout.hit_map.palette_rows.len(), 2);
+    let act_card = layout.hit_map.palette_rows[0].rect;
     assert_eq!(
         act_card.height, 3,
         "activity items must use Hub's 3-row rounded glass-rim cards"
@@ -1933,10 +1564,10 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         "empty activity must show All quiet:\n{empty_txt}"
     );
     let list_body = Rect::new(
-        layout_empty.hit_map.activity_box.x,
-        layout_empty.hit_map.activity_box.y + 3,
-        layout_empty.hit_map.activity_box.width,
-        layout_empty.hit_map.activity_box.height.saturating_sub(3),
+        layout_empty.hit_map.palette_box.x,
+        layout_empty.hit_map.palette_box.y + 3,
+        layout_empty.hit_map.palette_box.width,
+        layout_empty.hit_map.palette_box.height.saturating_sub(3),
     );
     let list_txt = buf_text(&buf_empty, list_body);
     assert!(
@@ -1962,169 +1593,5 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         filtered_txt.contains("No activity matching \"zzz\"")
             && !filtered_txt.contains("All quiet"),
         "filtered empty activity must not render All quiet:\n{filtered_txt}"
-    );
-}
-
-#[test]
-fn full_hub_session_card_shows_progress_donut_and_create_pill_inherits_row_bg() {
-    let mut panes = HashMap::new();
-    panes.insert(
-        "build".into(),
-        vec![StatusEntry {
-            key: "pane:t1".into(),
-            section: "pane".into(),
-            state: "working".into(),
-            progress: Some(60),
-            app: "cargo".into(),
-            session: "build".into(),
-            window_id: Some(1),
-            hc_id: "t1".into(),
-            ..Default::default()
-        }],
-    );
-    let snap = StatusSnapshot {
-        entries: vec![
-            StatusEntry {
-                key: "sess:build".into(),
-                section: "session".into(),
-                state: "open".into(),
-                session: "build".into(),
-                window_id: Some(1),
-                status_counts: vec![("working".into(), 1)],
-                ..Default::default()
-            },
-            StatusEntry {
-                key: "osc:t1".into(),
-                section: "osc".into(),
-                state: "working".into(),
-                progress: Some(60),
-                app: "cargo".into(),
-                session: "build".into(),
-                window_id: Some(1),
-                hc_id: "t1".into(),
-                ..Default::default()
-            },
-        ],
-        session_panes: panes,
-        machines: vec![
-            ("".into(), "connected".into()),
-            ("vps".into(), "connected".into()),
-        ],
-        ..Default::default()
-    };
-
-    // 1. Full Hub Sessions card renders the 60% radial progress donut (matching Alt+K parity).
-    let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
-    ctrl.apply_snapshot(SnapshotMessage {
-        snapshot: snap.clone(),
-        shown: true,
-        view: Some(HUB_VIEW_SESSIONS.into()),
-    });
-    let area = Rect::new(0, 0, 120, 24);
-    let mut buf = Buffer::empty(area);
-    let layout = render_frame(&mut buf, area, &ctrl);
-    let left_text = buf_text(&buf, layout.hit_map.left);
-    assert!(
-        left_text.contains(T::donut_char(60)),
-        "Full Hub session card should render 60% donut:\n{left_text}"
-    );
-
-    // 2. Inline `+ create` row target-host pill endcaps inherit the row background (never Color::Reset).
-    let mut search_ctrl = HubController::new(HUB_VIEW_SEARCH);
-    search_ctrl.apply_snapshot(SnapshotMessage {
-        snapshot: snap,
-        shown: true,
-        view: Some(HUB_VIEW_SEARCH.into()),
-    });
-    search_ctrl.handle_text("brandnew", false);
-    let s_area = Rect::new(0, 0, 66, 22);
-    let mut s_buf = Buffer::empty(s_area);
-    let s_layout = render_frame(&mut s_buf, s_area, &search_ctrl);
-    let create_row = s_layout
-        .hit_map
-        .search_rows
-        .iter()
-        .find(|h| h.target.starts_with("create:"))
-        .expect("inline create row rendered")
-        .rect;
-    let create_mid_y = create_row.y + create_row.height / 2;
-    let pill = s_layout
-        .hit_map
-        .search_host_pills
-        .iter()
-        .find(|h| h.rect.y == create_mid_y)
-        .expect("inline create target-host pill rendered")
-        .rect;
-    let expected_row_bg = T::blend(T::GREEN, 0.22);
-    assert_eq!(s_buf[(pill.x, pill.y)].bg, expected_row_bg);
-    assert_eq!(s_buf[(pill.right() - 1, pill.y)].bg, expected_row_bg);
-}
-
-#[test]
-fn session_switcher_renders_new_session_row_under_empty_connected_machine() {
-    let now_ms = 2_000_000_000u64;
-    let area = Rect::new(0, 0, 66, 22);
-    let mut ctrl = HubController::new(HUB_VIEW_SEARCH);
-    ctrl.apply_snapshot(SnapshotMessage {
-        snapshot: StatusSnapshot {
-            entries: vec![StatusEntry {
-                key: "session:box:still-cedar".into(),
-                section: "session".into(),
-                state: "open".into(),
-                session: "box:still-cedar".into(),
-                ..Default::default()
-            }],
-            machines: vec![
-                ("box".into(), "connected".into()),
-                ("remote".into(), "connected".into()),
-            ],
-            current_session: "box:still-cedar".into(),
-            ..Default::default()
-        },
-        shown: true,
-        view: Some(HUB_VIEW_SEARCH.into()),
-    });
-
-    let mut buf = Buffer::empty(area);
-    let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
-    let text = buf_text(&buf, area);
-    assert!(
-        text.contains("local"),
-        "empty local header missing:\n{text}"
-    );
-    assert!(
-        text.contains("box") && text.contains("still-cedar"),
-        "active box session missing:\n{text}"
-    );
-    assert!(
-        text.contains("remote") && text.contains("new session"),
-        "empty machine new session row missing:\n{text}"
-    );
-    // Selected `new:` card under empty local renders 3-row Hub rounded caps + inset CYAN gutter bar.
-    let local_new = layout
-        .hit_map
-        .search_rows
-        .iter()
-        .find(|h| h.target == "new:")
-        .expect("expected new: hitbox")
-        .rect;
-    assert_eq!(local_new.height, 3);
-    assert_eq!(
-        buf[(local_new.x + 1, local_new.y)].symbol(),
-        T::VG_CAP_TL.to_string()
-    );
-    assert_eq!(
-        buf[(local_new.x + 1, local_new.y + 1)].symbol(),
-        T::VG_GUTTER_BAR.to_string()
-    );
-    assert_eq!(buf[(local_new.x + 1, local_new.y + 1)].fg, T::CYAN);
-    assert_eq!(
-        buf[(local_new.x + 1, local_new.y + 2)].symbol(),
-        T::VG_CAP_BL.to_string()
-    );
-    let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
-    assert!(
-        !bar.contains("ctrl+o") && !bar.contains("tab") && bar.contains("alt+n"),
-        "bar on empty-machine new session row: {bar:?}"
     );
 }

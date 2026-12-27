@@ -191,7 +191,7 @@ impl VtInput {
         }
     }
 
-    pub fn set_geom(&mut self, geom: ScreenGeom) {
+    fn set_geom(&mut self, geom: ScreenGeom) {
         self.performer.geom = geom;
     }
 
@@ -203,7 +203,7 @@ impl VtInput {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) {
         self.pending_esc_since = None;
         let mut i = 0;
         while i < bytes.len() {
@@ -287,7 +287,7 @@ impl VtInput {
         }
     }
 
-    pub fn poll_esc_timeout(&mut self) -> Option<Duration> {
+    fn poll_esc_timeout(&mut self) -> Option<Duration> {
         let since = self.pending_esc_since?;
         let elapsed = since.elapsed();
         if elapsed >= ESC_FLUSH_TIMEOUT {
@@ -305,7 +305,7 @@ impl VtInput {
         }
     }
 
-    pub fn drain_events(&mut self) -> impl Iterator<Item = TermEvent> + '_ {
+    fn drain_events(&mut self) -> impl Iterator<Item = TermEvent> + '_ {
         self.performer.events.drain(..)
     }
 }

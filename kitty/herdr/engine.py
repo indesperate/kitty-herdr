@@ -318,6 +318,8 @@ class HerdrEngine:
             sync_fn(tm)
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
+        if self.hub.is_launching_internal is True:
+            return
         focused = bool(data.get("focused"))
         if focused:
             self._sync_visible_float_opacities(self.windows.window_tm(window))
@@ -444,11 +446,9 @@ class HerdrEngine:
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
         if self.hub.is_bar_window(window):
             self._bar_bridge.discard_ready_wid(int(window.id))
-            self.hub.note_bar_closed(int(window.os_window_id))
             return
         if self.hub.is_toast_window(window):
             self._toast.discard_ready_wid(int(window.id))
-            self.hub.note_toast_closed(int(window.os_window_id))
             return
         if self.hub.is_remote_file_window(window):
             self._remote_file.on_remote_file_float_closed(int(window.id))
@@ -457,7 +457,7 @@ class HerdrEngine:
             self._transfers.on_transfer_float_closed(int(window.id))
             return
         if self.hub.is_peek_window(window):
-            self.hub.restore_hub_float_spec(int(window.os_window_id))
+            self.hub.on_peek_closed(window)
             return
         wid = int(window.id)
         self._transfers.on_target_window_closed(wid)

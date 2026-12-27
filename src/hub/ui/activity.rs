@@ -177,7 +177,7 @@ fn draw_activity_row(
     }
 
     draw_rounded_card(buf, area, left, right, bg);
-    hit_map.activity_rows.push(Hit {
+    hit_map.palette_rows.push(Hit {
         rect: area,
         target: item.key.clone(),
     });
@@ -193,7 +193,7 @@ pub(super) fn render_activity_pane(
 ) -> (usize, Option<(u16, u16)>) {
     let ctrl = view.ctrl;
     let body = area.inner(Margin::new(1, 1));
-    hit_map.activity_box = body;
+    hit_map.palette_box = body;
 
     // Build visual lines grouped by Error -> Blocked -> Working -> Done.
     let mut lines: Vec<ActivityLine<'_>> = Vec::with_capacity(activity.items.len() + 4);
@@ -228,8 +228,8 @@ pub(super) fn render_activity_pane(
         line_height,
         |l| matches!(l, ActivityLine::SectionHeader(_)),
     );
-    hit_map.activity_max_scroll = vp.max_scroll;
-    hit_map.activity_page_step = vp.visible_items.max(1);
+    hit_map.palette_max_scroll = vp.max_scroll;
+    hit_map.palette_page_step = vp.visible_items.max(1);
 
     // Top glass border: `ICON_INBOX activity` left; compact status counts or `✓ quiet` right.
     let left_hdr = vec![
@@ -269,8 +269,8 @@ pub(super) fn render_activity_pane(
         Rect::new(body.x, body.y, body.width, input_h),
         &activity.input,
         ACTIVITY_PLACEHOLDER,
-        ctrl.hover.activity_clear,
-        &mut hit_map.activity_clear,
+        ctrl.hover.palette_clear,
+        &mut hit_map.palette_clear,
     );
 
     if list_h > 0 {

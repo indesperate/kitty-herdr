@@ -4,8 +4,8 @@
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
-// - U+1000AB..=U+1000AE (4 slots): Slim Inset Capsule Progress Bar rounded endcaps (L/R empty & full).
-// - U+1000AF..=U+1003FF (849 slots): free for future custom icon sets.
+// - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
+// - U+1000BD..=U+1003FF (835 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
@@ -200,10 +200,10 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 175-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000AE`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// Build APC registration sequences for the full 189-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000BC`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
 /// program brand icons + 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs + Ghost/Search/Eye
-/// + 13-glyph slim inset capsule progress bar), registered once per terminal session with `reply=0`.
+/// + 27-glyph slim inset capsule progress bar), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
 

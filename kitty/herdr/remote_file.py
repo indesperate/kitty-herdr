@@ -214,11 +214,7 @@ class RemoteFileController:
         return parse_machine_info(raw)
 
     def _write_dcs(self, wid: int, raw: bytes) -> bool:
-        cm = getattr(self._windows.boss, "child_monitor", None)
-        needs_write = getattr(cm, "needs_write", None)
-        if not callable(needs_write):
-            return False
-        return bool(needs_write(wid, raw))
+        return bool(self._windows.boss.child_monitor.needs_write(wid, raw))
 
     def _push_prompt_payload(self, prompt: _PromptState) -> None:
         if prompt.float_wid is None or not prompt.float_ready or not prompt.payload:
@@ -232,10 +228,10 @@ class RemoteFileController:
         target = self._windows.boss.window_id_map.get(target_wid)
         if target is None or getattr(target, "destroyed", False):
             return
-        setter = getattr(self._windows.boss, "set_active_window", None)
-        if callable(setter):
-            with suppress(*RECOVERABLE_ERRORS, AttributeError):
-                setter(target_wid, switch_os_window_if_needed=False)
+        with suppress(*RECOVERABLE_ERRORS, AttributeError):
+            self._windows.boss.set_active_window(
+                target_wid, switch_os_window_if_needed=False
+            )
 
     def _close_prompt(
         self,
@@ -259,9 +255,8 @@ class RemoteFileController:
             self._prompt_float_wid_to_id.pop(float_wid, None)
             if close_float:
                 float_win = self._windows.boss.window_id_map.get(float_wid)
-                closer = getattr(self._hub, "close_pane_float", None)
-                if float_win is not None and callable(closer):
-                    closer(float_win)
+                if float_win is not None:
+                    self._hub.close_pane_float(float_win)
         if restore_focus:
             self._restore_focus(prompt.target_wid)
         return prompt
@@ -351,11 +346,8 @@ class RemoteFileController:
             },
         )
 
-        opener = getattr(self._hub, "open_remote_file_float_for_window", None)
-        float_win = (
-            opener(window, prompt_id, anchor_cell=anchor_cell)
-            if callable(opener)
-            else None
+        float_win = self._hub.open_remote_file_float_for_window(
+            window, prompt_id, anchor_cell=anchor_cell
         )
         raw_wid = getattr(float_win, "id", None) if float_win is not None else None
         if not isinstance(raw_wid, int) or raw_wid <= 0:
@@ -366,6 +358,7 @@ class RemoteFileController:
             return True
 
         prompt.float_wid = raw_wid
+        prompt.ever_focused = bool(getattr(float_win, "is_focused", False))
         self._prompts[prompt_id] = prompt
         self._prompt_float_wid_to_id[raw_wid] = prompt_id
 
@@ -453,9 +446,7 @@ class RemoteFileController:
         float_wid = int(float_win.id)
         pid = self._prompt_float_wid_to_id.get(float_wid)
         if pid is None:
-            getter = getattr(self._hub, "remote_file_req_id", None)
-            if callable(getter):
-                pid = getter(float_win)
+            pid = self._hub.remote_file_req_id(float_win)
         if pid is None and payload is not None:
             raw = payload.get("req_id")
             if isinstance(raw, int) and raw > 0:

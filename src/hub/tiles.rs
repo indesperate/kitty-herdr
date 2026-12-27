@@ -274,7 +274,15 @@ fn draw_tile(
             continue;
         }
 
-        let mut left = T::card_gutter(tile.digit, is_sel, is_hov, gutter_focused, bg, rail_ch);
+        let mut left = T::card_gutter(
+            tile.digit,
+            is_sel,
+            is_hov,
+            gutter_focused,
+            bg,
+            rail_ch,
+            false,
+        );
         let (icon, icon_col) = resolve_pane_program_icon(Some(&tile.entry), None);
         let show_badge = is_alert
             && if include_close_slot {

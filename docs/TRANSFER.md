@@ -36,13 +36,13 @@ Transfer routing is decided automatically in `kitty-herdr daemon` (`src/daemon/p
 
 ## 3. Per-Pane Floating Transfer Status (`kitty-herdr transfer`)
 
-Transfer progress is rendered by a dedicated 2-row Kitty `--type=float-window` (`src/transfer/mod.rs`) using Kitty's native 1pt rounded chrome (`border-radius=10pt shadow=none`, `opacity=effective_bg_opacity(os_wid)`, `OSC 11` `default_bg` + `--spacing=padding-v=7 --spacing=padding-h=10`) attached directly to the drop target pane (`--next-to=id:<target_wid>`, `focusable=no`, `--keep-focus`), so it causes **zero `SIGWINCH` reflow**, never steals keyboard focus, hides automatically when switching tabs, and closes if the target pane closes.
+Transfer progress is rendered by a dedicated 2-row (`46×2`) Kitty `--type=float-window` (`src/transfer/mod.rs`) using Kitty's native 1pt rounded chrome (`border-radius=10pt shadow=none`, `opacity=effective_bg_opacity(os_wid)`, `OSC 11` `default_bg` + `--spacing=padding-v=7 --spacing=padding-h=10`) attached directly to the drop target pane (`--next-to=id:<target_wid>`, `focusable=no`, `--keep-focus`), so it causes **zero `SIGWINCH` reflow**, never steals keyboard focus, hides automatically when switching tabs, and closes if the target pane closes.
 
 ### Quiet Threshold (Small & Temporary Files)
 
 - **Large real files / folders (`bytes_total > 1 MiB`, non-ephemeral)**: Opens the pane float **immediately** (`0 ms`) with live byte progress, smoothed throughput (`MB/s`), ETA, and a sub-cell `fmt=vg` capsule progress bar (`T::progress_bar_spans`).
 - **Small files (`<= 1 MiB`) & clipboard images (`stage_only` / `unlink_after`)**: Stay **completely silent** unless the transfer is still running after **`500 ms`** (`_QUIET_TRANSFER_DELAY = 0.5`). Fast drops and screenshot pastes finish with zero visual flash.
-- **Errors & refusals**: Always surface cleanly inside the pane float (even for small/refused drops) for `4.0 s` before auto-closing (falling back to Kitty's `show_error` if the float cannot be opened).
+- **Errors & refusals**: Always surface cleanly inside the pane float (even for small/refused drops) for `5.0 s` before auto-closing (falling back to Kitty's `show_error` if the float cannot be opened).
 
 ### Cursor-Anchored Placement & Auto-Flip
 
@@ -56,15 +56,15 @@ Transfer progress is rendered by a dedicated 2-row Kitty `--type=float-window` (
 
 | Event | Visual State | Auto-Close / Cleanup |
 |---|---|---|
-| `uploading` / `finalizing` | `BLUE` glass border, 3-dot running wave, route tag (`SSH`/`hc`), shimmer capsule progress bar, `% · speed · ETA` (holds at `99% · finalizing` while remote atomic rename finishes) | Stays open while active; `0` idle processes once closed |
-| `done` (float already visible) | Static color change to `GREEN` border + `✓` + 100% solid `GREEN` capsule bar (`100% · <size>`); drops straight to `0 FPS` (no separate countdown animation) | Auto-closes after `1.2 s`; left-click or right-click dismisses immediately |
-| `cancelled` (click `×` or right-click while uploading) | Static `RED` border + `Cancelled · partial cleaned` (`0 FPS`); daemon aborts task (`kill_on_drop` kills `ssh`/`tar`, remote `trap` removes `.part`/`.herdr-dir-*`) | Auto-closes after `1.0 s` |
-| `error` / refusal | Static `RED` border + reason text (`0 FPS`) | Auto-closes after `4.0 s`; left-click or right-click dismisses immediately |
+| `uploading` / `finalizing` | Native 1pt rounded card (`#3e4b63` border), 3-dot running wave, route pill (`SSH`/`hc`), shimmer capsule progress bar, `% · speed · ETA` (holds at `99% · finalizing` while remote atomic rename finishes) | Stays open while active; `0` idle processes once closed |
+| `done` (float already visible) | Static color change to green-tinted 1pt rounded card (`#3e5045`) + `✓` + 100% solid `GREEN` capsule bar (`100% · <size>`); drops straight to `0 FPS` (no separate countdown animation) | Auto-closes after `2.5 s`; left-click or right-click dismisses immediately |
+| `cancelled` (click `×` or right-click while uploading) | Static red-tinted 1pt rounded card (`#5a3b4b`) + `Cancelled · partial cleaned` (`0 FPS`); daemon aborts task (`kill_on_drop` kills `ssh`/`tar`, remote `trap` removes `.part`/`.herdr-dir-*`) | Auto-closes after `1.5 s` |
+| `error` / refusal | Static red-tinted 1pt rounded card (`#5a3b4b`) + reason text (`0 FPS`) | Auto-closes after `5.0 s`; left-click or right-click dismisses immediately |
 | Target pane closed mid-upload | Cancels in-flight daemon upload and closes float immediately | Immediate |
 
 ## 4. Click-to-Download (`file://` Hyperlinks — `kitty-herdr remote-file`)
 
-Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces Kitty's built-in `remote_file` kitten with our Catppuccin Glass Minimal floating UI (`src/remote_file/mod.rs`, `kitty/herdr/remote_file.py`) and hybrid daemon backend (`src/daemon/get.rs`).
+Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces Kitty's built-in `remote_file` kitten with our Catppuccin native 1pt rounded floating UI (`src/remote_file/mod.rs`, `kitty/herdr/remote_file.py`) and hybrid daemon backend (`src/daemon/get.rs`).
 
 ### Click Flow & Actions
 
@@ -72,7 +72,7 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
 2. **Action Set by Remote Kind**:
    - **Remote file**: **`o Open`** (downloads to a private `0700` temp dir `kitty-herdr-open-*`, opens with Kitty's `open_url_with` / OS default app, cleaned up via `boss.atexit.rmtree`) and **`s Save`**.
    - **Remote folder**: **`s Save`** only.
-   - Clicking outside the float or pressing `Esc` cancels cleanly and restores focus to the terminal pane.
+   - Clicking outside the float, clicking `×`, or pressing `Esc` cancels cleanly and restores focus to the terminal pane.
 3. **Catppuccin Floating Save Path Prompt (No OS Dialog)**:
    - Pressing `s` (or clicking `Save`) switches the float **in-place** to an editable path input prefilled with `<last-used-dir or ~/Downloads>/<name>` (abbreviated with `~`).
    - Supports full readline-style editing (`Ctrl+A`/`E`/`U`/`W`, bracketed paste), **`Tab` / `Shift+Tab` local filesystem path completion** (longest common prefix + forward/backward candidate cycling), and live collision preview (`Exists → name-2.ext`).
@@ -84,7 +84,7 @@ Clicking a remote `file://` hyperlink in a `herdr-core` pane completely replaces
    - **Non-SSH machines (`via` / Herdr Network)**:
      - **Files `<= 8 MiB`**: Downloaded as raw binary via `herdr-core` `machine.exec` (`cat` with explicit `8 MiB` + `truncated` guards).
      - **Files `> 8 MiB` and folders**: Refused cleanly right inside the action card (*requires SSH machine*).
-   - **Progress UI**: Reuses the exact same non-focusable 3-row `kitty-herdr transfer` float anchored at the click cell (`Open` stays quiet under `1 MiB` / `500 ms`; `Save` opens immediately and settles to static `GREEN` `100% · <size>` for `1.2 s`). Clicking `×` or right-clicking cancels `ssh`/`tar` immediately and removes `.herdr-part-*` / `.herdr-dir-*`.
+   - **Progress UI**: Reuses the exact same non-focusable `48×4` `kitty-herdr transfer` float anchored at the click cell (`Open` stays quiet under `1 MiB` / `500 ms`; `Save` opens immediately and settles to static `GREEN` `100% · <size>` for `2.5 s`). Clicking `×` or right-clicking cancels `ssh`/`tar` immediately and removes `.herdr-part-*` / `.herdr-dir-*`.
 
 ## 5. Wire Protocol
 

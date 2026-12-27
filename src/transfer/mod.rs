@@ -104,6 +104,9 @@ impl TransferController {
                     if active && !was_active {
                         self.anim_frame = 0;
                     }
+                    if self.hovered {
+                        self.pointer_hand = self.cancel_hovered || !active;
+                    }
                     self.dirty = true;
                 }
                 BossMessage::Hidden => {

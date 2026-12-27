@@ -98,13 +98,6 @@ def _toast_float_spec(os_wid: int | None = None) -> str:
     )
 
 
-_GLASS_FLOAT_CHROME = _glass_float_chrome()
-_FLOAT_SPEC = _float_spec()
-_PALETTE_FLOAT_SPEC = _palette_float_spec()
-_PEEK_FLOAT_SPEC = _peek_float_spec()
-_TOAST_FLOAT_SPEC = _toast_float_spec()
-
-
 def _compute_pane_float_spec(
     target_window: Any,
     *,
@@ -199,8 +192,13 @@ class HubWindowManager:
         self.boss = boss
         self._on_hidden = on_hidden
         self._os_window_views: dict[int, str] = {}
-        self._launching_bar_os_wids: set[int] = set()
-        self._launching_toast_os_wids: set[int] = set()
+        self._launching_depth: int = 0
+        self._launching_chrome: set[tuple[str, int]] = set()
+        self._closing_peek_wids: set[int] = set()
+
+    @property
+    def is_launching_internal(self) -> bool:
+        return self._launching_depth > 0
 
     def sync_window_bg_opacity(self, win: Any) -> bool:
         if (
@@ -332,21 +330,6 @@ class HubWindowManager:
             None,
         )
 
-    def note_bar_ready(self, os_wid: int) -> None:
-        self._launching_bar_os_wids.discard(os_wid)
-
-    def note_bar_closed(self, os_wid: int) -> None:
-        self._launching_bar_os_wids.discard(os_wid)
-
-    def is_toast_launching(self, os_wid: int) -> bool:
-        return os_wid in self._launching_toast_os_wids
-
-    def note_toast_ready(self, os_wid: int) -> None:
-        self._launching_toast_os_wids.discard(os_wid)
-
-    def note_toast_closed(self, os_wid: int) -> None:
-        self._launching_toast_os_wids.discard(os_wid)
-
     def forget_os_window(self, os_wid: int) -> None:
         self._os_window_views.pop(os_wid, None)
 
@@ -357,12 +340,39 @@ class HubWindowManager:
                 win.is_kitty_popup = True
         return win
 
+    def _launch_internal(
+        self,
+        launch_args: list[str],
+        cmd: list[str],
+        *,
+        target_tab: Any,
+        label: str,
+        overlay_target: Any = None,
+    ) -> Any:
+        self._launching_depth += 1
+        try:
+            launch_mod = importlib.import_module("kitty.launch")
+            opts, _ = launch_mod.parse_launch_args(launch_args)
+            kwargs: dict[str, Any] = {
+                "target_tab": target_tab,
+                "force_target_tab": True,
+                "use_launch_wrapper": False,
+            }
+            if overlay_target is not None:
+                kwargs["overlay_target"] = overlay_target
+            win = launch_mod.launch(self.boss, opts, cmd, **kwargs)
+            return self._mark_internal_popup(win)
+        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
+            log_kitty_error(f"herdr {label} launch failed: {exc}")
+            return None
+        finally:
+            self._launching_depth -= 1
+
     def _ensure_chrome_window(
         self,
         tm: Any,
         *,
         finder: Callable[[Any], Any],
-        launching_set: set[int],
         launch_args: list[str],
         subcmd: str,
     ) -> Any:
@@ -371,32 +381,22 @@ class HubWindowManager:
         if (existing := finder(tm)) is not None:
             return existing
         os_wid = int(tm.os_window_id)
-        if os_wid in launching_set:
+        key = (subcmd, os_wid)
+        if key in self._launching_chrome:
             return None
         target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
         if target_tab is None:
             return None
-        launching_set.add(os_wid)
+        self._launching_chrome.add(key)
         try:
-            launch_mod = importlib.import_module("kitty.launch")
-            ui_bin = find_ui_binary()
-            opts, _ = launch_mod.parse_launch_args(launch_args)
-            win = launch_mod.launch(
-                self.boss,
-                opts,
-                [ui_bin, subcmd],
+            return self._launch_internal(
+                launch_args,
+                [find_ui_binary(), subcmd],
                 target_tab=target_tab,
-                force_target_tab=True,
-                use_launch_wrapper=False,
+                label=subcmd,
             )
-        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
-            log_kitty_error(f"herdr {subcmd} launch failed: {exc}")
-            launching_set.discard(os_wid)
-            return None
-        if win is None:
-            launching_set.discard(os_wid)
-            return None
-        return self._mark_internal_popup(win)
+        finally:
+            self._launching_chrome.discard(key)
 
     @staticmethod
     def disable_bar_border(win: Any, tm: Any) -> None:
@@ -412,7 +412,6 @@ class HubWindowManager:
         win = self._ensure_chrome_window(
             tm,
             finder=self.find_bar_in_tm,
-            launching_set=self._launching_bar_os_wids,
             launch_args=[
                 "--type=os-window-dock",
                 f"--dock-spec={_BAR_DOCK_SPEC}",
@@ -433,7 +432,6 @@ class HubWindowManager:
         return self._ensure_chrome_window(
             tm,
             finder=self.find_toast_in_tm,
-            launching_set=self._launching_toast_os_wids,
             launch_args=[
                 "--type=float-os-window",
                 f"--float-spec={_toast_float_spec(os_wid)}",
@@ -492,7 +490,6 @@ class HubWindowManager:
         toast_win = self.find_toast_in_tm(tm)
         if toast_win is None:
             return self.ensure_toast_in_tm(tm)
-        prev_active = tm.active_window
         tab, grp = self._synced_float_tab(toast_win)
         if (
             tab is not None
@@ -501,14 +498,6 @@ class HubWindowManager:
             and bool(grp.floating.hidden)
         ):
             tab.set_float_hidden(toast_win, False)
-            if (
-                prev_active is not None
-                and prev_active is not toast_win
-                and tm.active_window is toast_win
-            ):
-                self.boss.set_active_window(
-                    prev_active.id, switch_os_window_if_needed=False
-                )
         self.sync_window_bg_opacity(toast_win)
         return toast_win
 
@@ -554,22 +543,12 @@ class HubWindowManager:
         ]
         if keep_focus:
             launch_args.insert(3, "--keep-focus")
-        try:
-            launch_mod = importlib.import_module("kitty.launch")
-            ui_bin = find_ui_binary()
-            opts, _ = launch_mod.parse_launch_args(launch_args)
-            win = launch_mod.launch(
-                self.boss,
-                opts,
-                [ui_bin, subcmd],
-                target_tab=tab,
-                force_target_tab=True,
-                use_launch_wrapper=False,
-            )
-            return self._mark_internal_popup(win)
-        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
-            log_kitty_error(f"herdr {subcmd} float launch failed: {exc}")
-            return None
+        return self._launch_internal(
+            launch_args,
+            [find_ui_binary(), subcmd],
+            target_tab=tab,
+            label=f"{subcmd} float",
+        )
 
     def open_transfer_float_for_window(
         self,
@@ -628,13 +607,27 @@ class HubWindowManager:
         )
         tab.set_float_spec(hub_win, spec)
 
+    def _has_active_peek_in_tm(self, tm: Any) -> bool:
+        return any(
+            self.is_peek_window(w)
+            and int(w.id) not in self._closing_peek_wids
+            and int(w.id) in self.boss.window_id_map
+            for w in self._iter_tm_floats(tm)
+        )
+
     def restore_hub_float_spec(self, os_wid: int) -> None:
         tm = self.boss.os_window_map.get(os_wid)
+        if self._has_active_peek_in_tm(tm):
+            return
         if (hub_win := self.find_float_in_tm(tm)) is not None:
             spec = self._float_spec_for_view(
                 self.view_for_os_window(os_wid), os_wid
             )
             self._set_hub_float_spec(hub_win, spec)
+
+    def on_peek_closed(self, peek_win: Any) -> None:
+        self._closing_peek_wids.discard(int(peek_win.id))
+        self.restore_hub_float_spec(int(peek_win.os_window_id))
 
     def open_peek_in_tm(self, tm: Any, hc_id: str) -> Any:
         if tm is None or not hc_id:
@@ -647,26 +640,19 @@ class HubWindowManager:
         if tab is None:
             return None
         os_wid = int(tm.os_window_id)
-        launch_mod = importlib.import_module("kitty.launch")
         self._set_hub_float_spec(hub_win, _peek_float_spec(os_wid))
-        opts, _ = launch_mod.parse_launch_args(
+        win = self._launch_internal(
             [
                 "--type=overlay",
                 f"--var={USER_VAR_HC_PEEK}=1",
                 f"--cwd={HOME}",
-            ]
-        )
-        win = launch_mod.launch(
-            self.boss,
-            opts,
+            ],
             make_pane_cmd(find_hc_binary(), hc_id),
             target_tab=tab,
-            force_target_tab=True,
-            use_launch_wrapper=False,
+            label="peek",
             overlay_target=hub_win,
         )
         if win is not None:
-            self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
             return win
         self.restore_hub_float_spec(os_wid)
@@ -677,6 +663,7 @@ class HubWindowManager:
         closed = False
         for win in list(self._iter_tm_floats(tm)):
             if self.is_peek_window(win):
+                self._closing_peek_wids.add(int(win.id))
                 self.boss.mark_window_for_close(win)
                 closed = True
         if closed:
@@ -746,10 +733,11 @@ class HubWindowManager:
             if int(fdt.current_focused_os_window_id()) != os_wid:
                 return False
         hub_win = self.find_float_in_tm(tm)
+        active = tm.active_window
         return (
             hub_win is not None
             and self.is_float_visible(hub_win)
-            and tm.active_window is hub_win
+            and (active is hub_win or self.is_peek_window(active))
         )
 
     def show_in_tm(
@@ -776,26 +764,18 @@ class HubWindowManager:
         target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
         if target_tab is None:
             return None, False
-        launch_mod = importlib.import_module("kitty.launch")
-        ui_bin = find_ui_binary()
-        opts, _ = launch_mod.parse_launch_args(
+        win = self._launch_internal(
             [
                 "--type=float-os-window",
                 f"--float-spec={target_spec}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
-            ]
-        )
-        win = launch_mod.launch(
-            self.boss,
-            opts,
-            [ui_bin, "hub", "--view", target_view],
+            ],
+            [find_ui_binary(), "hub", "--view", target_view],
             target_tab=target_tab,
-            force_target_tab=True,
-            use_launch_wrapper=False,
+            label="hub",
         )
         if win is not None:
-            self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
         return win, True
 

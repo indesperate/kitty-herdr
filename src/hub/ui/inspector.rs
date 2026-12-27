@@ -663,7 +663,7 @@ fn build_inspector(
                 .map(|p| p.cwd.as_str())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or(&row.entry.cwd);
+        .unwrap_or("");
     let is_open = inspected_wid.is_some();
     if inspected.osc.is_none() && inspected.hc_id.is_empty() && cwd.is_empty() && !is_open {
         return None;

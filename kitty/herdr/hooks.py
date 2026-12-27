@@ -6,12 +6,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
     RECOVERABLE_ERRORS,
-    USER_VAR_HC_BAR,
-    USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
-    USER_VAR_HC_PEEK,
     USER_VAR_HC_SESSION,
-    USER_VAR_HC_TOAST,
     WRAPPER_BIN_NAMES,
     SessionKey,
     find_hc_binary,
@@ -51,13 +47,7 @@ result_handler = _load_result_handler()
 def prefix_for_launch(ctx: Any) -> list[str] | None:
     if ctx.launch_type not in ("window", "tab", "os-window"):
         return None
-    if (
-        ctx.user_vars.get(USER_VAR_HC_ID)
-        or ctx.user_vars.get(USER_VAR_HC_HUB)
-        or ctx.user_vars.get(USER_VAR_HC_BAR)
-        or ctx.user_vars.get(USER_VAR_HC_PEEK)
-        or ctx.user_vars.get(USER_VAR_HC_TOAST)
-    ):
+    if ctx.user_vars.get(USER_VAR_HC_ID):
         return None
     if ctx.argv and os.path.basename(ctx.argv[0]) in _SKIP_LAUNCH_BINS:
         return None
