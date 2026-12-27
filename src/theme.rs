@@ -705,26 +705,21 @@ pub fn slim_progress_bar_spans(
         let ch = char::from_u32(VG_SLIM_PROG_MID_BASE + e.min(8)).unwrap_or('━');
         return vec![span_styled(ch.to_string(), Some(color), bg, false)];
     }
-    let inner = width - 2;
     let total_eighths = (width * 8) as f64;
     let filled_eighths = (clamped * total_eighths).round() as usize;
 
     let mut s = String::with_capacity(width * 4);
-    s.push(if filled_eighths > 0 {
-        VG_SLIM_PROG_L_FULL
-    } else {
-        VG_SLIM_PROG_L_EMPTY
-    });
-    for i in 0..inner {
-        let cell_start = (i + 1) * 8;
-        let e = filled_eighths.saturating_sub(cell_start).min(8) as u32;
-        s.push(char::from_u32(VG_SLIM_PROG_MID_BASE + e).unwrap_or('━'));
+    for col in 0..width {
+        let e = filled_eighths.saturating_sub(col * 8).min(8) as u32;
+        let base = if col == 0 {
+            VG_SLIM_PROG_L_BASE
+        } else if col + 1 == width {
+            VG_SLIM_PROG_R_BASE
+        } else {
+            VG_SLIM_PROG_MID_BASE
+        };
+        s.push(char::from_u32(base + e).unwrap_or('━'));
     }
-    s.push(if filled_eighths >= width * 8 {
-        VG_SLIM_PROG_R_FULL
-    } else {
-        VG_SLIM_PROG_R_EMPTY
-    });
     vec![span_styled(s, Some(color), bg, false)]
 }
 
@@ -1878,8 +1873,18 @@ mod tests {
                 .iter()
                 .all(|&c| c as u32 == VG_SLIM_PROG_MID_BASE + 8)
         );
-        assert!(!is_vg_wide_icon(VG_SLIM_PROG_L_FULL));
-        assert!(!is_vg_wide_icon(VG_SLIM_PROG_R_FULL));
+        // Partial left & right endcap stepping (zero snap / zero dead zone at either end).
+        let sp_r7 = slim_progress_bar_spans(47.0 / 48.0, 6, GREEN, None);
+        let ssr7: Vec<char> = sp_r7[0].content.chars().collect();
+        assert_eq!(ssr7[5] as u32, VG_SLIM_PROG_R_BASE + 7);
+        assert_eq!(ssr7[4] as u32, VG_SLIM_PROG_MID_BASE + 8);
+        let sp_l1 = slim_progress_bar_spans(1.0 / 48.0, 6, GREEN, None);
+        let ssl1: Vec<char> = sp_l1[0].content.chars().collect();
+        assert_eq!(ssl1[0] as u32, VG_SLIM_PROG_L_BASE + 1);
+        assert_eq!(ssl1[1] as u32, VG_SLIM_PROG_MID_BASE);
+        for cp in VG_SLIM_PROG_L_BASE..=(VG_SLIM_PROG_R_BASE + 8) {
+            assert!(!is_vg_wide_icon(char::from_u32(cp).unwrap()));
+        }
 
         // Style A 4-row glass card (Transfer) paints top cap, multi-row rail, right-aligned ×, and clean plain bottom cap.
         let mut buf = Buffer::empty(Rect::new(0, 0, 14, 4));

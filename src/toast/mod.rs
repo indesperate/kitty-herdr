@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 const DEFAULT_URGENT_MS: u64 = 10_000;
 const DEFAULT_DONE_MS: u64 = 6000;
 const HOVER_RESUME_MIN_MS: u64 = 2000;
-/// CPU-friendly cadence (~12.5 FPS) for static `done` toasts whose only motion is the slim capsule bar.
-const BAR_ANIM_INTERVAL: Duration = Duration::from_millis(80);
 
 fn default_duration_ms(state: &str) -> u64 {
     if matches!(state, "blocked" | "error") {
@@ -71,14 +69,6 @@ impl ToastController {
             return self.paused_remaining.is_some() && T::is_pulsing_state(&self.state.state);
         }
         self.remaining_frac(now).is_some_and(|f| f > 0.0)
-    }
-
-    fn anim_interval(&self) -> Duration {
-        if T::is_pulsing_state(&self.state.state) {
-            ANIM_INTERVAL
-        } else {
-            BAR_ANIM_INTERVAL
-        }
     }
 
     fn advance_anim(&mut self) {
@@ -466,6 +456,15 @@ fn render_toast(
     Some(Rect::new(area.right() - 3, area.y, 3, 1))
 }
 
+fn next_anim_deadline(deadline: Instant, wake: Instant) -> Instant {
+    let next = deadline + ANIM_INTERVAL;
+    if next > wake {
+        next
+    } else {
+        wake + ANIM_INTERVAL
+    }
+}
+
 pub fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
     let mut ctrl = ToastController::new();
@@ -497,7 +496,7 @@ pub fn run() -> io::Result<()> {
         let now = Instant::now();
         if ctrl.is_animating(now) {
             if next_anim.is_none() {
-                next_anim = Some(now + ctrl.anim_interval());
+                next_anim = Some(now + ANIM_INTERVAL);
             }
         } else {
             next_anim = None;
@@ -512,7 +511,7 @@ pub fn run() -> io::Result<()> {
             ctrl.advance_anim();
             ctrl.dirty = true;
             if ctrl.is_animating(wake) {
-                next_anim = Some(wake + ctrl.anim_interval());
+                next_anim = Some(next_anim_deadline(deadline, wake));
             } else {
                 next_anim = None;
             }
@@ -674,24 +673,34 @@ mod tests {
         let mut ctrl = ToastController::new();
         assert!(!ctrl.is_animating(t0), "hidden toast must idle at 0 FPS");
 
-        // Urgent blocked toast defaults to 10.0s (10_000 ms) at 30 FPS sonar cadence.
+        // Urgent blocked toast defaults to 10.0s (10_000 ms).
         assert!(!ctrl.handle_event_at(
             TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast("blocked")))),
             t0,
         ));
         assert!(ctrl.dirty);
         assert!(ctrl.is_animating(t0));
-        assert_eq!(ctrl.anim_interval(), ANIM_INTERVAL);
         assert!((ctrl.remaining_frac(t0).unwrap() - 1.0).abs() < 1e-6);
         assert!((ctrl.remaining_frac(t0 + Duration::from_secs(5)).unwrap() - 0.5).abs() < 1e-6);
         assert!(!ctrl.is_animating(t0 + Duration::from_secs(10)));
 
-        // Done toast defaults to 6.0s (6_000 ms) with CPU-friendly ~12.5 FPS bar cadence.
+        // Drift-free 30 FPS deadline advances from previous deadline on normal wakeup jitter,
+        // and resets cleanly if wake stalled past a full tick.
+        assert_eq!(
+            next_anim_deadline(t0, t0 + Duration::from_millis(4)),
+            t0 + ANIM_INTERVAL
+        );
+        assert_eq!(
+            next_anim_deadline(t0, t0 + ANIM_INTERVAL + Duration::from_millis(5)),
+            t0 + ANIM_INTERVAL + Duration::from_millis(5) + ANIM_INTERVAL
+        );
+
+        // Done toast defaults to 6.0s (6_000 ms) at the same unified 30 FPS cadence.
         assert!(!ctrl.handle_event_at(
             TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast("done")))),
             t0,
         ));
-        assert_eq!(ctrl.anim_interval(), BAR_ANIM_INTERVAL);
+        assert!(ctrl.is_animating(t0));
         assert!((ctrl.remaining_frac(t0 + Duration::from_secs(3)).unwrap() - 0.5).abs() < 1e-6);
 
         let area = Rect::new(0, 0, 46, 3);

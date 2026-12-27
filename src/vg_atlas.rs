@@ -69,8 +69,8 @@ pub const VG_SPLIT_3B: char = '\u{10004D}';
 pub const VG_SPLIT_4G: char = '\u{10004E}';
 pub const VG_SPLIT_MULTI: char = '\u{10004F}';
 
-// 9. Slim Inset Capsule Progress Bar for Floating Toast (13 slots: 0/8..=8/8 middle segments in
-//    U+100050..=U+100058 + rounded left/right endcaps in U+1000AB..=U+1000AE, 1-cell stretch).
+// 9. Slim Inset Capsule Progress Bar for Floating Toast (27 slots: 0/8..=8/8 middle segments in
+//    U+100050..=U+100058 + 0/8..=8/8 rounded left/right endcaps in U+1000AB..=U+1000BC, 1-cell stretch).
 pub const VG_SLIM_PROG_MID_BASE: u32 = 0x100050; // 9 glyphs: 0/8..=8/8 (U+100050..=U+100058)
 
 // 10. Seamless multi-row glowing vertical rail segments for Peek & tall tiles (U+100059..=U+10005B).
@@ -109,11 +109,18 @@ pub const ICON_SEARCH: &str = "\u{1000A9} ";
 pub const VG_EYE: char = '\u{1000AA}';
 pub const ICON_UNSEEN: &str = "\u{1000AA} ";
 
-// 15. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000AE, 1-cell stretch).
+// 15. Slim Inset Capsule Progress Bar rounded endcaps (18 slots: 0/8..=8/8 left in
+//     U+1000AB..=U+1000B3 and 0/8..=8/8 right in U+1000B4..=U+1000BC, 1-cell stretch).
+pub const VG_SLIM_PROG_L_BASE: u32 = 0x1000AB; // 9 glyphs: 0/8..=8/8 (U+1000AB..=U+1000B3)
+pub const VG_SLIM_PROG_R_BASE: u32 = 0x1000B4; // 9 glyphs: 0/8..=8/8 (U+1000B4..=U+1000BC)
+#[cfg(test)]
 pub const VG_SLIM_PROG_L_EMPTY: char = '\u{1000AB}';
-pub const VG_SLIM_PROG_L_FULL: char = '\u{1000AC}';
-pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000AD}';
-pub const VG_SLIM_PROG_R_FULL: char = '\u{1000AE}';
+#[cfg(test)]
+pub const VG_SLIM_PROG_L_FULL: char = '\u{1000B3}';
+#[cfg(test)]
+pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000B4}';
+#[cfg(test)]
+pub const VG_SLIM_PROG_R_FULL: char = '\u{1000BC}';
 
 #[cfg(test)]
 pub const VG_LAST_REGISTERED_CP: u32 = VG_SLIM_PROG_R_FULL as u32;
@@ -725,40 +732,57 @@ pub fn vg_ui_glyph_registrations() -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
     );
 
-    // 17. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000AE, 1-cell stretch).
-    // Semicircular caps flush to x=0 / x=100 (r_x=16, r_y=32 at y=200..264) align cleanly with text columns.
+    // 17. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000BC, 18 slots, 1-cell stretch).
+    // Semicircular caps flush to x=0 / x=100 (r_x=16, r_y=32 at y=200..264) step cleanly in 1/8-cell
+    // increments (0/8..=8/8) so the countdown bar drains with zero snap or stall at either end.
     const SLIM_L_PATH: &str =
         "M100 200 L16 200 C7.2 200 0 214.3 0 232 C0 249.7 7.2 264 16 264 L100 264 Z";
     const SLIM_R_PATH: &str =
         "M0 200 L84 200 C92.8 200 100 214.3 100 232 C100 249.7 92.8 264 84 264 L0 264 Z";
-    push_vg(
-        &mut out,
-        VG_SLIM_PROG_L_EMPTY as u32,
-        STRETCH_VB,
-        "stretch",
-        &format!("fill=nonzero,fg@0.18:{SLIM_L_PATH}"),
-    );
-    push_vg(
-        &mut out,
-        VG_SLIM_PROG_L_FULL as u32,
-        STRETCH_VB,
-        "stretch",
-        &format!("fill=nonzero,fg:{SLIM_L_PATH}"),
-    );
-    push_vg(
-        &mut out,
-        VG_SLIM_PROG_R_EMPTY as u32,
-        STRETCH_VB,
-        "stretch",
-        &format!("fill=nonzero,fg@0.18:{SLIM_R_PATH}"),
-    );
-    push_vg(
-        &mut out,
-        VG_SLIM_PROG_R_FULL as u32,
-        STRETCH_VB,
-        "stretch",
-        &format!("fill=nonzero,fg:{SLIM_R_PATH}"),
-    );
+    for e in 0u32..=8 {
+        let layers = match e {
+            0 => format!("fill=nonzero,fg@0.18:{SLIM_L_PATH}"),
+            1 => format!(
+                "fill=nonzero,fg@0.18:{SLIM_L_PATH}|fill=nonzero,fg:M12.5 200.8 C5.2 204.1 0 217.0 0 232 C0 247.0 5.2 259.9 12.5 263.2 Z"
+            ),
+            8 => format!("fill=nonzero,fg:{SLIM_L_PATH}"),
+            _ => {
+                let x = (e as f64) * 12.5;
+                format!(
+                    "fill=nonzero,fg@0.18:{SLIM_L_PATH}|fill=nonzero,fg:M{x:.1} 200 L16 200 C7.2 200 0 214.3 0 232 C0 249.7 7.2 264 16 264 L{x:.1} 264 Z"
+                )
+            }
+        };
+        push_vg(
+            &mut out,
+            VG_SLIM_PROG_L_BASE + e,
+            STRETCH_VB,
+            "stretch",
+            &layers,
+        );
+    }
+    for e in 0u32..=8 {
+        let layers = match e {
+            0 => format!("fill=nonzero,fg@0.18:{SLIM_R_PATH}"),
+            7 => format!(
+                "fill=nonzero,fg@0.18:{SLIM_R_PATH}|fill=nonzero,fg:M0 200 L84 200 C85.2 200 86.4 200.3 87.5 200.8 L87.5 263.2 C86.4 263.7 85.2 264 84 264 L0 264 Z"
+            ),
+            8 => format!("fill=nonzero,fg:{SLIM_R_PATH}"),
+            _ => {
+                let x = (e as f64) * 12.5;
+                format!(
+                    "fill=nonzero,fg@0.18:{SLIM_R_PATH}|fill=nonzero,fg:M0 200 H{x:.1} V264 H0 Z"
+                )
+            }
+        };
+        push_vg(
+            &mut out,
+            VG_SLIM_PROG_R_BASE + e,
+            STRETCH_VB,
+            "stretch",
+            &layers,
+        );
+    }
 
     out
 }

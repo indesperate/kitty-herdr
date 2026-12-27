@@ -491,8 +491,8 @@ def test_toast(bin_path: str) -> None:
 
         # Drain the initial frame before pushing the toast payload.
         vg_slim_l_empty = "\U001000ab".encode()
-        vg_slim_l_full = "\U001000ac".encode()
-        vg_slim_r_empty = "\U001000ad".encode()
+        vg_slim_l_full = "\U001000b3".encode()
+        vg_slim_r_empty = "\U001000b4".encode()
         vg_slim_mid_full = "\U00100058".encode()
         initial = raw
         if vg_slim_r_empty not in initial:
