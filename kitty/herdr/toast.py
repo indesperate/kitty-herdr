@@ -20,12 +20,27 @@ if TYPE_CHECKING:
 _TOAST_URGENT_DURATION_SECONDS = 10.0
 _TOAST_DONE_DURATION_SECONDS = 6.0
 _TOAST_HOVER_RESUME_MIN_SECONDS = 2.0
+_TOAST_BORDER_DEFAULT = 0x45475A
+_TOAST_BORDER_DONE = 0x3E5045
+_TOAST_BORDER_BLOCKED = 0x5A5243
+_TOAST_BORDER_ERROR = 0x5A3B4B
+_TOAST_BORDER_HOVER = 0x547B7D
 
 
 def _duration_for_state(state: str) -> float:
     if state in ("blocked", "error"):
         return _TOAST_URGENT_DURATION_SECONDS
     return _TOAST_DONE_DURATION_SECONDS
+
+
+def _border_color_for_state(state: str) -> int:
+    if state == "done":
+        return _TOAST_BORDER_DONE
+    if state == "blocked":
+        return _TOAST_BORDER_BLOCKED
+    if state == "error":
+        return _TOAST_BORDER_ERROR
+    return _TOAST_BORDER_DEFAULT
 
 
 class ToastController:
@@ -47,6 +62,7 @@ class ToastController:
         self._pending_payload_by_os_wid: dict[int, dict[str, Any]] = {}
         self._active_addr: str | None = None
         self._active_os_wid: int | None = None
+        self._active_state: str = ""
         self._hide_timer: int | None = None
 
     def _cancel_hide_timer(self) -> None:
@@ -115,7 +131,11 @@ class ToastController:
 
         self._active_addr = addr
         self._active_os_wid = os_wid
+        self._active_state = state
         self._pending_payload_by_os_wid.clear()
+
+        if toast_win is not None:
+            self._hub.set_toast_border_color(toast_win, _border_color_for_state(state))
 
         if (
             toast_win is None
@@ -136,10 +156,13 @@ class ToastController:
             self._ready_wids.add(toast_wid)
             pending = self._pending_payload_by_os_wid.pop(os_wid, None)
             if pending is not None and self._active_os_wid == os_wid:
+                state = str(pending.get("state") or "")
+                self._active_state = state
+                self._hub.set_toast_border_color(
+                    toast_win, _border_color_for_state(state)
+                )
                 if self._write_to_toast(toast_wid, encode_toast_dcs(pending)):
-                    self._arm_hide_timer(
-                        _duration_for_state(str(pending.get("state") or ""))
-                    )
+                    self._arm_hide_timer(_duration_for_state(state))
             else:
                 self._write_to_toast(toast_wid, encode_hub_hidden_dcs())
                 self._hub.hide_toast_in_os_window(os_wid)
@@ -150,7 +173,11 @@ class ToastController:
                 return
             if bool(payload.get("hovered")):
                 self._cancel_hide_timer()
+                self._hub.set_toast_border_color(toast_win, _TOAST_BORDER_HOVER)
             else:
+                self._hub.set_toast_border_color(
+                    toast_win, _border_color_for_state(self._active_state)
+                )
                 try:
                     rem_ms = int(payload.get("remaining_ms") or 0)
                 except (TypeError, ValueError):
@@ -186,6 +213,7 @@ class ToastController:
         self._pending_payload_by_os_wid.clear()
         self._active_addr = None
         self._active_os_wid = None
+        self._active_state = ""
         for wid in list(self._ready_wids):
             win = self._windows.boss.window_id_map.get(wid)
             if win is not None and self._hub.is_float_visible(win):
@@ -200,4 +228,5 @@ class ToastController:
         self._pending_payload_by_os_wid.clear()
         self._active_addr = None
         self._active_os_wid = None
+        self._active_state = ""
         self._ready_wids.clear()

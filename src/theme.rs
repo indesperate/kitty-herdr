@@ -124,10 +124,7 @@ fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038
-            | 0x100048..=0x100058
-            | 0x10005C..=0x10005D
-            | 0x1000A8..=0x1000BA
+        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000AA
     ) || crate::icons::is_vg_icon_cp(c)
 }
 
@@ -691,40 +688,50 @@ pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
     build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
 }
 
-/// 25-glyph (`24 × 15°`) Circular Countdown Close Ring (`×` inside a draining radial ring).
-pub fn close_ring_char(frac: f64) -> char {
+/// Sub-cell slim rounded capsule progress bar (`VG_SLIM_PROG_*`, `frac` in `0.0..=1.0`,
+/// `1/8`-cell resolution) painted over `bg` (`None` for Kitty `Color::Reset` seamless padding).
+pub fn slim_progress_bar_spans(
+    frac: f64,
+    width: usize,
+    color: Color,
+    bg: Option<Color>,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
     let clamped = frac.clamp(0.0, 1.0);
-    let step = (clamped * VG_CLOSE_RING_STEPS as f64).round() as usize;
-    char::from_u32(close_ring_cp(step)).unwrap_or('×')
-}
+    if width == 1 {
+        let e = (clamped * 8.0).round() as u32;
+        let ch = char::from_u32(VG_SLIM_PROG_MID_BASE + e.min(8)).unwrap_or('━');
+        return vec![span_styled(ch.to_string(), Some(color), bg, false)];
+    }
+    let inner = width - 2;
+    let total_eighths = (width * 8) as f64;
+    let filled_eighths = (clamped * total_eighths).round() as usize;
 
-/// 2-cell Circular Countdown Close Ring with trailing ASCII space for Kitty `desired_cells = 2` rendering.
-pub fn close_ring_glyph(frac: f64) -> String {
-    format!("{} ", close_ring_char(frac))
+    let mut s = String::with_capacity(width * 4);
+    s.push(if filled_eighths > 0 {
+        VG_SLIM_PROG_L_FULL
+    } else {
+        VG_SLIM_PROG_L_EMPTY
+    });
+    for i in 0..inner {
+        let cell_start = (i + 1) * 8;
+        let e = filled_eighths.saturating_sub(cell_start).min(8) as u32;
+        s.push(char::from_u32(VG_SLIM_PROG_MID_BASE + e).unwrap_or('━'));
+    }
+    s.push(if filled_eighths >= width * 8 {
+        VG_SLIM_PROG_R_FULL
+    } else {
+        VG_SLIM_PROG_R_EMPTY
+    });
+    vec![span_styled(s, Some(color), bg, false)]
 }
 
 /// Append the shared top-right Style A card close (`×`) slot (`" × "`, `OV1` idle / bold `RED` hovered).
 pub fn push_card_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool, card_bg: Color) {
     let fg = if hovered { RED } else { OV1 };
     right.push(span_styled(" × ", Some(fg), Some(card_bg), hovered));
-}
-
-/// Append the 3-cell top-right circular countdown close slot (`"<close_ring>  "`, 2-cell centered
-/// vector `×`-in-ring + 1-cell right margin) for auto-dismissing Style A cards (`Toast`).
-pub fn push_card_close_countdown(
-    right: &mut Vec<Span<'static>>,
-    frac: Option<f64>,
-    ring_col: Color,
-    hovered: bool,
-    card_bg: Color,
-) {
-    let fg = if hovered { RED } else { ring_col };
-    right.push(span_styled(
-        format!("{} ", close_ring_glyph(frac.unwrap_or(0.0))),
-        Some(fg),
-        Some(card_bg),
-        hovered,
-    ));
 }
 
 pub type ToastCardRow = (Vec<Span<'static>>, Vec<Span<'static>>);
@@ -1685,7 +1692,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 187 registrations (U+100000..=U+1000BA) conform to fmt=vg framing.
+        // Verify all 175 registrations (U+100000..=U+1000AE) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
         assert_eq!(
@@ -1845,22 +1852,39 @@ mod tests {
         assert_eq!(s100[5], VG_PROG_R_FULL);
         assert!(s100[1..5].contains(&VG_PROG_SHIMMER));
 
-        // 25-glyph (24-step) Circular Countdown Close Ring around `×`.
-        assert_eq!(close_ring_char(-0.5) as u32, close_ring_cp(0));
-        assert_eq!(close_ring_char(0.0) as u32, close_ring_cp(0));
-        assert_eq!(close_ring_char(8.0 / 24.0) as u32, close_ring_cp(8));
-        assert_eq!(close_ring_char(9.0 / 24.0) as u32, close_ring_cp(9));
-        assert_eq!(close_ring_char(0.5) as u32, close_ring_cp(12));
-        assert_eq!(close_ring_char(1.0) as u32, close_ring_cp(24));
-        assert_eq!(close_ring_char(1.5) as u32, close_ring_cp(24));
-        assert!(is_vg_wide_icon(close_ring_char(0.0)));
-        assert!(is_vg_wide_icon(close_ring_char(1.0)));
-        assert_eq!(icon_gap(&close_ring_glyph(0.5)), " ");
+        // Slim inset capsule progress bar (Option B toast footer): empty, half, full, transparent bg.
+        let sp0 = slim_progress_bar_spans(0.0, 6, GREEN, None);
+        let ss0: Vec<char> = sp0[0].content.chars().collect();
+        assert_eq!(ss0.len(), 6);
+        assert_eq!(ss0[0], VG_SLIM_PROG_L_EMPTY);
+        assert_eq!(ss0[5], VG_SLIM_PROG_R_EMPTY);
+        assert!(ss0[1..5].iter().all(|&c| c as u32 == VG_SLIM_PROG_MID_BASE));
+        assert_eq!(sp0[0].style.bg, None);
 
-        // Style A 4-row glass toast card paints top cap, multi-row rail, right-aligned circular countdown close, and clean plain bottom cap.
+        let sp50 = slim_progress_bar_spans(0.5, 6, YELLOW, None);
+        let ss50: Vec<char> = sp50[0].content.chars().collect();
+        assert_eq!(ss50[0], VG_SLIM_PROG_L_FULL);
+        assert_eq!(ss50[1] as u32, VG_SLIM_PROG_MID_BASE + 8);
+        assert_eq!(ss50[2] as u32, VG_SLIM_PROG_MID_BASE + 8);
+        assert_eq!(ss50[3] as u32, VG_SLIM_PROG_MID_BASE);
+        assert_eq!(ss50[5], VG_SLIM_PROG_R_EMPTY);
+
+        let sp100 = slim_progress_bar_spans(1.0, 6, GREEN, None);
+        let ss100: Vec<char> = sp100[0].content.chars().collect();
+        assert_eq!(ss100[0], VG_SLIM_PROG_L_FULL);
+        assert_eq!(ss100[5], VG_SLIM_PROG_R_FULL);
+        assert!(
+            ss100[1..5]
+                .iter()
+                .all(|&c| c as u32 == VG_SLIM_PROG_MID_BASE + 8)
+        );
+        assert!(!is_vg_wide_icon(VG_SLIM_PROG_L_FULL));
+        assert!(!is_vg_wide_icon(VG_SLIM_PROG_R_FULL));
+
+        // Style A 4-row glass card (Transfer) paints top cap, multi-row rail, right-aligned ×, and clean plain bottom cap.
         let mut buf = Buffer::empty(Rect::new(0, 0, 14, 4));
         let mut r1_right = Vec::new();
-        push_card_close_countdown(&mut r1_right, Some(0.5), YELLOW, false, TILE_BG);
+        push_card_close_glyph(&mut r1_right, false, TILE_BG);
         assert_eq!(spans_width(&r1_right), 3);
         let close_rect = draw_glass_toast_card(
             &mut buf,
@@ -1883,10 +1907,7 @@ mod tests {
         assert_eq!(buf[(13, 0)].symbol(), VG_CAP_TR.to_string());
         assert_eq!(buf[(0, 1)].symbol(), VG_RAIL_TOP.to_string());
         assert_eq!(buf[(0, 2)].symbol(), VG_RAIL_BOT.to_string());
-        assert_eq!(buf[(11, 1)].symbol(), close_ring_char(0.5).to_string());
-        assert_eq!(buf[(11, 1)].fg, YELLOW);
-        assert_eq!(buf[(12, 1)].symbol(), " ");
-        assert_eq!(buf[(13, 1)].symbol(), " ");
+        assert_eq!(buf[(12, 1)].symbol(), "×");
         assert_eq!(buf[(0, 3)].symbol(), VG_CAP_BL.to_string());
         assert_eq!(buf[(1, 3)].symbol(), VG_CAP_BOT.to_string());
         assert_eq!(buf[(1, 3)].fg, TILE_BG);

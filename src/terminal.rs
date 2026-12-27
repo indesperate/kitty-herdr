@@ -609,6 +609,7 @@ pub struct TuiHost {
     int_rx: UnixStream,
     kitty_keyboard: bool,
     pointer_pushed: bool,
+    default_bg: Option<(u8, u8, u8)>,
 }
 
 impl TuiHost {
@@ -650,6 +651,7 @@ impl TuiHost {
             int_rx,
             kitty_keyboard,
             pointer_pushed: false,
+            default_bg: None,
         })
     }
 
@@ -666,6 +668,22 @@ impl TuiHost {
         }
         self.pointer_pushed = hand;
         let seq = if hand { POINTER_PUSH_HAND } else { POINTER_POP };
+        let mut out = io::stdout().lock();
+        out.write_all(seq.as_bytes())?;
+        out.flush()
+    }
+
+    /// Update the terminal window's default background via OSC 11 so Kitty's native
+    /// rounded float padding seamlessly matches `Color::Reset` cells.
+    pub fn set_default_bg(&mut self, color: ratatui::style::Color) -> io::Result<()> {
+        let ratatui::style::Color::Rgb(r, g, b) = color else {
+            return Ok(());
+        };
+        if self.default_bg == Some((r, g, b)) {
+            return Ok(());
+        }
+        self.default_bg = Some((r, g, b));
+        let seq = format!("\x1b]11;#{r:02x}{g:02x}{b:02x}\x1b\\");
         let mut out = io::stdout().lock();
         out.write_all(seq.as_bytes())?;
         out.flush()
@@ -772,6 +790,9 @@ impl Drop for TuiHost {
     fn drop(&mut self) {
         let mut w = io::stdout().lock();
         let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
+        if self.default_bg.is_some() {
+            let _ = w.write_all(b"\x1b]111\x1b\\");
+        }
         if self.pointer_pushed {
             let _ = w.write_all(POINTER_POP.as_bytes());
         }

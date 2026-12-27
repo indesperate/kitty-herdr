@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_URGENT_MS: u64 = 10_000;
 const DEFAULT_DONE_MS: u64 = 6000;
 const HOVER_RESUME_MIN_MS: u64 = 2000;
+/// CPU-friendly cadence (~12.5 FPS) for static `done` toasts whose only motion is the slim capsule bar.
+const BAR_ANIM_INTERVAL: Duration = Duration::from_millis(80);
 
 fn default_duration_ms(state: &str) -> u64 {
     if matches!(state, "blocked" | "error") {
@@ -69,6 +71,14 @@ impl ToastController {
             return self.paused_remaining.is_some() && T::is_pulsing_state(&self.state.state);
         }
         self.remaining_frac(now).is_some_and(|f| f > 0.0)
+    }
+
+    fn anim_interval(&self) -> Duration {
+        if T::is_pulsing_state(&self.state.state) {
+            ANIM_INTERVAL
+        } else {
+            BAR_ANIM_INTERVAL
+        }
     }
 
     fn advance_anim(&mut self) {
@@ -214,45 +224,42 @@ fn toast_accent(state: &str, frame: usize) -> (String, Color, Color) {
     (icon, color, icon_col)
 }
 
-struct Row1Spec<'a> {
-    total_w: usize,
-    accent: Color,
-    ring_col: Color,
-    icon_col: Color,
-    icon: &'a str,
-    countdown_frac: Option<f64>,
-    close_hovered: bool,
-    card_bg: Color,
+fn toast_card_bg(state: &str, hovered: bool) -> Color {
+    if hovered {
+        T::mix_rgb(T::TILE_BG, T::CYAN, 0.08)
+    } else if state == "blocked" {
+        T::mix_rgb(T::TILE_BG, T::YELLOW, 0.05)
+    } else if state == "error" {
+        T::mix_rgb(T::TILE_BG, T::RED, 0.06)
+    } else {
+        T::TILE_BG
+    }
 }
 
-fn build_row1_spans(
+fn build_header_spans(
     state: &ToastMessage,
-    spec: Row1Spec<'_>,
+    total_w: usize,
+    accent: Color,
+    icon_col: Color,
+    icon: &str,
+    close_hovered: bool,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-    let Row1Spec {
-        total_w,
-        accent,
-        ring_col,
-        icon_col,
-        icon,
-        countdown_frac,
-        close_hovered,
-        card_bg,
-    } = spec;
     let mut right = Vec::new();
-    if state.extra_count > 0 && total_w >= 23 {
+    if state.extra_count > 0 && total_w >= 22 {
         right.extend(T::badge_pill_spans(
             format!("+{}", state.extra_count),
             accent,
             T::blend(accent, 0.24),
-            Some(card_bg),
+            None,
             true,
         ));
-        right.push(T::span_styled(" ", None, Some(card_bg), false));
+        right.push(Span::raw(" "));
     }
-    T::push_card_close_countdown(&mut right, countdown_frac, ring_col, close_hovered, card_bg);
+    let close_fg = if close_hovered { T::RED } else { T::OV1 };
+    right.push(T::span_styled(" ×", Some(close_fg), None, close_hovered));
+
     let right_w = T::spans_width(&right);
-    let left_budget = total_w.saturating_sub(2 + right_w + 1);
+    let left_budget = total_w.saturating_sub(right_w + 1);
     if left_budget == 0 {
         return (Vec::new(), right);
     }
@@ -263,12 +270,7 @@ fn build_row1_spans(
     let icon_prefix = format!("{icon}{}", T::icon_gap(icon));
     let icon_w = T::display_width(&icon_prefix);
     if icon_w <= left_budget {
-        left.push(T::span_styled(
-            icon_prefix,
-            Some(icon_col),
-            Some(card_bg),
-            true,
-        ));
+        left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
         used += icon_w;
     }
 
@@ -277,7 +279,7 @@ fn build_row1_spans(
     let prog_prefix = format!("{pi}{}", T::icon_gap(pi));
     let prog_w = T::display_width(&prog_prefix);
     if used + prog_w + 4 <= left_budget {
-        left.push(T::span_styled(prog_prefix, Some(pc), Some(card_bg), false));
+        left.push(T::span_styled(prog_prefix, Some(pc), None, false));
         used += prog_w;
     }
 
@@ -300,31 +302,26 @@ fn build_row1_spans(
             let p_w = T::display_width(&primary);
             let s_w = T::display_width(&session);
             if p_w + sep_w + s_w <= text_budget {
-                left.push(T::span_styled(
-                    primary,
-                    Some(primary_fg),
-                    Some(card_bg),
-                    true,
-                ));
-                left.push(T::span_styled(sep, None, Some(card_bg), false));
-                left.extend(T::session_label_spans(&session, s_w, Some(card_bg)));
+                left.push(T::span_styled(primary, Some(primary_fg), None, true));
+                left.push(Span::raw(sep));
+                left.extend(T::session_label_spans(&session, s_w, None));
             } else {
                 let p_max =
                     (text_budget.saturating_sub(sep_w + 3)).min(p_w.min((text_budget / 2).max(4)));
                 let p_fit = T::truncate(&primary, p_max.max(1));
                 let p_fit_w = T::display_width(&p_fit);
                 let s_budget = text_budget.saturating_sub(p_fit_w + sep_w);
-                left.push(T::span_styled(p_fit, Some(primary_fg), Some(card_bg), true));
+                left.push(T::span_styled(p_fit, Some(primary_fg), None, true));
                 if s_budget >= 2 {
-                    left.push(T::span_styled(sep, None, Some(card_bg), false));
-                    left.extend(T::session_label_spans(&session, s_budget, Some(card_bg)));
+                    left.push(Span::raw(sep));
+                    left.extend(T::session_label_spans(&session, s_budget, None));
                 }
             }
         } else {
             left.push(T::span_styled(
                 T::truncate(&primary, text_budget),
                 Some(primary_fg),
-                Some(card_bg),
+                None,
                 true,
             ));
         }
@@ -333,7 +330,7 @@ fn build_row1_spans(
     (left, right)
 }
 
-fn build_row2_spans(state: &ToastMessage, content_w: usize, card_bg: Color) -> Vec<Span<'static>> {
+fn build_body_spans(state: &ToastMessage, content_w: usize) -> Vec<Span<'static>> {
     if content_w == 0 {
         return Vec::new();
     }
@@ -350,13 +347,13 @@ fn build_row2_spans(state: &ToastMessage, content_w: usize, card_bg: Color) -> V
         } else {
             ""
         };
-        let kind_spans = T::kind_spans(&kind, Some(card_bg));
+        let kind_spans = T::kind_spans(&kind, None);
         let kind_w = T::spans_width(&kind_spans);
         let sep_w = T::display_width(sep);
         if kind_w + sep_w + usize::from(!sep.is_empty()) <= content_w {
             spans.extend(kind_spans);
             if !sep.is_empty() {
-                spans.push(T::span_styled(sep, Some(T::SURFACE2), Some(card_bg), false));
+                spans.push(T::span_fg(sep, T::SURFACE2));
             }
             used += kind_w + sep_w;
         }
@@ -384,13 +381,16 @@ fn build_row2_spans(state: &ToastMessage, content_w: usize, card_bg: Color) -> V
         spans.push(T::span_styled(
             T::truncate(&body, rem),
             Some(fg),
-            Some(card_bg),
+            None,
             bold,
         ));
     }
     spans
 }
 
+/// Render Option B (native Kitty 1pt rounded float + aligned 2-line content + slim inset capsule footer),
+/// painting all normal cells with `Color::Reset` so Kitty's OSC 11 default background seamlessly matches
+/// the GPU-rounded padding ring.
 fn render_toast(
     buf: &mut Buffer,
     area: Rect,
@@ -403,9 +403,10 @@ fn render_toast(
     if area.width == 0 || area.height == 0 {
         return None;
     }
+    T::clear_rect(buf, area);
     let (icon, accent, icon_col) = toast_accent(&state.state, frame);
 
-    if area.width < 10 || area.height < 3 {
+    if area.width < 10 || area.height < 2 {
         let fallback = if !state.msg.is_empty() {
             collapse_ws(&state.msg)
         } else if !state.app.is_empty() {
@@ -425,40 +426,44 @@ fn render_toast(
         return None;
     }
 
-    let rail_col = if close_hovered {
-        T::RED
-    } else if hovered {
-        T::CYAN
-    } else {
-        accent
-    };
-    let card_bg = if hovered {
-        T::blend(T::CYAN, 0.12)
-    } else {
-        T::surface_bg(&state.state, frame, false, false, false)
-    };
-    let (r1_left, r1_right) = build_row1_spans(
+    let (r0_left, r0_right) = build_header_spans(
         state,
-        Row1Spec {
-            total_w: area.width as usize,
-            accent,
-            ring_col: rail_col,
-            icon_col,
-            icon: &icon,
-            countdown_frac,
-            close_hovered,
-            card_bg,
-        },
+        area.width as usize,
+        accent,
+        icon_col,
+        &icon,
+        close_hovered,
     );
-    let r2_left = build_row2_spans(state, (area.width as usize).saturating_sub(3), card_bg);
+    let right_w = T::spans_width(&r0_right).min(area.width as usize) as u16;
+    let left_max = area.width.saturating_sub(right_w);
+    T::render_spans(buf, area.x, area.y, left_max, r0_left, None);
+    if right_w > 0 {
+        T::render_spans(buf, area.right() - right_w, area.y, right_w, r0_right, None);
+    }
 
-    T::draw_glass_toast_card(
-        buf,
-        area,
-        rail_col,
-        card_bg,
-        vec![(r1_left, r1_right), (r2_left, Vec::new())],
-    )
+    let indent = if area.width >= 24 { 3u16 } else { 0u16 };
+    let body_w = area.width.saturating_sub(indent);
+    let r1_spans = build_body_spans(state, body_w as usize);
+    T::render_spans(buf, area.x + indent, area.y + 1, body_w, r1_spans, None);
+
+    if area.height >= 3 {
+        let bar_col = if close_hovered {
+            T::RED
+        } else if hovered {
+            T::CYAN
+        } else {
+            accent
+        };
+        let bar_spans = T::slim_progress_bar_spans(
+            countdown_frac.unwrap_or(0.0),
+            area.width as usize,
+            bar_col,
+            None,
+        );
+        T::render_spans(buf, area.x, area.y + 2, area.width, bar_spans, None);
+    }
+
+    Some(Rect::new(area.right() - 3, area.y, 3, 1))
 }
 
 pub fn run() -> io::Result<()> {
@@ -472,6 +477,7 @@ pub fn run() -> io::Result<()> {
         if ctrl.dirty {
             let now = Instant::now();
             let countdown = ctrl.remaining_frac(now);
+            host.set_default_bg(toast_card_bg(&ctrl.state.state, ctrl.hovered))?;
             host.draw_frame(|f| {
                 let area = f.area();
                 ctrl.close_hit = render_toast(
@@ -491,7 +497,7 @@ pub fn run() -> io::Result<()> {
         let now = Instant::now();
         if ctrl.is_animating(now) {
             if next_anim.is_none() {
-                next_anim = Some(now + ANIM_INTERVAL);
+                next_anim = Some(now + ctrl.anim_interval());
             }
         } else {
             next_anim = None;
@@ -506,7 +512,7 @@ pub fn run() -> io::Result<()> {
             ctrl.advance_anim();
             ctrl.dirty = true;
             if ctrl.is_animating(wake) {
-                next_anim = Some(wake + ANIM_INTERVAL);
+                next_anim = Some(wake + ctrl.anim_interval());
             } else {
                 next_anim = None;
             }
@@ -552,108 +558,109 @@ mod tests {
     }
 
     #[test]
-    fn renders_style_a_glass_rim_card_with_circular_close_ring_and_clean_bot_cap() {
-        let area = Rect::new(0, 0, 48, 4);
+    fn renders_option_b_native_border_card_with_aligned_body_and_slim_capsule_footer() {
+        let area = Rect::new(0, 0, 46, 3);
         let mut buf = Buffer::empty(area);
         let msg = sample_toast("blocked");
         let close_hit = render_toast(&mut buf, area, &msg, false, false, 6, Some(0.5));
-        assert_eq!(close_hit, Some(Rect::new(45, 1, 3, 1)));
+        assert_eq!(close_hit, Some(Rect::new(43, 0, 3, 1)));
 
         let r0 = row_text(&buf, 0);
         let r1 = row_text(&buf, 1);
         let r2 = row_text(&buf, 2);
-        let r3 = row_text(&buf, 3);
 
+        // Row 0: no left rail, sonar + icon + app + session + +2 pill + flush right × on Color::Reset.
         assert!(
-            r0.starts_with(T::VG_CAP_TL) && r0.ends_with(T::VG_CAP_TR),
-            "row0 cap: {r0:?}"
+            r0.starts_with(T::sonar_char("blocked", 6)),
+            "row0 missing leading sonar: {r0:?}"
         );
+        assert!(r0.contains("claude"), "row0 missing app: {r0:?}");
+        assert!(r0.contains("vps:dev"), "row0 missing session: {r0:?}");
+        assert!(r0.contains("+2"), "row0 missing +2 badge: {r0:?}");
+        assert_eq!(buf[(45, 0)].symbol(), "×");
+        assert_eq!(buf[(45, 0)].fg, T::OV1);
         assert_eq!(buf[(0, 0)].bg, Color::Reset);
-
-        assert!(r1.starts_with(T::VG_RAIL_TOP), "row1 rail: {r1:?}");
-        assert_eq!(buf[(0, 1)].fg, T::YELLOW);
-        assert!(
-            r1.contains(T::sonar_char("blocked", 6)),
-            "row1 missing sonar: {r1:?}"
-        );
-        assert!(r1.contains("claude"), "row1 missing app: {r1:?}");
-        assert!(r1.contains("vps:dev"), "row1 missing session: {r1:?}");
-        assert!(r1.contains("+2"), "row1 missing +2 badge: {r1:?}");
-        assert_eq!(
-            buf[(45, 1)].symbol(),
-            T::close_ring_char(0.5).to_string(),
-            "row1 top-right should render 50% circular countdown close ring"
-        );
-        assert_eq!(buf[(45, 1)].fg, T::YELLOW);
 
         let vps_col = (0..area.width)
             .find(|&x| {
-                buf[(x, 1)].symbol() == "v"
+                buf[(x, 0)].symbol() == "v"
                     && x + 2 < area.width
-                    && buf[(x + 1, 1)].symbol() == "p"
-                    && buf[(x + 2, 1)].symbol() == "s"
+                    && buf[(x + 1, 0)].symbol() == "p"
+                    && buf[(x + 2, 0)].symbol() == "s"
             })
             .expect("vps host cell");
-        assert_eq!(buf[(vps_col, 1)].fg, T::MAUVE);
+        assert_eq!(buf[(vps_col, 0)].fg, T::MAUVE);
 
-        assert!(r2.starts_with(T::VG_RAIL_BOT), "row2 rail: {r2:?}");
-        assert!(r2.contains("permission"), "row2 missing kind: {r2:?}");
-        assert!(r2.contains("Run cargo"), "row2 missing msg: {r2:?}");
-
-        let idle_bg = T::surface_bg("blocked", 6, false, false, false);
+        // Row 1: aligned under col 3 (indented past 3-cell status icon slot) on Color::Reset.
         assert!(
-            r3.starts_with(T::VG_CAP_BL) && r3.ends_with(T::VG_CAP_BR),
-            "row3 plain bottom cap: {r3:?}"
+            r1.starts_with("   "),
+            "row1 should align under col 3: {r1:?}"
         );
-        for x in 1..area.width - 1 {
-            assert_eq!(
-                buf[(x, 3)].symbol(),
-                T::VG_CAP_BOT.to_string(),
-                "row3 col {x} must be clean VG_CAP_BOT without bottom underline"
-            );
-            assert_eq!(buf[(x, 3)].fg, idle_bg);
-        }
+        assert!(r1.contains("permission"), "row1 missing kind: {r1:?}");
+        assert!(r1.contains("Run cargo"), "row1 missing msg: {r1:?}");
+        assert_eq!(buf[(3, 1)].bg, Color::Reset);
 
-        assert_eq!(buf[(1, 1)].bg, idle_bg);
-        let kind_col = (0..area.width)
-            .find(|&x| buf[(x, 2)].symbol() == "p")
-            .expect("permission kind cell");
-        assert_eq!(buf[(kind_col, 2)].bg, idle_bg);
+        // Row 2: full-width slim inset capsule bar (50% filled) on Color::Reset.
+        assert!(
+            r2.starts_with(T::VG_SLIM_PROG_L_FULL) && r2.ends_with(T::VG_SLIM_PROG_R_EMPTY),
+            "row2 slim capsule bar: {r2:?}"
+        );
+        assert_eq!(buf[(0, 2)].fg, T::YELLOW);
+        assert_eq!(buf[(0, 2)].bg, Color::Reset);
+        assert_eq!(
+            buf[(1, 2)].symbol(),
+            char::from_u32(T::VG_SLIM_PROG_MID_BASE + 8)
+                .unwrap()
+                .to_string(),
+            "left half of 50% slim bar should be full"
+        );
+        assert_eq!(
+            buf[(area.width - 2, 2)].symbol(),
+            char::from_u32(T::VG_SLIM_PROG_MID_BASE)
+                .unwrap()
+                .to_string(),
+            "right half of 50% slim bar should be empty track"
+        );
 
-        // Hover highlights rail + circular countdown ring in Hub CYAN with calm cyan card tint; close-hover turns RED.
+        // Hover highlights slim bar in CYAN; close-hover highlights both × and slim bar in RED.
         let mut hover_buf = Buffer::empty(area);
         render_toast(&mut hover_buf, area, &msg, true, false, 6, Some(0.5));
-        assert_eq!(hover_buf[(0, 1)].fg, T::CYAN);
-        assert_eq!(hover_buf[(45, 1)].fg, T::CYAN);
-        assert_eq!(hover_buf[(1, 1)].bg, T::blend(T::CYAN, 0.12));
+        assert_eq!(hover_buf[(0, 2)].fg, T::CYAN);
+        assert_eq!(hover_buf[(45, 0)].fg, T::OV1);
 
         let mut close_buf = Buffer::empty(area);
         render_toast(&mut close_buf, area, &msg, true, true, 6, Some(0.5));
-        assert_eq!(close_buf[(0, 1)].fg, T::RED);
-        assert_eq!(close_buf[(45, 1)].fg, T::RED);
+        assert_eq!(close_buf[(0, 2)].fg, T::RED);
+        assert_eq!(close_buf[(45, 0)].fg, T::RED);
     }
 
     #[test]
     fn renders_error_and_done_colors_title_fallback_and_narrow_widths_without_panicking() {
-        let area = Rect::new(0, 0, 48, 4);
+        let area = Rect::new(0, 0, 46, 3);
         for (state, expected) in [("error", T::RED), ("done", T::GREEN)] {
             let mut buf = Buffer::empty(area);
             let mut msg = sample_toast(state);
             msg.kind.clear();
             msg.msg.clear();
             msg.extra_count = 0;
-            render_toast(&mut buf, area, &msg, false, false, 0, None);
-            assert_eq!(buf[(0, 1)].fg, expected);
-            let r2 = row_text(&buf, 2);
+            render_toast(&mut buf, area, &msg, false, false, 0, Some(1.0));
+            assert_eq!(buf[(0, 2)].fg, expected);
+            let r1 = row_text(&buf, 1);
             assert!(
-                r2.contains("Need approval"),
-                "fallback title missing: {r2:?}"
+                r1.contains("Need approval"),
+                "fallback title missing: {r1:?}"
             );
-            assert!(!row_text(&buf, 1).contains('+'));
+            assert!(!row_text(&buf, 0).contains('+'));
         }
 
+        // Verify calm card_bg tints stay distinct and grounded on TILE_BG.
+        assert_eq!(toast_card_bg("done", false), T::TILE_BG);
+        assert_ne!(toast_card_bg("done", true), T::TILE_BG);
+        assert_ne!(toast_card_bg("blocked", false), T::TILE_BG);
+        assert_ne!(toast_card_bg("error", false), T::TILE_BG);
+
         let msg = sample_toast("blocked");
-        for (w, h) in [(0, 0), (1, 1), (4, 2), (8, 3), (18, 3), (48, 4)] {
+        for (w, h) in [(0, 0), (1, 1), (4, 2), (8, 3), (18, 3), (24, 2), (46, 3)] {
             let small = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(small);
             render_toast(&mut buf, small, &msg, false, false, 0, Some(0.75));
@@ -667,25 +674,27 @@ mod tests {
         let mut ctrl = ToastController::new();
         assert!(!ctrl.is_animating(t0), "hidden toast must idle at 0 FPS");
 
-        // Urgent blocked toast defaults to 10.0s (10_000 ms).
+        // Urgent blocked toast defaults to 10.0s (10_000 ms) at 30 FPS sonar cadence.
         assert!(!ctrl.handle_event_at(
             TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast("blocked")))),
             t0,
         ));
         assert!(ctrl.dirty);
         assert!(ctrl.is_animating(t0));
+        assert_eq!(ctrl.anim_interval(), ANIM_INTERVAL);
         assert!((ctrl.remaining_frac(t0).unwrap() - 1.0).abs() < 1e-6);
         assert!((ctrl.remaining_frac(t0 + Duration::from_secs(5)).unwrap() - 0.5).abs() < 1e-6);
         assert!(!ctrl.is_animating(t0 + Duration::from_secs(10)));
 
-        // Done toast defaults to 6.0s (6_000 ms).
+        // Done toast defaults to 6.0s (6_000 ms) with CPU-friendly ~12.5 FPS bar cadence.
         assert!(!ctrl.handle_event_at(
             TermEvent::Boss(Box::new(BossMessage::Toast(sample_toast("done")))),
             t0,
         ));
+        assert_eq!(ctrl.anim_interval(), BAR_ANIM_INTERVAL);
         assert!((ctrl.remaining_frac(t0 + Duration::from_secs(3)).unwrap() - 0.5).abs() < 1e-6);
 
-        let area = Rect::new(0, 0, 48, 4);
+        let area = Rect::new(0, 0, 46, 3);
         let mut buf = Buffer::empty(area);
         ctrl.close_hit = render_toast(&mut buf, area, &ctrl.state, false, false, 0, Some(1.0));
         ctrl.dirty = false;
@@ -760,22 +769,22 @@ mod tests {
             }]
         );
 
-        // Left-clicking top-right `×` (x=46, y=1) dismisses instead of jumping.
-        assert!(!ctrl.handle_event_at(TermEvent::MouseMove { x: 46, y: 1 }, t_leave));
+        // Left-clicking top-right `×` (x=45, y=0) dismisses instead of jumping.
+        assert!(!ctrl.handle_event_at(TermEvent::MouseMove { x: 45, y: 0 }, t_leave));
         assert!(ctrl.close_hovered);
         let _ = ctrl.take_actions();
         assert!(!ctrl.handle_event_at(
             TermEvent::MouseClick {
-                x: 46,
-                y: 1,
+                x: 45,
+                y: 0,
                 btn: MouseBtn::Left,
             },
             t_leave,
         ));
         assert!(!ctrl.handle_event_at(
             TermEvent::MouseUp {
-                x: 46,
-                y: 1,
+                x: 45,
+                y: 0,
                 btn: MouseBtn::Left,
             },
             t_leave,

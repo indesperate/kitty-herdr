@@ -1,16 +1,16 @@
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
-// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, split maps, close-ring 0..=8, rails & attach/detach.
+// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
-// - U+1000AB..=U+1000BA (16 slots): Circular countdown close ring (`×`) steps 9..=24 (15° increments paired with 0..=8).
-// - U+1000BB..=U+1003FF (837 slots): free for future custom icon sets.
+// - U+1000AB..=U+1000AE (4 slots): Slim Inset Capsule Progress Bar rounded endcaps (L/R empty & full).
+// - U+1000AF..=U+1003FF (849 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
 //   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
-// - Circular & icon-like glyphs (spinner, sonar, donut, close-ring, split-map, attach/detach, ghost,
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, attach/detach, ghost,
 //   search, eye, Lucide & brand icons) use `vb=0,0,100,145;fit=contain` (0.690 aspect ratio ->
 //   `desired_cells = 2` for every monospace font with aspect 1.46..2.89), carried with a trailing
 //   ASCII space (matching Nerd Font 2-cell icons) so they render at full font cap-height instead of
@@ -69,25 +69,9 @@ pub const VG_SPLIT_3B: char = '\u{10004D}';
 pub const VG_SPLIT_4G: char = '\u{10004E}';
 pub const VG_SPLIT_MULTI: char = '\u{10004F}';
 
-// 9. 25-glyph (24 × 15°) Circular Countdown Close Ring around `×` (2-cell cap-height icons):
-//    steps 0..=8 occupy U+100050..=U+100058 and steps 9..=24 occupy U+1000AB..=U+1000BA so
-//    all existing U+100059..=U+1000AA icon & tab-cap codepoints remain stable.
-pub const VG_CLOSE_RING_LOW_BASE: u32 = 0x100050;
-pub const VG_CLOSE_RING_HIGH_BASE: u32 = 0x1000AB;
-pub const VG_CLOSE_RING_STEPS: usize = 24; // 0..=24 inclusive = 25 glyphs
-
-pub const fn close_ring_cp(step: usize) -> u32 {
-    let s = if step > VG_CLOSE_RING_STEPS {
-        VG_CLOSE_RING_STEPS
-    } else {
-        step
-    };
-    if s <= 8 {
-        VG_CLOSE_RING_LOW_BASE + s as u32
-    } else {
-        VG_CLOSE_RING_HIGH_BASE + (s - 9) as u32
-    }
-}
+// 9. Slim Inset Capsule Progress Bar for Floating Toast (13 slots: 0/8..=8/8 middle segments in
+//    U+100050..=U+100058 + rounded left/right endcaps in U+1000AB..=U+1000AE, 1-cell stretch).
+pub const VG_SLIM_PROG_MID_BASE: u32 = 0x100050; // 9 glyphs: 0/8..=8/8 (U+100050..=U+100058)
 
 // 10. Seamless multi-row glowing vertical rail segments for Peek & tall tiles (U+100059..=U+10005B).
 pub const VG_RAIL_TOP: char = '\u{100059}';
@@ -125,8 +109,14 @@ pub const ICON_SEARCH: &str = "\u{1000A9} ";
 pub const VG_EYE: char = '\u{1000AA}';
 pub const ICON_UNSEEN: &str = "\u{1000AA} ";
 
+// 15. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000AE, 1-cell stretch).
+pub const VG_SLIM_PROG_L_EMPTY: char = '\u{1000AB}';
+pub const VG_SLIM_PROG_L_FULL: char = '\u{1000AC}';
+pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000AD}';
+pub const VG_SLIM_PROG_R_FULL: char = '\u{1000AE}';
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = close_ring_cp(VG_CLOSE_RING_STEPS);
+pub const VG_LAST_REGISTERED_CP: u32 = VG_SLIM_PROG_R_FULL as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -203,10 +193,10 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 187-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000BA`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
+/// Build APC registration sequences for the full 175-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000AE`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
 /// program brand icons + 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs + Ghost/Search/Eye
-/// + 25-glyph circular countdown close ring around `×`), registered once per terminal session with `reply=0`.
+/// + 13-glyph slim inset capsule progress bar), registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
 
@@ -534,10 +524,26 @@ pub fn vg_ui_glyph_registrations() -> String {
         push_vg(&mut out, ch as u32, ICON_VB, "contain", &layers.join("|"));
     }
 
-    // 9. Circular Countdown Close Ring around `×` — low steps 0..=8 (U+100050..=U+100058, 2-cell cap-height icon).
-    for step in 0..=8usize {
-        let layers = close_ring_vg_layers(step);
-        push_vg(&mut out, close_ring_cp(step), ICON_VB, "contain", &layers);
+    // 9. Slim Inset Capsule Progress Bar middle segments 0/8..=8/8 (U+100050..=U+100058, 1-cell stretch).
+    // Positioned at y=200..264 (16% of cell height) for sleek toast footer separation below body text.
+    for e in 0..=8u32 {
+        let layers = if e == 0 {
+            "fill=nonzero,fg@0.18:M0 200 H100 V264 H0 Z".to_owned()
+        } else if e == 8 {
+            "fill=nonzero,fg:M0 200 H100 V264 H0 Z".to_owned()
+        } else {
+            let x = (e as f64) * 12.5;
+            format!(
+                "fill=nonzero,fg@0.18:M0 200 H100 V264 H0 Z|fill=nonzero,fg:M0 200 H{x:.1} V264 H0 Z"
+            )
+        };
+        push_vg(
+            &mut out,
+            VG_SLIM_PROG_MID_BASE + e,
+            STRETCH_VB,
+            "stretch",
+            &layers,
+        );
     }
 
     // 10. Seamless multi-row glowing vertical rail segments (U+100059..=U+10005B).
@@ -719,32 +725,42 @@ pub fn vg_ui_glyph_registrations() -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
     );
 
-    // 17. Circular Countdown Close Ring around `×` — high steps 9..=24 (U+1000AB..=U+1000BA, 2-cell cap-height icon).
-    for step in 9..=VG_CLOSE_RING_STEPS {
-        let layers = close_ring_vg_layers(step);
-        push_vg(&mut out, close_ring_cp(step), ICON_VB, "contain", &layers);
-    }
+    // 17. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000AE, 1-cell stretch).
+    // Semicircular caps flush to x=0 / x=100 (r_x=16, r_y=32 at y=200..264) align cleanly with text columns.
+    const SLIM_L_PATH: &str =
+        "M100 200 L16 200 C7.2 200 0 214.3 0 232 C0 249.7 7.2 264 16 264 L100 264 Z";
+    const SLIM_R_PATH: &str =
+        "M0 200 L84 200 C92.8 200 100 214.3 100 232 C100 249.7 92.8 264 84 264 L0 264 Z";
+    push_vg(
+        &mut out,
+        VG_SLIM_PROG_L_EMPTY as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg@0.18:{SLIM_L_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_SLIM_PROG_L_FULL as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{SLIM_L_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_SLIM_PROG_R_EMPTY as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg@0.18:{SLIM_R_PATH}"),
+    );
+    push_vg(
+        &mut out,
+        VG_SLIM_PROG_R_FULL as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{SLIM_R_PATH}"),
+    );
 
     out
-}
-
-fn close_ring_vg_layers(step: usize) -> String {
-    let clamped = step.min(VG_CLOSE_RING_STEPS);
-    let track = svg_circle(50.0, 72.5, 41.5);
-    const CROSS: &str = "M38.5 61.0 L61.5 84.0 M61.5 61.0 L38.5 84.0";
-    if clamped == 0 {
-        format!("stroke=8,fg@0.24:{track}|stroke=7.8/round/round,fg@0.82:{CROSS}")
-    } else if clamped == VG_CLOSE_RING_STEPS {
-        format!(
-            "stroke=8,fg@0.24:{track}|stroke=9.5,fg:{track}|stroke=7.8/round/round,fg@0.82:{CROSS}"
-        )
-    } else {
-        let sweep = (clamped as f64 / VG_CLOSE_RING_STEPS as f64) * 360.0;
-        let arc = svg_arc_cw(50.0, 72.5, 41.5, 0.0, sweep);
-        format!(
-            "stroke=8,fg@0.24:{track}|stroke=9.5/round/round,fg:{arc}|stroke=7.8/round/round,fg@0.82:{CROSS}"
-        )
-    }
 }
 
 fn spinner_vg_layers(idx: usize, use_orbital: bool) -> String {
@@ -807,21 +823,5 @@ mod tests {
         // Adjacent frames must animate (differ in opacity/radius).
         assert_ne!(spinner_vg_layers(0, false), spinner_vg_layers(4, false));
         assert_ne!(spinner_vg_layers(0, true), spinner_vg_layers(4, true));
-    }
-
-    #[test]
-    fn close_ring_codepoints_and_layers_span_25_smooth_steps() {
-        assert_eq!(close_ring_cp(0), 0x100050);
-        assert_eq!(close_ring_cp(8), 0x100058);
-        assert_eq!(close_ring_cp(9), 0x1000AB);
-        assert_eq!(close_ring_cp(24), 0x1000BA);
-        assert_eq!(close_ring_cp(99), 0x1000BA);
-        for step in 0..=VG_CLOSE_RING_STEPS {
-            let layers = close_ring_vg_layers(step);
-            assert!(!layers.contains(';'));
-            let parts: Vec<&str> = layers.split('|').collect();
-            assert_eq!(parts.len(), if step == 0 { 2 } else { 3 });
-        }
-        assert_ne!(close_ring_vg_layers(6), close_ring_vg_layers(18));
     }
 }

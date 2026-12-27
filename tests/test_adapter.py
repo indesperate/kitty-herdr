@@ -914,7 +914,12 @@ class BarSplitAndToastTests(unittest.TestCase):
         self.assertEqual(_tab_status(panes, 99), ("working", 1, None))
 
     def test_toast_payload_includes_duration_ms(self) -> None:
-        from herdr.toast import ToastController
+        from herdr.toast import (
+            _TOAST_BORDER_BLOCKED,
+            _TOAST_BORDER_DONE,
+            _TOAST_BORDER_HOVER,
+            ToastController,
+        )
 
         windows, hub = Mock(), Mock()
         tm = SimpleNamespace(os_window_id=1)
@@ -942,23 +947,31 @@ class BarSplitAndToastTests(unittest.TestCase):
             sent_blocked = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":10000', sent_blocked)
             self.assertIn(b'"extra_count":2', sent_blocked)
+            hub.set_toast_border_color.assert_called_with(
+                toast_win, _TOAST_BORDER_BLOCKED
+            )
 
             ctrl.on_attention({"addr": "t2", "state": "done", "unseen_count": 1})
             sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":6000', sent_done)
+            hub.set_toast_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
 
-            # Hovering pauses Python's auto-hide timer; leaving rearms with remaining_ms.
+            # Hovering pauses Python's auto-hide timer and tints border cyan; leaving restores state border and rearms.
             cancel_mock.reset_mock()
             sched_mock.reset_mock()
             ctrl.handle_osc(toast_win, {"action": "toast_hover", "hovered": True})
             cancel_mock.assert_called_once_with(1)
             self.assertIsNone(ctrl._hide_timer)
+            hub.set_toast_border_color.assert_called_with(
+                toast_win, _TOAST_BORDER_HOVER
+            )
 
             ctrl.handle_osc(
                 toast_win,
                 {"action": "toast_hover", "hovered": False, "remaining_ms": 2400},
             )
             self.assertEqual(sched_mock.call_args.args[0], 2.4)
+            hub.set_toast_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
 
     def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_meta(self) -> None:
         from herdr.bar.bridge import BarBridge

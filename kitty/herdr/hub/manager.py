@@ -49,7 +49,9 @@ _PEEK_FLOAT_SPEC = (
 )
 _BAR_DOCK_SPEC = "edge=top size=2 focusable=no"
 _TOAST_FLOAT_SPEC = (
-    f"size=48x4 anchor=bottom-right offset=-1,-1 focusable=no {_GLASS_FLOAT_CHROME}"
+    "size=46x3 anchor=bottom-right offset=-1,-1 focusable=no "
+    "opacity=0.95 border-style=solid border-width=1pt border-radius=10pt "
+    "border-color=#45475a shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
 _TRANSFER_FLOAT_WIDTH = 48
 _TRANSFER_FLOAT_MIN_WIDTH = 24
@@ -325,12 +327,27 @@ class HubWindowManager:
                 "--type=float-os-window",
                 f"--float-spec={_TOAST_FLOAT_SPEC}",
                 "--keep-focus",
-                "--spacing=padding=0",
+                "--color=background=#181825",
+                "--spacing=padding-top=7",
+                "--spacing=padding-bottom=4",
+                "--spacing=padding-h=10",
                 "--spacing=margin=0",
                 f"--var={USER_VAR_HC_TOAST}=1",
                 f"--cwd={HOME}",
             ],
             subcmd="toast",
+        )
+
+    def set_toast_border_color(self, toast_win: Any, color: int) -> bool:
+        if toast_win is None:
+            return False
+        tab, grp = self._synced_float_tab(toast_win)
+        if tab is None or grp is None or grp.floating is None:
+            return False
+        if grp.floating.border_color == color:
+            return False
+        return bool(
+            tab.set_float_spec(toast_win, grp.floating._replace(border_color=color))
         )
 
     def _hide_float_window(self, win: Any) -> bool:
