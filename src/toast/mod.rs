@@ -214,17 +214,33 @@ fn toast_accent(state: &str, frame: usize) -> (String, Color, Color) {
     (icon, color, icon_col)
 }
 
-fn build_row1_spans(
-    state: &ToastMessage,
+struct Row1Spec<'a> {
     total_w: usize,
     accent: Color,
+    ring_col: Color,
     icon_col: Color,
-    icon: &str,
+    icon: &'a str,
+    countdown_frac: Option<f64>,
     close_hovered: bool,
     card_bg: Color,
+}
+
+fn build_row1_spans(
+    state: &ToastMessage,
+    spec: Row1Spec<'_>,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let Row1Spec {
+        total_w,
+        accent,
+        ring_col,
+        icon_col,
+        icon,
+        countdown_frac,
+        close_hovered,
+        card_bg,
+    } = spec;
     let mut right = Vec::new();
-    if state.extra_count > 0 && total_w >= 22 {
+    if state.extra_count > 0 && total_w >= 23 {
         right.extend(T::badge_pill_spans(
             format!("+{}", state.extra_count),
             accent,
@@ -232,8 +248,9 @@ fn build_row1_spans(
             Some(card_bg),
             true,
         ));
+        right.push(T::span_styled(" ", None, Some(card_bg), false));
     }
-    T::push_card_close_glyph(&mut right, close_hovered, card_bg);
+    T::push_card_close_countdown(&mut right, countdown_frac, ring_col, close_hovered, card_bg);
     let right_w = T::spans_width(&right);
     let left_budget = total_w.saturating_sub(2 + right_w + 1);
     if left_budget == 0 {
@@ -422,15 +439,18 @@ fn render_toast(
     };
     let (r1_left, r1_right) = build_row1_spans(
         state,
-        area.width as usize,
-        accent,
-        icon_col,
-        &icon,
-        close_hovered,
-        card_bg,
+        Row1Spec {
+            total_w: area.width as usize,
+            accent,
+            ring_col: rail_col,
+            icon_col,
+            icon: &icon,
+            countdown_frac,
+            close_hovered,
+            card_bg,
+        },
     );
     let r2_left = build_row2_spans(state, (area.width as usize).saturating_sub(3), card_bg);
-    let countdown = countdown_frac.map(|f| (f, rail_col));
 
     T::draw_glass_toast_card(
         buf,
@@ -438,7 +458,6 @@ fn render_toast(
         rail_col,
         card_bg,
         vec![(r1_left, r1_right), (r2_left, Vec::new())],
-        countdown,
     )
 }
 
@@ -533,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_style_a_glass_rim_card_with_countdown_cap_and_hover_states() {
+    fn renders_style_a_glass_rim_card_with_circular_close_ring_and_clean_bot_cap() {
         let area = Rect::new(0, 0, 48, 4);
         let mut buf = Buffer::empty(area);
         let msg = sample_toast("blocked");
@@ -560,7 +579,12 @@ mod tests {
         assert!(r1.contains("claude"), "row1 missing app: {r1:?}");
         assert!(r1.contains("vps:dev"), "row1 missing session: {r1:?}");
         assert!(r1.contains("+2"), "row1 missing +2 badge: {r1:?}");
-        assert!(r1.contains('×'), "row1 missing close glyph: {r1:?}");
+        assert_eq!(
+            buf[(45, 1)].symbol(),
+            T::close_ring_char(0.5).to_string(),
+            "row1 top-right should render 50% circular countdown close ring"
+        );
+        assert_eq!(buf[(45, 1)].fg, T::YELLOW);
 
         let vps_col = (0..area.width)
             .find(|&x| {
@@ -576,40 +600,37 @@ mod tests {
         assert!(r2.contains("permission"), "row2 missing kind: {r2:?}");
         assert!(r2.contains("Run cargo"), "row2 missing msg: {r2:?}");
 
+        let idle_bg = T::surface_bg("blocked", 6, false, false, false);
         assert!(
             r3.starts_with(T::VG_CAP_BL) && r3.ends_with(T::VG_CAP_BR),
-            "row3 countdown cap: {r3:?}"
+            "row3 plain bottom cap: {r3:?}"
         );
-        assert_eq!(
-            buf[(1, 3)].symbol(),
-            char::from_u32(T::VG_TOAST_BAR_BASE + 8)
-                .unwrap()
-                .to_string(),
-            "left half of 50% countdown bar should be full"
-        );
-        assert_eq!(
-            buf[(area.width - 2, 3)].symbol(),
-            char::from_u32(T::VG_TOAST_BAR_BASE).unwrap().to_string(),
-            "right half of 50% countdown bar should be empty track"
-        );
+        for x in 1..area.width - 1 {
+            assert_eq!(
+                buf[(x, 3)].symbol(),
+                T::VG_CAP_BOT.to_string(),
+                "row3 col {x} must be clean VG_CAP_BOT without bottom underline"
+            );
+            assert_eq!(buf[(x, 3)].fg, idle_bg);
+        }
 
-        let idle_bg = T::surface_bg("blocked", 6, false, false, false);
         assert_eq!(buf[(1, 1)].bg, idle_bg);
         let kind_col = (0..area.width)
             .find(|&x| buf[(x, 2)].symbol() == "p")
             .expect("permission kind cell");
         assert_eq!(buf[(kind_col, 2)].bg, idle_bg);
 
-        // Hover highlights rail + countdown in Hub CYAN with calm cyan card tint; close-hover turns RED.
+        // Hover highlights rail + circular countdown ring in Hub CYAN with calm cyan card tint; close-hover turns RED.
         let mut hover_buf = Buffer::empty(area);
         render_toast(&mut hover_buf, area, &msg, true, false, 6, Some(0.5));
         assert_eq!(hover_buf[(0, 1)].fg, T::CYAN);
+        assert_eq!(hover_buf[(45, 1)].fg, T::CYAN);
         assert_eq!(hover_buf[(1, 1)].bg, T::blend(T::CYAN, 0.12));
 
         let mut close_buf = Buffer::empty(area);
         render_toast(&mut close_buf, area, &msg, true, true, 6, Some(0.5));
         assert_eq!(close_buf[(0, 1)].fg, T::RED);
-        assert_eq!(close_buf[(46, 1)].fg, T::RED);
+        assert_eq!(close_buf[(45, 1)].fg, T::RED);
     }
 
     #[test]

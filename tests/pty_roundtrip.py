@@ -493,14 +493,19 @@ def test_toast(bin_path: str) -> None:
         vg_cap_tl = "\U00100000".encode()
         vg_cap_bl = "\U00100002".encode()
         vg_cap_br = "\U00100003".encode()
+        vg_cap_bot = "\U00100005".encode()
         vg_rail_top = "\U00100059".encode()
-        vg_toast_full = "\U00100058".encode()
+        vg_close_ring_full = "\U001000ba".encode()
+        vg_close_ring_near_full = "\U001000b9".encode()
         initial = raw
         if vg_cap_br not in initial:
             initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
-        assert vg_cap_tl in initial and vg_cap_bl in initial and vg_cap_br in initial, (
-            f"toast glass-rim caps missing: {initial!r}"
-        )
+        assert (
+            vg_cap_tl in initial
+            and vg_cap_bl in initial
+            and vg_cap_bot in initial
+            and vg_cap_br in initial
+        ), f"toast glass-rim caps missing: {initial!r}"
 
         # Send Boss toast DCS via real encode_toast_dcs and verify Style A 4-row glass-rim card render.
         os.write(
@@ -520,14 +525,14 @@ def test_toast(bin_path: str) -> None:
             ),
         )
         rendered = read_until_bytes(fd, b"Run cargo test?", timeout=1.5)
-        if vg_toast_full not in rendered:
-            rendered += read_until_bytes(fd, vg_toast_full, timeout=1.0)
+        if vg_close_ring_full not in rendered and vg_close_ring_near_full not in rendered:
+            rendered += read_until_bytes(fd, vg_close_ring_full, timeout=1.0)
         assert vg_cap_tl in rendered and vg_rail_top in rendered, (
             f"toast Style A cap/rail missing: {rendered!r}"
         )
-        assert vg_toast_full in rendered, (
-            f"toast bottom-cap countdown bar missing: {rendered!r}"
-        )
+        assert (
+            vg_close_ring_full in rendered or vg_close_ring_near_full in rendered
+        ), f"toast circular countdown close ring missing: {rendered!r}"
         assert "\U00100074".encode() in rendered, (
             f"toast Claude full-color icon missing: {rendered!r}"
         )
@@ -549,7 +554,7 @@ def test_toast(bin_path: str) -> None:
             f"expected toast_hover pause action: {hover_acts!r}"
         )
 
-        # Left-click card body jumps; left-click top-right × (col 46 -> xpx 465, row 1 -> ypx 30) dismisses; right-click dismisses.
+        # Left-click card body jumps; left-click top-right × ring (col 46 -> xpx 465, row 1 -> ypx 30) dismisses; right-click dismisses.
         os.write(fd, b"\x1b[<0;100;30M\x1b[<0;100;30m")
         os.write(fd, b"\x1b[<0;465;30M\x1b[<0;465;30m")
         os.write(fd, b"\x1b[<2;100;30M\x1b[<2;100;30m")
@@ -592,7 +597,7 @@ def test_transfer(bin_path: str) -> None:
         vg_cap_tl = "\U00100000".encode()
         vg_cap_br = "\U00100003".encode()
         vg_rail_top = "\U00100059".encode()
-        vg_toast_full = "\U00100058".encode()
+        vg_close_ring_full = "\U001000ba".encode()
         initial = raw
         if vg_cap_br not in initial:
             initial += read_until_bytes(fd, vg_cap_br, timeout=1.0)
@@ -653,8 +658,8 @@ def test_transfer(bin_path: str) -> None:
         )
         done_out = read_until_bytes(fd, b"240M", timeout=1.5)
         assert b"100%" in done_out, f"done 100% label missing: {done_out!r}"
-        assert vg_toast_full not in done_out, (
-            f"unexpected toast countdown glyph on done transfer: {done_out!r}"
+        assert vg_close_ring_full not in done_out, (
+            f"unexpected toast countdown close ring on done transfer: {done_out!r}"
         )
 
         os.write(fd, b"\x1b[<0;120;50M\x1b[<0;120;50m")

@@ -124,7 +124,10 @@ fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000AA
+        VG_SPINNER_BASE..=0x100038
+            | 0x100048..=0x100058
+            | 0x10005C..=0x10005D
+            | 0x1000A8..=0x1000BA
     ) || crate::icons::is_vg_icon_cp(c)
 }
 
@@ -688,36 +691,16 @@ pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
     build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
 }
 
-/// Bottom rounded half-block cap with an integrated sub-cell countdown bar (`frac` in `0.0..=1.0`,
-/// rendered via `VG_CAP_BL` + `VG_TOAST_BAR_BASE..+8` + `VG_CAP_BR`).
-pub fn card_cap_bot_countdown(
-    width: usize,
-    card_bg: Color,
-    bar_col: Color,
-    frac: f64,
-) -> Vec<Span<'static>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    if width == 1 {
-        let e = if frac >= 0.5 { 8 } else { 0 };
-        let ch = char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_CAP_BOT);
-        return vec![span_fg(ch.to_string(), bar_col)];
-    }
-    let inner = width - 2;
-    let total_eighths = (inner * 8) as f64;
-    let filled = (frac.clamp(0.0, 1.0) * total_eighths).round() as usize;
-    let mut mid = String::with_capacity(inner * 4);
-    for i in 0..inner {
-        let cell_start = i * 8;
-        let e = filled.saturating_sub(cell_start).min(8) as u32;
-        mid.push(char::from_u32(VG_TOAST_BAR_BASE + e).unwrap_or(VG_CAP_BOT));
-    }
-    vec![
-        span_fg(VG_CAP_BL.to_string(), card_bg),
-        span_fg(mid, bar_col),
-        span_fg(VG_CAP_BR.to_string(), card_bg),
-    ]
+/// 25-glyph (`24 × 15°`) Circular Countdown Close Ring (`×` inside a draining radial ring).
+pub fn close_ring_char(frac: f64) -> char {
+    let clamped = frac.clamp(0.0, 1.0);
+    let step = (clamped * VG_CLOSE_RING_STEPS as f64).round() as usize;
+    char::from_u32(close_ring_cp(step)).unwrap_or('×')
+}
+
+/// 2-cell Circular Countdown Close Ring with trailing ASCII space for Kitty `desired_cells = 2` rendering.
+pub fn close_ring_glyph(frac: f64) -> String {
+    format!("{} ", close_ring_char(frac))
 }
 
 /// Append the shared top-right Style A card close (`×`) slot (`" × "`, `OV1` idle / bold `RED` hovered).
@@ -726,10 +709,28 @@ pub fn push_card_close_glyph(right: &mut Vec<Span<'static>>, hovered: bool, card
     right.push(span_styled(" × ", Some(fg), Some(card_bg), hovered));
 }
 
+/// Append the 3-cell top-right circular countdown close slot (`"<close_ring>  "`, 2-cell centered
+/// vector `×`-in-ring + 1-cell right margin) for auto-dismissing Style A cards (`Toast`).
+pub fn push_card_close_countdown(
+    right: &mut Vec<Span<'static>>,
+    frac: Option<f64>,
+    ring_col: Color,
+    hovered: bool,
+    card_bg: Color,
+) {
+    let fg = if hovered { RED } else { ring_col };
+    right.push(span_styled(
+        format!("{} ", close_ring_glyph(frac.unwrap_or(0.0))),
+        Some(fg),
+        Some(card_bg),
+        hovered,
+    ));
+}
+
 pub type ToastCardRow = (Vec<Span<'static>>, Vec<Span<'static>>);
 
 /// Draw a Style A rounded Glass-Rim Card (`VG_CAP_TOP` + `1..N` body rows with col-0 glowing
-/// `VG_RAIL_*` / `VG_GUTTER_BAR` accent rail + `VG_CAP_BOT` or `card_cap_bot_countdown`),
+/// `VG_RAIL_*` / `VG_GUTTER_BAR` accent rail + clean `VG_CAP_BOT`),
 /// returning the 3-cell clickable `×` `Rect` at the top-right of the first body row when `area.width >= 10`.
 pub fn draw_glass_toast_card(
     buf: &mut Buffer,
@@ -737,20 +738,14 @@ pub fn draw_glass_toast_card(
     rail_col: Color,
     card_bg: Color,
     rows: Vec<ToastCardRow>,
-    countdown: Option<(f64, Color)>,
 ) -> Option<Rect> {
     if area.width == 0 || area.height == 0 || rows.is_empty() {
         return None;
     }
     clear_rect(buf, area);
     let w = area.width as usize;
-    let has_top_cap = area.height as usize >= rows.len() + 2 && w >= 4;
-    let reserve_bot_cap = if has_top_cap {
-        true
-    } else {
-        countdown.is_some() && area.height >= 2 && w >= 4
-    };
-    let y0 = if has_top_cap {
+    let has_caps = area.height as usize >= rows.len() + 2 && w >= 4;
+    let y0 = if has_caps {
         render_spans(
             buf,
             area.x,
@@ -764,7 +759,7 @@ pub fn draw_glass_toast_card(
         area.y
     };
     let max_body_rows =
-        (area.bottom().saturating_sub(y0) as usize).saturating_sub(usize::from(reserve_bot_cap));
+        (area.bottom().saturating_sub(y0) as usize).saturating_sub(usize::from(has_caps));
     let total = rows.len().min(max_body_rows);
     for (idx, (left, right)) in rows.into_iter().take(total).enumerate() {
         let y = y0 + idx as u16;
@@ -786,14 +781,17 @@ pub fn draw_glass_toast_card(
             render_spans(buf, rx, y, right_w as u16, right, Some(card_bg));
         }
     }
-    if reserve_bot_cap {
+    if has_caps {
         let bot_y = y0 + total as u16;
         if bot_y < area.bottom() {
-            let bot_spans = match countdown {
-                Some((frac, bar_col)) => card_cap_bot_countdown(w, card_bg, bar_col, frac),
-                None => vec![card_cap_bot(w, card_bg)],
-            };
-            render_spans(buf, area.x, bot_y, area.width, bot_spans, None);
+            render_spans(
+                buf,
+                area.x,
+                bot_y,
+                area.width,
+                vec![card_cap_bot(w, card_bg)],
+                None,
+            );
         }
     }
     (total > 0 && area.width >= 10).then(|| Rect::new(area.right() - 3, y0, 3, 1))
@@ -1687,7 +1685,7 @@ mod tests {
         assert_eq!(chip[2].content.as_ref(), " ~/code");
         assert_eq!(chip.last().unwrap().content.as_ref(), VG_BTN_R.to_string());
 
-        // Verify all 170 registrations (U+100000..=U+1000A9) conform to fmt=vg framing.
+        // Verify all 187 registrations (U+100000..=U+1000BA) conform to fmt=vg framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
         assert_eq!(
@@ -1847,29 +1845,23 @@ mod tests {
         assert_eq!(s100[5], VG_PROG_R_FULL);
         assert!(s100[1..5].contains(&VG_PROG_SHIMMER));
 
-        // Style A Glass-Rim Card bottom-cap countdown segments.
-        let bot_full = card_cap_bot_countdown(6, TILE_BG, YELLOW, 1.0);
-        assert_eq!(bot_full[0].content.as_ref(), VG_CAP_BL.to_string());
-        assert_eq!(bot_full[0].style.fg, Some(TILE_BG));
-        assert_eq!(bot_full[2].content.as_ref(), VG_CAP_BR.to_string());
-        assert!(
-            bot_full[1]
-                .content
-                .chars()
-                .all(|c| c as u32 == VG_TOAST_BAR_BASE + 8)
-        );
+        // 25-glyph (24-step) Circular Countdown Close Ring around `×`.
+        assert_eq!(close_ring_char(-0.5) as u32, close_ring_cp(0));
+        assert_eq!(close_ring_char(0.0) as u32, close_ring_cp(0));
+        assert_eq!(close_ring_char(8.0 / 24.0) as u32, close_ring_cp(8));
+        assert_eq!(close_ring_char(9.0 / 24.0) as u32, close_ring_cp(9));
+        assert_eq!(close_ring_char(0.5) as u32, close_ring_cp(12));
+        assert_eq!(close_ring_char(1.0) as u32, close_ring_cp(24));
+        assert_eq!(close_ring_char(1.5) as u32, close_ring_cp(24));
+        assert!(is_vg_wide_icon(close_ring_char(0.0)));
+        assert!(is_vg_wide_icon(close_ring_char(1.0)));
+        assert_eq!(icon_gap(&close_ring_glyph(0.5)), " ");
 
-        let bot_half = card_cap_bot_countdown(6, TILE_BG, YELLOW, 0.5);
-        let bh: Vec<char> = bot_half[1].content.chars().collect();
-        assert_eq!(bh[0] as u32, VG_TOAST_BAR_BASE + 8);
-        assert_eq!(bh[1] as u32, VG_TOAST_BAR_BASE + 8);
-        assert_eq!(bh[2] as u32, VG_TOAST_BAR_BASE);
-        assert_eq!(bh[3] as u32, VG_TOAST_BAR_BASE);
-
-        // Style A 4-row glass toast card paints top cap, multi-row rail, right-aligned close, and countdown cap.
+        // Style A 4-row glass toast card paints top cap, multi-row rail, right-aligned circular countdown close, and clean plain bottom cap.
         let mut buf = Buffer::empty(Rect::new(0, 0, 14, 4));
         let mut r1_right = Vec::new();
-        push_card_close_glyph(&mut r1_right, false, TILE_BG);
+        push_card_close_countdown(&mut r1_right, Some(0.5), YELLOW, false, TILE_BG);
+        assert_eq!(spans_width(&r1_right), 3);
         let close_rect = draw_glass_toast_card(
             &mut buf,
             Rect::new(0, 0, 14, 4),
@@ -1885,19 +1877,19 @@ mod tests {
                     Vec::new(),
                 ),
             ],
-            Some((0.0, YELLOW)),
         );
         assert_eq!(close_rect, Some(Rect::new(11, 1, 3, 1)));
         assert_eq!(buf[(0, 0)].symbol(), VG_CAP_TL.to_string());
         assert_eq!(buf[(13, 0)].symbol(), VG_CAP_TR.to_string());
         assert_eq!(buf[(0, 1)].symbol(), VG_RAIL_TOP.to_string());
         assert_eq!(buf[(0, 2)].symbol(), VG_RAIL_BOT.to_string());
-        assert_eq!(buf[(12, 1)].symbol(), "×");
+        assert_eq!(buf[(11, 1)].symbol(), close_ring_char(0.5).to_string());
+        assert_eq!(buf[(11, 1)].fg, YELLOW);
+        assert_eq!(buf[(12, 1)].symbol(), " ");
+        assert_eq!(buf[(13, 1)].symbol(), " ");
         assert_eq!(buf[(0, 3)].symbol(), VG_CAP_BL.to_string());
-        assert_eq!(
-            buf[(1, 3)].symbol(),
-            char::from_u32(VG_TOAST_BAR_BASE).unwrap().to_string()
-        );
+        assert_eq!(buf[(1, 3)].symbol(), VG_CAP_BOT.to_string());
+        assert_eq!(buf[(1, 3)].fg, TILE_BG);
         assert_eq!(buf[(13, 3)].symbol(), VG_CAP_BR.to_string());
 
         // Unified 3-cell exclusive col-0 selection rail + unboxed shortcut-digit card_gutter invariants.

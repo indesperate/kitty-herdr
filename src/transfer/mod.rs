@@ -531,7 +531,6 @@ fn render_transfer(
         rail_col,
         card_bg,
         vec![(r1_left, r1_right), (r2_left, r2_right)],
-        None,
     )
 }
 
