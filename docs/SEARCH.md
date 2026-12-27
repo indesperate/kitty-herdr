@@ -34,7 +34,7 @@ Identical `66×26` single-column glass frame using Hub's 3-row rounded glass-rim
 - **Input card**: 3-row rounded `SURFACE0` filter card (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_CHECK`, unseen first).
 - **Hub rounded activity cards**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session name (`session` only; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned `%` + unseen eye icon (`ICON_UNSEEN`) + elapsed time.
-- **Empty state**: Centered rounded `✓ All quiet` card.
+- **Empty state**: Centered unboxed `✓ All quiet` text on the transparent glass backdrop (or `No activity matching "…"` when filtered).
 - **Bottom action bar**: Fixed 1-row bar displaying only `[ctrl+o peek]` when an item is selected.
 
 ## 3. Multi-Token Field-Scoped Fuzzy Matching

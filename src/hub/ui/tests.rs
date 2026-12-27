@@ -1918,7 +1918,7 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         "activity bar must ONLY show ctrl+o peek: {bar:?}"
     );
 
-    // Empty activity renders centered `All quiet` and hides `ctrl+o` button while keeping 1-row bar height.
+    // Empty activity renders centered unboxed `All quiet` (no rounded card caps/TILE_BG) and hides `ctrl+o`.
     ctrl.apply_snapshot(SnapshotMessage {
         snapshot: StatusSnapshot::default(),
         shown: true,
@@ -1931,6 +1931,37 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     assert!(
         empty_txt.contains("All quiet") && empty_txt.contains("quiet"),
         "empty activity must show All quiet:\n{empty_txt}"
+    );
+    let list_body = Rect::new(
+        layout_empty.hit_map.activity_box.x,
+        layout_empty.hit_map.activity_box.y + 3,
+        layout_empty.hit_map.activity_box.width,
+        layout_empty.hit_map.activity_box.height.saturating_sub(3),
+    );
+    let list_txt = buf_text(&buf_empty, list_body);
+    assert!(
+        !list_txt.contains(T::VG_CAP_TL) && !list_txt.contains(T::VG_CAP_BL),
+        "empty activity body must not wrap placeholder in a rounded card:\n{list_txt}"
+    );
+    for y in list_body.top()..list_body.bottom() {
+        for x in list_body.left()..list_body.right() {
+            assert_eq!(
+                buf_empty[(x, y)].bg,
+                Color::Reset,
+                "empty activity cell ({x}, {y}) must remain transparent Color::Reset"
+            );
+        }
+    }
+
+    // Filtered empty state shows `No activity matching "…"` without `All quiet`.
+    assert!(ctrl.handle_text("zzz", false));
+    let mut buf_filtered = Buffer::empty(area);
+    render_frame_at(&mut buf_filtered, area, &ctrl, now_ms, Instant::now());
+    let filtered_txt = buf_text(&buf_filtered, area);
+    assert!(
+        filtered_txt.contains("No activity matching \"zzz\"")
+            && !filtered_txt.contains("All quiet"),
+        "filtered empty activity must not render All quiet:\n{filtered_txt}"
     );
 }
 

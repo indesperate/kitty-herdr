@@ -276,42 +276,46 @@ pub(super) fn render_activity_pane(
     if list_h > 0 {
         if lines.is_empty() {
             let cy = list_y + (list_h as u16) / 3;
-            let title = vec![
-                T::span_styled(
-                    format!("{}{}", T::ICON_CHECK, T::icon_gap(T::ICON_CHECK)),
-                    Some(T::GREEN),
-                    Some(T::TILE_BG),
-                    true,
-                ),
-                T::span_styled("All quiet", Some(T::GREEN), Some(T::TILE_BG), true),
-            ];
-            let card_rect = Rect::new(body.x, cy, body.width, card_h as u16);
-            let inner_w = body.width.saturating_sub(2) as usize;
-            let pad1 = inner_w.saturating_sub(T::spans_width(&title)) / 2;
-            let mut l1 = vec![T::span_styled(
-                " ".repeat(pad1),
-                None,
-                Some(T::TILE_BG),
-                false,
-            )];
-            l1.extend(title);
-            draw_rounded_card(buf, card_rect, l1, Vec::new(), T::TILE_BG);
+            let trimmed = activity.input.value().trim();
+            if trimmed.is_empty() {
+                let title = vec![
+                    T::span_styled(
+                        format!("{}{}", T::ICON_CHECK, T::icon_gap(T::ICON_CHECK)),
+                        Some(T::GREEN),
+                        None,
+                        true,
+                    ),
+                    T::span_styled("All quiet", Some(T::GREEN), None, true),
+                ];
+                let pad1 = (body.width as usize).saturating_sub(T::spans_width(&title)) / 2;
+                let mut l1 = vec![Span::raw(" ".repeat(pad1))];
+                l1.extend(title);
+                T::render_spans(buf, body.x, cy, body.width, l1, None);
 
-            let sub_y = cy + card_h as u16;
-            if sub_y < body.bottom() {
-                let sub = if activity.input.value().trim().is_empty() {
-                    "No active agents or alerts.".to_owned()
-                } else {
-                    format!("No activity matching \"{}\"", activity.input.value().trim())
-                };
+                let sub_y = cy + 1;
+                if sub_y < body.bottom() {
+                    let sub = "No active agents or alerts.";
+                    let trunc = T::truncate(sub, body.width as usize);
+                    let pad2 = (body.width as usize).saturating_sub(T::display_width(&trunc)) / 2;
+                    T::render_spans(
+                        buf,
+                        body.x,
+                        sub_y,
+                        body.width,
+                        vec![Span::raw(" ".repeat(pad2)), T::span_fg(trunc, T::OV1)],
+                        None,
+                    );
+                }
+            } else {
+                let sub = format!("No activity matching \"{trimmed}\"");
                 let trunc = T::truncate(&sub, body.width as usize);
-                let pad2 = (body.width as usize).saturating_sub(T::display_width(&trunc)) / 2;
+                let pad = (body.width as usize).saturating_sub(T::display_width(&trunc)) / 2;
                 T::render_spans(
                     buf,
                     body.x,
-                    sub_y,
+                    cy,
                     body.width,
-                    vec![Span::raw(" ".repeat(pad2)), T::span_fg(trunc, T::OV1)],
+                    vec![Span::raw(" ".repeat(pad)), T::span_fg(trunc, T::OV1)],
                     None,
                 );
             }
