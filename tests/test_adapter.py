@@ -802,6 +802,244 @@ class PreviewTests(unittest.TestCase):
         frozen = object()
         self.assertIs(hub._mark_internal_popup(frozen), frozen)
 
+    def test_floats_have_zero_outer_halo_and_follow_background_opacity(self) -> None:
+        import importlib
+
+        from herdr.common import (
+            USER_VAR_HC_HUB,
+            USER_VAR_HC_PEEK,
+            USER_VAR_HC_REMOTE_FILE,
+            USER_VAR_HC_TOAST,
+            USER_VAR_HC_TRANSFER,
+            encode_bg_opacity_dcs,
+        )
+        from herdr.hub.manager import (
+            _FLOAT_SPEC,
+            _GLASS_FLOAT_CHROME,
+            _PALETTE_FLOAT_SPEC,
+            HubWindowManager,
+            _peek_float_spec,
+            _toast_float_spec,
+            compute_remote_file_float_spec,
+            compute_transfer_float_spec,
+            effective_bg_opacity,
+        )
+
+        # 1. Vector-framed TUI float specs use zero outer opacity, zero border radius, and no drop shadow.
+        self.assertIn("opacity=0", _GLASS_FLOAT_CHROME)
+        self.assertIn("border-radius=0", _GLASS_FLOAT_CHROME)
+        self.assertIn("shadow=none", _GLASS_FLOAT_CHROME)
+        win_stub = SimpleNamespace(
+            screen=SimpleNamespace(
+                columns=100, lines=30, cursor=SimpleNamespace(x=2, y=2)
+            )
+        )
+        for spec in (
+            _FLOAT_SPEC,
+            _PALETTE_FLOAT_SPEC,
+            compute_transfer_float_spec(win_stub),
+            compute_remote_file_float_spec(win_stub),
+        ):
+            self.assertIn("opacity=0", spec)
+            self.assertIn("border-radius=0", spec)
+            self.assertIn("shadow=none", spec)
+
+        # 2. Launch env, Toast spec, & Peek spec follow OS-window background_opacity (both 0.8 and 1.0)
+        #    with shadow=none, and runtime changes push encode_bg_opacity_dcs + update native float specs live.
+        os_opacity = {7: 0.8}
+        fake_fdt = SimpleNamespace(
+            background_opacity_of=lambda os_wid: os_opacity.get(int(os_wid)),
+            get_options=lambda: SimpleNamespace(background_opacity=1.0),
+        )
+
+        next_wid = 200
+        launched_args: list[list[str]] = []
+
+        def _parse_launch_args(args: list[str]) -> tuple[list[str], list[str]]:
+            launched_args.append(list(args))
+            return args, []
+
+        def _fake_launch(*_a: Any, **_kw: Any) -> Any:
+            nonlocal next_wid
+            next_wid += 1
+            args = _a[1]
+            uv: dict[str, str] = {}
+            for item in args:
+                if item.startswith("--var="):
+                    k, _, v = item[len("--var=") :].partition("=")
+                    uv[k] = v
+            return SimpleNamespace(
+                id=next_wid,
+                os_window_id=7,
+                destroyed=False,
+                user_vars=uv,
+                tabref=lambda: tab,
+                update_effective_padding=Mock(),
+            )
+
+        class FakeGroup(list):
+            def __init__(self, wins: list[Any], hidden: bool = False) -> None:
+                super().__init__(wins)
+                self.floating = SimpleNamespace(
+                    hidden=hidden,
+                    border_color=0x45475A,
+                    opacity=0.8,
+                    _replace=lambda **kw: SimpleNamespace(
+                        hidden=kw.get("hidden", hidden),
+                        border_color=kw.get("border_color", 0x45475A),
+                        opacity=kw.get("opacity", 0.8),
+                    ),
+                )
+
+        tab_floats: list[Any] = []
+        tab = SimpleNamespace(
+            relayout=Mock(),
+            set_float_spec=Mock(return_value=True),
+            set_float_hidden=Mock(),
+            windows=SimpleNamespace(
+                float_for_window_id=lambda wid: next(
+                    (
+                        g
+                        for g in (tm.os_window_floats + tab_floats)
+                        if any(w.id == wid for w in g)
+                    ),
+                    None,
+                ),
+                iter_all_floats=lambda: list(tab_floats),
+            ),
+        )
+        target_win = SimpleNamespace(
+            id=10,
+            os_window_id=7,
+            destroyed=False,
+            tabref=lambda: tab,
+            screen=win_stub.screen,
+        )
+        tm = SimpleNamespace(
+            os_window_id=7,
+            tabs=[tab],
+            active_tab=tab,
+            active_window=target_win,
+            os_window_docks=[],
+            os_window_floats=[],
+            sync_os_window_docks=Mock(),
+        )
+        needs_write = Mock(return_value=True)
+        boss = SimpleNamespace(
+            os_window_map={7: tm},
+            all_tab_managers=[tm],
+            focus_os_window=Mock(),
+            set_active_window=Mock(),
+            child_monitor=SimpleNamespace(needs_write=needs_write),
+        )
+        hub = HubWindowManager(boss)
+        fake_launch = SimpleNamespace(
+            parse_launch_args=Mock(side_effect=_parse_launch_args),
+            launch=Mock(side_effect=_fake_launch),
+        )
+        fake_types = SimpleNamespace(
+            parse_float_spec=lambda raw: SimpleNamespace(
+                raw=raw,
+                hidden=False,
+                _replace=lambda **kw: SimpleNamespace(raw=raw, **kw),
+            )
+        )
+        real_import = importlib.import_module
+
+        def _fake_import(name: str, package: str | None = None) -> Any:
+            if name == "kitty.launch":
+                return fake_launch
+            if name == "kitty.types":
+                return fake_types
+            return real_import(name, package)
+
+        with (
+            patch("herdr.hub.manager.kitty_fdt", return_value=fake_fdt),
+            patch("herdr.hub.manager.find_ui_binary", return_value="kitty-herdr"),
+            patch("herdr.hub.manager.find_hc_binary", return_value="hc"),
+            patch(
+                "herdr.hub.manager.importlib.import_module", side_effect=_fake_import
+            ),
+        ):
+            self.assertAlmostEqual(effective_bg_opacity(7), 0.8)
+            for native_spec in (_toast_float_spec(7), _peek_float_spec(7)):
+                self.assertIn("opacity=0.8 ", native_spec)
+                self.assertIn("shadow=none", native_spec)
+
+            toast_win = hub.ensure_toast_in_tm(tm)
+            hub_win, _ = hub.show_in_tm(tm, view="sessions")
+            transfer_win = hub.open_transfer_float_for_window(target_win, 1)
+            rf_win = hub.open_remote_file_float_for_window(target_win, 2)
+
+            toast_launch_args = launched_args[0]
+            self.assertIn("--spacing=margin=0", toast_launch_args)
+            self.assertTrue(
+                any(
+                    a.startswith("--float-spec=")
+                    and "opacity=0.8 " in a
+                    and "shadow=none" in a
+                    for a in toast_launch_args
+                )
+            )
+            for args in launched_args[1:]:
+                self.assertIn("--spacing=padding=0", args)
+                self.assertIn("--spacing=margin=0", args)
+                self.assertIn("--env=KITTY_HERDR_BG_OPACITY=0.8000", args)
+
+            self.assertIn(USER_VAR_HC_TOAST, toast_win.user_vars)
+            self.assertIn(USER_VAR_HC_HUB, hub_win.user_vars)
+            self.assertIn(USER_VAR_HC_TRANSFER, transfer_win.user_vars)
+            self.assertIn(USER_VAR_HC_REMOTE_FILE, rf_win.user_vars)
+
+            tm.os_window_floats = [FakeGroup([hub_win]), FakeGroup([toast_win])]
+            tab_floats.extend([FakeGroup([transfer_win]), FakeGroup([rf_win])])
+
+            # No redundant DCS push or set_float_spec when opacity is unchanged (0.8).
+            hub.sync_visible_floats_bg_opacity(tm)
+            needs_write.assert_not_called()
+            tab.set_float_spec.assert_not_called()
+
+            # Switch OS window 7 to non-transparent (1.0):
+            # - vector-framed TUI floats receive encode_bg_opacity_dcs(1.0)
+            # - native-chrome Toast updates FloatSpec.opacity to 1.0 (preserving border_color)
+            os_opacity[7] = 1.0
+            self.assertIn("opacity=1 ", _toast_float_spec(7))
+            self.assertIn("opacity=1 ", _peek_float_spec(7))
+            hub.sync_visible_floats_bg_opacity(tm)
+            expected_dcs = encode_bg_opacity_dcs(1.0)
+            written_wids = {c.args[0] for c in needs_write.call_args_list}
+            self.assertEqual(
+                written_wids,
+                {hub_win.id, transfer_win.id, rf_win.id},
+            )
+            for call in needs_write.call_args_list:
+                self.assertEqual(call.args[1], expected_dcs)
+            self.assertEqual(tab.set_float_spec.call_args.args[0], toast_win)
+            self.assertAlmostEqual(tab.set_float_spec.call_args.args[1].opacity, 1.0)
+            self.assertEqual(
+                tab.set_float_spec.call_args.args[1].border_color, 0x45475A
+            )
+
+            # Opening Peek at 1.0 sets opacity=1 on hub_win; changing back to 0.85 updates Peek & Toast specs live.
+            peek_win = hub.open_peek_in_tm(tm, "t1")
+            self.assertIn(USER_VAR_HC_PEEK, peek_win.user_vars)
+            self.assertIn("opacity=1 ", tab.set_float_spec.call_args.args[1].raw)
+            tm.os_window_floats[0].append(peek_win)
+            os_opacity[7] = 0.85
+            tab.set_float_spec.reset_mock()
+            hub.sync_visible_floats_bg_opacity(tm)
+            peek_spec_calls = [
+                c for c in tab.set_float_spec.call_args_list if c.args[0] is hub_win
+            ]
+            toast_spec_calls = [
+                c for c in tab.set_float_spec.call_args_list if c.args[0] is toast_win
+            ]
+            self.assertEqual(len(peek_spec_calls), 1)
+            self.assertIn("opacity=0.85 ", peek_spec_calls[0].args[1].raw)
+            self.assertEqual(len(toast_spec_calls), 1)
+            self.assertAlmostEqual(toast_spec_calls[0].args[1].opacity, 0.85)
+            hub_win.update_effective_padding.assert_called()
+
 
 def bar_window(wid: int, title: str, record: Any = None) -> Any:
     return SimpleNamespace(

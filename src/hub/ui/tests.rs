@@ -3,7 +3,7 @@ use super::*;
 use crate::protocol::{
     HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, SnapshotMessage, TabInfo,
 };
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
 use std::collections::HashMap;
 
 fn buf_text(buf: &Buffer, area: Rect) -> String {
@@ -1034,7 +1034,7 @@ fn toast_clips_inside_peek_box_without_bleed_and_osc_without_app_uses_pane_cmd()
     );
 
     // 2. With a long slide-in toast, toast stays strictly inside peek_inner, clears underlying bg
-    //    so pill endcaps sit on Color::Reset (no PEACH bleed), and Inspector suppresses CWD chip.
+    //    to T::FRAME_BG (no PEACH bleed and no 0%-alpha hole), and Inspector suppresses CWD chip.
     ctrl.set_toast(
         "created a very long session notification message that would otherwise cross panes",
         false,
@@ -1048,8 +1048,8 @@ fn toast_clips_inside_peek_box_without_bleed_and_osc_without_app_uses_pane_cmd()
         "toast leaked outside peek_inner ({peek_x0}..{}): {tr:?}",
         area.width - 1
     );
-    assert_eq!(buf_toast[(tr.x, tr.y)].bg, Color::Reset);
-    assert_eq!(buf_toast[(tr.right() - 1, tr.y)].bg, Color::Reset);
+    assert_eq!(buf_toast[(tr.x, tr.y)].bg, T::FRAME_BG);
+    assert_eq!(buf_toast[(tr.right() - 1, tr.y)].bg, T::FRAME_BG);
     assert_eq!(
         buf_toast[(peek_x0 - 1, tr.y)].symbol(),
         T::VG_FRAME_V.to_string(),
@@ -1947,8 +1947,8 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         for x in list_body.left()..list_body.right() {
             assert_eq!(
                 buf_empty[(x, y)].bg,
-                Color::Reset,
-                "empty activity cell ({x}, {y}) must remain transparent Color::Reset"
+                T::FRAME_BG,
+                "empty activity cell ({x}, {y}) must sit directly on T::FRAME_BG glass backdrop"
             );
         }
     }

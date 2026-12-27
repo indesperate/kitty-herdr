@@ -4,8 +4,9 @@
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
-// - U+1000AB..=U+1000AE (4 slots): Slim Inset Capsule Progress Bar rounded endcaps (L/R empty & full).
-// - U+1000AF..=U+1003FF (849 slots): free for future custom icon sets.
+// - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar 0/8..=8/8 rounded endcaps.
+// - U+1000BD..=U+1000CC (16 slots): Orientation-specific glass frame borders/shoulders + inner/opaque-overflow card caps.
+// - U+1000CD..=U+1003FF (819 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
@@ -122,16 +123,124 @@ pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000B4}';
 #[cfg(test)]
 pub const VG_SLIM_PROG_R_FULL: char = '\u{1000BC}';
 
+// 16. Orientation-specific glass frame borders + header legend shoulders (U+1000BD..=U+1000C0)
+//     and inner-frame / opaque-overflow card caps (U+1000C1..=U+1000CC, 1-cell stretch).
+pub const VG_FRAME_BOT: char = '\u{1000BD}';
+pub const VG_FRAME_VR: char = '\u{1000BE}';
+pub const VG_FRAME_HDR_L: char = '\u{1000BF}';
+pub const VG_FRAME_HDR_R: char = '\u{1000C0}';
+pub const VG_ICAP_TL: char = '\u{1000C1}';
+pub const VG_ICAP_TR: char = '\u{1000C2}';
+pub const VG_ICAP_TOP: char = '\u{1000C3}';
+pub const VG_ICAP_BL: char = '\u{1000C4}';
+pub const VG_ICAP_BR: char = '\u{1000C5}';
+pub const VG_ICAP_BOT: char = '\u{1000C6}';
+pub const VG_OCAP_TL: char = '\u{1000C7}';
+pub const VG_OCAP_TR: char = '\u{1000C8}';
+pub const VG_OCAP_TOP: char = '\u{1000C9}';
+pub const VG_OCAP_BL: char = '\u{1000CA}';
+pub const VG_OCAP_BR: char = '\u{1000CB}';
+pub const VG_OCAP_BOT: char = '\u{1000CC}';
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_SLIM_PROG_R_FULL as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_OCAP_BOT as u32;
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
+
+const STRETCH_VB: &str = "0,0,100,400";
+const ICON_VB: &str = "0,0,100,145";
+
+const CAP_TL_BODY: &str = "M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z";
+const CAP_TL_RIM: &str = "M0 360 C0 271.6 36.7 200 82 200 L100 200";
+const CAP_TL_EXT: &str = "M0 360 C0 271.6 36.7 200 82 200 L100 200 L100 0 L0 0 Z";
+
+const CAP_TR_BODY: &str = "M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z";
+const CAP_TR_RIM: &str = "M0 200 L18 200 C63.3 200 100 271.6 100 360";
+const CAP_TR_EXT: &str = "M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 0 L0 0 Z";
+
+const CAP_BL_BODY: &str = "M0 0 L100 0 L100 200 L82 200 C36.7 200 0 128.4 0 40 Z";
+const CAP_BL_SHAD: &str =
+    "M100 200 L82 200 C36.7 200 0 128.4 0 40 L0 130 C0 218.4 36.7 290 82 290 L100 290 Z";
+const CAP_BL_EXT: &str = "M100 200 L82 200 C36.7 200 0 128.4 0 40 L0 400 L100 400 Z";
+
+const CAP_BR_BODY: &str = "M0 0 L100 0 L100 40 C100 128.4 63.3 200 18 200 L0 200 Z";
+const CAP_BR_SHAD: &str =
+    "M100 40 C100 128.4 63.3 200 18 200 L0 200 L0 290 L18 290 C63.3 290 100 218.4 100 130 Z";
+const CAP_BR_EXT: &str = "M100 40 C100 128.4 63.3 200 18 200 L0 200 L0 400 L100 400 Z";
 
 fn push_vg(out: &mut String, cp: u32, vb: &str, fit: &str, layers: &str) {
     use std::fmt::Write as _;
     let _ = write!(
         out,
         "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={vb};fit={fit};{layers}\x1b\\"
+    );
+}
+
+fn push_cap_set(out: &mut String, cps: [char; 6], ext_fill: Option<&str>, body_fill: &str) {
+    let [tl, tr, top, bl, br, bot] = cps;
+    let ext = |path: &str| match ext_fill {
+        Some(col) => format!("fill=nonzero,{col}:{path}|"),
+        None => String::new(),
+    };
+    push_vg(
+        out,
+        tl as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,{body_fill}:{CAP_TL_BODY}|clip=1,nonzero:{CAP_TL_BODY}|stroke=32/butt/round,#cdd6f424:{CAP_TL_RIM}",
+            ext(CAP_TL_EXT)
+        ),
+    );
+    push_vg(
+        out,
+        tr as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,{body_fill}:{CAP_TR_BODY}|clip=1,nonzero:{CAP_TR_BODY}|stroke=32/butt/round,#cdd6f424:{CAP_TR_RIM}",
+            ext(CAP_TR_EXT)
+        ),
+    );
+    push_vg(
+        out,
+        top as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,{body_fill}:M0 200 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 200 H100 V216 H0 Z",
+            ext("M0 0 H100 V200 H0 Z")
+        ),
+    );
+    push_vg(
+        out,
+        bl as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):{CAP_BL_SHAD}|fill=nonzero,{body_fill}:{CAP_BL_BODY}",
+            ext(CAP_BL_EXT)
+        ),
+    );
+    push_vg(
+        out,
+        br as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):{CAP_BR_SHAD}|fill=nonzero,{body_fill}:{CAP_BR_BODY}",
+            ext(CAP_BR_EXT)
+        ),
+    );
+    push_vg(
+        out,
+        bot as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 200 H100 V290 H0 Z|fill=nonzero,{body_fill}:M0 0 H100 V200 H0 Z",
+            ext("M0 200 H100 V400 H0 Z")
+        ),
     );
 }
 
@@ -200,58 +309,99 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 175-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000AE`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
-/// program brand icons + 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs + Ghost/Search/Eye
-/// + 13-glyph slim inset capsule progress bar), registered once per terminal session with `reply=0`.
+/// Build APC registration sequences for the full 205-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000CC`) at opaque (`1.0`) non-float defaults (used by the Dock Bar,
+/// Native-Chrome Toast, and unit tests).
 pub fn vg_ui_glyph_registrations() -> String {
-    let mut out = String::with_capacity(96 * 1024);
+    vg_ui_glyph_registrations_for_opacity(1.0, false)
+}
+
+/// Build APC registration sequences for the `fmt=vg` glyph atlas calibrated to `opacity`
+/// (`0.0..=1.0`). When `float_frame_fill` is `true`, glass frame borders fill only their
+/// interior half with `BASE` (`#11111b`) at `opacity` so outer pixels stay `0%` open air.
+pub fn vg_ui_glyph_registrations_for_opacity(opacity: f64, float_frame_fill: bool) -> String {
+    let clamped = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let aa = (clamped * 255.0).round() as u8;
+    let alpha = aa as f64 / 255.0;
+    let fg_fill = if aa == 255 {
+        "fg".to_owned()
+    } else {
+        format!("fg@{alpha:.4}")
+    };
+    let base_hex = if aa == 255 {
+        "#11111b".to_owned()
+    } else {
+        format!("#11111b{aa:02x}")
+    };
+    let frame_ext = |path: &str| {
+        if float_frame_fill {
+            format!("fill=nonzero,{base_hex}:{path}|")
+        } else {
+            String::new()
+        }
+    };
+
+    let mut out = String::with_capacity(112 * 1024);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
-    const STRETCH_VB: &str = "0,0,100,400";
-    const ICON_VB: &str = "0,0,100,145";
-
+    // Note: U+100000..=U+100005 Order is TL, TR, BL, BR, TOP, BOT.
     push_vg(
         &mut out,
         VG_CAP_TL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|clip=1,nonzero:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 360 C0 271.6 36.7 200 82 200 L100 200",
+        &format!(
+            "fill=nonzero,{fg_fill}:{CAP_TL_BODY}|clip=1,nonzero:{CAP_TL_BODY}|stroke=32/butt/round,#cdd6f424:{CAP_TL_RIM}"
+        ),
     );
     push_vg(
         &mut out,
         VG_CAP_TR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|clip=1,nonzero:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 200 L18 200 C63.3 200 100 271.6 100 360",
+        &format!(
+            "fill=nonzero,{fg_fill}:{CAP_TR_BODY}|clip=1,nonzero:{CAP_TR_BODY}|stroke=32/butt/round,#cdd6f424:{CAP_TR_RIM}"
+        ),
     );
     push_vg(
         &mut out,
         VG_CAP_BL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 90 L100 90 L100 290 L82 290 C36.7 290 0 218.4 0 130 Z|fill=nonzero,fg:M0 0 L100 0 L100 200 L82 200 C36.7 200 0 128.4 0 40 Z",
+        &format!(
+            "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):{CAP_BL_SHAD}|fill=nonzero,{fg_fill}:{CAP_BL_BODY}"
+        ),
     );
     push_vg(
         &mut out,
         VG_CAP_BR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 90 L100 90 L100 130 C100 218.4 63.3 290 18 290 L0 290 Z|fill=nonzero,fg:M0 0 L100 0 L100 40 C100 128.4 63.3 200 18 200 L0 200 Z",
+        &format!(
+            "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):{CAP_BR_SHAD}|fill=nonzero,{fg_fill}:{CAP_BR_BODY}"
+        ),
     );
     push_vg(
         &mut out,
         VG_CAP_TOP as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 200 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 200 H100 V216 H0 Z",
+        &format!(
+            "fill=nonzero,{fg_fill}:M0 200 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 200 H100 V216 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_CAP_BOT as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 200 H100 V290 H0 Z|fill=nonzero,fg:M0 0 H100 V200 H0 Z",
+        &format!(
+            "fill=nonzero,lin(0 190 0 295 / 0 #0000004c / 1 #00000000):M0 200 H100 V290 H0 Z|fill=nonzero,{fg_fill}:M0 0 H100 V200 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
@@ -275,42 +425,60 @@ pub fn vg_ui_glyph_registrations() -> String {
         VG_FRAME_TL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M100 186 L76 186 C57.8 186 43 220 43 262 L43 400 L57 400 L57 262 C57 235.5 65.5 214 76 214 L100 214 Z",
+        &format!(
+            "{}fill=nonzero,fg:M100 186 L76 186 C57.8 186 43 220 43 262 L43 400 L57 400 L57 262 C57 235.5 65.5 214 76 214 L100 214 Z",
+            frame_ext("M57 400 L57 262 C57 235.5 65.5 214 76 214 L100 214 L100 400 Z")
+        ),
     );
     push_vg(
         &mut out,
         VG_FRAME_TR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 186 L24 186 C42.2 186 57 220 57 262 L57 400 L43 400 L43 262 C43 235.5 34.5 214 24 214 L0 214 Z",
+        &format!(
+            "{}fill=nonzero,fg:M0 186 L24 186 C42.2 186 57 220 57 262 L57 400 L43 400 L43 262 C43 235.5 34.5 214 24 214 L0 214 Z",
+            frame_ext("M43 400 L43 262 C43 235.5 34.5 214 24 214 L0 214 L0 400 Z")
+        ),
     );
     push_vg(
         &mut out,
         VG_FRAME_BL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
+        &format!(
+            "{}fill=nonzero,fg:M43 0 L43 138 C43 180 57.8 214 76 214 L100 214 L100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 Z",
+            frame_ext("M100 186 L76 186 C65.5 186 57 164.5 57 138 L57 0 L100 0 Z")
+        ),
     );
     push_vg(
         &mut out,
         VG_FRAME_BR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M57 0 L57 138 C57 180 42.2 214 24 214 L0 214 L0 186 L24 186 C34.5 186 43 164.5 43 138 L43 0 Z",
+        &format!(
+            "{}fill=nonzero,fg:M57 0 L57 138 C57 180 42.2 214 24 214 L0 214 L0 186 L24 186 C34.5 186 43 164.5 43 138 L43 0 Z",
+            frame_ext("M0 186 L24 186 C34.5 186 43 164.5 43 138 L43 0 L0 0 Z")
+        ),
     );
     push_vg(
         &mut out,
         VG_FRAME_H as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 186 H100 V214 H0 Z",
+        &format!(
+            "{}fill=nonzero,fg:M0 186 H100 V214 H0 Z",
+            frame_ext("M0 214 H100 V400 H0 Z")
+        ),
     );
     push_vg(
         &mut out,
         VG_FRAME_V as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M43 0 H57 V400 H43 Z",
+        &format!(
+            "{}fill=nonzero,fg:M43 0 H57 V400 H43 Z",
+            frame_ext("M57 0 H100 V400 H57 Z")
+        ),
     );
     push_vg(
         &mut out,
@@ -614,6 +782,11 @@ pub fn vg_ui_glyph_registrations() -> String {
     //     & bottom hairline rule (U+10009C..=U+1000A7).
     // 1-row rail spans y=72..328 (64% height) cleanly inside VG_BTN_L's rounded corner curve;
     // in 2-row attached tab mode, `render_attached_tab_bar` matches this sentinel to draw `VG_TAB_*_CYAN`.
+    let tab_fill = if float_frame_fill {
+        fg_fill.as_str()
+    } else {
+        "fg"
+    };
     push_vg(
         &mut out,
         VG_BTN_L_RAIL as u32,
@@ -628,21 +801,27 @@ pub fn vg_ui_glyph_registrations() -> String {
         VG_TAB_TL as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=1,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 384 C0 304.5 34.0 240 76 240 L100 240",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=1,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|stroke=32/butt/round,#cdd6f424:M0 384 C0 304.5 34.0 240 76 240 L100 240"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TOP as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 240 H100 V256 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 H100 V400 H0 Z|fill=nonzero,#cdd6f424:M0 240 H100 V256 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TR as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=1,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 240 L24 240 C66.0 240 100 304.5 100 384",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=1,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 240 L24 240 C66.0 240 100 304.5 100 384"
+        ),
     );
     // Focused/dragged tab top caps carry a clipped (clip=2) ~2px glowing CYAN top accent bar + soft downward wash.
     push_vg(
@@ -650,21 +829,27 @@ pub fn vg_ui_glyph_registrations() -> String {
         VG_TAB_TL_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TOP_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TR_CYAN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z"
+        ),
     );
     // 1px bottom hairline divider for open Top Bar gaps on Row 1 (y=382..400).
     push_vg(
@@ -680,21 +865,27 @@ pub fn vg_ui_glyph_registrations() -> String {
         VG_TAB_TL_GREEN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TOP_GREEN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z"
+        ),
     );
     push_vg(
         &mut out,
         VG_TAB_TR_GREEN as u32,
         STRETCH_VB,
         "stretch",
-        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+        &format!(
+            "fill=nonzero,{tab_fill}:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z"
+        ),
     );
     // 1-row left endcap with calm GREEN vertical rail for inactive `done` tabs (and 2-row sentinel for `VG_TAB_*_GREEN`).
     push_vg(
@@ -783,6 +974,77 @@ pub fn vg_ui_glyph_registrations() -> String {
             &layers,
         );
     }
+
+    // 18. Orientation-specific glass frame bottom/right borders + top-border legend shoulders (U+1000BD..=U+1000C0).
+    push_vg(
+        &mut out,
+        VG_FRAME_BOT as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,fg:M0 186 H100 V214 H0 Z",
+            frame_ext("M0 0 H100 V186 H0 Z")
+        ),
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_VR as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,fg:M43 0 H57 V400 H43 Z",
+            frame_ext("M0 0 H43 V400 H0 Z")
+        ),
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_HDR_L as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,fg:M0 186 H14 V214 H0 Z",
+            frame_ext("M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 214 L0 214 L0 400 L100 400 Z")
+        ),
+    );
+    push_vg(
+        &mut out,
+        VG_FRAME_HDR_R as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!(
+            "{}fill=nonzero,fg:M86 186 H100 V214 H86 Z",
+            frame_ext("M0 0 L24 0 C58.2 0 86 50.1 86 112 L86 214 L100 214 L100 400 L0 400 Z")
+        ),
+    );
+
+    // 19. Disjoint inner-frame card caps (`VG_ICAP_*`, U+1000C1..=U+1000C6) and opaque-overflow
+    //     fallback card caps (`VG_OCAP_*`, U+1000C7..=U+1000CC) to eliminate double-blending inside glass frames.
+    push_cap_set(
+        &mut out,
+        [
+            VG_ICAP_TL,
+            VG_ICAP_TR,
+            VG_ICAP_TOP,
+            VG_ICAP_BL,
+            VG_ICAP_BR,
+            VG_ICAP_BOT,
+        ],
+        Some(base_hex.as_str()),
+        &fg_fill,
+    );
+    push_cap_set(
+        &mut out,
+        [
+            VG_OCAP_TL,
+            VG_OCAP_TR,
+            VG_OCAP_TOP,
+            VG_OCAP_BL,
+            VG_OCAP_BR,
+            VG_OCAP_BOT,
+        ],
+        float_frame_fill.then_some(base_hex.as_str()),
+        "fg",
+    );
 
     out
 }

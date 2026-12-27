@@ -314,6 +314,7 @@ class HerdrEngine:
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
+        self.hub.sync_visible_floats_bg_opacity(self.windows.window_tm(window))
         if self.hub.is_remote_file_window(window):
             self._remote_file.on_remote_file_focus_change(window, focused)
             return
@@ -367,6 +368,7 @@ class HerdrEngine:
         tm = data.get("tab_manager") or self.windows.window_tm(window)
         if tm is not None:
             self.hub.ensure_bar_in_tm(tm)
+            self.hub.sync_visible_floats_bg_opacity(tm)
             self._bar_bridge.schedule_push(tm)
         if self.windows.tm_session_key(tm) is not None:
             self._hub_bridge.sync_kitty_state()
@@ -432,8 +434,16 @@ class HerdrEngine:
             self._transfers.handle_transfer_osc(window, payload)
         else:
             self._hub_bridge.handle_hub_osc(window, payload)
+        if payload.get("action") in (
+            "ready",
+            "toast_ready",
+            "transfer_ready",
+            "remote_file_ready",
+        ):
+            self.hub.sync_window_bg_opacity(window)
 
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
+        self.hub.forget_window_bg_opacity(int(window.id))
         if self.hub.is_bar_window(window):
             self._bar_bridge.discard_ready_wid(int(window.id))
             self.hub.note_bar_closed(int(window.os_window_id))

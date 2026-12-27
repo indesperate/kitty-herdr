@@ -27,6 +27,7 @@ from _bin import find_test_binary
 from herdr.common import (
     decode_hub_osc_value,
     encode_bar_state_dcs,
+    encode_bg_opacity_dcs,
     encode_hub_hidden_dcs,
     encode_hub_preview_dcs,
     encode_hub_reply_dcs,
@@ -94,16 +95,26 @@ def read_osc_actions(
 
 
 def spawn_in_pty(
-    argv: list[str], *, rows: int, cols: int, xpx: int, ypx: int
+    argv: list[str],
+    *,
+    rows: int,
+    cols: int,
+    xpx: int,
+    ypx: int,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen[bytes], int]:
     master, slave = pty.openpty()
     set_winsize(slave, rows, cols, xpx, ypx)
+    env = None
+    if extra_env:
+        env = {**os.environ, **extra_env}
     proc = subprocess.Popen(
         argv,
         stdin=slave,
         stdout=slave,
         stderr=slave,
         close_fds=True,
+        env=env,
     )
     os.close(slave)
     return proc, master
@@ -764,6 +775,99 @@ def test_remote_file(bin_path: str) -> None:
             proc.wait(timeout=2.0)
 
 
+def test_float_opacity_sync(bin_path: str) -> None:
+    proc, fd = spawn_in_pty(
+        [bin_path, "hub", "--view", "sessions"],
+        rows=24,
+        cols=100,
+        xpx=1000,
+        ypx=480,
+        extra_env={"KITTY_HERDR_BG_OPACITY": "0.8000"},
+    )
+    try:
+        raw, acts = read_osc_actions(fd, wait_count=1)
+        assert acts == [{"action": "ready"}], f"unexpected hub ready: {acts!r}"
+        assert b"fg@0.8000" in raw and b"#11111bcc" in raw, (
+            "expected opacity-calibrated fmt=vg atlas on 0.8000 float launch"
+        )
+
+        snap = {
+            "entries": [
+                {
+                    "key": "session:dev",
+                    "section": "session",
+                    "state": "open",
+                    "title": "dev",
+                    "session": "dev",
+                    "window_id": 1,
+                    "hc_id": "t1",
+                }
+            ],
+            "session_panes": {
+                "dev": [
+                    {
+                        "key": "pane:t1",
+                        "section": "pane",
+                        "state": "open",
+                        "title": "zsh",
+                        "session": "dev",
+                        "cwd": "/tmp",
+                        "window_id": 1,
+                        "hc_id": "t1",
+                    }
+                ]
+            },
+            "session_tabs": {"dev": [{"panes": ["t1"], "active_hc_id": "t1"}]},
+            "machines": [["", "connected"]],
+            "error": "",
+        }
+        os.write(
+            fd,
+            encode_hub_snapshot_dcs(
+                json.dumps(snap), shown=True, view="sessions", current_session="dev"
+            ),
+        )
+        rendered = read_until_bytes(
+            fd, b"transparent_background_color1=#11111b@0.8000", timeout=2.0
+        )
+        assert b"\x1b]21;transparent_background_color1=#11111b@0.8000" in rendered, (
+            f"expected OSC 21 transparent_background_color1 at 0.8000: {rendered!r}"
+        )
+        vg_icap_tl = "\U001000c1".encode()
+        if vg_icap_tl not in rendered:
+            rendered += read_until_bytes(fd, vg_icap_tl, timeout=1.0)
+        assert vg_icap_tl in rendered, (
+            "expected inner-frame card caps rewritten to VG_ICAP_TL at 0.8000"
+        )
+
+        # Switch Kitty background_opacity dynamically to 1.0 (non-transparent):
+        # Hub clears OSC 21 transparent_background_color slots and re-renders opaque VG_CAP_TL.
+        os.write(fd, encode_bg_opacity_dcs(1.0))
+        opaque_out = read_until_bytes(
+            fd, b"\x1b]21;transparent_background_color1;", timeout=2.0
+        )
+        assert b"\x1b_25a1;c;reply=0\x1b\\" in opaque_out, (
+            "expected glyph atlas clear + opaque re-registration on BgOpacity(1.0)"
+        )
+        assert b"transparent_background_color1=#" not in opaque_out, (
+            f"expected OSC 21 slots cleared on BgOpacity(1.0): {opaque_out!r}"
+        )
+        assert "\U00100000".encode() in opaque_out, (
+            "expected opaque VG_CAP_TL after switching to BgOpacity(1.0)"
+        )
+
+        os.write(fd, b"q")
+        _, acts = read_osc_actions(fd, wait_count=2)
+        assert {"action": "back"} in acts, f"unexpected back action: {acts!r}"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=2.0) == 0
+    finally:
+        os.close(fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+
 def main() -> None:
     bin_path = str(find_test_binary(REPO))
     print(f"Testing native binary: {bin_path}")
@@ -777,6 +881,8 @@ def main() -> None:
     print("  transfer PTY roundtrip (transfer_ready + progress + cancel + done + dismiss): OK")
     test_remote_file(bin_path)
     print("  remote-file PTY roundtrip (ready + file Open + folder Save prompt): OK")
+    test_float_opacity_sync(bin_path)
+    print("  float opacity sync PTY roundtrip (0.80 OSC 21 + VG_ICAP -> live 1.0 opaque): OK")
 
 
 if __name__ == "__main__":

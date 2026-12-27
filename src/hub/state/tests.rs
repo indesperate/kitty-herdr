@@ -1075,7 +1075,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(ctrl.handle_char('['));
     assert_eq!(ctrl.active_machine, "");
 
-    // 2. Prompt opens as a floating centered modal preserving Reset backdrop; outside click cancels.
+    // 2. Prompt opens as a floating centered modal preserving Reset outer air + FRAME_BG interior; outside click cancels.
     assert!(ctrl.handle_char('a'));
     assert!(matches!(ctrl.mode, Mode::Prompt(_)));
     let area = Rect::new(0, 0, 120, 26);
@@ -1085,7 +1085,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(modal.x > 10 && modal.y > 4);
     assert_eq!(buf[(0, 0)].bg, Color::Reset);
     assert_eq!(buf[(modal.x, modal.y)].bg, Color::Reset);
-    assert_eq!(buf[(modal.x + 1, modal.y + 1)].bg, Color::Reset);
+    assert_eq!(buf[(modal.x + 1, modal.y + 1)].bg, crate::theme::FRAME_BG);
     let cur = layout.cursor_xy.expect("prompt cursor");
     assert!(cur.0 > modal.x && cur.0 < modal.right() && cur.1 > modal.y && cur.1 < modal.bottom());
     assert_eq!(buf[(cur.0, cur.1)].bg, crate::theme::SURFACE0);
@@ -1105,14 +1105,17 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));
 
-    // 3. Confirm opens as a floating centered modal on Color::Reset; outside click cancels.
+    // 3. Confirm opens as a floating centered modal with Reset corners + FRAME_BG interior; outside click cancels.
     assert!(ctrl.handle_char('x'));
     assert!(matches!(ctrl.mode, Mode::ConfirmRm(_)));
     let mut cf_buf = Buffer::empty(area);
     let cf_layout = render_frame(&mut cf_buf, area, &ctrl);
     let cf_modal = cf_layout.hit_map.modal_rect.expect("confirm modal_rect");
     assert_eq!(cf_buf[(cf_modal.x, cf_modal.y)].bg, Color::Reset);
-    assert_eq!(cf_buf[(cf_modal.x + 2, cf_modal.y + 2)].bg, Color::Reset);
+    assert_eq!(
+        cf_buf[(cf_modal.x + 2, cf_modal.y + 2)].bg,
+        crate::theme::FRAME_BG
+    );
     ctrl.commit_render(cf_layout);
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));
@@ -1130,7 +1133,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(tr.right() < area.width);
     assert_eq!(
         toast_buf[(area.width - 1, tr.y)].symbol(),
-        crate::theme::VG_FRAME_V.to_string()
+        crate::theme::VG_FRAME_VR.to_string()
     );
     ctrl.commit_render(t_layout);
     assert!(ctrl.handle_click(tr.x + 1, tr.y, false));

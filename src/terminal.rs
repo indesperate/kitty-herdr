@@ -599,6 +599,202 @@ impl Perform for InputPerformer {
     }
 }
 
+pub const ENV_BG_OPACITY: &str = "KITTY_HERDR_BG_OPACITY";
+const MAX_KITTY_TRANSPARENT_BGS: usize = 7;
+
+pub fn opacity_to_byte(opacity: f64) -> u8 {
+    if !opacity.is_finite() {
+        return 255;
+    }
+    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+pub fn parse_opacity_byte(raw: Option<&str>) -> u8 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 255;
+    };
+    s.parse::<f64>().map(opacity_to_byte).unwrap_or(255)
+}
+
+fn map_cap_to_inner(ch: char) -> Option<char> {
+    use crate::theme as T;
+    match ch {
+        T::VG_CAP_TL => Some(T::VG_ICAP_TL),
+        T::VG_CAP_TR => Some(T::VG_ICAP_TR),
+        T::VG_CAP_TOP => Some(T::VG_ICAP_TOP),
+        T::VG_CAP_BL => Some(T::VG_ICAP_BL),
+        T::VG_CAP_BR => Some(T::VG_ICAP_BR),
+        T::VG_CAP_BOT => Some(T::VG_ICAP_BOT),
+        _ => None,
+    }
+}
+
+fn map_cap_to_opaque(ch: char) -> Option<char> {
+    use crate::theme as T;
+    match ch {
+        T::VG_CAP_TL => Some(T::VG_OCAP_TL),
+        T::VG_CAP_TR => Some(T::VG_OCAP_TR),
+        T::VG_CAP_TOP => Some(T::VG_OCAP_TOP),
+        T::VG_CAP_BL => Some(T::VG_OCAP_BL),
+        T::VG_CAP_BR => Some(T::VG_OCAP_BR),
+        T::VG_CAP_BOT => Some(T::VG_OCAP_BOT),
+        _ => None,
+    }
+}
+
+/// Extract up to 7 active float surface colors (`FRAME_BG` + card/tab body fills) for Kitty
+/// `OSC 21` `transparent_background_color1..7` and rewrite `VG_CAP_*` cells inside glass frames
+/// to disjoint `VG_ICAP_*` (or `VG_OCAP_*` on 8th+ overflow) so caps never double-blend over `FRAME_BG`.
+pub fn prepare_float_frame_surfaces(
+    buf: &mut ratatui::buffer::Buffer,
+    bg_opacity_byte: u8,
+) -> Vec<(u8, u8, u8, u8)> {
+    use crate::theme as T;
+    use ratatui::style::Color;
+    use std::collections::{HashMap, HashSet};
+
+    if bg_opacity_byte == 255 {
+        return Vec::new();
+    }
+
+    let Color::Rgb(fr, fg_c, fb) = T::FRAME_BG else {
+        return Vec::new();
+    };
+    let frame_rgb = (fr, fg_c, fb);
+
+    let mut bg_counts: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    let mut cap_counts: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    let mut has_frame = false;
+
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buf[(x, y)];
+            if let Color::Rgb(r, g, b) = cell.bg {
+                if (r, g, b) == frame_rgb {
+                    has_frame = true;
+                }
+                *bg_counts.entry((r, g, b)).or_insert(0) += 1;
+            }
+            if let Some(ch) = cell.symbol().chars().next() {
+                if ch == T::VG_FRAME_TL {
+                    has_frame = true;
+                } else if T::is_surface_cap_glyph(ch)
+                    && let Color::Rgb(r, g, b) = cell.fg
+                {
+                    *cap_counts.entry((r, g, b)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let mut candidates: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    for (rgb, cap_n) in cap_counts {
+        if rgb != frame_rgb {
+            let bg_n = bg_counts.get(&rgb).copied().unwrap_or(0);
+            candidates.insert(rgb, bg_n + cap_n);
+        }
+    }
+    for std_col in [T::TILE_BG, T::SURFACE0] {
+        if let Color::Rgb(r, g, b) = std_col
+            && let Some(&bg_n) = bg_counts.get(&(r, g, b))
+        {
+            candidates.entry((r, g, b)).or_insert(bg_n);
+        }
+    }
+    if candidates.is_empty() && !has_frame {
+        for (&rgb, &bg_n) in &bg_counts {
+            candidates.insert(rgb, bg_n);
+        }
+    }
+
+    let mut ranked: Vec<((u8, u8, u8), usize)> = candidates.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(u8, u8, u8)> = Vec::with_capacity(MAX_KITTY_TRANSPARENT_BGS);
+    if has_frame {
+        chosen.push(frame_rgb);
+    }
+    for (rgb, _) in ranked {
+        if chosen.len() >= MAX_KITTY_TRANSPARENT_BGS {
+            break;
+        }
+        chosen.push(rgb);
+    }
+
+    let chosen_set: HashSet<(u8, u8, u8)> = chosen.iter().copied().collect();
+    let mut sym_buf = [0u8; 4];
+
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            let Some(ch) = cell.symbol().chars().next() else {
+                continue;
+            };
+            if !matches!(ch, T::VG_CAP_TL..=T::VG_CAP_BOT) {
+                continue;
+            }
+            let Color::Rgb(r, g, b) = cell.fg else {
+                continue;
+            };
+            if chosen_set.contains(&(r, g, b)) {
+                if cell.bg == T::FRAME_BG
+                    && let Some(icap) = map_cap_to_inner(ch)
+                {
+                    cell.set_symbol(icap.encode_utf8(&mut sym_buf));
+                    cell.set_bg(Color::Reset);
+                }
+            } else if let Some(ocap) = map_cap_to_opaque(ch) {
+                cell.set_symbol(ocap.encode_utf8(&mut sym_buf));
+                if cell.bg == T::FRAME_BG {
+                    cell.set_bg(Color::Reset);
+                }
+            }
+        }
+    }
+
+    chosen
+        .into_iter()
+        .map(|(r, g, b)| (r, g, b, bg_opacity_byte))
+        .collect()
+}
+
+/// Format an `OSC 21` sequence updating Kitty's per-window `transparent_background_color1..7`
+/// slots from `prev` to `next` (clearing any trailing slots that were previously populated).
+pub fn format_osc21_transparent_bgs(
+    prev: &[(u8, u8, u8, u8)],
+    next: &[(u8, u8, u8, u8)],
+) -> String {
+    use std::fmt::Write as _;
+
+    let max_len = prev.len().max(next.len()).min(MAX_KITTY_TRANSPARENT_BGS);
+    if max_len == 0 || prev == next {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(max_len);
+    for idx in 0..max_len {
+        let slot = idx + 1;
+        match (prev.get(idx), next.get(idx)) {
+            (p, Some(&(r, g, b, aa))) if p != Some(&(r, g, b, aa)) => {
+                let alpha = aa as f64 / 255.0;
+                parts.push(format!(
+                    "transparent_background_color{slot}=#{r:02x}{g:02x}{b:02x}@{alpha:.4}"
+                ));
+            }
+            (Some(_), None) => {
+                parts.push(format!("transparent_background_color{slot}"));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(parts.len() * 48 + 8);
+    let _ = write!(out, "\x1b]21;{}\x1b\\", parts.join(";"));
+    out
+}
+
 /// Manages raw TTY lifecycle, Kitty mouse/keyboard/OSC modes, signals, and Ratatui terminal.
 pub struct TuiHost {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -610,10 +806,28 @@ pub struct TuiHost {
     kitty_keyboard: bool,
     pointer_pushed: bool,
     default_bg: Option<(u8, u8, u8)>,
+    is_float: bool,
+    bg_opacity_byte: u8,
+    atlas_dirty: bool,
+    active_tbc: Vec<(u8, u8, u8, u8)>,
 }
 
 impl TuiHost {
     pub fn enter(kitty_keyboard: bool) -> io::Result<Self> {
+        Self::enter_inner(kitty_keyboard, false)
+    }
+
+    pub fn enter_float(kitty_keyboard: bool) -> io::Result<Self> {
+        Self::enter_inner(kitty_keyboard, true)
+    }
+
+    fn enter_inner(kitty_keyboard: bool, is_float: bool) -> io::Result<Self> {
+        let bg_opacity_byte = if is_float {
+            parse_opacity_byte(std::env::var(ENV_BG_OPACITY).ok().as_deref())
+        } else {
+            255
+        };
+
         terminal::enable_raw_mode()?;
         let mut out = io::stdout();
         // Alternate screen, disable autowrap, hide cursor, bracketed paste, SGR pixel + full mouse.
@@ -622,7 +836,15 @@ impl TuiHost {
             // Disambiguate escape codes (1) + report alternate keys (4).
             out.write_all(b"\x1b[>5u")?;
         }
-        out.write_all(crate::theme::vg_ui_glyph_registrations().as_bytes())?;
+        let regs = if is_float {
+            crate::theme::vg_ui_glyph_registrations_for_opacity(
+                bg_opacity_byte as f64 / 255.0,
+                true,
+            )
+        } else {
+            crate::theme::vg_ui_glyph_registrations()
+        };
+        out.write_all(regs.as_bytes())?;
         out.flush()?;
 
         let backend = CrosstermBackend::new(out);
@@ -652,7 +874,26 @@ impl TuiHost {
             kitty_keyboard,
             pointer_pushed: false,
             default_bg: None,
+            is_float,
+            bg_opacity_byte,
+            atlas_dirty: false,
+            active_tbc: Vec::new(),
         })
+    }
+
+    /// Update the float surface opacity (`0.0..=1.0`), marking the vector glyph atlas dirty
+    /// for atomic re-registration on the next `draw_frame`. Returns `true` when changed.
+    pub fn set_bg_opacity(&mut self, opacity: f64) -> bool {
+        if !self.is_float {
+            return false;
+        }
+        let next = opacity_to_byte(opacity);
+        if next == self.bg_opacity_byte {
+            return false;
+        }
+        self.bg_opacity_byte = next;
+        self.atlas_dirty = true;
+        true
     }
 
     pub fn emit_action<T: Serialize>(&mut self, payload: &T) -> io::Result<()> {
@@ -694,14 +935,45 @@ impl TuiHost {
         F: FnOnce(&mut ratatui::Frame) -> Option<(u16, u16)>,
     {
         let mut has_cursor = false;
+        let mut desired_tbc: Option<Vec<(u8, u8, u8, u8)>> = None;
         self.terminal.backend_mut().write_all(b"\x1b[?2026h")?;
+        if self.is_float && self.atlas_dirty {
+            let alpha = self.bg_opacity_byte as f64 / 255.0;
+            let regs = crate::theme::vg_ui_glyph_registrations_for_opacity(alpha, true);
+            {
+                let backend = self.terminal.backend_mut();
+                backend.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes())?;
+                backend.write_all(regs.as_bytes())?;
+                backend.write_all(b"\x1b[2J")?;
+            }
+            self.terminal.swap_buffers();
+            self.terminal.current_buffer_mut().reset();
+            self.atlas_dirty = false;
+        }
+        let is_float = self.is_float;
+        let bg_opacity_byte = self.bg_opacity_byte;
         self.terminal.draw(|frame| {
             if let Some((cx, cy)) = f(frame) {
                 has_cursor = true;
                 frame.set_cursor_position((cx, cy));
             }
+            if is_float {
+                desired_tbc = Some(prepare_float_frame_surfaces(
+                    frame.buffer_mut(),
+                    bg_opacity_byte,
+                ));
+            }
         })?;
         let backend = self.terminal.backend_mut();
+        if let Some(next_tbc) = desired_tbc
+            && next_tbc != self.active_tbc
+        {
+            let osc = format_osc21_transparent_bgs(&self.active_tbc, &next_tbc);
+            if !osc.is_empty() {
+                backend.write_all(osc.as_bytes())?;
+            }
+            self.active_tbc = next_tbc;
+        }
         if has_cursor {
             backend.write_all(b"\x1b[5 q")?;
         }
@@ -782,6 +1054,16 @@ impl TuiHost {
             out.extend(self.input.drain_events());
         }
 
+        if self.is_float {
+            for ev in &out {
+                if let TermEvent::Boss(msg) = ev
+                    && let BossMessage::BgOpacity(bg) = **msg
+                {
+                    self.set_bg_opacity(bg.clamped_opacity());
+                }
+            }
+        }
+
         Ok(out)
     }
 }
@@ -789,6 +1071,10 @@ impl TuiHost {
 impl Drop for TuiHost {
     fn drop(&mut self) {
         let mut w = io::stdout().lock();
+        if !self.active_tbc.is_empty() {
+            let osc = format_osc21_transparent_bgs(&self.active_tbc, &[]);
+            let _ = w.write_all(osc.as_bytes());
+        }
         let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
         if self.default_bg.is_some() {
             let _ = w.write_all(b"\x1b]111\x1b\\");
@@ -1091,5 +1377,109 @@ mod tests {
                 btn: MouseBtn::Left
             }
         ));
+    }
+
+    #[test]
+    fn float_surface_opacity_osc21_and_inner_cap_rewrites() {
+        use crate::theme as T;
+        use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+
+        // 1. DCS BgOpacity parses and clamps cleanly.
+        let mut vt = VtInput::new(test_geom());
+        vt.feed(b"\x1bP@kitty-cmd{\"herdr\":\"bg_opacity\",\"opacity\":0.8}\x1b\\");
+        let events: Vec<_> = vt.drain_events().collect();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TermEvent::Boss(b) => match **b {
+                BossMessage::BgOpacity(m) => assert!((m.clamped_opacity() - 0.8).abs() < 1e-6),
+                ref other => panic!("expected BgOpacity, got {other:?}"),
+            },
+            other => panic!("expected Boss event, got {other:?}"),
+        }
+        assert_eq!(parse_opacity_byte(Some("0.8000")), 204);
+        assert_eq!(parse_opacity_byte(Some("1.0")), 255);
+        assert_eq!(parse_opacity_byte(None), 255);
+
+        // 2. Float glyph atlas at 0.8 + float_frame_fill=true embeds fg@0.8000 and #11111bcc without stray ';'.
+        let regs_08 = T::vg_ui_glyph_registrations_for_opacity(0.8, true);
+        assert!(regs_08.contains("fg@0.8000"));
+        assert!(regs_08.contains("#11111bcc"));
+        let msgs: Vec<&str> = regs_08.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert_eq!(
+            msgs.len(),
+            (T::VG_LAST_REGISTERED_CP - 0x100000 + 1) as usize
+        );
+        for msg in msgs {
+            let body = msg.strip_prefix("\x1b_25a1;r;").unwrap();
+            assert_eq!(body.split(';').count(), 6);
+        }
+
+        // 3. Standalone card (Transfer/RemoteFile on Color::Reset): keeps VG_CAP_* and programs 1 OSC 21 slot.
+        let mut toast_buf = Buffer::empty(Rect::new(0, 0, 14, 4));
+        T::draw_glass_toast_card(
+            &mut toast_buf,
+            Rect::new(0, 0, 14, 4),
+            T::BLUE,
+            T::TILE_BG,
+            vec![(
+                vec![T::span_styled(
+                    "bundle",
+                    Some(T::TEXT),
+                    Some(T::TILE_BG),
+                    true,
+                )],
+                Vec::new(),
+            )],
+        );
+        let tbc_standalone = prepare_float_frame_surfaces(&mut toast_buf, 204);
+        assert_eq!(tbc_standalone, vec![(0x18, 0x18, 0x25, 204)]);
+        assert_eq!(toast_buf[(0, 0)].symbol(), T::VG_CAP_TL.to_string());
+        assert_eq!(toast_buf[(0, 0)].bg, Color::Reset);
+
+        // 4. Inner cards inside draw_glass_frame: FRAME_BG takes slot 1, matched caps become VG_ICAP_*
+        //    with Color::Reset bg (zero double-blend), and an 8th overflow card cap becomes VG_OCAP_*.
+        let mut hub_buf = Buffer::empty(Rect::new(0, 0, 30, 30));
+        T::draw_glass_frame(
+            &mut hub_buf,
+            Rect::new(0, 0, 30, 30),
+            T::CYAN,
+            vec![T::span_fg("sessions", T::CYAN)],
+            Vec::new(),
+            None,
+        );
+        for idx in 0..7u8 {
+            let col = Color::Rgb(0x20 + idx * 10, 0x30, 0x40);
+            let mid_y = 2 + (idx as u16) * 3;
+            let w = if idx < 6 { 12 } else { 4 }; // idx=6 has fewest cells -> overflows 7 slots (1 frame + 6 cards)
+            T::draw_card_caps(&mut hub_buf, 2, mid_y, w, col);
+            T::render_spans(&mut hub_buf, 2, mid_y, w, Vec::new(), Some(col));
+        }
+
+        // At 1.0 opacity (255), no OSC 21 slots are used and VG_CAP_* stays untouched.
+        let mut opaque_buf = hub_buf.clone();
+        assert!(prepare_float_frame_surfaces(&mut opaque_buf, 255).is_empty());
+        assert_eq!(opaque_buf[(2, 1)].symbol(), T::VG_CAP_TL.to_string());
+
+        // At 0.8 opacity (204), 7 slots are chosen (FRAME_BG + 6 widest cards), inner caps -> VG_ICAP_*, overflow -> VG_OCAP_*.
+        let tbc_hub = prepare_float_frame_surfaces(&mut hub_buf, 204);
+        assert_eq!(tbc_hub.len(), 7);
+        assert_eq!(tbc_hub[0], (0x11, 0x11, 0x1b, 204));
+        assert_eq!(hub_buf[(2, 1)].symbol(), T::VG_ICAP_TL.to_string());
+        assert_eq!(hub_buf[(3, 1)].symbol(), T::VG_ICAP_TOP.to_string());
+        assert_eq!(hub_buf[(2, 3)].symbol(), T::VG_ICAP_BL.to_string());
+        assert_eq!(hub_buf[(2, 1)].bg, Color::Reset);
+        // 7th card (idx=6 at mid_y = 20, cap y = 19 & 21) overflowed -> VG_OCAP_*.
+        assert_eq!(hub_buf[(2, 19)].symbol(), T::VG_OCAP_TL.to_string());
+        assert_eq!(hub_buf[(2, 21)].symbol(), T::VG_OCAP_BL.to_string());
+        assert_eq!(hub_buf[(2, 19)].bg, Color::Reset);
+
+        // 5. OSC 21 formatter sets active slots and clears trailing slots when transitioning to opaque.
+        let osc_set = format_osc21_transparent_bgs(&[], &tbc_standalone);
+        assert_eq!(
+            osc_set,
+            "\x1b]21;transparent_background_color1=#181825@0.8000\x1b\\"
+        );
+        let osc_clear = format_osc21_transparent_bgs(&tbc_standalone, &[]);
+        assert_eq!(osc_clear, "\x1b]21;transparent_background_color1\x1b\\");
     }
 }

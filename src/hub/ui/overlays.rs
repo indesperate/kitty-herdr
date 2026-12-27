@@ -14,7 +14,17 @@ fn dim_buffer(buf: &mut Buffer, area: Rect) {
         for x in clipped.left()..clipped.right() {
             let cell = &mut buf[(x, y)];
             if cell.fg != Color::Reset {
-                cell.set_fg(T::mix_rgb(T::BASE, cell.fg, 0.34));
+                let t = if cell
+                    .symbol()
+                    .chars()
+                    .next()
+                    .is_some_and(T::is_surface_cap_glyph)
+                {
+                    0.38
+                } else {
+                    0.34
+                };
+                cell.set_fg(T::mix_rgb(T::BASE, cell.fg, t));
             }
             if cell.bg != Color::Reset {
                 cell.set_bg(T::mix_rgb(T::BASE, cell.bg, 0.38));
@@ -415,7 +425,11 @@ pub(super) fn render_toast(
     }
     let vis_w = (right_limit - draw_x).min(toast_w);
     let clear_x = draw_x.saturating_sub(1).max(peek_inner.x);
-    T::clear_rect(buf, Rect::new(clear_x, y, right_limit - clear_x, 1));
+    T::fill_rect(
+        buf,
+        Rect::new(clear_x, y, right_limit - clear_x, 1),
+        T::FRAME_BG,
+    );
     T::render_spans(buf, draw_x, y, vis_w, segs, None);
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }

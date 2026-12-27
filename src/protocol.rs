@@ -172,7 +172,28 @@ pub enum BossMessage {
     Toast(ToastMessage),
     Transfer(TransferMessage),
     RemoteFile(RemoteFileMessage),
+    BgOpacity(BgOpacityMessage),
     Hidden,
+}
+
+fn default_opacity() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct BgOpacityMessage {
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+}
+
+impl BgOpacityMessage {
+    pub fn clamped_opacity(self) -> f64 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

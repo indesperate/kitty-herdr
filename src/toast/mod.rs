@@ -119,6 +119,7 @@ impl ToastController {
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
+                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::MouseMove { x, y } => {

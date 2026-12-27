@@ -16,6 +16,7 @@ from ..common import (
     USER_VAR_HC_REMOTE_FILE,
     USER_VAR_HC_TOAST,
     USER_VAR_HC_TRANSFER,
+    encode_bg_opacity_dcs,
     find_hc_binary,
     find_ui_binary,
     kitty_fdt,
@@ -27,13 +28,16 @@ from ..common import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+_ENV_BG_OPACITY = "KITTY_HERDR_BG_OPACITY"
 _HUB_WIDTH_PCT = 80
 _HUB_HEIGHT_PCT = 65
 _PALETTE_WIDTH = 66
 _PALETTE_HEIGHT = 26
+# Zero outer frame/radius/shadow and `opacity=0` on Color::Reset open-air cells:
+# every TUI float paints its own precision rounded vector chrome and calibrates
+# interior surfaces via OSC 21 + fmt=vg to match Kitty's effective background_opacity.
 _GLASS_FLOAT_CHROME = (
-    "opacity=0.95 border-style=none border-radius=8pt "
-    "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
+    "opacity=0 border-style=none border-radius=0 shadow=none modal=no"
 )
 _FLOAT_SPEC = (
     f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center {_GLASS_FLOAT_CHROME}"
@@ -41,18 +45,49 @@ _FLOAT_SPEC = (
 _PALETTE_FLOAT_SPEC = (
     f"size={_PALETTE_WIDTH}x{_PALETTE_HEIGHT} anchor=center {_GLASS_FLOAT_CHROME}"
 )
-_PEEK_FLOAT_SPEC = (
-    f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center "
-    "opacity=0.95 border-style=solid border-width=1pt border-radius=8pt "
-    "border-color=#585b70 border-active-color=#94e2d5 "
-    "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
-)
+
+
+def effective_bg_opacity(os_wid: int | None = None) -> float:
+    """Return Kitty's effective background_opacity (0.0..=1.0) for `os_wid`."""
+    with suppress(ImportError, RuntimeError):
+        fdt = kitty_fdt()
+        if os_wid is not None and int(os_wid) > 0:
+            with suppress(AttributeError, RuntimeError, TypeError, ValueError):
+                val = fdt.background_opacity_of(int(os_wid))
+                if isinstance(val, int | float) and not isinstance(val, bool):
+                    return max(0.0, min(1.0, float(val)))
+        with suppress(AttributeError, RuntimeError, TypeError, ValueError):
+            opts = fdt.get_options()
+            val = getattr(opts, "background_opacity", None)
+            if isinstance(val, int | float) and not isinstance(val, bool):
+                return max(0.0, min(1.0, float(val)))
+    return 1.0
+
+
+def _peek_float_spec(os_wid: int | None = None) -> str:
+    opacity = f"{effective_bg_opacity(os_wid):.4g}"
+    return (
+        f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center "
+        f"opacity={opacity} border-style=solid border-width=1pt border-radius=8pt "
+        "border-color=#585b70 border-active-color=#94e2d5 "
+        "shadow=none modal=no"
+    )
+
+
+_PEEK_FLOAT_SPEC = _peek_float_spec()
 _BAR_DOCK_SPEC = "edge=top size=2 focusable=no"
-_TOAST_FLOAT_SPEC = (
-    "size=46x3 anchor=bottom-right offset=-1,-1 focusable=no "
-    "opacity=0.95 border-style=solid border-width=1pt border-radius=10pt "
-    "border-color=#45475a shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
-)
+
+
+def _toast_float_spec(os_wid: int | None = None) -> str:
+    opacity = f"{effective_bg_opacity(os_wid):.4g}"
+    return (
+        "size=46x3 anchor=bottom-right offset=-1,-1 focusable=no "
+        f"opacity={opacity} border-style=solid border-width=1pt border-radius=10pt "
+        "border-color=#45475a shadow=none modal=no"
+    )
+
+
+_TOAST_FLOAT_SPEC = _toast_float_spec()
 _TRANSFER_FLOAT_WIDTH = 48
 _TRANSFER_FLOAT_MIN_WIDTH = 24
 _TRANSFER_FLOAT_HEIGHT = 4
@@ -143,6 +178,82 @@ class HubWindowManager:
         self._os_window_views: dict[int, str] = {}
         self._launching_bar_os_wids: set[int] = set()
         self._launching_toast_os_wids: set[int] = set()
+        self._pushed_bg_opacity: dict[int, float] = {}
+
+    def forget_window_bg_opacity(self, wid: int) -> None:
+        self._pushed_bg_opacity.pop(int(wid), None)
+
+    def _note_initial_bg_opacity(self, win: Any, opacity: float) -> None:
+        raw_wid = getattr(win, "id", None)
+        if isinstance(raw_wid, int) and raw_wid > 0:
+            self._pushed_bg_opacity[raw_wid] = round(float(opacity), 4)
+
+    def sync_window_bg_opacity(self, win: Any) -> bool:
+        if win is None or getattr(win, "destroyed", False):
+            return False
+        os_wid = int(getattr(win, "os_window_id", 0) or 0) or None
+        opacity = round(effective_bg_opacity(os_wid), 4)
+        raw_wid = getattr(win, "id", None)
+        if not isinstance(raw_wid, int) or raw_wid <= 0:
+            return False
+        if self.is_peek_window(win):
+            tm = self.boss.os_window_map.get(os_wid) if os_wid is not None else None
+            hub_win = self.find_float_in_tm(tm) if tm is not None else None
+            if hub_win is not None and self._pushed_bg_opacity.get(raw_wid) != opacity:
+                self._set_hub_float_spec(hub_win, _peek_float_spec(os_wid))
+                self._pushed_bg_opacity[raw_wid] = opacity
+                return True
+            return False
+        if self.is_toast_window(win):
+            if self._pushed_bg_opacity.get(raw_wid) == opacity:
+                return False
+            tab, grp = self._synced_float_tab(win)
+            if tab is None or grp is None or grp.floating is None:
+                return False
+            if bool(
+                tab.set_float_spec(win, grp.floating._replace(opacity=opacity))
+            ):
+                self._pushed_bg_opacity[raw_wid] = opacity
+                return True
+            return False
+        if not (
+            self.is_hub_window(win)
+            or self.is_transfer_window(win)
+            or self.is_remote_file_window(win)
+        ):
+            return False
+        if self._pushed_bg_opacity.get(raw_wid) == opacity:
+            return False
+        cm = getattr(self.boss, "child_monitor", None)
+        needs_write = getattr(cm, "needs_write", None)
+        if not callable(needs_write):
+            return False
+        if bool(needs_write(raw_wid, encode_bg_opacity_dcs(opacity))):
+            self._pushed_bg_opacity[raw_wid] = opacity
+            return True
+        return False
+
+    def sync_visible_floats_bg_opacity(self, tm: Any = None) -> None:
+        tms = (
+            [tm]
+            if tm is not None
+            else list(getattr(self.boss, "all_tab_managers", ()))
+        )
+        for cur_tm in tms:
+            if cur_tm is None:
+                continue
+            for grp in list(getattr(cur_tm, "os_window_floats", ())):
+                if self._group_is_visible(grp):
+                    for win in grp:
+                        self.sync_window_bg_opacity(win)
+            active_tab = getattr(cur_tm, "active_tab", None)
+            windows = getattr(active_tab, "windows", None)
+            iter_floats = getattr(windows, "iter_all_floats", None)
+            if callable(iter_floats):
+                for grp in list(iter_floats()):
+                    if self._group_is_visible(grp):
+                        for win in grp:
+                            self.sync_window_bg_opacity(win)
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -319,13 +430,16 @@ class HubWindowManager:
         return win
 
     def ensure_toast_in_tm(self, tm: Any) -> Any:
-        return self._ensure_chrome_window(
+        os_wid = int(tm.os_window_id) if tm is not None else None
+        opacity = effective_bg_opacity(os_wid)
+        existing = self.find_toast_in_tm(tm) if tm is not None else None
+        win = self._ensure_chrome_window(
             tm,
             finder=self.find_toast_in_tm,
             launching_set=self._launching_toast_os_wids,
             launch_args=[
                 "--type=float-os-window",
-                f"--float-spec={_TOAST_FLOAT_SPEC}",
+                f"--float-spec={_toast_float_spec(os_wid)}",
                 "--keep-focus",
                 "--color=background=#181825",
                 "--spacing=padding-top=7",
@@ -337,6 +451,9 @@ class HubWindowManager:
             ],
             subcmd="toast",
         )
+        if existing is None and win is not None:
+            self._note_initial_bg_opacity(win, opacity)
+        return win
 
     def set_toast_border_color(self, toast_win: Any, color: int) -> bool:
         if toast_win is None:
@@ -383,6 +500,7 @@ class HubWindowManager:
                 self.boss.set_active_window(
                     prev_active.id, switch_os_window_if_needed=False
                 )
+        self.sync_window_bg_opacity(toast_win)
         return toast_win
 
     def hide_toast_in_os_window(self, os_wid: int) -> bool:
@@ -414,12 +532,15 @@ class HubWindowManager:
         tab = target_window.tabref()
         if tab is None:
             return None
+        os_wid = int(getattr(target_window, "os_window_id", 0) or 0) or None
+        opacity = effective_bg_opacity(os_wid)
         launch_args = [
             "--type=float-window",
             f"--next-to=id:{int(target_window.id)}",
             f"--float-spec={spec}",
             "--spacing=padding=0",
             "--spacing=margin=0",
+            f"--env={_ENV_BG_OPACITY}={opacity:.4f}",
             f"--var={user_var}={int(req_id)}",
             f"--cwd={HOME}",
         ]
@@ -437,6 +558,8 @@ class HubWindowManager:
                 force_target_tab=True,
                 use_launch_wrapper=False,
             )
+            if win is not None:
+                self._note_initial_bg_opacity(win, opacity)
             return self._mark_internal_popup(win)
         except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
             log_kitty_error(f"herdr {subcmd} float launch failed: {exc}")
@@ -498,6 +621,8 @@ class HubWindowManager:
             hidden=bool(grp.floating.hidden)
         )
         tab.set_float_spec(hub_win, spec)
+        with suppress(AttributeError):
+            hub_win.update_effective_padding()
 
     def restore_hub_float_spec(self, os_wid: int) -> None:
         tm = self.boss.os_window_map.get(os_wid)
@@ -516,8 +641,9 @@ class HubWindowManager:
         if tab is None:
             return None
         os_wid = int(tm.os_window_id)
+        opacity = effective_bg_opacity(os_wid)
         launch_mod = importlib.import_module("kitty.launch")
-        self._set_hub_float_spec(hub_win, _PEEK_FLOAT_SPEC)
+        self._set_hub_float_spec(hub_win, _peek_float_spec(os_wid))
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=overlay",
@@ -535,6 +661,7 @@ class HubWindowManager:
             overlay_target=hub_win,
         )
         if win is not None:
+            self._note_initial_bg_opacity(win, opacity)
             self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
             return win
@@ -638,6 +765,7 @@ class HubWindowManager:
             self._set_hub_float_spec(hub_win, target_spec)
             if tab is not None and grp is not None and grp.floating is not None:
                 tab.set_float_hidden(hub_win, False)
+            self.sync_window_bg_opacity(hub_win)
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
             self.boss.focus_os_window(os_wid)
             return hub_win, (not was_visible or prev_view != target_view)
@@ -645,12 +773,16 @@ class HubWindowManager:
         target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
         if target_tab is None:
             return None, False
+        opacity = effective_bg_opacity(os_wid)
         launch_mod = importlib.import_module("kitty.launch")
         ui_bin = find_ui_binary()
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=float-os-window",
                 f"--float-spec={target_spec}",
+                "--spacing=padding=0",
+                "--spacing=margin=0",
+                f"--env={_ENV_BG_OPACITY}={opacity:.4f}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
             ]
@@ -664,6 +796,7 @@ class HubWindowManager:
             use_launch_wrapper=False,
         )
         if win is not None:
+            self._note_initial_bg_opacity(win, opacity)
             self._mark_internal_popup(win)
             self.boss.focus_os_window(os_wid)
         return win, True

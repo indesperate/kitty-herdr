@@ -18,7 +18,7 @@ use std::time::Instant;
 use ui::{render_frame, render_loading_frame};
 
 pub fn run(initial_view: &str) -> io::Result<()> {
-    let mut host = TuiHost::enter(true)?;
+    let mut host = TuiHost::enter_float(true)?;
     host.set_pointer_hand(true)?;
 
     let mut ctrl = HubController::new(initial_view);
@@ -83,6 +83,7 @@ pub fn run(initial_view: &str) -> io::Result<()> {
                     BossMessage::Snapshot(snap) => ctrl.apply_snapshot(*snap),
                     BossMessage::Preview(preview) => ctrl.apply_preview(preview),
                     BossMessage::Reply(reply) => ctrl.apply_reply(reply),
+                    BossMessage::BgOpacity(_) => true,
                     BossMessage::Hidden => {
                         ctrl.begin_hide();
                         false

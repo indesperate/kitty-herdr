@@ -116,6 +116,7 @@ impl TransferController {
                     self.pointer_hand = false;
                     self.pressed = None;
                 }
+                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::MouseMove { x, y } => {
@@ -535,7 +536,7 @@ fn render_transfer(
 }
 
 pub fn run() -> io::Result<()> {
-    let mut host = TuiHost::enter(false)?;
+    let mut host = TuiHost::enter_float(false)?;
     let mut ctrl = TransferController::new();
     let mut next_anim: Option<Instant> = None;
 

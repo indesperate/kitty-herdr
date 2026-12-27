@@ -412,6 +412,7 @@ impl RemoteFileController {
                     self.state.kind.clear();
                     self.dirty = true;
                 }
+                BossMessage::BgOpacity(_) => self.dirty = true,
                 _ => {}
             },
             TermEvent::Key(key) => match self.mode {
@@ -484,7 +485,7 @@ impl RemoteFileController {
 }
 
 pub fn run() -> io::Result<()> {
-    let mut host = TuiHost::enter(true)?;
+    let mut host = TuiHost::enter_float(true)?;
     let mut ctrl = RemoteFileController::new();
     let mut next_anim: Option<Instant> = None;
 

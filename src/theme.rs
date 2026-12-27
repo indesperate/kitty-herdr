@@ -23,6 +23,7 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
+pub const FRAME_BG: Color = BASE;
 pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
@@ -117,6 +118,18 @@ pub fn span_full(
 
 fn is_glyph_protocol_cp(c: char) -> bool {
     matches!(c as u32, 0x100000..=0x1003FF)
+}
+
+/// Whether `c` is a `fg`-tinted card or attached-tab top/bottom cap glyph whose `cell.fg`
+/// encodes the surface fill color of its adjacent card/tab body row.
+pub fn is_surface_cap_glyph(c: char) -> bool {
+    matches!(
+        c,
+        VG_CAP_TL..=VG_CAP_BOT
+            | VG_TAB_TL..=VG_TAB_TR_CYAN
+            | VG_TAB_TL_GREEN..=VG_TAB_TR_GREEN
+            | VG_ICAP_TL..=VG_OCAP_BOT
+    )
 }
 
 /// Whether a Glyph Protocol codepoint is a 2-cell cap-height icon (`vb=0,0,100,145;fit=contain`,
@@ -537,8 +550,7 @@ pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span
     render_spans(buf, x, y + 1, width, row1_segs, None);
 }
 
-/// Clear a rectangular region to Kitty's native `Color::Reset` background so floating
-/// overlays erase dimmed cells beneath them while preserving Kitty's translucent canvas.
+/// Clear a rectangular region to Kitty's native `Color::Reset` open-air background.
 pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
     let clipped = rect.intersection(buf.area);
     for y in clipped.top()..clipped.bottom() {
@@ -548,11 +560,25 @@ pub fn clear_rect(buf: &mut Buffer, rect: Rect) {
     }
 }
 
+/// Fill a rectangular region with blank spaces on an explicit `bg` surface color, erasing
+/// underlying glyphs inside a glass frame without punching a `Color::Reset` hole.
+pub fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color) {
+    let clipped = rect.intersection(buf.area);
+    for y in clipped.top()..clipped.bottom() {
+        for x in clipped.left()..clipped.right() {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_bg(bg);
+        }
+    }
+}
+
 fn build_frame_rule(
     left_corner: char,
     right_corner: char,
     inner: usize,
     border_col: Color,
+    inner_fill: Color,
     left_spans: Vec<Span<'static>>,
     right_spans: Vec<Span<'static>>,
 ) -> Vec<Span<'static>> {
@@ -562,11 +588,23 @@ fn build_frame_rule(
     let left_need = if has_left { 2 + lw + 1 } else { 0 };
     let has_right = rw > 0 && inner >= left_need + rw + 3;
 
+    let with_fill_bg = |spans: Vec<Span<'static>>| {
+        spans
+            .into_iter()
+            .map(|mut sp| {
+                if sp.style.bg.is_none() {
+                    sp.style = sp.style.bg(inner_fill);
+                }
+                sp
+            })
+            .collect::<Vec<_>>()
+    };
+
     let mut rule = vec![span_fg(left_corner.to_string(), border_col)];
     if has_left {
-        rule.push(span_fg(format!("{VG_FRAME_H} "), border_col));
-        rule.extend(left_spans);
-        rule.push(Span::raw(" "));
+        rule.push(span_fg(format!("{VG_FRAME_H}{VG_FRAME_HDR_L}"), border_col));
+        rule.extend(with_fill_bg(left_spans));
+        rule.push(span_fg(VG_FRAME_HDR_R.to_string(), border_col));
     }
     let right_need = if has_right { 1 + rw + 2 } else { 0 };
     let used = spans_width(&rule).saturating_sub(1);
@@ -575,9 +613,9 @@ fn build_frame_rule(
         rule.push(span_fg(VG_FRAME_H.to_string().repeat(fill), border_col));
     }
     if has_right {
-        rule.push(Span::raw(" "));
-        rule.extend(right_spans);
-        rule.push(span_fg(format!(" {VG_FRAME_H}"), border_col));
+        rule.push(span_fg(VG_FRAME_HDR_L.to_string(), border_col));
+        rule.extend(with_fill_bg(right_spans));
+        rule.push(span_fg(format!("{VG_FRAME_HDR_R}{VG_FRAME_H}"), border_col));
     }
     rule.push(span_fg(right_corner.to_string(), border_col));
     rule
@@ -598,8 +636,9 @@ pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option
     Some(rect.right().saturating_sub(3 + right_w as u16))
 }
 
-/// Draw the shared Catppuccin Glass Minimal precision rounded frame
-/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, floats, and modals).
+/// Draw the shared Catppuccin Glass Minimal precision rounded frame with `Color::Reset` outer
+/// corners and `inner_bg.unwrap_or(FRAME_BG)` interior surface backdrop (shared by Hub panes,
+/// floats, and modals).
 pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
@@ -613,36 +652,44 @@ pub fn draw_glass_frame(
     }
     clear_rect(buf, rect);
     let inner = rect.width.saturating_sub(2) as usize;
+    let fill_bg = inner_bg.unwrap_or(FRAME_BG);
 
     let top = build_frame_rule(
         VG_FRAME_TL,
         VG_FRAME_TR,
         inner,
         border_col,
+        fill_bg,
         header_left,
         header_right,
     );
     render_spans(buf, rect.x, rect.y, rect.width, top, None);
 
-    let vbar = VG_FRAME_V.to_string();
+    let vbar_l = VG_FRAME_V.to_string();
+    let vbar_r = VG_FRAME_VR.to_string();
     for y in rect.y + 1..rect.bottom().saturating_sub(1) {
         render_spans(
             buf,
             rect.x,
             y,
             1,
-            vec![span_fg(vbar.clone(), border_col)],
+            vec![span_fg(vbar_l.clone(), border_col)],
             None,
         );
-        if let Some(bg) = inner_bg {
-            render_spans(buf, rect.x + 1, y, rect.width - 2, Vec::new(), Some(bg));
-        }
+        render_spans(
+            buf,
+            rect.x + 1,
+            y,
+            rect.width - 2,
+            Vec::new(),
+            Some(fill_bg),
+        );
         render_spans(
             buf,
             rect.right() - 1,
             y,
             1,
-            vec![span_fg(vbar.clone(), border_col)],
+            vec![span_fg(vbar_r.clone(), border_col)],
             None,
         );
     }
@@ -651,7 +698,7 @@ pub fn draw_glass_frame(
     let mut bot = String::with_capacity((inner + 2) * 4);
     bot.push(VG_FRAME_BL);
     for _ in 0..inner {
-        bot.push(VG_FRAME_H);
+        bot.push(VG_FRAME_BOT);
     }
     bot.push(VG_FRAME_BR);
     render_spans(
