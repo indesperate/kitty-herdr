@@ -1,9 +1,9 @@
 use super::{
     FrameView,
-    card::draw_rounded_card,
+    card::draw_rounded_card_clipped,
     chrome::scroll_indicator_spans,
     format_elapsed,
-    palette::{layout_grouped_lines, render_compact_input_bar},
+    palette::{layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
 use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
@@ -16,6 +16,7 @@ use ratatui::{
     style::Color,
     text::Span,
 };
+use std::ops::Range;
 
 const ACTIVITY_PLACEHOLDER: &str = "filter activity…";
 
@@ -48,19 +49,23 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
     T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_activity_row(
     buf: &mut Buffer,
-    area: Rect,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     item: &ActivityItem,
     is_sel: bool,
     query: &str,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
     let e = &item.entry;
     let st = e.state.as_str();
-    let cw = area.width.saturating_sub(2) as usize;
+    let cw = width_outer.saturating_sub(2) as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
     // Right side first: `%` + unseen eye icon + elapsed time.
@@ -176,11 +181,57 @@ fn draw_activity_row(
         left.extend(sess_spans);
     }
 
-    draw_rounded_card(buf, area, left, right, bg);
-    hit_map.palette_rows.push(Hit {
-        rect: area,
-        target: item.key.clone(),
-    });
+    draw_rounded_card_clipped(
+        buf,
+        x_outer,
+        width_outer,
+        card_h,
+        sub_rows,
+        screen_y,
+        left,
+        right,
+        bg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_activity_line(
+    buf: &mut Buffer,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    line: &ActivityLine<'_>,
+    sub_rows: Range<usize>,
+    screen_y: u16,
+    activity: &ActivityState,
+    view: &FrameView<'_>,
+) {
+    match line {
+        ActivityLine::SectionHeader(kind) => {
+            if sub_rows.contains(&0) {
+                draw_section_header(
+                    buf,
+                    Rect::new(x_outer, screen_y, width_outer, 1),
+                    *kind,
+                    view.ctrl.anim_frame,
+                );
+            }
+        }
+        ActivityLine::Item { abs_idx, item } => {
+            draw_activity_row(
+                buf,
+                x_outer,
+                width_outer,
+                card_h,
+                sub_rows,
+                screen_y,
+                item,
+                *abs_idx == activity.sel_idx,
+                activity.input.value(),
+                view,
+            );
+        }
+    }
 }
 
 /// Render the compact single-column `Alt+.` Activity float using Hub's 3-row rounded cards.
@@ -219,9 +270,10 @@ pub(super) fn render_activity_pane(
         ActivityLine::SectionHeader(_) => 1,
         ActivityLine::Item { .. } => card_h,
     };
-    let vp = layout_grouped_lines(
+    let vp = layout_palette_strip(
         &lines,
         list_h,
+        card_h,
         activity.scroll,
         activity.reveal_selection,
         sel_line_idx,
@@ -229,7 +281,7 @@ pub(super) fn render_activity_pane(
         |l| matches!(l, ActivityLine::SectionHeader(_)),
     );
     hit_map.palette_max_scroll = vp.max_scroll;
-    hit_map.palette_page_step = vp.visible_items.max(1);
+    hit_map.palette_page_step = vp.page_step;
 
     // Top glass border: `ICON_INBOX activity` left; compact status counts or `✓ quiet` right.
     let left_hdr = vec![
@@ -252,7 +304,7 @@ pub(super) fn render_activity_pane(
             false,
         ));
     }
-    let scroll_hint = scroll_indicator_spans(vp.scroll > 0, vp.visible_end < lines.len(), true);
+    let scroll_hint = scroll_indicator_spans(vp.has_above, vp.has_below, true);
     if !scroll_hint.is_empty() {
         right_hdr.push(Span::raw(" "));
         right_hdr.extend(scroll_hint);
@@ -320,28 +372,26 @@ pub(super) fn render_activity_pane(
                 );
             }
         } else {
-            let query = activity.input.value();
-            let mut y = list_y;
-            for line in &lines[vp.scroll..vp.visible_end] {
-                let h = line_height(line) as u16;
-                let row_rect = Rect::new(body.x, y, body.width, h);
-                match line {
-                    ActivityLine::SectionHeader(kind) => {
-                        draw_section_header(buf, row_rect, *kind, ctrl.anim_frame);
-                    }
-                    ActivityLine::Item { abs_idx, item } => {
-                        draw_activity_row(
-                            buf,
-                            row_rect,
-                            item,
-                            *abs_idx == activity.sel_idx,
-                            query,
-                            view,
-                            hit_map,
-                        );
-                    }
+            let v_start = vp.scroll;
+            let v_end = vp.scroll + list_h;
+
+            for (line, span) in lines.iter().zip(vp.spans.iter()) {
+                if span.row_end <= v_start || span.row_start >= v_end {
+                    continue;
                 }
-                y += h;
+                let vis_top = span.row_start.max(v_start);
+                let vis_bot = span.row_end.min(v_end);
+                let sub_rows = (vis_top - span.row_start)..(vis_bot - span.row_start);
+                let screen_y = list_y + (vis_top - v_start) as u16;
+                draw_activity_line(
+                    buf, body.x, body.width, card_h, line, sub_rows, screen_y, activity, view,
+                );
+                if let ActivityLine::Item { item, .. } = line {
+                    hit_map.palette_rows.push(Hit {
+                        rect: Rect::new(body.x, screen_y, body.width, (vis_bot - vis_top) as u16),
+                        target: item.key.clone(),
+                    });
+                }
             }
         }
     }

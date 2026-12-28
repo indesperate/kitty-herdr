@@ -2107,3 +2107,60 @@ fn needs_animation_and_elapsed_refresh_scope_to_active_view_and_cache_previews()
     assert_eq!(spans_a[0].style.fg, Some(bg_a));
     assert_eq!(spans_b[0].style.fg, Some(bg_b));
 }
+
+#[test]
+fn compact_floats_scroll_row_by_row_and_hit_test_sliced_edge_cards() {
+    let mut entries = Vec::new();
+    for i in 0..9 {
+        entries.push(StatusEntry {
+            key: format!("session:s{i}"),
+            section: "session".into(),
+            state: "open".into(),
+            session: format!("s{i}"),
+            ..Default::default()
+        });
+    }
+    let mut ctrl = HubController::new("search");
+    ctrl.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries,
+            current_session: "s0".into(),
+            ..Default::default()
+        },
+        shown: true,
+        view: Some("search".into()),
+    });
+    render_and_commit(&mut ctrl, 66, 26);
+
+    let bx = ctrl.hit_map.palette_box.x + 4;
+    let by = ctrl.hit_map.palette_box.y + 4;
+    // 1 local header + 9 * 3-row cards = 28 rows in 18-row list -> max_scroll = 10 rows.
+    assert_eq!(ctrl.hit_map.palette_max_scroll, 10);
+
+    // Wheel steps 1 virtual row at a time (instead of jumping 3-row cards).
+    assert!(ctrl.handle_mouse_wheel(bx, by, false));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.scroll == 1 && !s.reveal_selection));
+    render_and_commit(&mut ctrl, 66, 26);
+
+    assert!(ctrl.handle_mouse_wheel(bx, by, false));
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.scroll == 2));
+    render_and_commit(&mut ctrl, 66, 26);
+
+    // Top-most visible card is now sliced to 2 rows (`sub_rows = 1..3`); hovering & clicking it
+    // selects and opens that session without snapping scroll first.
+    let top_hit = ctrl.hit_map.palette_rows.first().unwrap().clone();
+    assert_eq!(top_hit.rect.height, 2);
+    let _ = ctrl.handle_mouse_move(top_hit.rect.x + 2, top_hit.rect.y);
+    render_and_commit(&mut ctrl, 66, 26);
+    assert!(matches!(&ctrl.mode, Mode::Search(s) if s.scroll == 2));
+
+    let expected_sess = match &ctrl.mode {
+        Mode::Search(s) => s.results[0].session_entry.session.clone(),
+        _ => panic!("expected search mode"),
+    };
+    let _ = ctrl.handle_click(top_hit.rect.x + 2, top_hit.rect.y, false);
+    assert!(ctrl.take_actions().iter().any(|o| matches!(
+        &o.action,
+        HubAction::Open { session } if session == &expected_sess
+    )));
+}

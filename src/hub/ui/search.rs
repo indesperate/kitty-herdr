@@ -1,11 +1,11 @@
 use super::{
     FrameView,
     card::{
-        StatusBadgeSpec, build_status_badge, card_surface_bg, draw_rounded_card,
+        StatusBadgeSpec, build_status_badge, card_surface_bg, draw_rounded_card_clipped,
         push_session_attach_icon,
     },
     chrome::scroll_indicator_spans,
-    palette::{layout_grouped_lines, render_compact_input_bar},
+    palette::{layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::model::{
     Hit, HitMap, MACHINE_LOCAL, SearchState, resolve_pane_program_icon, session_highest_status,
@@ -22,6 +22,7 @@ use ratatui::{
     style::Color,
     text::Span,
 };
+use std::ops::Range;
 
 const SEARCH_PLACEHOLDER: &str = "filter or create (host:name)…";
 
@@ -126,16 +127,19 @@ fn build_state_right_spans(
     spans
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_create_row(
     buf: &mut Buffer,
-    area: Rect,
-    item: &SearchItem,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     spec: &CreateSpec,
     is_sel: bool,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
-) {
-    let cw = area.width.saturating_sub(2) as usize;
+) -> Option<(u16, u16)> {
+    let cw = width_outer.saturating_sub(2) as usize;
     let bg = if is_sel {
         T::blend(T::GREEN, 0.22)
     } else {
@@ -177,41 +181,27 @@ fn draw_create_row(
         true,
     ));
 
-    let card_x = area.x + 1;
+    let card_x = x_outer + 1;
     let inner_w = cw.max(4);
     let left_w = T::spans_width(&left);
     let pill_x = card_x + left_w.max(inner_w.saturating_sub(right_w)) as u16;
+    let outer_right = x_outer + width_outer;
 
-    let mid_y = area.y + area.height / 2;
-    draw_rounded_card(buf, area, left, right, bg);
-    if !locked && pill_x < area.right().saturating_sub(1) {
-        hit_map.search_inline_host_pill = Some(Rect::new(
-            pill_x,
-            mid_y,
-            (pill_w as u16).min(area.right().saturating_sub(1).saturating_sub(pill_x)),
-            1,
-        ));
-    }
-    hit_map.palette_rows.push(Hit {
-        rect: area,
-        target: item.key.clone(),
-    });
-}
-
-fn finish_match_row(
-    buf: &mut Buffer,
-    area: Rect,
-    item: &SearchItem,
-    left: Vec<Span<'static>>,
-    right: Vec<Span<'static>>,
-    bg: Color,
-    hit_map: &mut HitMap,
-) {
-    draw_rounded_card(buf, area, left, right, bg);
-    hit_map.palette_rows.push(Hit {
-        rect: area,
-        target: item.key.clone(),
-    });
+    draw_rounded_card_clipped(
+        buf,
+        x_outer,
+        width_outer,
+        card_h,
+        sub_rows,
+        screen_y,
+        left,
+        right,
+        bg,
+    );
+    (!locked && pill_x < outer_right.saturating_sub(1)).then_some((
+        pill_x,
+        (pill_w as u16).min(outer_right.saturating_sub(1).saturating_sub(pill_x)),
+    ))
 }
 
 fn build_match_prefix(sess: &StatusEntry, is_sel: bool, bg: Color) -> Vec<Span<'static>> {
@@ -227,17 +217,21 @@ fn build_match_prefix(sess: &StatusEntry, is_sel: bool, bg: Color) -> Vec<Span<'
     left
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_session_match_row(
     buf: &mut Buffer,
-    area: Rect,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     item: &SearchItem,
     is_sel: bool,
     query: &str,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
-    let cw = area.width.saturating_sub(2) as usize;
+    let cw = width_outer.saturating_sub(2) as usize;
     let sess = &item.session_entry;
     let is_open = sess.is_open();
     let is_tucked = sess.is_tucked_hidden();
@@ -293,23 +287,37 @@ fn draw_session_match_row(
             .borrow_mut()
             .highlight_session_under_host(query, machine_opt.unwrap_or("local"), &truncated, style),
     );
-    finish_match_row(buf, area, item, left, right, bg, hit_map);
+    draw_rounded_card_clipped(
+        buf,
+        x_outer,
+        width_outer,
+        card_h,
+        sub_rows,
+        screen_y,
+        left,
+        right,
+        bg,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pane_match_row(
     buf: &mut Buffer,
-    area: Rect,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     item: &SearchItem,
     is_sel: bool,
     query: &str,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
 ) {
     let SearchTarget::Pane { pane, .. } = &item.target else {
         return;
     };
     let ctrl = view.ctrl;
-    let cw = area.width.saturating_sub(2) as usize;
+    let cw = width_outer.saturating_sub(2) as usize;
     let sess = &item.session_entry;
     let is_open = sess.is_open();
     let is_tucked = sess.is_tucked_hidden();
@@ -382,15 +390,27 @@ fn draw_pane_match_row(
     }
     drop(engine);
 
-    finish_match_row(buf, area, item, left, right, bg, hit_map);
+    draw_rounded_card_clipped(
+        buf,
+        x_outer,
+        width_outer,
+        card_h,
+        sub_rows,
+        screen_y,
+        left,
+        right,
+        bg,
+    );
 }
 
 fn draw_new_on_machine_row(
     buf: &mut Buffer,
-    area: Rect,
-    item: &SearchItem,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     is_sel: bool,
-    hit_map: &mut HitMap,
 ) {
     let bg = card_surface_bg("", false, is_sel, true, false, 0);
     let left = vec![
@@ -413,29 +433,103 @@ fn draw_new_on_machine_row(
             is_sel,
         ),
     ];
-    finish_match_row(buf, area, item, left, Vec::new(), bg, hit_map);
+    draw_rounded_card_clipped(
+        buf,
+        x_outer,
+        width_outer,
+        card_h,
+        sub_rows,
+        screen_y,
+        left,
+        Vec::new(),
+        bg,
+    );
 }
 
-fn draw_search_row(
+#[allow(clippy::too_many_arguments)]
+fn draw_visual_line(
     buf: &mut Buffer,
-    area: Rect,
-    item: &SearchItem,
-    is_sel: bool,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    line: &VisualLine<'_>,
+    sub_rows: Range<usize>,
+    screen_y: u16,
     search: &SearchState,
     view: &FrameView<'_>,
-    hit_map: &mut HitMap,
-) {
+) -> Option<(u16, u16)> {
     let query = search.input.value();
-    match &item.target {
-        SearchTarget::Create(spec) => draw_create_row(buf, area, item, spec, is_sel, view, hit_map),
-        SearchTarget::NewOnMachine { .. } => {
-            draw_new_on_machine_row(buf, area, item, is_sel, hit_map)
+    match line {
+        VisualLine::HostHeader { machine_key, label } => {
+            if sub_rows.contains(&0) {
+                draw_host_header(
+                    buf,
+                    Rect::new(x_outer, screen_y, width_outer, 1),
+                    machine_key,
+                    label,
+                    query,
+                    view,
+                );
+            }
+            None
         }
-        SearchTarget::Session { .. } => {
-            draw_session_match_row(buf, area, item, is_sel, query, view, hit_map)
-        }
-        SearchTarget::Pane { .. } => {
-            draw_pane_match_row(buf, area, item, is_sel, query, view, hit_map)
+        VisualLine::Item { abs_idx, item } => {
+            let is_sel = *abs_idx == search.sel_idx;
+            match &item.target {
+                SearchTarget::Create(spec) => draw_create_row(
+                    buf,
+                    x_outer,
+                    width_outer,
+                    card_h,
+                    sub_rows,
+                    screen_y,
+                    spec,
+                    is_sel,
+                    view,
+                ),
+                SearchTarget::NewOnMachine { .. } => {
+                    draw_new_on_machine_row(
+                        buf,
+                        x_outer,
+                        width_outer,
+                        card_h,
+                        sub_rows,
+                        screen_y,
+                        is_sel,
+                    );
+                    None
+                }
+                SearchTarget::Session { .. } => {
+                    draw_session_match_row(
+                        buf,
+                        x_outer,
+                        width_outer,
+                        card_h,
+                        sub_rows,
+                        screen_y,
+                        item,
+                        is_sel,
+                        query,
+                        view,
+                    );
+                    None
+                }
+                SearchTarget::Pane { .. } => {
+                    draw_pane_match_row(
+                        buf,
+                        x_outer,
+                        width_outer,
+                        card_h,
+                        sub_rows,
+                        screen_y,
+                        item,
+                        is_sel,
+                        query,
+                        view,
+                    );
+                    None
+                }
+            }
         }
     }
 }
@@ -558,9 +652,10 @@ pub(super) fn render_search_pane(
         VisualLine::HostHeader { .. } => 1,
         VisualLine::Item { .. } => card_h,
     };
-    let vp = layout_grouped_lines(
+    let vp = layout_palette_strip(
         &lines,
         list_h,
+        card_h,
         search.scroll,
         search.reveal_selection,
         sel_line_idx,
@@ -568,7 +663,7 @@ pub(super) fn render_search_pane(
         |l| matches!(l, VisualLine::HostHeader { .. }),
     );
     hit_map.palette_max_scroll = vp.max_scroll;
-    hit_map.palette_page_step = vp.visible_items.max(1);
+    hit_map.palette_page_step = vp.page_step;
 
     // Top glass border: `ICON_SEARCH sessions` on left, clickable `👻 K` + scroll arrows on right.
     let left_hdr = vec![
@@ -599,7 +694,7 @@ pub(super) fn render_search_pane(
         ghost_w = T::display_width(ghost.content.as_ref());
         right_hdr.push(ghost);
     }
-    let scroll_hint = scroll_indicator_spans(vp.scroll > 0, vp.visible_end < lines.len(), true);
+    let scroll_hint = scroll_indicator_spans(vp.has_above, vp.has_below, true);
     if !scroll_hint.is_empty() {
         if !right_hdr.is_empty() {
             right_hdr.push(Span::raw(" "));
@@ -646,28 +741,41 @@ pub(super) fn render_search_pane(
                 None,
             );
         } else {
-            let query = search.input.value();
-            let mut y = list_y;
-            for line in &lines[vp.scroll..vp.visible_end] {
-                let h = line_height(line) as u16;
-                let row_rect = Rect::new(body.x, y, body.width, h);
-                match line {
-                    VisualLine::HostHeader { machine_key, label } => {
-                        draw_host_header(buf, row_rect, machine_key, label, query, view);
-                    }
-                    VisualLine::Item { abs_idx, item } => {
-                        draw_search_row(
-                            buf,
-                            row_rect,
-                            item,
-                            *abs_idx == search.sel_idx,
-                            search,
-                            view,
-                            hit_map,
-                        );
+            let v_start = vp.scroll;
+            let v_end = vp.scroll + list_h;
+            let mid_sub = card_h / 2;
+
+            for (line, span) in lines.iter().zip(vp.spans.iter()) {
+                if span.row_end <= v_start || span.row_start >= v_end {
+                    continue;
+                }
+                let vis_top = span.row_start.max(v_start);
+                let vis_bot = span.row_end.min(v_end);
+                let sub_rows = (vis_top - span.row_start)..(vis_bot - span.row_start);
+                let screen_y = list_y + (vis_top - v_start) as u16;
+                let pill_hit = draw_visual_line(
+                    buf,
+                    body.x,
+                    body.width,
+                    card_h,
+                    line,
+                    sub_rows.clone(),
+                    screen_y,
+                    search,
+                    view,
+                );
+                if let VisualLine::Item { item, .. } = line {
+                    hit_map.palette_rows.push(Hit {
+                        rect: Rect::new(body.x, screen_y, body.width, (vis_bot - vis_top) as u16),
+                        target: item.key.clone(),
+                    });
+                    if let Some((pill_x, pill_w)) = pill_hit
+                        && sub_rows.contains(&mid_sub)
+                    {
+                        let mid_y = screen_y + (mid_sub - sub_rows.start) as u16;
+                        hit_map.search_inline_host_pill = Some(Rect::new(pill_x, mid_y, pill_w, 1));
                     }
                 }
-                y += h;
             }
         }
     }

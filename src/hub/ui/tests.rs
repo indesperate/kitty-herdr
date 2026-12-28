@@ -1595,3 +1595,124 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         "filtered empty activity must not render All quiet:\n{filtered_txt}"
     );
 }
+
+#[test]
+fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
+    let now_ms = 2_000_000_000u64;
+    let area = Rect::new(0, 0, 66, 26);
+
+    let row_has_content = |buf: &Buffer, r: Rect, y: u16| -> bool {
+        (r.x..r.right()).any(|x| {
+            let c = &buf[(x, y)];
+            c.symbol() != " " || c.bg != Color::Reset
+        })
+    };
+
+    // 1. Overflowing `Alt+K` Session Switcher: 1 local header + 5 local cards + 1 vps header + 5 vps cards = 32 rows > list_h (18).
+    let mut entries = Vec::new();
+    for i in 0..5 {
+        entries.push(StatusEntry {
+            key: format!("session:local-{i}"),
+            section: "session".into(),
+            state: "open".into(),
+            session: format!("local-{i}"),
+            ..Default::default()
+        });
+    }
+    for i in 0..5 {
+        entries.push(StatusEntry {
+            key: format!("session:vps:rem-{i}"),
+            section: "session".into(),
+            state: "detached".into(),
+            session: format!("vps:rem-{i}"),
+            ..Default::default()
+        });
+    }
+    let mut ctrl = HubController::new(HUB_VIEW_SEARCH);
+    ctrl.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries,
+            machines: vec![("vps".into(), "connected".into())],
+            current_session: "local-0".into(),
+            ..Default::default()
+        },
+        shown: true,
+        view: Some(HUB_VIEW_SEARCH.into()),
+    });
+
+    let mut buf = Buffer::empty(area);
+    let layout0 = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+    let body = layout0.hit_map.palette_box;
+    let list_rect = Rect::new(body.x, body.y + 3, body.width, 18);
+    assert_eq!(layout0.hit_map.palette_max_scroll, 32 - 18);
+    for y in list_rect.top()..list_rect.bottom() {
+        assert!(
+            row_has_content(&buf, list_rect, y),
+            "Alt+K overflowing list row {y} must not be empty blank space:\n{}",
+            buf_text(&buf, area)
+        );
+    }
+    // Bottom-most visible card is cleanly clipped (height < 3) flush with list_rect.bottom().
+    let last_hit = layout0.hit_map.palette_rows.last().expect("visible rows");
+    assert!(
+        last_hit.rect.height < 3 && last_hit.rect.bottom() == list_rect.bottom(),
+        "bottom edge card should slice cleanly flush with list_rect.bottom(): {:?}",
+        last_hit.rect
+    );
+
+    // Wheel-scrolling down 1 step advances by 1 row (slicing the top card cleanly) while keeping all 18 rows full.
+    ctrl.commit_render(layout0);
+    assert!(ctrl.handle_mouse_wheel(list_rect.x + 2, list_rect.y + 2, false));
+    let mut buf1 = Buffer::empty(area);
+    let layout1 = render_frame_at(&mut buf1, area, &ctrl, now_ms, Instant::now());
+    assert_eq!(layout1.palette_scroll, 1);
+    for y in list_rect.top()..list_rect.bottom() {
+        assert!(
+            row_has_content(&buf1, list_rect, y),
+            "Alt+K list row {y} after 1-row scroll must not be empty:\n{}",
+            buf_text(&buf1, area)
+        );
+    }
+
+    // 2. Overflowing `Alt+.` Activity float: 9 items across 3 groups => 3 + 27 = 30 rows > list_h (20).
+    let mut act_entries = Vec::new();
+    for i in 0..9 {
+        let state = match i / 3 {
+            0 => "error",
+            1 => "blocked",
+            _ => "working",
+        };
+        act_entries.push(StatusEntry {
+            key: format!("osc:t{i}:"),
+            section: "osc".into(),
+            state: state.into(),
+            app: "cargo".into(),
+            msg: format!("task {i}"),
+            session: format!("s{i}"),
+            hc_id: format!("t{i}"),
+            status_since_ms: now_ms - 5_000,
+            ..Default::default()
+        });
+    }
+    let mut act = HubController::new(HUB_VIEW_ACTIVITY);
+    act.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries: act_entries,
+            ..Default::default()
+        },
+        shown: true,
+        view: Some(HUB_VIEW_ACTIVITY.into()),
+    });
+    let mut act_buf = Buffer::empty(area);
+    let act_layout = render_frame_at(&mut act_buf, area, &act, now_ms, Instant::now());
+    let act_body = act_layout.hit_map.palette_box;
+    let act_list = Rect::new(act_body.x, act_body.y + 3, act_body.width, 20);
+    assert_eq!(act_layout.hit_map.palette_max_scroll, 30 - 20);
+    for y in act_list.top()..act_list.bottom() {
+        assert!(
+            row_has_content(&act_buf, act_list, y),
+            "Alt+. overflowing list row {y} must not be empty blank space:\n{}",
+            buf_text(&act_buf, area)
+        );
+    }
+}

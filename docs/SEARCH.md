@@ -49,13 +49,15 @@ Both compact floats use [`nucleo-matcher`](https://crates.io/crates/nucleo-match
   - Empty query or session-identity matches (`vps`, `vps api`, `vapi`, `kh`) collapse to **1 `Session` row** (`Enter` → `HubAction::Open`).
   - Queries matching pane-specific metadata (`vps api btop`, `vp cl`, `oauth`, `herdr state.rs`) expand to exact **`Pane` row(s)** (`Enter` → `HubAction::Focus` or `HubAction::Attach`).
 
-## 4. Controls & Mouse/Keyboard Collaboration
+## 4. Continuous Row-Strip Scrolling & Mouse/Keyboard Collaboration
 
-Compact floats (`Alt+K` and `Alt+.`) use **last-input-wins** pointer + keyboard coordination:
+Both compact floats (`Alt+K` and `Alt+.`) lay out their grouped card lists (`1`-row headers + `3`-row rounded Hub cards) as a **continuous virtual row strip** (`layout_palette_strip` + `draw_rounded_card_clipped`):
 
-- Moving the mouse to a new cell directly focuses the hovered row (single highlight — no dual focus/hover clutter).
-- Stationary/duplicate pointer coordinates are ignored so keyboard navigation (`↑`/`↓`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K`) is never hijacked by a parked cursor; `MouseLeave` resets pointer tracking.
-- Single left-click activates the row immediately (jump or create); right-click opens Kitty's interactive overlay Peek (`_PEEK_FLOAT_SPEC`, restoring `66×26` on close).
+- **1-row smooth scrolling & zero trailing dead space**: Overflowing lists fill every row of the list viewport (`18` rows in `Alt+K`, `20` rows in `Alt+.`), slicing 3-row rounded cards cleanly at the top and bottom edges (`card_cap_top` / body / `card_cap_bot`) instead of jumping by whole 3-row cards or leaving 1–3 blank rows above the footer divider or bottom glass border. Mouse/trackpad wheel steps advance 1 cell row at a time (matching Kitty's 1-event-per-cell-height trackpad scroll scaling).
+- **Last-input-wins pointer + keyboard coordination**:
+  - Moving the mouse to a new cell directly focuses the hovered row (single highlight — no dual focus/hover clutter).
+  - Stationary/duplicate pointer coordinates are ignored so keyboard navigation (`↑`/`↓`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K`) is never hijacked by a parked cursor; `MouseLeave` resets pointer tracking.
+  - Single left-click activates the row immediately (jump or create); right-click opens Kitty's interactive overlay Peek (`_PEEK_FLOAT_SPEC`, restoring `66×26` on close).
 
 | Input | Session Switcher (`Alt+K`) | Activity (`Alt+.`) |
 |---|---|---|

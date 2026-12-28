@@ -78,92 +78,96 @@ pub(super) fn render_compact_input_bar(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct GroupedViewport {
-    pub scroll: usize,
-    pub max_scroll: usize,
-    pub visible_end: usize,
-    pub visible_items: usize,
+pub(super) struct LineSpan {
+    pub row_start: usize,
+    pub row_end: usize,
+    pub is_header: bool,
 }
 
-/// Lay out a variable-height grouped list (1-row section headers + 3-row rounded Hub cards)
-/// so selected cards stay completely visible, preceding headers are revealed when scrolling up,
-/// no card is ever sliced in half, and no section header is orphaned at the bottom edge.
-pub(super) fn layout_grouped_lines<L>(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PaletteStripViewport {
+    pub spans: Vec<LineSpan>,
+    pub total_rows: usize,
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub has_above: bool,
+    pub has_below: bool,
+    pub page_step: usize,
+}
+
+/// Lay out a variable-height grouped list (1-row section headers + 3-row rounded Hub cards) as a
+/// continuous virtual row strip.
+///
+/// Cards and headers slice cleanly at the top and bottom edges of the viewport so overflowing
+/// lists fill every row with zero trailing blank space and scroll smoothly 1 row per step, while
+/// keyboard navigation keeps the selected card (and its preceding header when scrolling up) fully
+/// visible.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_palette_strip<L>(
     lines: &[L],
     list_h: usize,
+    card_h: usize,
     cur_scroll: usize,
     reveal_selection: bool,
     sel_line_idx: Option<usize>,
     line_height: impl Fn(&L) -> usize,
     is_header: impl Fn(&L) -> bool,
-) -> GroupedViewport {
+) -> PaletteStripViewport {
+    let page_step = (list_h / card_h.max(1)).max(1);
+    let mut spans = Vec::with_capacity(lines.len());
+    let mut total_rows = 0usize;
+    for line in lines {
+        let lh = line_height(line);
+        spans.push(LineSpan {
+            row_start: total_rows,
+            row_end: total_rows + lh,
+            is_header: is_header(line),
+        });
+        total_rows += lh;
+    }
+
     if lines.is_empty() || list_h == 0 {
-        return GroupedViewport {
+        return PaletteStripViewport {
+            spans,
+            total_rows,
             scroll: 0,
             max_scroll: 0,
-            visible_end: 0,
-            visible_items: 0,
+            has_above: false,
+            has_below: false,
+            page_step,
         };
     }
 
-    // Smallest start index from which all remaining lines fit cleanly inside `list_h`.
-    let mut tail_h = 0usize;
-    let mut max_scroll = lines.len().saturating_sub(1);
-    for i in (0..lines.len()).rev() {
-        let h = line_height(&lines[i]);
-        if tail_h + h > list_h {
-            break;
-        }
-        tail_h += h;
-        max_scroll = i;
-    }
-
+    let max_scroll = total_rows.saturating_sub(list_h);
     let mut scroll = cur_scroll.min(max_scroll);
-    if reveal_selection && let Some(sel) = sel_line_idx {
-        if sel < scroll {
-            scroll = sel;
-        }
-        if sel == scroll
-            && scroll > 0
-            && is_header(&lines[scroll - 1])
-            && line_height(&lines[scroll - 1]) + line_height(&lines[sel]) <= list_h
+    if reveal_selection
+        && let Some(sel) = sel_line_idx
+        && let Some(span) = spans.get(sel)
+    {
+        let effective_top = if sel > 0
+            && spans[sel - 1].is_header
+            && span.row_end - spans[sel - 1].row_start <= list_h
         {
-            scroll -= 1;
-        } else if sel >= scroll {
-            let mut needed: usize = lines[scroll..=sel].iter().map(&line_height).sum();
-            while needed > list_h && scroll < sel {
-                needed = needed.saturating_sub(line_height(&lines[scroll]));
-                scroll += 1;
-            }
+            spans[sel - 1].row_start
+        } else {
+            span.row_start
+        };
+        if effective_top < scroll {
+            scroll = effective_top;
+        } else if span.row_end > scroll + list_h {
+            scroll = span.row_end.saturating_sub(list_h);
         }
+        scroll = scroll.min(max_scroll);
     }
 
-    let mut used = 0usize;
-    let mut visible_end = scroll;
-    let mut visible_items = 0usize;
-    for (idx, line) in lines.iter().enumerate().skip(scroll) {
-        let h = line_height(line);
-        if used + h > list_h {
-            break;
-        }
-        if is_header(line)
-            && let Some(next) = lines.get(idx + 1)
-            && used + h + line_height(next) > list_h
-        {
-            break;
-        }
-        used += h;
-        visible_end = idx + 1;
-        if !is_header(line) {
-            visible_items += 1;
-        }
-    }
-
-    GroupedViewport {
+    PaletteStripViewport {
+        spans,
+        total_rows,
         scroll,
         max_scroll,
-        visible_end,
-        visible_items,
+        has_above: scroll > 0,
+        has_below: scroll + list_h < total_rows,
+        page_step,
     }
 }
 
@@ -177,32 +181,45 @@ mod tests {
         Card,
     }
 
-    #[test]
-    fn variable_height_scroll_avoids_orphan_headers_and_reveals_selection() {
-        // Heights: [1, 3, 3, 1, 3] => total 11 rows in a 10-row viewport.
-        let lines = [Row::Hdr, Row::Card, Row::Card, Row::Hdr, Row::Card];
-        let h = |r: &Row| match r {
+    fn h(r: &Row) -> usize {
+        match r {
             Row::Hdr => 1,
             Row::Card => 3,
-        };
-        let is_hdr = |r: &Row| matches!(r, Row::Hdr);
+        }
+    }
 
-        // At scroll=0, lines[3] (Hdr, 1 row) would orphan without lines[4] (Card, 3 rows), so visible_end stops at 3.
-        let vp0 = layout_grouped_lines(&lines, 10, 0, true, Some(1), h, is_hdr);
+    fn is_hdr(r: &Row) -> bool {
+        matches!(r, Row::Hdr)
+    }
+
+    #[test]
+    fn strip_layout_fills_viewport_scrolls_row_by_row_and_reveals_selection_with_header() {
+        // Heights: [1, 3, 3, 1, 3] => total 11 rows in an 8-row viewport (`max_scroll = 3` rows).
+        let lines = [Row::Hdr, Row::Card, Row::Card, Row::Hdr, Row::Card];
+
+        // At scroll=0, viewport covers rows 0..8 -> Header 0 (0..1), Card 1 (1..4), Card 2 (4..7),
+        // and Header 3 (7..8), with zero dead empty space.
+        let vp0 = layout_palette_strip(&lines, 8, 3, 0, true, Some(1), h, is_hdr);
+        assert_eq!(vp0.total_rows, 11);
+        assert_eq!(vp0.max_scroll, 3);
         assert_eq!(vp0.scroll, 0);
-        assert_eq!(vp0.max_scroll, 1);
-        assert_eq!(vp0.visible_end, 3);
-        assert_eq!(vp0.visible_items, 2);
+        assert!(!vp0.has_above);
+        assert!(vp0.has_below);
 
-        // Selecting the bottom card (idx 4) scrolls down to 1 so header 3 + card 4 fit completely.
-        let vp_bot = layout_grouped_lines(&lines, 10, 0, true, Some(4), h, is_hdr);
-        assert_eq!(vp_bot.scroll, 1);
-        assert_eq!(vp_bot.visible_end, 5);
-        assert_eq!(vp_bot.visible_items, 3);
+        // Wheel scroll by 1 row (`reveal_selection = false`) advances smoothly by 1 row.
+        let vp1 = layout_palette_strip(&lines, 8, 3, 1, false, Some(1), h, is_hdr);
+        assert_eq!(vp1.scroll, 1);
+        assert!(vp1.has_above);
+        assert!(vp1.has_below);
 
-        // Moving selection back up to card 1 while scrolled at 1 reveals header 0 above it.
-        let vp_top = layout_grouped_lines(&lines, 10, 1, true, Some(1), h, is_hdr);
+        // Selecting bottom card (idx 4, rows 8..11) scrolls to row 3 (`11 - 8`), revealing rows 3..11.
+        let vp_bot = layout_palette_strip(&lines, 8, 3, 0, true, Some(4), h, is_hdr);
+        assert_eq!(vp_bot.scroll, 3);
+        assert!(vp_bot.has_above);
+        assert!(!vp_bot.has_below);
+
+        // Selecting card 1 (rows 1..4) from scroll=3 pulls scroll back to 0 to include Header 0 (0..1).
+        let vp_top = layout_palette_strip(&lines, 8, 3, 3, true, Some(1), h, is_hdr);
         assert_eq!(vp_top.scroll, 0);
-        assert_eq!(vp_top.visible_end, 3);
     }
 }

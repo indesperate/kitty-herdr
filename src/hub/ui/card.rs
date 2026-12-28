@@ -99,31 +99,99 @@ pub(super) fn push_session_attach_icon(
     ));
 }
 
-pub(super) fn draw_rounded_card(
+/// Draw a 1-row or 3-row rounded Hub card, rendering only the sub-row slice `sub_rows`
+/// (`0..card_h`) starting at `screen_y_start`.
+///
+/// Each sub-row of a 3-row rounded card is self-contained (`0` = top cap, `1` = content + badge,
+/// `2` = bottom cap), allowing compact floats to clip cards cleanly at viewport edges without
+/// leaving dead empty space.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_rounded_card_clipped(
     buf: &mut Buffer,
-    area: Rect,
+    x_outer: u16,
+    width_outer: u16,
+    card_h: usize,
+    sub_rows: std::ops::Range<usize>,
+    screen_y_start: u16,
     mut content: Vec<Span<'static>>,
     badge: Vec<Span<'static>>,
     bg: Color,
 ) {
-    let width = area.width.saturating_sub(2);
-    let inner_w = usize::from(width).max(4);
-    let badge_w = T::spans_width(&badge);
-    if !badge.is_empty() {
+    if sub_rows.is_empty() || width_outer == 0 || card_h == 0 {
+        return;
+    }
+    let width = width_outer.saturating_sub(2);
+    let mid_sub = card_h / 2;
+    if sub_rows.contains(&mid_sub) && !badge.is_empty() {
+        let inner_w = usize::from(width).max(4);
+        let badge_w = T::spans_width(&badge);
         let padding = inner_w.saturating_sub(T::spans_width(&content) + badge_w);
         if padding > 0 {
             content.push(T::span_styled(" ".repeat(padding), None, Some(bg), false));
         }
         content.extend(badge);
     }
-    let y = area.y + area.height / 2;
-    if width == 0 {
-        T::render_spans(buf, area.x, y, area.width, content, Some(bg));
-        return;
+
+    for (idx, sub) in sub_rows.enumerate() {
+        let y = screen_y_start + idx as u16;
+        if y >= buf.area.bottom() {
+            break;
+        }
+        if width == 0 {
+            if sub == mid_sub {
+                T::render_spans(
+                    buf,
+                    x_outer,
+                    y,
+                    width_outer,
+                    std::mem::take(&mut content),
+                    Some(bg),
+                );
+            }
+            continue;
+        }
+        let x = x_outer + 1;
+        if card_h == 3 && sub == 0 {
+            T::render_spans(
+                buf,
+                x,
+                y,
+                width,
+                vec![T::card_cap_top(width as usize, bg)],
+                None,
+            );
+        } else if card_h == 3 && sub == 2 {
+            T::render_spans(
+                buf,
+                x,
+                y,
+                width,
+                vec![T::card_cap_bot(width as usize, bg)],
+                None,
+            );
+        } else if sub == mid_sub {
+            T::render_spans(buf, x, y, width, std::mem::take(&mut content), Some(bg));
+        }
     }
-    let x = area.x + 1;
-    if area.height == 3 {
-        T::draw_card_caps(buf, x, y, width, bg);
-    }
-    T::render_spans(buf, x, y, width, content, Some(bg));
+}
+
+pub(super) fn draw_rounded_card(
+    buf: &mut Buffer,
+    area: Rect,
+    content: Vec<Span<'static>>,
+    badge: Vec<Span<'static>>,
+    bg: Color,
+) {
+    let card_h = area.height as usize;
+    draw_rounded_card_clipped(
+        buf,
+        area.x,
+        area.width,
+        card_h,
+        0..card_h,
+        area.y,
+        content,
+        badge,
+        bg,
+    );
 }
