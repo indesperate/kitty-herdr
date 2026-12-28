@@ -386,14 +386,6 @@ class BarBridge:
             )
             return
 
-        if action == "cycle_tab":
-            if len(tm.tabs) > 1:
-                self._hub.hide_all_floats()
-                tm.next_tab(int(payload.get("delta") or 1))
-                boss.focus_os_window(os_wid)
-                self.schedule_push(tm)
-            return
-
         if action == "new_tab":
             self._hub.hide_all_floats()
             key = self._windows.tm_session_key(tm)

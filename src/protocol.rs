@@ -47,7 +47,6 @@ pub enum BarAction {
     NewTab,
     FocusTab { tab_id: i64 },
     CloseTab { tab_id: i64 },
-    CycleTab { delta: i32 },
     MoveTab { tab_id: i64, to_index: usize },
 }
 

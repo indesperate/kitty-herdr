@@ -118,13 +118,8 @@ impl BarController {
                 }
             }
             TermEvent::MouseUp { x, y, btn } => self.handle_mouse_up(x, y, btn),
-            TermEvent::MouseWheel { up, .. } => {
-                self.outgoing.push(BarAction::CycleTab {
-                    delta: if up { -1 } else { 1 },
-                });
-            }
             TermEvent::MouseClick { x, y, btn } => self.handle_mouse_click(x, y, btn, now),
-            TermEvent::Key(_) | TermEvent::Text { .. } => {}
+            TermEvent::Key(_) | TermEvent::Text { .. } | TermEvent::MouseWheel { .. } => {}
         }
         false
     }

@@ -189,9 +189,7 @@ def test_bar(bin_path: str) -> None:
         os.write(fd, b"\x1b[<0;35;30M\x1b[<0;35;30m")
         os.write(fd, b"\x1b[<2;35;30M\x1b[<2;35;30m")
         os.write(fd, b"\x1b[<0;955;30M\x1b[<0;955;30m")
-        # Wheel up on Row 0 cap (py = 10) -> cycle_tab -1.
-        os.write(fd, b"\x1b[<64;35;10M")
-        _, acts = read_osc_actions(fd, wait_count=4)
+        _, acts = read_osc_actions(fd, wait_count=3)
         assert {"action": "toggle_hub", "view": "sessions"} in acts, (
             f"missing toggle_hub sessions from row-1 left-click: {acts!r}"
         )
@@ -200,9 +198,6 @@ def test_bar(bin_path: str) -> None:
         )
         assert {"action": "toggle_hub", "view": "activity"} in acts, (
             f"missing toggle_hub activity from alerts click: {acts!r}"
-        )
-        assert {"action": "cycle_tab", "delta": -1} in acts, (
-            f"missing cycle_tab: {acts!r}"
         )
 
         # Tab bar drag-to-reorder on Row 1 (py = 30): press tab 7 (col 26, px=265), drag right across tab 8 midpoint
