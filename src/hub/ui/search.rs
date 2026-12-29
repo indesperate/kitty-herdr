@@ -16,7 +16,12 @@ use crate::hub::tiles::format_pane_tile_label;
 use crate::protocol::{StatusEntry, StatusSnapshot};
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier},
+    text::Span,
+};
 
 const SEARCH_PLACEHOLDER: &str = "filter or create (host:name)…";
 
@@ -121,6 +126,62 @@ fn build_state_right_spans(
     spans
 }
 
+fn italic_span(text: impl Into<String>, fg: Color, bg: Option<Color>, bold: bool) -> Span<'static> {
+    let mut sp = T::span_styled(text, Some(fg), bg, bold);
+    sp.style = sp.style.add_modifier(Modifier::ITALIC);
+    sp
+}
+
+fn action_plus_color(active: bool) -> Color {
+    if active {
+        T::GREEN
+    } else {
+        T::mix_rgb(T::OV1, T::GREEN, 0.55)
+    }
+}
+
+/// Draw a create/new-session action row: unboxed transparent row at rest (never mistaken for an
+/// existing `#181825` session card) and lifting cleanly into a rounded soft-green card when selected.
+fn draw_action_row_clipped(
+    buf: &mut Buffer,
+    slice: CardSlice,
+    mut content: Vec<Span<'static>>,
+    badge: Vec<Span<'static>>,
+    bg: Option<Color>,
+) {
+    if let Some(bg) = bg {
+        draw_rounded_card_clipped(buf, slice, content, badge, bg);
+        return;
+    }
+    let sub_rows = slice.sub_rows();
+    if sub_rows.is_empty() || slice.width_outer == 0 || slice.card_h == 0 {
+        return;
+    }
+    let mid_sub = slice.card_h / 2;
+    let Some(y) = slice.screen_y_for_sub_row(mid_sub) else {
+        return;
+    };
+    if y >= buf.area.bottom() {
+        return;
+    }
+    let width = slice.width_outer.saturating_sub(2);
+    let (x, w) = if width == 0 {
+        (slice.x_outer, slice.width_outer)
+    } else {
+        (slice.x_outer + 1, width)
+    };
+    if !badge.is_empty() {
+        let inner_w = usize::from(w).max(4);
+        let badge_w = T::spans_width(&badge);
+        let padding = inner_w.saturating_sub(T::spans_width(&content) + badge_w);
+        if padding > 0 {
+            content.push(Span::raw(" ".repeat(padding)));
+        }
+        content.extend(badge);
+    }
+    T::render_spans(buf, x, y, w, content, None);
+}
+
 fn draw_create_row(
     buf: &mut Buffer,
     slice: CardSlice,
@@ -129,35 +190,34 @@ fn draw_create_row(
     view: &FrameView<'_>,
 ) -> Option<(u16, u16)> {
     let cw = slice.width_outer.saturating_sub(2) as usize;
-    let bg = if is_sel {
-        T::blend(T::GREEN, 0.22)
-    } else {
-        T::TILE_BG
-    };
+    let bg = is_sel.then(|| T::blend(T::GREEN, 0.16));
     let mut left = vec![
         if is_sel {
-            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), Some(bg), true)
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), bg, true)
         } else {
-            T::span_styled(" ", None, Some(bg), false)
+            T::span_styled(" ", None, bg, false)
         },
-        T::span_styled(" ", None, Some(bg), false),
+        T::span_styled(" ", None, bg, false),
         T::span_styled(
             format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
-            Some(T::GREEN),
-            Some(bg),
-            true,
+            Some(action_plus_color(is_sel)),
+            bg,
+            is_sel,
         ),
-        T::span_styled("create ", Some(T::TEXT), Some(bg), is_sel),
+        italic_span("Create ", if is_sel { T::TEXT } else { T::SUB1 }, bg, is_sel),
     ];
     let locked = !view.ctrl.can_cycle_search_host(Some(spec));
     let (pill, pill_w) = build_host_target_pill(
         spec.machine_key(),
         locked,
         view.ctrl.hover.search_inline_host_pill,
-        Some(bg),
+        bg,
     );
-    let mut right = pill;
-    right.push(T::span_styled(" ", None, Some(bg), false));
+    let hint_fg = if is_sel { T::GREEN } else { T::OV0 };
+    let mut right = vec![T::span_styled("↵ ", Some(hint_fg), bg, false)];
+    let hint_w = T::spans_width(&right);
+    right.extend(pill);
+    right.push(T::span_styled(" ", None, bg, false));
     let right_w = T::spans_width(&right);
 
     let name_budget = cw
@@ -166,17 +226,18 @@ fn draw_create_row(
     left.push(T::span_styled(
         format!("\"{}\"", T::truncate(&spec.name, name_budget)),
         Some(T::GREEN),
-        Some(bg),
+        bg,
         true,
     ));
 
     let card_x = slice.x_outer + 1;
     let inner_w = cw.max(4);
     let left_w = T::spans_width(&left);
-    let pill_x = card_x + left_w.max(inner_w.saturating_sub(right_w)) as u16;
+    let right_x = card_x + left_w.max(inner_w.saturating_sub(right_w)) as u16;
+    let pill_x = right_x + hint_w as u16;
     let outer_right = slice.x_outer + slice.width_outer;
 
-    draw_rounded_card_clipped(buf, slice, left, right, bg);
+    draw_action_row_clipped(buf, slice, left, right, bg);
     (!locked && pill_x < outer_right.saturating_sub(1)).then_some((
         pill_x,
         (pill_w as u16).min(outer_right.saturating_sub(1).saturating_sub(pill_x)),
@@ -352,29 +413,30 @@ fn draw_pane_match_row(
     draw_rounded_card_clipped(buf, slice, left, right, bg);
 }
 
-fn draw_new_on_machine_row(buf: &mut Buffer, slice: CardSlice, is_sel: bool) {
-    let bg = card_surface_bg("", false, is_sel, true, false, 0);
+fn draw_new_on_machine_row(buf: &mut Buffer, slice: CardSlice, machine: &str, is_sel: bool) {
+    let cw = slice.width_outer.saturating_sub(2) as usize;
+    let bg = is_sel.then(|| T::blend(T::GREEN, 0.16));
+    let hint_fg = if is_sel { T::GREEN } else { T::OV0 };
+    let right = vec![T::span_styled("↵ create ", Some(hint_fg), bg, false)];
+    let right_w = T::spans_width(&right);
+    let label_budget = cw.saturating_sub(5 + right_w + 2).max(6);
+    let label = T::truncate(&format!("Create session on {machine}"), label_budget);
     let left = vec![
         if is_sel {
-            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
+            T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::GREEN), bg, true)
         } else {
-            T::span_styled(" ", None, Some(bg), false)
+            T::span_styled(" ", None, bg, false)
         },
-        T::span_styled(" ", None, Some(bg), false),
+        T::span_styled(" ", None, bg, false),
         T::span_styled(
             format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
-            Some(T::GREEN),
-            Some(bg),
+            Some(action_plus_color(is_sel)),
+            bg,
             is_sel,
         ),
-        T::span_styled(
-            "new session",
-            Some(if is_sel { T::TEXT } else { T::SUB1 }),
-            Some(bg),
-            is_sel,
-        ),
+        italic_span(label, if is_sel { T::GREEN } else { T::OV1 }, bg, is_sel),
     ];
-    draw_rounded_card_clipped(buf, slice, left, Vec::new(), bg);
+    draw_action_row_clipped(buf, slice, left, right, bg);
 }
 
 fn draw_visual_line(
@@ -403,8 +465,13 @@ fn draw_visual_line(
             let is_sel = *abs_idx == search.sel_idx;
             match &item.target {
                 SearchTarget::Create(spec) => draw_create_row(buf, slice, spec, is_sel, view),
-                SearchTarget::NewOnMachine { .. } => {
-                    draw_new_on_machine_row(buf, slice, is_sel);
+                SearchTarget::NewOnMachine { machine } => {
+                    draw_new_on_machine_row(
+                        buf,
+                        slice,
+                        machine.as_deref().unwrap_or(MACHINE_LOCAL),
+                        is_sel,
+                    );
                     None
                 }
                 SearchTarget::Session { .. } => {
@@ -437,35 +504,31 @@ fn draw_footer(
     let (target_key, label_txt): (&str, String) = match &search.create_spec {
         Some(CreateSpec { machine, name, .. }) => (
             machine.as_deref().unwrap_or(MACHINE_LOCAL),
-            format!("create \"{name}\""),
+            format!("Create \"{name}\""),
         ),
         None => (
             search.target_machine.as_str(),
-            "new random session".to_owned(),
+            "Create random session".to_owned(),
         ),
     };
 
     let locked = !ctrl.can_cycle_search_host(search.create_spec.as_ref());
     let (pill, pill_w) =
         build_host_target_pill(target_key, locked, ctrl.hover.search_footer_host_pill, None);
-    let label_fg = if ctrl.hover.search_footer_create {
-        T::GREEN
-    } else {
-        T::TEXT
-    };
+    let hovered = ctrl.hover.search_footer_create;
     let mut spans = vec![
         Span::raw(" "),
         T::span_styled(
             format!("{}{}", T::ICON_PLUS, T::icon_gap(T::ICON_PLUS)),
-            Some(T::GREEN),
+            Some(action_plus_color(hovered)),
             None,
-            true,
+            hovered,
         ),
-        T::span_styled(
+        italic_span(
             T::truncate(&label_txt, tw.saturating_sub(pill_w + 6).max(4)),
-            Some(label_fg),
+            if hovered { T::GREEN } else { T::OV1 },
             None,
-            ctrl.hover.search_footer_create,
+            hovered,
         ),
     ];
     let left_w = T::spans_width(&spans);

@@ -1407,7 +1407,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "session rows must stay color + icon only (no inline urgent message text):\n{text}"
     );
     assert!(
-        text.contains("new random session"),
+        text.contains("Create random session"),
         "missing footer random session row:\n{text}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
@@ -1427,15 +1427,15 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "compact session bar must omit jump/esc/delete: {bar:?}"
     );
 
-    // 2. Typing a non-existent session name renders inline `+ create "<name>"` + `[tab host]`.
+    // 2. Typing a non-existent session name renders inline unboxed/selected `Create "<name>"` + `↵` + `[tab host]`.
     ctrl.commit_render(layout);
     assert!(ctrl.handle_text("gpu-run", false));
     let mut buf_create = Buffer::empty(area);
     let layout_create = render_frame_at(&mut buf_create, area, &ctrl, now_ms, Instant::now());
     let txt_create = buf_text(&buf_create, area);
     assert!(
-        txt_create.contains("create \"gpu-run\""),
-        "expected inline create row:\n{txt_create}"
+        txt_create.contains("Create \"gpu-run\"") && txt_create.contains('↵'),
+        "expected inline Create row with enter hint:\n{txt_create}"
     );
     let bar_create = buf_text(&buf_create, Rect::new(0, area.height - 1, area.width, 1));
     assert!(
@@ -1497,6 +1497,43 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         .toast_rect
         .expect("compact toast rendered");
     assert!(toast_rect.y >= 4);
+
+    // 5. Empty connected host renders an unboxed italic `Create session on <host>` action row (no `#181825` session card at rest).
+    let mut ctrl_empty_host = HubController::new(HUB_VIEW_SEARCH);
+    ctrl_empty_host.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot {
+            entries: vec![StatusEntry {
+                key: "sess:dev".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "dev".into(),
+                ..Default::default()
+            }],
+            machines: vec![("vps".into(), "connected".into())],
+            current_session: "dev".into(),
+            ..Default::default()
+        },
+        shown: true,
+        view: Some(HUB_VIEW_SEARCH.into()),
+    });
+    let mut buf_eh = Buffer::empty(area);
+    let layout_eh = render_frame_at(&mut buf_eh, area, &ctrl_empty_host, now_ms, Instant::now());
+    assert_eq!(layout_eh.hit_map.palette_rows.len(), 2);
+    let empty_rect = layout_eh.hit_map.palette_rows[1].rect;
+    let empty_row_txt = buf_text(&buf_eh, empty_rect);
+    assert!(
+        empty_row_txt.contains("Create session on vps")
+            && empty_row_txt.contains("↵ create")
+            && !empty_row_txt.contains(VG::VG_CAP_TL)
+            && !empty_row_txt.contains(VG::VG_CAP_BL),
+        "empty host create row must stay unboxed at rest with italic Create copy:\n{empty_row_txt}"
+    );
+    let mid_eh = empty_rect.y + 1;
+    let has_italic = (empty_rect.x..empty_rect.right()).any(|x| {
+        let cell = &buf_eh[(x, mid_eh)];
+        cell.symbol() == "C" && cell.modifier.contains(Modifier::ITALIC) && cell.bg == Color::Reset
+    });
+    assert!(has_italic, "resting empty-host Create label must be italic on transparent bg");
 }
 
 #[test]

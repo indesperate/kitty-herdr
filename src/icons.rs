@@ -421,13 +421,13 @@ const REX_UI_TAIL_SPECS: &[RexCapsuleSpec] = &[
         light: false,
         mark: "stroke=2.2/round/round,#2b1e08:M9.0 8.2 L13.8 12 L9.0 15.8 M15.4 15.6 H21.0",
     },
-    // 0x10006B ICON_PLUS — Frosted Light Mint-Pearl + Bold Deep-Forest `+` (distinct from emerald ICON_ATTACHED)
+    // 0x10006B ICON_PLUS — Hollow Dashed 5:4 Empty-Slot Capsule (`fg`-tinted, zero solid fill)
     RexCapsuleSpec {
         cp: 0x10006B,
-        top: "#e0fcf0",
-        bot: "#a8ebd0",
-        light: true,
-        mark: "stroke=2.7/round/round,#0f5c3e:M15 7.2 V16.8 M10.2 12 H19.8",
+        top: "",
+        bot: "",
+        light: false,
+        mark: "stroke=1.7/round/round,fg@0.62:M1.8 6.2 A4.4 4.4 0 0 1 6.2 1.8 M9.0 1.8 H13.5 M16.5 1.8 H21.0 M23.8 1.8 A4.4 4.4 0 0 1 28.2 6.2 M28.2 9.5 V14.5 M28.2 17.8 A4.4 4.4 0 0 1 23.8 22.2 M21.0 22.2 H16.5 M13.5 22.2 H9.0 M6.2 22.2 A4.4 4.4 0 0 1 1.8 17.8 M1.8 14.5 V9.5|stroke=2.3/round/round,fg:M15 7.6 V16.4 M10.6 12 H19.4",
     },
     // 0x10006C ICON_EDIT — Mauve-Violet Satin + Crisp White Pencil
     RexCapsuleSpec {
@@ -1180,27 +1180,31 @@ impl RexStaticLayout {
         spec: &RexCapsuleSpec,
         with_unseen_dot: bool,
     ) {
-        let bevel = if spec.light { "#ffffff90" } else { "#ffffff36" };
-        let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
         let _ = write!(
             out,
             "\x1b_25a1;r;cp={dest_cp:x};fmt=vg;reply=0;vb=0,0,{},{REX_STATIC_VB_H};fit=contain;",
             self.vb_w,
         );
         let mut cap_buf = String::with_capacity(512);
-        let _ = write!(
-            cap_buf,
-            "fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),{}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),{}:{}|stroke=0.9/round/round,{rim},{}:{}",
-            spec.top,
-            spec.bot,
-            self.mat,
-            self.body_rect,
-            self.mat,
-            self.body_rect,
-            self.mat,
-            self.rim_rect,
-        );
-        let mut has_cap_layer = true;
+        let (mut has_cap_layer, base_layers) = if spec.top.is_empty() {
+            (false, 0usize)
+        } else {
+            let bevel = if spec.light { "#ffffff90" } else { "#ffffff36" };
+            let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
+            let _ = write!(
+                cap_buf,
+                "fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),{}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),{}:{}|stroke=0.9/round/round,{rim},{}:{}",
+                spec.top,
+                spec.bot,
+                self.mat,
+                self.body_rect,
+                self.mat,
+                self.body_rect,
+                self.mat,
+                self.rim_rect,
+            );
+            (true, 3usize)
+        };
         let mark_layers = append_rex_mark_layers(
             &mut cap_buf,
             &mut has_cap_layer,
@@ -1219,7 +1223,7 @@ impl RexStaticLayout {
             let _ = write!(
                 out,
                 "clip={},evenodd:M0 0 H{} V{REX_STATIC_VB_H} H0 Z {dot_cut}|{cap_buf}",
-                3 + mark_layers,
+                base_layers + mark_layers,
                 self.vb_w,
             );
             let mut has_layer = true;
@@ -1753,6 +1757,19 @@ mod tests {
         assert_eq!(activity_rex_icon(Some("done")), ICON_REX_ACTIVITY_DONE);
         assert_eq!(rex_capsule_spec(0x100069).cp, FALLBACK_TERM_CAPSULE.cp);
         assert_eq!(rex_capsule_spec(0x1000EF).cp, FALLBACK_TERM_CAPSULE.cp);
+
+        let mut plus_reg = String::new();
+        append_vg_icon_registrations(&mut plus_reg, 0.50);
+        let plus_seq = plus_reg
+            .split("\x1b\\")
+            .find(|s| s.contains("cp=10006b;"))
+            .expect("ICON_PLUS registration");
+        assert!(
+            plus_seq.contains("stroke=1.7/round/round,fg@0.62,")
+                && plus_seq.contains("stroke=2.3/round/round,fg,")
+                && !plus_seq.contains("fill=nonzero,lin("),
+            "ICON_PLUS must register as a hollow dashed fg-tinted capsule without solid fill: {plus_seq}"
+        );
     }
 
     #[test]

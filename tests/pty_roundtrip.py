@@ -518,7 +518,7 @@ def test_hub(bin_path: str) -> None:
         alt_h = "\U00100006⌥\U00100007+\U00100006h\U00100007 hidden".encode("utf-8")
         assert (
             b"sessions" in plain_search
-            and b"new random session" in plain_search
+            and b"Create random session" in plain_search
             and alt_n in plain_search
             and alt_h in plain_search
         ), f"expected compact session switcher chrome: {rendered_search!r}"
@@ -539,7 +539,7 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="search", current_session="dev"
             ),
         )
-        _ = read_until_bytes(fd, b"new random session", timeout=1.5)
+        _ = read_until_bytes(fd, b"Create random session", timeout=1.5)
         os.write(fd, b"gpu-run\x1b[9u\x1b[9;2u\x1b[9u\x1b[13u")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert (
