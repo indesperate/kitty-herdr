@@ -167,7 +167,7 @@ fn draw_activity_row(
     // Omit redundant app name when a recognizable Rex capsule + message body are both shown,
     // unless the user's filter query specifically targets the app name.
     let q_trim = query.trim();
-    let has_brand_capsule = pi != T::ICON_TERM;
+    let has_brand_capsule = pi != T::ICON_PROG_TERM;
     let query_targets_app = !q_trim.is_empty()
         && app_label
             .to_ascii_lowercase()

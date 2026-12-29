@@ -707,7 +707,7 @@ mod tests {
         );
 
         let t6 = tab_text(6);
-        assert!(t6.contains(T::ICON_TERM.trim()) && t6.contains("my-cli"));
+        assert!(t6.contains(T::ICON_PROG_TERM.trim()) && t6.contains("my-cli"));
 
         let t7 = tab_text(7);
         assert!(t7.contains(T::program_icon("btop").0.trim()) && t7.contains("btop"));

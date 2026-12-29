@@ -1,5 +1,5 @@
 use crate::icons::{
-    ICON_TERM, REX_DOT_CUT_R, REX_DOT_CX, REX_DOT_CY, REX_DOT_R, append_rex_mark_layers,
+    ICON_PROG_TERM, REX_DOT_CUT_R, REX_DOT_CX, REX_DOT_CY, REX_DOT_R, append_rex_mark_layers,
     append_rex_unseen_dot_fill_layers, blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
     svg_circle,
 };
@@ -53,7 +53,7 @@ impl StackKey {
         if len == 0 {
             return None;
         }
-        let fallback = icon_str_cp(ICON_TERM);
+        let fallback = icon_str_cp(ICON_PROG_TERM);
         let mut icons = [0u32; MAX_STACK_ICONS];
         for (slot, &cp) in icons.iter_mut().zip(cps.iter()).take(len) {
             *slot = if is_rex_capsule_cp(cp) { cp } else { fallback };
@@ -116,7 +116,7 @@ pub(super) fn icon_str_cp(icon: &str) -> u32 {
     icon.chars()
         .next()
         .map(|c| c as u32)
-        .unwrap_or(0x100069)
+        .unwrap_or(0x1000EF)
 }
 
 pub(super) fn slice_width_for_aspect(cell_aspect: f64) -> u32 {
@@ -480,10 +480,11 @@ mod tests {
     #[test]
     fn generates_valid_rex_capsule_apc_for_every_embedded_program_icon() {
         let mut cache = IconStackCache::new(0.50);
-        let term_cp = icon_str_cp(ICON_TERM);
+        let term_cp = icon_str_cp(ICON_PROG_TERM);
         let mut cps = vec![term_cp];
         cps.extend(0x100073u32..=0x10009Bu32);
         cps.extend(0x1000E8u32..=0x1000EDu32);
+        cps.push(0x1000F0u32);
 
         // 1-pane solo capsules (2 cells each) for every icon.
         for &cp in &cps {
@@ -571,10 +572,10 @@ mod tests {
         let bash_key = StackKey::from_cps(&[0x10007B], false).unwrap();
         let _ = cache.resolve(bash_key);
         let apc = cache.take_pending_apc();
-        assert!(apc.contains("#363b47"));
+        assert!(apc.contains("#39a84f"));
+        assert!(apc.contains("#1c7430"));
         assert!(apc.contains("#ffffff24"));
-        assert!(apc.contains("#f8fafc"));
-        assert!(apc.contains("#4ade80"));
+        assert!(apc.contains("#bbf7d0"));
         assert!(!apc.contains("#4ade8070"));
         assert!(!apc.contains("#4ade80bf"));
     }

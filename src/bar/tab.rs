@@ -13,7 +13,7 @@ fn resolve_pane_icon(app: &str, title: &str) -> (&'static str, Color) {
         return T::program_icon(&raw_app);
     }
     let raw_title = crate::protocol::collapse_ws(title);
-    T::program_icon_match_title(&raw_title).unwrap_or((T::ICON_TERM, T::OV1))
+    T::program_icon_match_title(&raw_title).unwrap_or((T::ICON_PROG_TERM, T::OV1))
 }
 
 fn resolve_tab_icon_parts(
@@ -36,7 +36,7 @@ fn resolve_tab_icon_parts(
 
     let prog_icon = title_prog
         .or_else(|| T::program_icon_match_title(raw_title))
-        .unwrap_or((T::ICON_TERM, T::OV1));
+        .unwrap_or((T::ICON_PROG_TERM, T::OV1));
 
     (prog_icon, title_prog.is_some())
 }

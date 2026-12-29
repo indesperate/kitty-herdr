@@ -35,9 +35,9 @@ pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 pub use crate::icons::{
     ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB, ICON_INBOX,
-    ICON_PLUS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB, ICON_TERM,
-    ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token, is_shell_program, is_title_dir_path,
-    is_wrapper_cmd_for, program_icon, program_icon_match_title,
+    ICON_PLUS, ICON_PROG_TERM, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB,
+    ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token, is_shell_program,
+    is_title_dir_path, is_wrapper_cmd_for, program_icon, program_icon_match_title,
 };
 use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
 
@@ -175,13 +175,13 @@ pub fn title_program_icon(title: &str) -> Option<(&'static str, Color)> {
 }
 
 /// Path-safe program icon resolver shared by Hub, Floats, and Toast:
-/// prefers explicit `app`, then `title_program_icon`, falling back to `(ICON_TERM, OV1)`.
+/// prefers explicit `app`, then `title_program_icon`, falling back to `(ICON_PROG_TERM, OV1)`.
 pub fn program_icon_for(app: &str, title: &str) -> (&'static str, Color) {
     let app_trimmed = app.trim();
     if !app_trimmed.is_empty() {
         return program_icon(app_trimmed);
     }
-    title_program_icon(title).unwrap_or((ICON_TERM, OV1))
+    title_program_icon(title).unwrap_or((ICON_PROG_TERM, OV1))
 }
 
 pub fn is_pua(c: char) -> bool {
@@ -1435,7 +1435,7 @@ mod tests {
             format!("{ICON_FOLDER}…")
         );
         // Path-like title never false-matches Go, while explicit app or command title resolves cleanly.
-        assert_eq!(program_icon_for("", "/srv/go"), (ICON_TERM, OV1));
+        assert_eq!(program_icon_for("", "/srv/go"), (ICON_PROG_TERM, OV1));
         assert_eq!(
             program_icon_for("claude", "/srv/go"),
             program_icon("claude")

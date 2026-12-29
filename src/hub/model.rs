@@ -363,7 +363,7 @@ pub fn resolve_pane_program_icon(
             return icon;
         }
     }
-    (T::ICON_TERM, T::OV1)
+    (T::ICON_PROG_TERM, T::OV1)
 }
 
 pub fn counts_from_primary(entries: &[&StatusEntry]) -> T::StatusCounts {

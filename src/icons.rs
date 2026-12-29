@@ -20,12 +20,16 @@ const VG_PROG_FIRST_CP: u32 = 0x100073;
 const VG_ICON_LAST_CP: u32 = 0x10009B;
 pub(crate) const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
 pub(crate) const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
+pub(crate) const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
+pub(crate) const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F0;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {
     matches!(
         c as u32,
-        VG_ICON_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+        VG_ICON_FIRST_CP..=VG_ICON_LAST_CP
+            | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+            | VG_PROG_EXT2_FIRST_CP..=VG_PROG_EXT2_LAST_CP
     )
 }
 
@@ -43,16 +47,17 @@ pub(crate) struct RexCapsuleSpec {
     pub mark: &'static str,
 }
 
-/// Dark charcoal-slate fallback shell capsule (`>_`) used for unrecognized programs in Top Bar tabs.
+/// Frosted silver-pearl fallback terminal capsule (`>_`, `U+1000EF`) used consistently across
+/// Top Bar, Toast, Activity, Hub Panes, and Inspector for unrecognized/generic programs.
 pub(crate) const FALLBACK_TERM_CAPSULE: RexCapsuleSpec = RexCapsuleSpec {
-    cp: 0x100069,
-    top: "#363b47",
-    bot: "#1b1e26",
-    light: false,
-    mark: "stroke=2.15/round/round,#f8fafc:M9.2 8.2 L13.8 12 L9.2 15.8|fill=nonzero,#4ade80:M16.2 14.4 H20.2 A1.2 1.2 0 0 1 21.4 15.6 V15.8 A1.2 1.2 0 0 1 20.2 17 H16.2 A1.2 1.2 0 0 1 15 15.8 V15.6 A1.2 1.2 0 0 1 16.2 14.4 Z",
+    cp: 0x1000EF,
+    top: "#eef2f8",
+    bot: "#cfd7e6",
+    light: true,
+    mark: "stroke=2.25/round/round,#1e2433:M8.8 8 L13.8 12 L8.8 16|fill=nonzero,#475569:M15.8 14.3 H21.0 A1.15 1.15 0 0 1 22.15 15.45 V15.65 A1.15 1.15 0 0 1 21.0 16.8 H15.8 A1.15 1.15 0 0 1 14.65 15.65 V15.45 A1.15 1.15 0 0 1 15.8 14.3 Z",
 };
 
-/// Resolve the 5:4 Rex capsule spec for any program icon codepoint (falling back to dark shell `>_`).
+/// Resolve the 5:4 Rex capsule spec for any program icon codepoint (falling back to Frost `>_`).
 pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
     if let Some(spec) = cp
         .checked_sub(VG_PROG_FIRST_CP)
@@ -66,16 +71,24 @@ pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
     {
         return spec;
     }
+    if let Some(spec) = cp
+        .checked_sub(VG_PROG_EXT2_FIRST_CP)
+        .and_then(|idx| REX_CAPSULE_EXT2_SPECS.get(idx as usize))
+    {
+        return spec;
+    }
     &FALLBACK_TERM_CAPSULE
 }
 
-/// Whether `cp` is one of the 47 static full-color Rex 5:4 program capsules
-/// (`U+100073..=U+10009B` or `U+1000E8..=U+1000ED`).
+/// Whether `cp` is one of the 49 static full-color Rex 5:4 program capsules
+/// (`U+100073..=U+10009B`, `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F0`).
 #[cfg(test)]
 pub(crate) fn is_static_rex_prog_cp(c: char) -> bool {
     matches!(
         c as u32,
-        VG_PROG_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+        VG_PROG_FIRST_CP..=VG_ICON_LAST_CP
+            | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+            | VG_PROG_EXT2_FIRST_CP..=VG_PROG_EXT2_LAST_CP
     )
 }
 
@@ -114,12 +127,13 @@ pub(crate) fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
     out
 }
 
-/// Dynamic Hub badged Rex capsule pool (`U+100100..=U+10012F`, 48 deterministic slots:
-/// slot 0 = fallback `ICON_TERM`, 1..=41 = core Rex capsules, 42..=47 = extended capsules).
+/// Dynamic Hub badged Rex capsule pool (`U+100100..=U+100130`, 49 deterministic slots:
+/// slot 0 = fallback `ICON_PROG_TERM`, 1..=41 = core Rex capsules, 42..=47 = extended capsules,
+/// 48 = `ICON_PROG_SLEEP`).
 /// Safe alongside Top Bar's `U+100100..=U+1003FB` stack pool because Hub and Bar are separate Kitty windows.
 pub(crate) const HUB_BADGED_REX_BASE: u32 = 0x100100;
 
-/// Map any Rex program icon codepoint to its deterministic `0..48` badged-capsule slot index.
+/// Map any Rex program icon codepoint to its deterministic `0..49` badged-capsule slot index.
 pub(crate) fn rex_capsule_slot_index(cp: u32) -> usize {
     if let Some(idx) = cp
         .checked_sub(VG_PROG_FIRST_CP)
@@ -133,11 +147,14 @@ pub(crate) fn rex_capsule_slot_index(cp: u32) -> usize {
     {
         return 1 + REX_CAPSULE_SPECS.len() + idx as usize;
     }
+    if cp == VG_PROG_EXT2_LAST_CP {
+        return 1 + REX_CAPSULE_SPECS.len() + REX_CAPSULE_EXT_SPECS.len();
+    }
     0
 }
 
-/// Deterministic dynamic Glyph Protocol codepoint (`U+100100..=U+10012F`) for a Hub Rex capsule
-/// wearing the Rex Signature Blue top-right corner cutout dot (`fg = card_bg`).
+/// Deterministic dynamic Glyph Protocol codepoint (`U+100100..=U+100130`) for a Hub Rex capsule
+/// wearing the Rex Signature Blue top-right corner cutout dot (`clip=N,evenodd`).
 pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
     let cp = icon
         .chars()
@@ -147,13 +164,14 @@ pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
 }
 
 /// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`,
-/// `U+1000E8..=U+1000ED`) or `ICON_TERM`.
+/// `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F0`).
 pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
-    cp == FALLBACK_TERM_CAPSULE.cp
-        || matches!(
-            cp,
-            VG_PROG_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
-        )
+    matches!(
+        cp,
+        VG_PROG_FIRST_CP..=VG_ICON_LAST_CP
+            | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+            | VG_PROG_EXT2_FIRST_CP..=VG_PROG_EXT2_LAST_CP
+    )
 }
 
 // 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
@@ -230,6 +248,10 @@ const ICON_PROG_FFMPEG: &str = "\u{1000ea} ";
 const ICON_PROG_SYNC: &str = "\u{1000eb} ";
 const ICON_PROG_JUPYTER: &str = "\u{1000ec} ";
 const ICON_PROG_DISK: &str = "\u{1000ed} ";
+
+// 2 additional full-color Rex 5:4 capsules (U+1000EF..=U+1000F0): generic Frost Terminal & sleep.
+pub const ICON_PROG_TERM: &str = "\u{1000ef} ";
+const ICON_PROG_SLEEP: &str = "\u{1000f0} ";
 
 const ICON_VB: &str = "0,0,100,145";
 
@@ -347,13 +369,13 @@ const REX_CAPSULE_SPECS: &[RexCapsuleSpec] = &[
         light: false,
         mark: "fill=nonzero,#e0f2fe:M6.4 7 L11.8 12 L6.4 17 L5.3 15.6 L9 12 L5.3 8.4 Z|fill=nonzero,#ffffff:M11.1 12 L17.3 6.1 L24.8 12 L17.3 17.9 Z|fill=nonzero,#0369a1:M18.1 11.2 A1.4 1.4 0 1 0 20.9 11.2 A1.4 1.4 0 1 0 18.1 11.2 Z",
     },
-    // 0x10007B ICON_PROG_BASH — Rex Charcoal Slate + Crisp White $ & Emerald _
+    // 0x10007B ICON_PROG_BASH — Official GNU Bash Emerald Green + Crisp White $ & Mint _
     RexCapsuleSpec {
         cp: 0x10007B,
-        top: "#363b47",
-        bot: "#1b1e26",
+        top: "#39a84f",
+        bot: "#1c7430",
         light: false,
-        mark: "stroke=2.15/round/round,#f8fafc:M11.6 6.1 V17.9 M14.4 8.8 C14.4 7.5 13.2 6.9 11.6 6.9 C10 6.9 8.8 7.6 8.8 8.8 C8.8 10.1 9.9 10.7 11.6 11.1 C13.5 11.6 14.5 12.4 14.5 13.8 C14.5 15.1 13.3 16 11.6 16 C9.9 16 8.7 15.2 8.7 13.9|fill=nonzero,#4ade80:M17.6 14.4 H20.6 A1.2 1.2 0 0 1 21.8 15.6 V15.8 A1.2 1.2 0 0 1 20.6 17 H17.6 A1.2 1.2 0 0 1 16.4 15.8 V15.6 A1.2 1.2 0 0 1 17.6 14.4 Z",
+        mark: "stroke=2.25/round/round,#ffffff:M11.6 6.0 V18.0 M14.5 8.7 C14.5 7.4 13.3 6.8 11.6 6.8 C9.9 6.8 8.7 7.5 8.7 8.7 C8.7 10.0 9.8 10.6 11.6 11.1 C13.6 11.6 14.6 12.4 14.6 13.8 C14.6 15.2 13.4 16.1 11.6 16.1 C9.8 16.1 8.6 15.3 8.6 13.9|fill=nonzero,#bbf7d0:M17.5 14.4 H20.9 A1.15 1.15 0 0 1 22.05 15.55 V15.75 A1.15 1.15 0 0 1 20.9 16.9 H17.5 A1.15 1.15 0 0 1 16.35 15.75 V15.55 A1.15 1.15 0 0 1 17.5 14.4 Z",
     },
     // 0x10007C ICON_PROG_ZSH — Flame Orange-Red + Crisp White % & Lemon _
     RexCapsuleSpec {
@@ -662,6 +684,21 @@ const REX_CAPSULE_EXT_SPECS: &[RexCapsuleSpec] = &[
         bot: "#151e30",
         light: false,
         mark: "fill=nonzero,#bae6fd:M14.2 12.8 L20.9 12.8 A6.7 6.7 0 1 1 14.2 6.1 Z|fill=nonzero,#fbbf24:M15.8 11.2 L15.8 4.6 A6.6 6.6 0 0 1 22.4 11.2 Z|fill=nonzero,#1b263b:M11.75 12.8 A2.45 2.45 0 1 0 16.65 12.8 A2.45 2.45 0 1 0 11.75 12.8 Z",
+    },
+];
+
+/// 2 additional unified Rex 5:4 (`30×24`) program capsules (`U+1000EF..=U+1000F0`):
+/// frosted silver-pearl generic terminal fallback (`ICON_PROG_TERM`) and `sleep` (`ICON_PROG_SLEEP`).
+const REX_CAPSULE_EXT2_SPECS: &[RexCapsuleSpec] = &[
+    // 0x1000EF ICON_PROG_TERM — Frosted Silver-Pearl + Crisp Ink >_
+    FALLBACK_TERM_CAPSULE,
+    // 0x1000F0 ICON_PROG_SLEEP — Periwinkle Indigo + Bold White Z & Rising Lavender z
+    RexCapsuleSpec {
+        cp: 0x1000F0,
+        top: "#5c6ee6",
+        bot: "#313c9e",
+        light: false,
+        mark: "stroke=2.3/round/round,#ffffff:M8.2 9.4 H15.4 L8.2 17.4 H15.4|stroke=1.85/round/round,#c7d2fe:M17.3 6.2 H21.9 L17.3 10.9 H21.9",
     },
 ];
 
@@ -982,12 +1019,18 @@ pub(crate) fn append_vg_ext_icon_registrations(out: &mut String, cell_aspect: f6
     append_static_rex_capsules(out, REX_CAPSULE_EXT_SPECS, cell_aspect);
 }
 
-/// Build registration sequences for all 47 static Rex 5:4 program capsules at `cell_aspect`
+/// Append registration sequences for the 2 additional program capsules (`U+1000EF..=U+1000F0`).
+pub(crate) fn append_vg_ext2_icon_registrations(out: &mut String, cell_aspect: f64) {
+    append_static_rex_capsules(out, REX_CAPSULE_EXT2_SPECS, cell_aspect);
+}
+
+/// Build registration sequences for all 49 static Rex 5:4 program capsules at `cell_aspect`
 /// (used to refresh capsule sizing when terminal font aspect changes on `SIGWINCH`).
 pub(crate) fn vg_rex_capsule_registrations_for_aspect(cell_aspect: f64) -> String {
-    let mut out = String::with_capacity(48 * 1024);
+    let mut out = String::with_capacity(50 * 1024);
     append_static_rex_capsules(&mut out, REX_CAPSULE_SPECS, cell_aspect);
     append_static_rex_capsules(&mut out, REX_CAPSULE_EXT_SPECS, cell_aspect);
+    append_static_rex_capsules(&mut out, REX_CAPSULE_EXT2_SPECS, cell_aspect);
     out
 }
 
@@ -1067,6 +1110,7 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["rsync", "rclone", "aria2c"], (ICON_PROG_SYNC, BLUE)),
     (&["jupyter", "jupyter-lab", "jupyter-notebook", "marimo"], (ICON_PROG_JUPYTER, PEACH)),
     (&["ncdu", "gdu", "dua", "dust", "dysk"], (ICON_PROG_DISK, YELLOW)),
+    (&["sleep"], (ICON_PROG_SLEEP, BLUE)),
 ];
 
 const SCRIPT_EXTS: &[&str] = &[".exe", ".js", ".mjs", ".cjs", ".ts", ".py", ".sh"];
@@ -1329,9 +1373,9 @@ pub fn first_command_token(title: &str) -> Option<&str> {
     Some(tok)
 }
 
-/// Resolve the embedded full-color program icon for `app_or_title`, falling back to `ICON_TERM`.
+/// Resolve the embedded full-color program icon for `app_or_title`, falling back to `ICON_PROG_TERM`.
 pub fn program_icon(app_or_title: &str) -> (&'static str, Color) {
-    program_icon_match(app_or_title).unwrap_or((ICON_TERM, OV1))
+    program_icon_match(app_or_title).unwrap_or((ICON_PROG_TERM, OV1))
 }
 
 #[cfg(test)]
@@ -1343,6 +1387,7 @@ mod tests {
         assert_eq!(VG_UI_ICON_SPECS.len(), 21);
         assert_eq!(REX_CAPSULE_SPECS.len(), 41);
         assert_eq!(REX_CAPSULE_EXT_SPECS.len(), 6);
+        assert_eq!(REX_CAPSULE_EXT2_SPECS.len(), 2);
         for (i, &(cp, payload)) in VG_UI_ICON_SPECS.iter().enumerate() {
             let expected = VG_ICON_FIRST_CP + i as u32;
             assert_eq!(cp, expected, "non-contiguous UI icon cp at index {i}");
@@ -1356,6 +1401,7 @@ mod tests {
         for (base, table, last) in [
             (VG_PROG_FIRST_CP, REX_CAPSULE_SPECS, VG_ICON_LAST_CP),
             (VG_PROG_EXT_FIRST_CP, REX_CAPSULE_EXT_SPECS, VG_PROG_EXT_LAST_CP),
+            (VG_PROG_EXT2_FIRST_CP, REX_CAPSULE_EXT2_SPECS, VG_PROG_EXT2_LAST_CP),
         ] {
             for (i, spec) in table.iter().enumerate() {
                 let expected = base + i as u32;
@@ -1375,6 +1421,7 @@ mod tests {
             assert_eq!(table.last().unwrap().cp, last);
         }
         assert_eq!(rex_capsule_spec(0x100069).cp, FALLBACK_TERM_CAPSULE.cp);
+        assert_eq!(rex_capsule_spec(0x1000EF).cp, FALLBACK_TERM_CAPSULE.cp);
     }
 
     #[test]
@@ -1497,6 +1544,9 @@ mod tests {
         assert_eq!(program_icon_match("digit"), None);
         assert_eq!(program_icon_match("mango"), None);
         assert_eq!(program_icon_match("remake"), None);
-        assert_eq!(program_icon("unknown-tool").0, ICON_TERM);
+        assert_eq!(program_icon("sleep 30").0, ICON_PROG_SLEEP);
+        assert_eq!(program_icon("oscrun sleep 5").0, ICON_PROG_SLEEP);
+        assert_eq!(program_icon_match("sleeping"), None);
+        assert_eq!(program_icon("unknown-tool").0, ICON_PROG_TERM);
     }
 }
