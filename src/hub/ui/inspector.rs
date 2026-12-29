@@ -157,13 +157,20 @@ pub(super) fn build_inspector_header(
     {
         let right_reserve = if cwd.is_empty() { 1 } else { 12 };
         let avail_for_prog = width.saturating_sub(left1_w + right_reserve);
-        if avail_for_prog >= 9 {
-            let prog_max = (avail_for_prog - 6).min(18);
-            left.push(Span::raw(" "));
-            left.extend(T::chip_spans(
-                p_icon,
-                &T::truncate(p_label, prog_max),
-                p_col,
+        if avail_for_prog >= 7 {
+            let prog_max = (avail_for_prog - 5).min(18);
+            left.push(Span::raw("  "));
+            left.push(T::span_styled(
+                format!("{p_icon}{}", T::icon_gap(p_icon)),
+                Some(p_col),
+                None,
+                false,
+            ));
+            left.push(T::span_styled(
+                T::truncate(p_label, prog_max),
+                Some(T::TEXT),
+                None,
+                true,
             ));
         }
     }

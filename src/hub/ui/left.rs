@@ -120,6 +120,8 @@ fn draw_session_row(
                 .or(pane.progress)
         });
     let has_unseen = view.unseen_sessions.contains(e.session.as_str());
+    let is_current =
+        !ctrl.snapshot.current_session.is_empty() && e.session == ctrl.snapshot.current_session;
     let mut badge = build_status_badge(StatusBadgeSpec {
         raw_st: sess_st,
         progress,
@@ -148,6 +150,24 @@ fn draw_session_row(
     }
 
     let inner_w = cw.max(4);
+    if is_current {
+        let mut cur_pill = vec![T::span_styled(" ", None, Some(bg), false)];
+        cur_pill.extend(T::badge_pill_spans(
+            "current",
+            T::CYAN,
+            T::blend(T::CYAN, 0.22),
+            Some(bg),
+            false,
+        ));
+        if badge.is_empty() {
+            cur_pill.push(T::span_styled(" ", None, Some(bg), false));
+        }
+        let cur_w = T::spans_width(&cur_pill);
+        if inner_w >= T::spans_width(&prefix) + T::spans_width(&badge) + cur_w + 5 {
+            cur_pill.extend(badge);
+            badge = cur_pill;
+        }
+    }
     let badge_w = T::spans_width(&badge);
     let budget = inner_w
         .saturating_sub(T::spans_width(&prefix) + badge_w + 1)

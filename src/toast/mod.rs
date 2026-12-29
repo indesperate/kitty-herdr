@@ -234,8 +234,13 @@ fn build_header_spans(
     icon: &str,
     close_hovered: bool,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    // Right side: status glyph (+ optional `+N` overflow badge) + flush-right `×`.
     let mut right = Vec::new();
-    if state.extra_count > 0 && total_w >= 22 {
+    let status_seg = format!("{icon}{}", T::icon_gap(icon));
+    if total_w >= 16 {
+        right.push(T::span_styled(status_seg, Some(icon_col), None, true));
+    }
+    if state.extra_count > 0 && total_w >= 26 {
         right.extend(T::badge_pill_spans(
             format!("+{}", state.extra_count),
             accent,
@@ -253,21 +258,16 @@ fn build_header_spans(
         return (Vec::new(), right);
     }
 
+    // Left side: full-color Rex 5:4 capsule first (3 cols, matching Row 1 body indent = 3)
+    // followed by `app · session`.
     let mut left = Vec::new();
     let mut used = 0usize;
-
-    let icon_prefix = format!("{icon}{}", T::icon_gap(icon));
-    let icon_w = T::display_width(&icon_prefix);
-    if icon_w <= left_budget {
-        left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
-        used += icon_w;
-    }
 
     let title_clean = collapse_ws(&state.title);
     let (pi, pc) = T::program_icon_for(&state.app, &title_clean);
     let prog_prefix = format!("{pi}{}", T::icon_gap(pi));
     let prog_w = T::display_width(&prog_prefix);
-    if used + prog_w + 4 <= left_budget {
+    if prog_w <= left_budget {
         left.push(T::span_styled(prog_prefix, Some(pc), None, false));
         used += prog_w;
     }
@@ -284,15 +284,15 @@ fn build_header_spans(
             ("attention".to_owned(), T::TEXT)
         };
         let session = collapse_ws(&state.session);
-        let sep = "  ";
-        let sep_w = 2usize;
+        let sep = " · ";
+        let sep_w = 3usize;
 
         if !session.is_empty() && text_budget > sep_w + 2 {
             let p_w = T::display_width(&primary);
             let s_w = T::display_width(&session);
             if p_w + sep_w + s_w <= text_budget {
                 left.push(T::span_styled(primary, Some(primary_fg), None, true));
-                left.push(Span::raw(sep));
+                left.push(T::span_fg(sep, T::OV0));
                 left.extend(T::session_label_spans(&session, s_w, None));
             } else {
                 let p_max =
@@ -302,7 +302,7 @@ fn build_header_spans(
                 let s_budget = text_budget.saturating_sub(p_fit_w + sep_w);
                 left.push(T::span_styled(p_fit, Some(primary_fg), None, true));
                 if s_budget >= 2 {
-                    left.push(Span::raw(sep));
+                    left.push(T::span_fg(sep, T::OV0));
                     left.extend(T::session_label_spans(&session, s_budget, None));
                 }
             }
@@ -567,14 +567,22 @@ mod tests {
         let r1 = row_text(&buf, 1);
         let r2 = row_text(&buf, 2);
 
-        // Row 0: no left rail, sonar + icon + app + session + +2 pill + flush right × on Color::Reset.
+        // Row 0: Rex capsule leads (col 0..3), then `claude · vps:dev`, right status sonar + `+2` + flush right `×`.
         assert!(
-            r0.starts_with(T::sonar_char("blocked", 6)),
-            "row0 missing leading sonar: {r0:?}"
+            r0.starts_with(T::program_icon("claude").0.trim()),
+            "row0 should lead with Rex program capsule: {r0:?}"
         );
-        assert!(r0.contains("claude"), "row0 missing app: {r0:?}");
-        assert!(r0.contains("vps:dev"), "row0 missing session: {r0:?}");
-        assert!(r0.contains("+2"), "row0 missing +2 badge: {r0:?}");
+        assert!(r0.contains("claude · vps:dev"), "row0 missing `app · session`: {r0:?}");
+        let sonar_pos = r0
+            .find(T::sonar_char("blocked", 6))
+            .expect("row0 missing right-side sonar");
+        let app_pos = r0.find("claude").expect("row0 missing app");
+        let plus_pos = r0.find("+2").expect("row0 missing +2 badge");
+        assert!(
+            app_pos < sonar_pos && sonar_pos < plus_pos,
+            "status glyph should sit on the right before +2: {r0:?}"
+        );
+        assert_eq!(buf[(3, 0)].symbol(), "c", "app must start at col 3 (matching Row 1 indent)");
         assert_eq!(buf[(45, 0)].symbol(), "×");
         assert_eq!(buf[(45, 0)].fg, T::OV1);
         assert_eq!(buf[(0, 0)].bg, Color::Reset);

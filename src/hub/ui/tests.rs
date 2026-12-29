@@ -861,6 +861,15 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
             && hdr1.contains("repo"),
         "expected btop program chip in plain pane Inspector header:\n{txt1}"
     );
+    // Program Rex capsule sits cleanly unboxed (Color::Reset bg) rather than double-boxed.
+    let btop_sym = T::program_icon("btop").0.trim().to_owned();
+    let btop_cell = (right1.x..right1.right())
+        .find_map(|x| {
+            let c = &buf1[(x, right1.y)];
+            (c.symbol() == btop_sym).then_some(c)
+        })
+        .expect("btop Rex capsule cell in inspector header");
+    assert_eq!(btop_cell.bg, Color::Reset);
 
     // 2. OSC 7501 `claude` pane shows [attach t2] [claude icon + claude] ... [folder /srv/repo].
     ctrl.detail_sel_idx = 1;
@@ -1784,4 +1793,70 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
             buf_text(&act_buf, area)
         );
     }
+}
+
+#[test]
+fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
+    let now_ms = 5_000_000u64;
+    let snap = StatusSnapshot {
+        entries: vec![
+            StatusEntry {
+                key: "session:dev".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "dev".into(),
+                ..Default::default()
+            },
+            StatusEntry {
+                key: "session:api".into(),
+                section: "session".into(),
+                state: "open".into(),
+                session: "api".into(),
+                ..Default::default()
+            },
+        ],
+        machines: vec![
+            ("vps".into(), "connected".into()),
+            ("gpu".into(), "connected".into()),
+        ],
+        current_session: "dev".into(),
+        ..Default::default()
+    };
+    let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
+    ctrl.apply_snapshot(SnapshotMessage {
+        snapshot: snap,
+        shown: true,
+        view: Some(HUB_VIEW_SESSIONS.into()),
+    });
+
+    let area = Rect::new(0, 0, 140, 24);
+    let mut buf = Buffer::empty(area);
+    let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
+
+    // Host bar has 3 flush Chrome Seamless host tabs: local (active cyan), vps (idle), gpu (idle with VG_TAB_DIV).
+    assert_eq!(layout.hit_map.host_pills.len(), 3);
+    let h_local = &layout.hit_map.host_pills[0].rect;
+    let h_vps = &layout.hit_map.host_pills[1].rect;
+    let h_gpu = &layout.hit_map.host_pills[2].rect;
+    assert_eq!(h_local.right(), h_vps.x, "host tabs must sit flush (0-col gap)");
+    assert_eq!(h_vps.right(), h_gpu.x, "host tabs must sit flush (0-col gap)");
+    assert_eq!(buf[(h_local.x, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+    assert_eq!(buf[(h_vps.x, 0)].symbol(), " ");
+    assert_eq!(buf[(h_gpu.x, 0)].symbol(), " ");
+    assert_eq!(buf[(h_vps.x, 1)].symbol(), " ");
+    assert_eq!(buf[(h_gpu.x, 1)].symbol(), T::VG_TAB_DIV.to_string());
+
+    // Hovering `vps` lifts it into an elevated rounded tab and hides `gpu`'s leading divider.
+    ctrl.hover.host = Some("vps".into());
+    let mut buf_hov = Buffer::empty(area);
+    let _ = render_frame_at(&mut buf_hov, area, &ctrl, now_ms, Instant::now());
+    assert_eq!(buf_hov[(h_vps.x, 0)].symbol(), T::VG_TAB_TL.to_string());
+    assert_eq!(buf_hov[(h_gpu.x, 1)].symbol(), " ");
+
+    // Full Hub Sessions column shows the cyan `current` pill on the active OS-window session.
+    let left_txt = buf_text(&buf, layout.hit_map.left);
+    assert!(
+        left_txt.contains("dev") && left_txt.contains("current"),
+        "expected cyan `current` pill on Full Hub session row:\n{left_txt}"
+    );
 }

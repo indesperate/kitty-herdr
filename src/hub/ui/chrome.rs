@@ -16,57 +16,77 @@ pub(super) fn summary_icon_span(
     })
 }
 
+fn host_pill_elevated(m: &MachineItem, is_sel: bool, is_hov: bool) -> bool {
+    let offline = !matches!(m.state.as_str(), "connected" | "connecting");
+    is_sel || is_hov || offline
+}
+
 fn build_host_pill(
     m: &MachineItem,
     is_sel: bool,
     is_hov: bool,
+    leading_divider: bool,
     anim_frame: usize,
 ) -> Vec<Span<'static>> {
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
     let (icon, icon_col) = T::host_visual(m.key == MACHINE_LOCAL, offline);
     let (cap_bg, bg) = if is_sel {
-        (T::blend(icon_col, 0.28), T::blend(icon_col, 0.14))
+        (Some(T::blend(icon_col, 0.28)), Some(T::blend(icon_col, 0.14)))
     } else if is_hov {
-        (T::blend(icon_col, 0.22), T::blend(icon_col, 0.12))
+        (Some(T::blend(icon_col, 0.22)), Some(T::blend(icon_col, 0.12)))
     } else if offline {
-        (T::blend(T::RED, 0.18), T::blend(T::RED, 0.08))
+        (Some(T::blend(T::RED, 0.18)), Some(T::blend(T::RED, 0.08)))
     } else {
-        (T::SURFACE0, T::TILE_BG)
+        (None, None)
     };
     let label_fg = if is_sel {
         T::TEXT
     } else if offline {
         T::OV1
+    } else if is_hov {
+        T::TEXT
     } else {
         T::SUB1
     };
-    let left_cap = if is_sel {
-        T::pill_left_rail(cap_bg)
-    } else {
-        T::pill_left(cap_bg)
+    let left_cap = match cap_bg {
+        Some(cbg) if is_sel => T::pill_left_rail(cbg),
+        Some(cbg) => T::pill_left(cbg),
+        None if leading_divider => T::span_styled(
+            T::VG_TAB_DIV.to_string(),
+            Some(T::SURFACE1),
+            None,
+            false,
+        ),
+        None => T::span_styled(" ", Some(T::OV0), None, false),
+    };
+    let right_cap = match bg {
+        Some(rbg) => T::pill_right(rbg),
+        None => T::span_styled(" ", Some(T::OV0), None, false),
     };
     let mut segs = vec![
         left_cap,
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
-            Some(cap_bg),
+            cap_bg,
             false,
         ),
-        T::span_styled(" ", None, Some(bg), false),
-        T::span_styled(T::truncate(&m.label, 16), Some(label_fg), Some(bg), is_sel),
+        T::span_styled(" ", Some(T::OV0), bg, false),
+        T::span_styled(T::truncate(&m.label, 16), Some(label_fg), bg, is_sel),
     ];
     if m.state == "connecting" {
         segs.push(T::span_styled(
             format!(" {}", T::spinner_glyph(anim_frame)),
             Some(T::YELLOW),
-            Some(bg),
+            bg,
             false,
         ));
-    } else if !offline && let Some(st_seg) = summary_icon_span(&m.status, None, bg, anim_frame) {
-        segs.push(st_seg);
+    } else if !offline && T::is_program_status(&m.status) {
+        let (g, col) = T::state_glyph_with_progress(&m.status, None, anim_frame);
+        let bold = matches!(m.status.as_str(), "error" | "blocked");
+        segs.push(T::span_styled(format!(" {g}"), Some(col), bg, bold));
     }
-    segs.push(T::pill_right(bg));
+    segs.push(right_cap);
     segs
 }
 
@@ -94,31 +114,31 @@ pub(super) fn render_host_bar(
         .position(|m| m.key == active_host_key)
         .unwrap_or(0);
 
-    let all_pills: Vec<(String, Vec<Span<'static>>, usize)> = machines
+    // Chrome Seamless host tabs: 0-col gap with subtle vertical hairline divider between
+    // adjacent idle inactive hosts (hidden beside active, hovered, or offline hosts).
+    let pill_widths: Vec<usize> = machines
         .iter()
         .map(|m| {
             let is_sel = m.key == active_host_key;
             let is_hov = ctrl.hover.host.as_deref() == Some(m.key.as_str()) && !is_sel;
-            let spans = build_host_pill(m, is_sel, is_hov, ctrl.anim_frame);
-            let w = T::spans_width(&spans);
-            (m.key.clone(), spans, w)
+            T::spans_width(&build_host_pill(m, is_sel, is_hov, false, ctrl.anim_frame))
         })
         .collect();
 
     let pill_budget = total_w.saturating_sub(2);
     let mut start = sel_idx;
     let mut end = sel_idx + 1;
-    let mut used = all_pills[sel_idx].2;
+    let mut used = pill_widths[sel_idx];
     loop {
         let mut grew = false;
-        if end < all_pills.len() && used + 1 + all_pills[end].2 <= pill_budget {
-            used += 1 + all_pills[end].2;
+        if end < machines.len() && used + pill_widths[end] <= pill_budget {
+            used += pill_widths[end];
             end += 1;
             grew = true;
         }
-        if start > 0 && used + 1 + all_pills[start - 1].2 <= pill_budget {
+        if start > 0 && used + pill_widths[start - 1] <= pill_budget {
             start -= 1;
-            used += 1 + all_pills[start].2;
+            used += pill_widths[start];
             grew = true;
         }
         if !grew {
@@ -128,19 +148,18 @@ pub(super) fn render_host_bar(
 
     let mut segs = vec![Span::raw(" ")];
     let mut x = 1u16;
-    for (idx, (key, spans, w)) in all_pills
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .enumerate()
-    {
-        if idx > 0 {
-            segs.push(Span::raw(" "));
-            x += 1;
-        }
+    let mut prev_elevated = true;
+    for (idx, m) in machines[start..end].iter().enumerate() {
+        let is_sel = m.key == active_host_key;
+        let is_hov = ctrl.hover.host.as_deref() == Some(m.key.as_str()) && !is_sel;
+        let elevated = host_pill_elevated(m, is_sel, is_hov);
+        let leading_divider = idx > 0 && !elevated && !prev_elevated;
+        prev_elevated = elevated;
+        let spans = build_host_pill(m, is_sel, is_hov, leading_divider, ctrl.anim_frame);
+        let w = T::spans_width(&spans);
         hit_map.host_pills.push(Hit {
             rect: Rect::new(x, y, (w as u16).min(cols.saturating_sub(x)), host_bar_h),
-            target: key,
+            target: m.key.clone(),
         });
         segs.extend(spans);
         x += w as u16;

@@ -256,18 +256,13 @@ fn center_strip(
             line.pad_to(line.col + plus_gap);
         }
         let hovered = hover.kind == Some(HitKind::NewTab);
-        let bg = if hovered {
-            T::blend(T::GREEN, 0.22)
+        let plus_spans = if hovered {
+            T::badge_pill_spans("+", T::GREEN, T::blend(T::GREEN, 0.22), None, true)
         } else {
-            T::TILE_BG
+            // Chrome Seamless: transparent `+` at idle (open air on Row 0), lifting on hover.
+            vec![T::span_full(" + ", Some(T::OV1), None, false, None)]
         };
-        let fg = if hovered { T::GREEN } else { T::OV1 };
-        line.push(
-            T::badge_pill_spans("+", fg, bg, None, hovered),
-            HitKind::NewTab,
-            0,
-            false,
-        );
+        line.push(plus_spans, HitKind::NewTab, 0, false);
     }
     line
 }
@@ -935,6 +930,34 @@ mod tests {
         );
         assert_eq!(buf_hov[(x2_0, 0)].symbol(), T::VG_TAB_TL.to_string());
         assert_eq!(buf_hov[(x3_0, 1)].symbol(), " ");
+
+        // Chrome Seamless `+` button: transparent at idle (open air on Row 0), lifting on hover with invariant 3c width.
+        let plus_hit = hits.iter().find(|h| h.kind == HitKind::NewTab).unwrap();
+        assert_eq!(plus_hit.x1 - plus_hit.x0, 3);
+        assert_eq!(buf[(plus_hit.x0, 0)].symbol(), " ");
+        assert_eq!(buf[(plus_hit.x0 + 1, 1)].symbol(), "+");
+        let mut buf_plus_hov = Buffer::empty(area);
+        let hits_plus_hov = render_bar(
+            &mut buf_plus_hov,
+            area,
+            &state,
+            BarHover {
+                kind: Some(HitKind::NewTab),
+                tab_id: 0,
+            },
+            None,
+            0,
+            &stacks,
+        );
+        let plus_hit_hov = hits_plus_hov
+            .iter()
+            .find(|h| h.kind == HitKind::NewTab)
+            .unwrap();
+        assert_eq!(plus_hit_hov, plus_hit);
+        assert_eq!(
+            buf_plus_hov[(plus_hit.x0, 0)].symbol(),
+            T::VG_TAB_TL.to_string()
+        );
 
         for id in [1i64, 2] {
             let (x0, x1) = span_range(id);
