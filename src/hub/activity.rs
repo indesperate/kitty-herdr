@@ -92,6 +92,9 @@ pub(super) fn build_activity_items(
         let Some(group) = ActivityGroupKind::from_state(&entry.state) else {
             continue;
         };
+        if group == ActivityGroupKind::Done && !entry.is_unseen_attention() {
+            continue;
+        }
         let is_tucked = tucked_sessions.contains(entry.session.as_str());
         if is_tucked
             && !snapshot.show_hidden
@@ -127,17 +130,9 @@ pub(super) fn build_activity_items(
         });
     }
 
-    // Within Done, unseen completions come first; within each bucket, current machine stays prominent on ties.
-    for (idx, bucket) in buckets.iter_mut().enumerate() {
-        bucket.sort_by_key(|it| {
-            let unseen_rank = if idx == ActivityGroupKind::Done as usize {
-                u8::from(!it.entry.is_unseen_attention())
-            } else {
-                0
-            };
-            let host_rank = u8::from(entry_machine(&it.entry) != cur_machine);
-            (unseen_rank, host_rank)
-        });
+    // Within each bucket, keep the current machine prominent on ties.
+    for bucket in &mut buckets {
+        bucket.sort_by_key(|it| u8::from(entry_machine(&it.entry) != cur_machine));
     }
 
     buckets.into_iter().flatten().collect()
@@ -170,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_by_status_and_orders_done_unseen_first() {
+    fn groups_by_status_and_tracks_unseen_done_only() {
         let snap = StatusSnapshot {
             current_session: "box:still-cedar".into(),
             entries: vec![
@@ -185,7 +180,7 @@ mod tests {
         let mut engine = SearchEngine::default();
         let items = build_activity_items(&mut engine, "", &snap);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, vec!["e1", "b1", "w1", "d2", "d1"]);
+        assert_eq!(keys, vec!["e1", "b1", "w1", "d2"]);
     }
 
     #[test]

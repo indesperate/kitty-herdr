@@ -1,24 +1,24 @@
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
-// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
-// - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
+// - U+100000..=U+10005B (92 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, and rails.
+// - U+10005C..=U+10005D (2 slots): Rex 5:4 Session Attach / Detach capsules (src/icons.rs).
+// - U+10005E..=U+100072 (21 slots): 20 Rex 5:4 UI chrome capsules + monochrome fg-tinted `ICON_CHECK` (`U+100068`) (src/icons.rs).
 // - U+100073..=U+10009B (41 slots) & U+1000E8..=U+1000ED (6 slots): full-color Rex 5:4 capsule program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots; U+1000A3 retired): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps.
-// - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
+// - U+1000A8..=U+1000AA (3 slots): Rex 5:4 Hidden Ghost (`U+1000A8`), monochrome Search magnifying glass (`U+1000A9`) & glossy Unseen dot (`U+1000AA`).
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
 // - U+1000EE (1 slot): Chrome Seamless 1px vertical hairline tab divider (`VG_TAB_DIV`).
-// - U+1000EF..=U+1000F7 (9 slots): Frost Terminal fallback (`ICON_PROG_TERM`), `sleep` (`ICON_PROG_SLEEP`), and 7 Session/Activity Rex 5:4 capsules.
-// - U+1000F8..=U+1000FF (8 slots): reserved for future static UI glyphs.
+// - U+1000EF..=U+1000F8 (10 slots): Frost Terminal fallback (`ICON_PROG_TERM`), `sleep` (`ICON_PROG_SLEEP`), 7 Session/Activity Rex 5:4 capsules, and Hidden+Open Ghost (`ICON_GHOST_OPEN`).
+// - U+1000F9..=U+1000FF (7 slots): reserved for future static UI glyphs.
 // - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
 //   zero subpixel gaps and always stay 1 cell wide (0.25 aspect ratio <= cell aspect ratio).
-// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, attach/detach, ghost,
-//   search, eye, Lucide & brand icons) use `vb=0,0,100,145;fit=contain` (0.690 aspect ratio ->
-//   `desired_cells = 2` for every monospace font with aspect 1.46..2.89), carried with a trailing
-//   ASCII space (matching Nerd Font 2-cell icons) so they render at full font cap-height instead of
-//   half-size dots.
+// - Circular & icon-like glyphs (spinner, sonar, donut, split-map, checkmark, search, unseen dot)
+//   use `vb=0,0,100,145;fit=contain` (0.690 aspect ratio -> `desired_cells = 2` for every monospace
+//   font with aspect 1.46..2.89), carried with a trailing ASCII space (matching Nerd Font 2-cell icons)
+//   so they render at full font cap-height instead of half-size dots.
 
 use crate::protocol::SplitKind;
 
@@ -85,16 +85,14 @@ pub(crate) const VG_RAIL_TOP: char = '\u{100059}';
 pub(crate) const VG_RAIL_MID: char = '\u{10005A}';
 pub(crate) const VG_RAIL_BOT: char = '\u{10005B}';
 
-// 11. Attached / Detached chain-link icons (U+10005C..=U+10005D, 2-cell cap-height icons).
-const VG_ATTACHED: char = '\u{10005C}';
-const VG_DETACHED: char = '\u{10005D}';
+// 11. Attached / Detached Rex 5:4 session capsules (U+10005C..=U+10005D, registered via src/icons.rs).
 pub(crate) const ICON_ATTACHED: &str = "\u{10005C} ";
 pub(crate) const ICON_DETACHED: &str = "\u{10005D} ";
 
 // 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row tab top caps (U+10009C..=U+1000A7, 1-cell stretch).
 // `VG_BTN_L_RAIL` and `VG_BTN_L_DONE` serve both as 1-row pill left caps (with CYAN/GREEN rails)
 // and as logical sentinels rewritten by `theme::render_attached_tab_bar` into 2-row `VG_TAB_*_CYAN`/`GREEN` caps.
-// Note: U+1000A3 (formerly `VG_TAB_RULE`) is retired to preserve stable codepoints for U+1000A4..=U+1000F0.
+// Note: U+1000A3 (formerly `VG_TAB_RULE`) is retired to preserve stable codepoints for U+1000A4..=U+1000F8.
 pub(crate) const VG_BTN_L_RAIL: char = '\u{10009C}';
 pub(crate) const VG_TAB_TL: char = '\u{10009D}';
 pub(crate) const VG_TAB_TOP: char = '\u{10009E}';
@@ -109,9 +107,8 @@ pub(crate) const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub(crate) const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub(crate) const VG_BTN_L_DONE: char = '\u{1000A7}';
 
-// 14. Hidden / Daemon session Ghost icon (U+1000A8), Search magnifying glass (U+1000A9),
+// 14. Hidden / Daemon session Ghost Rex capsule (U+1000A8), monochrome Search magnifying glass (U+1000A9),
 //     and Rex Signature Blue glossy Unseen dot (U+1000AA).
-const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
 const VG_SEARCH: char = '\u{1000A9}';
 pub const ICON_SEARCH: &str = "\u{1000A9} ";
@@ -190,7 +187,7 @@ const VG_SPLIT_EXTRA_LAST_CP: u32 =
 pub const VG_TAB_DIV: char = '\u{1000EE}';
 
 #[cfg(test)]
-pub(crate) const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_PROG_EXT2_LAST_CP;
+pub(crate) const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_STATIC_LAST_CP;
 
 /// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
 pub(crate) fn is_split_map_char(c: char) -> bool {
@@ -348,43 +345,21 @@ pub(crate) fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
     )
 }
 
-fn rot_m45(x: f64, y: f64) -> (f64, f64) {
-    let dx = x - 50.0;
-    let dy = y - 72.5;
-    let k = std::f64::consts::FRAC_1_SQRT_2;
-    (50.0 + (dx + dy) * k, 72.5 + (dy - dx) * k)
-}
-
-fn svg_link_u(x_open: f64, x_arc: f64, r: f64, sweep: u8) -> String {
-    let (x0, y0) = rot_m45(x_open, 72.5 - r);
-    let (x1, y1) = rot_m45(x_arc, 72.5 - r);
-    let (x2, y2) = rot_m45(x_arc, 72.5 + r);
-    let (x3, y3) = rot_m45(x_open, 72.5 + r);
-    format!(
-        "M{x0:.1} {y0:.1} L{x1:.1} {y1:.1} A{r:.1} {r:.1} 0 0 {sweep} {x2:.1} {y2:.1} L{x3:.1} {y3:.1}"
-    )
-}
-
-fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
-    let (ax, ay) = rot_m45(x0, y0);
-    let (bx, by) = rot_m45(x1, y1);
-    format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
-}
-
-/// Build APC registration sequences for the full 240-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000F0`, with `U+1000A3` retired) using default `0.50` font cell aspect ratio.
+/// Build APC registration sequences for the full static `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000F8`, with `U+1000A3` retired) using default `0.50` font cell aspect ratio.
 #[cfg(test)]
 pub(crate) fn vg_ui_glyph_registrations() -> String {
     vg_ui_glyph_registrations_for_aspect(0.50)
 }
 
-/// Build APC registration sequences for the full 240-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000F0`, with `U+1000A3` retired: base chrome/animation/attach glyphs, 21 Lucide
-/// UI and 49 full-color Rex 5:4 capsules sized to `cell_aspect`, Top Bar pill-rail & attached 2-row
-/// tab caps, Ghost/Search/Unseen dot, 27-glyph slim inset capsule progress bar, 43 focus-aware
-/// split-layout map variants, and tab hairline divider), registered once per session with `reply=0`.
+/// Build APC registration sequences for the full static `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000F8`, with `U+1000A3` retired: base chrome/animation glyphs, 80 full-color
+/// Rex 5:4 Session/UI/program capsules sized to `cell_aspect`, monochrome `ICON_CHECK` and
+/// `ICON_SEARCH`, Top Bar pill-rail & attached 2-row tab caps, glossy Unseen dot, 27-glyph slim
+/// inset capsule progress bar, 43 focus-aware split-layout map variants, and tab hairline divider),
+/// registered once per session with `reply=0`.
 pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
-    let mut out = String::with_capacity(96 * 1024);
+    let mut out = String::with_capacity(112 * 1024);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
 
@@ -650,37 +625,10 @@ pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "fill=nonzero,lin(38 0 100 0 / 0 fg@0.28 / 1 fg@0):M38 0 H100 V384 H38 Z|fill=nonzero,fg:M18 0 L62 0 L62 368 C62 386 52 400 40 400 C28 400 18 386 18 368 Z",
     );
 
-    // 11. Attached (chain link) / Detached (split link) 2-cell cap-height icons (U+10005C..=U+10005D).
-    let att_layers = format!(
-        "stroke=10.5/round/round,fg:{}|stroke=10.5/round/round,fg:{}|stroke=11/round/round,fg:{}",
-        svg_link_u(40.0, 26.0, 18.5, 0),
-        svg_link_u(60.0, 74.0, 18.5, 1),
-        svg_rot_line(34.0, 72.5, 66.0, 72.5),
-    );
-    push_vg(
-        &mut out,
-        VG_ATTACHED as u32,
-        ICON_VB,
-        "contain",
-        &att_layers,
-    );
+    // 11. Attached / Detached Rex 5:4 session row capsules (U+10005C..=U+10005D, defined in src/icons.rs).
+    crate::icons::append_vg_session_attach_registrations(&mut out, cell_aspect);
 
-    let det_layers = format!(
-        "stroke=10/round/round,fg@0.82:{}|stroke=10/round/round,fg@0.82:{}|stroke=7.5/round/round,fg@0.45:{}|stroke=7.5/round/round,fg@0.45:{}",
-        svg_link_u(36.0, 23.0, 18.5, 0),
-        svg_link_u(64.0, 77.0, 18.5, 1),
-        svg_rot_line(46.0, 36.0, 54.0, 48.0),
-        svg_rot_line(46.0, 97.0, 54.0, 109.0),
-    );
-    push_vg(
-        &mut out,
-        VG_DETACHED as u32,
-        ICON_VB,
-        "contain",
-        &det_layers,
-    );
-
-    // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color Rex 5:4 program capsules
+    // 12. 20 Rex 5:4 UI chrome capsules + monochrome `ICON_CHECK` (`U+100068`) + 41 program capsules
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
     crate::icons::append_vg_icon_registrations(&mut out, cell_aspect);
 
@@ -733,16 +681,10 @@ pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
     // 1-row left endcap with calm GREEN vertical rail for inactive `done` tabs (and 2-row sentinel for `VG_TAB_*_GREEN`).
     push_rail_btn_l(&mut out, VG_BTN_L_DONE, "#a6e3a1", "#a6e3a142");
 
-    // 14. Hidden / Daemon session Ghost icon (U+1000A8, Lucide 24x24 mapped to vb=0,0,100,145).
-    push_vg(
-        &mut out,
-        VG_GHOST as u32,
-        ICON_VB,
-        "contain",
-        "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M15 10h.01|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z",
-    );
+    // 14. Hidden / Tucked session Ghost Rex 5:4 capsule (U+1000A8, defined in src/icons.rs).
+    crate::icons::append_vg_ghost_registration(&mut out, cell_aspect);
 
-    // 15. Search magnifying glass icon (U+1000A9, Lucide 24x24 mapped to vb=0,0,100,145).
+    // 15. Search magnifying glass icon (U+1000A9, monochrome Lucide 24x24 mapped to vb=0,0,100,145).
     push_vg(
         &mut out,
         VG_SEARCH as u32,

@@ -403,14 +403,14 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
     let mut found_cwd_chip_bg = false;
     for y in right_area.top()..right_area.bottom() {
         for x in right_area.left()..right_area.right() {
-            if buf_live[(x, y)].bg == T::blend(T::PEACH, 0.22) {
+            if buf_live[(x, y)].bg == T::blend(T::PEACH, 0.14) {
                 found_cwd_chip_bg = true;
             }
         }
     }
     assert!(
         found_cwd_chip_bg,
-        "expected two-tone peach cwd chip on Peek header:\n{right_text}"
+        "expected single-tone peach cwd chip on Peek header:\n{right_text}"
     );
 
     // 3 independent precision glass boxes with Left active in CYAN and Panes/Peek in BORDER.
@@ -1411,9 +1411,16 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "missing footer random session row:\n{text}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
+    let alt_n = format!("{}⌥{}+{}n{} new", VG::VG_BTN_L, VG::VG_BTN_R, VG::VG_BTN_L, VG::VG_BTN_R);
+    let alt_h = format!("{}⌥{}+{}h{} hidden", VG::VG_BTN_L, VG::VG_BTN_R, VG::VG_BTN_L, VG::VG_BTN_R);
     assert!(
-        bar.contains("alt+n") && bar.contains("alt+h"),
+        bar.contains(&alt_n) && bar.contains(&alt_h),
         "bar: {bar:?}"
+    );
+    assert!(
+        layout.hit_map.buttons.iter().any(|b| b.target == "alt+n")
+            && layout.hit_map.buttons.iter().any(|b| b.target == "alt+h"),
+        "hit targets must keep raw modifier keys"
     );
     assert!(
         !bar.contains("jump") && !bar.contains("esc") && !bar.contains("delete"),
@@ -1439,7 +1446,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     assert!(layout_create.hit_map.search_inline_host_pill.is_some());
     assert!(layout_create.hit_map.search_footer_host_pill.is_some());
 
-    // 3. Typing `vapi` highlights matched grapheme `a` in bold CYAN and offers `ctrl+o peek`.
+    // 3. Typing `vapi` highlights matched grapheme `a` in bold CYAN and offers `[⌃]+[o] peek`.
     ctrl.commit_render(layout_create);
     assert!(ctrl.exit_search()); // clears query
     assert!(ctrl.handle_text("vapi", false));
@@ -1470,9 +1477,10 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "matched char 'a' must highlight in bold CYAN on middle card row"
     );
     let bar_match = buf_text(&buf_match, Rect::new(0, area.height - 1, area.width, 1));
+    let ctrl_o = format!("{}⌃{}+{}o{} peek", VG::VG_BTN_L, VG::VG_BTN_R, VG::VG_BTN_L, VG::VG_BTN_R);
     assert!(
-        bar_match.contains("ctrl+o"),
-        "expected ctrl+o peek: {bar_match:?}"
+        bar_match.contains(&ctrl_o),
+        "expected [⌃]+[o] peek: {bar_match:?}"
     );
 
     // 4. Explicit `vps:brandnew` locks both inline and footer host pills, and compact toasts stay below the 3-row input card.
@@ -1494,7 +1502,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
 #[test]
 fn activity_float_renders_status_groups_icons_and_empty_state() {
     let now_ms = 2_000_000_000u64;
-    let area = Rect::new(0, 0, 66, 26);
+    let area = Rect::new(0, 0, 66, 30);
     let mut ctrl = HubController::new(HUB_VIEW_ACTIVITY);
     ctrl.apply_snapshot(SnapshotMessage {
         snapshot: StatusSnapshot {
@@ -1526,6 +1534,34 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
                     status_since_ms: now_ms - 120_000,
                     ..Default::default()
                 },
+                StatusEntry {
+                    key: "osc:t3:".into(),
+                    section: "osc".into(),
+                    state: "done".into(),
+                    app: "nvim".into(),
+                    title: "nvim".into(),
+                    msg: "Build succeeded".into(),
+                    session: "dev".into(),
+                    window_id: Some(12),
+                    hc_id: "t3".into(),
+                    status_since_ms: now_ms - 60_000,
+                    unseen: true,
+                    ..Default::default()
+                },
+                StatusEntry {
+                    key: "osc:t4:".into(),
+                    section: "osc".into(),
+                    state: "done".into(),
+                    app: "bash".into(),
+                    title: "bash".into(),
+                    msg: "Already visited".into(),
+                    session: "dev".into(),
+                    window_id: Some(13),
+                    hc_id: "t4".into(),
+                    status_since_ms: now_ms - 30_000,
+                    unseen: false,
+                    ..Default::default()
+                },
             ],
             machines: vec![("vps".into(), "connected".into())],
             current_session: "dev".into(),
@@ -1539,7 +1575,11 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
     assert_eq!(layout.inspected_window_id, None);
     assert!(layout.cursor_xy.is_some());
-    assert_eq!(layout.hit_map.palette_rows.len(), 2);
+    assert_eq!(
+        layout.hit_map.palette_rows.len(),
+        3,
+        "seen Done entry must be excluded from Alt+. Activity"
+    );
     let act_card = layout.hit_map.palette_rows[0].rect;
     assert_eq!(
         act_card.height, 3,
@@ -1567,6 +1607,13 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     assert!(
         text.contains("Working"),
         "missing Working section header:\n{text}"
+    );
+    assert!(
+        text.contains("Done")
+            && text.contains(T::activity_rex_icon(Some("done")).trim())
+            && text.contains("Build succeeded")
+            && !text.contains("Already visited"),
+        "Done section must use emerald Rex Done capsule and show unseen Done only:\n{text}"
     );
     let badged_cargo = crate::icons::badged_rex_capsule_char(T::program_icon("cargo").0);
     assert!(
@@ -1601,16 +1648,21 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         "activity row should lead with badged Rex capsule, omit redundant app name and trailing dot, and keep right status:\n{row0_txt}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
+    let ctrl_o = format!("{}⌃{}+{}o{} peek", VG::VG_BTN_L, VG::VG_BTN_R, VG::VG_BTN_L, VG::VG_BTN_R);
     assert!(
-        bar.contains("ctrl+o") && bar.contains("peek"),
+        bar.contains(&ctrl_o),
         "bar: {bar:?}"
+    );
+    assert!(
+        layout.hit_map.buttons.len() == 1 && layout.hit_map.buttons[0].target == "ctrl+o",
+        "activity bar hit target must stay ctrl+o"
     );
     assert!(
         !bar.contains("jump")
             && !bar.contains("esc")
-            && !bar.contains("alt+n")
-            && !bar.contains("alt+h"),
-        "activity bar must ONLY show ctrl+o peek: {bar:?}"
+            && !bar.contains("new")
+            && !bar.contains("hidden"),
+        "activity bar must ONLY show [⌃]+[o] peek: {bar:?}"
     );
 
     // Empty activity renders centered unboxed `All quiet` (no rounded card caps/TILE_BG) and hides `ctrl+o`.

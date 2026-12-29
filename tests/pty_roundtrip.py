@@ -500,12 +500,15 @@ def test_hub(bin_path: str) -> None:
                 snap_json, shown=True, view="search", current_session="dev"
             ),
         )
-        rendered_search = read_until_bytes(fd, b"alt+h", timeout=1.5)
+        rendered_search = read_until_bytes(fd, b"hidden", timeout=1.5)
+        plain_search = re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]", b"", rendered_search)
+        alt_n = "\U00100006⌥\U00100007+\U00100006n\U00100007 new".encode("utf-8")
+        alt_h = "\U00100006⌥\U00100007+\U00100006h\U00100007 hidden".encode("utf-8")
         assert (
-            b"sessions" in rendered_search
-            and b"new random session" in rendered_search
-            and b"alt+n" in rendered_search
-            and b"alt+h" in rendered_search
+            b"sessions" in plain_search
+            and b"new random session" in plain_search
+            and alt_n in plain_search
+            and alt_h in plain_search
         ), f"expected compact session switcher chrome: {rendered_search!r}"
         os.write(fd, b"claude\x1b[13u")
         _, acts = read_osc_actions(fd, wait_count=1)

@@ -46,7 +46,7 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
         ActivityGroupKind::Error => T::ICON_ERR.to_owned(),
         ActivityGroupKind::Blocked => T::ICON_WARN.to_owned(),
         ActivityGroupKind::Working => T::spinner_glyph(frame),
-        ActivityGroupKind::Done => T::ICON_CHECK.to_owned(),
+        ActivityGroupKind::Done => T::activity_rex_icon(Some("done")).to_owned(),
     };
     let col = kind.color();
     let spans = vec![

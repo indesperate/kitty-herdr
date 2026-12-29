@@ -312,12 +312,12 @@ fn center_strip(
 ) -> BarLine {
     let mut line = BarLine::default();
     let n = state.tabs.len();
-    // Chrome Seamless: 0-col gap between tabs (adjacent idle tabs separated by 1px hairline divider),
-    // with 1-col breathing space before the `+` button.
-    let plus_gap = usize::from(n > 0);
-    let plus_width = 3 + plus_gap;
-    let show_plus = available >= plus_width + n * 3;
-    let room = available - if show_plus { plus_width } else { 0 };
+    // Chrome Seamless: 0-col gap between tabs and flush 3-col `+` button (adjacent idle tabs
+    // and an idle `+` following an idle tab are separated by a 1px hairline divider).
+    const PLUS_WIDTH: usize = 3;
+    let show_plus = available >= PLUS_WIDTH + n * 3;
+    let room = available - if show_plus { PLUS_WIDTH } else { 0 };
+    let mut prev_elevated = true;
 
     if n > 0 && room > 0 {
         // Keep the active tab on screen even when there are more tabs than terminal columns.
@@ -341,7 +341,6 @@ fn center_strip(
             .map(|(i, tab)| TabPill::new(tab, first + i + 1, tab_ctx))
             .collect();
         let widths = allocate_chrome_tab_widths(count, room, active - first);
-        let mut prev_elevated = true;
         for (i, (pill, width)) in pills.into_iter().zip(widths).enumerate() {
             let elevated = pill.is_elevated();
             let leading_divider = i > 0 && !elevated && !prev_elevated;
@@ -352,9 +351,6 @@ fn center_strip(
         }
     }
     if show_plus {
-        if line.col > 0 {
-            line.pad_to(line.col + plus_gap);
-        }
         let hovered = hover.kind == Some(HitKind::NewTab);
         let plus_spans = if hovered {
             T::badge_pill_spans(
@@ -364,8 +360,19 @@ fn center_strip(
                 None,
                 true,
             )
+        } else if !prev_elevated {
+            vec![
+                T::span_full(
+                    T::VG_TAB_DIV.to_string(),
+                    Some(T::SURFACE1),
+                    None,
+                    false,
+                    None,
+                ),
+                T::span_full("+ ", Some(T::OV1), None, false, None),
+            ]
         } else {
-            // Chrome Seamless: transparent `+` at idle (open air on Row 0), lifting on hover.
+            // Chrome Seamless: transparent flush `+` at idle (open air on Row 0), lifting on hover.
             vec![T::span_full(" + ", Some(T::OV1), None, false, None)]
         };
         line.push(plus_spans, HitKind::NewTab, 0, false);
@@ -1066,10 +1073,13 @@ mod tests {
         );
         assert_eq!(buf_hov[(x3_0, 1)].symbol(), " ");
 
-        // Chrome Seamless `+` button: transparent at idle (open air on Row 0), lifting on hover with invariant 3c width.
+        // Chrome Seamless `+` button: sits flush at 0-col gap after the last tab (with a 1px hairline
+        // after an idle tab, hidden on hover) and lifts cleanly on hover with invariant 3c width.
         let plus_hit = hits.iter().find(|h| h.kind == HitKind::NewTab).unwrap();
+        assert_eq!(plus_hit.x0, x3_1, "+ button must sit flush after last tab (0-col gap)");
         assert_eq!(plus_hit.x1 - plus_hit.x0, 3);
         assert_eq!(buf[(plus_hit.x0, 0)].symbol(), " ");
+        assert_eq!(buf[(plus_hit.x0, 1)].symbol(), T::VG_TAB_DIV.to_string());
         assert_eq!(buf[(plus_hit.x0 + 1, 1)].symbol(), "+");
         let mut buf_plus_hov = Buffer::empty(area);
         let hits_plus_hov = render_bar(
@@ -1093,6 +1103,22 @@ mod tests {
             buf_plus_hov[(plus_hit.x0, 0)].symbol(),
             crate::vg_atlas::VG_TAB_TL.to_string()
         );
+        // Hovering the last tab hides the hairline before `+` while keeping its hitbox invariant.
+        let mut buf_t3_hov = Buffer::empty(area);
+        let hits_t3_hov = render_bar(
+            &mut buf_t3_hov,
+            area,
+            &state,
+            BarHover {
+                kind: Some(HitKind::Tab),
+                tab_id: 3,
+            },
+            None,
+            0,
+            &stacks,
+        );
+        assert_eq!(hits_t3_hov, hits);
+        assert_eq!(buf_t3_hov[(plus_hit.x0, 1)].symbol(), " ");
 
         for id in [1i64, 2] {
             let (x0, x1) = span_range(id);

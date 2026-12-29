@@ -36,14 +36,16 @@ pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
 pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 pub use crate::icons::{
-    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_PLUS, ICON_PROG_TERM,
-    ICON_REMOTE, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM,
-    activity_rex_icon, first_command_token, is_shell_program, is_title_dir_path, is_wrapper_cmd_for,
-    program_icon, program_icon_match_title, session_rex_icon,
+    ICON_BELL, ICON_CHECK, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_PLUS, ICON_PROG_TERM,
+    ICON_REMOTE, ICON_TAB, ICON_TERM, ICON_WARN, ICON_ZOOM, activity_rex_icon, first_command_token,
+    is_shell_program, is_title_dir_path, is_wrapper_cmd_for, program_icon,
+    program_icon_match_title, session_rex_icon,
 };
 #[cfg(test)]
-pub use crate::icons::{ICON_HUB, ICON_INBOX, ICON_REX_SESSION_LOCAL, ICON_SESSIONS};
-use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
+pub use crate::icons::{
+    ICON_HUB, ICON_INBOX, ICON_REX_SESSION_LOCAL, ICON_SESSIONS,
+};
+use crate::icons::{ICON_CMD, ICON_GHOST_OPEN, ICON_LOCAL, ICON_OFFLINE};
 
 pub use crate::vg_atlas::{
     ICON_GHOST, ICON_SEARCH, ICON_UNSEEN, VG_FRAME_H, VG_GUTTER_BAR, VG_TAB_DIV, VG_TREE_END,
@@ -63,7 +65,6 @@ use crate::vg_atlas::{
 #[derive(Debug, Clone, Copy)]
 pub struct ActionBtn {
     pub key: &'static str,
-    pub icon: &'static str,
     pub label: &'static str,
     pub color: Color,
     pub primary: bool,
@@ -135,7 +136,7 @@ pub fn is_vg_wide_icon(c: char) -> bool {
         || crate::icons::is_vg_icon_cp(c)
 }
 
-/// 2-cell cap-height vector icon + color for attached (`open`) vs. detached state.
+/// 2-cell cap-height Rex capsule icon + color for attached (`open`) vs. detached state.
 fn attach_icon(is_open: bool) -> (&'static str, Color) {
     if is_open {
         (ICON_ATTACHED, GREEN)
@@ -144,10 +145,10 @@ fn attach_icon(is_open: bool) -> (&'static str, Color) {
     }
 }
 
-/// 2-cell cap-height vector icon + color combining attachment (`GREEN` vs muted) and hidden Ghost role.
+/// 2-cell cap-height Rex capsule icon + color combining attachment (`GREEN` vs muted) and hidden Ghost role.
 pub fn session_icon(is_open: bool, is_hidden: bool) -> (&'static str, Color) {
     match (is_hidden, is_open) {
-        (true, true) => (ICON_GHOST, GREEN),
+        (true, true) => (ICON_GHOST_OPEN, GREEN),
         (true, false) => (ICON_GHOST, SURFACE2),
         (false, _) => attach_icon(is_open),
     }
@@ -1240,64 +1241,101 @@ pub fn kind_spans(kind: &str, bg: Option<Color>) -> Vec<Span<'static>> {
     ]
 }
 
+/// Single-tone soft tinted rounded chip (pairs cleanly with full-color Rex 5:4 capsules).
 pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
-    let cap_bg = blend(color, 0.22);
-    let body_bg = blend(color, 0.12);
+    let bg = blend(color, 0.14);
     let safe_label = ensure_pua_cow(label);
-    let pad = if icon.ends_with(' ') { "" } else { " " };
     vec![
-        pill_left(cap_bg),
-        span_styled(format!("{icon}{pad}"), Some(color), Some(cap_bg), false),
-        span_styled(format!(" {safe_label}"), Some(TEXT), Some(body_bg), false),
-        pill_right(body_bg),
+        pill_left(bg),
+        span_styled(format!("{icon}{}", icon_gap(icon)), Some(color), Some(bg), false),
+        span_styled(safe_label.into_owned(), Some(TEXT), Some(bg), false),
+        pill_right(bg),
     ]
 }
 
+fn keycap_symbol(part: &str) -> &str {
+    match part {
+        "ctrl" => "⌃",
+        "alt" => "⌥",
+        _ => part,
+    }
+}
+
+/// Style A Chrome Seamless Keycap button (`Key + Label`, transparent at rest with dark rounded
+/// keycaps, soft single-tone tinted pill for `primary`, single-tone semantic hover lift + inverted
+/// keycaps). Modifier combos like `"ctrl+o"` / `"alt+n"` / `"alt+h"` split into compact symbol
+/// keycaps (`[⌃]+[o]`, `[⌥]+[n]`, `[⌥]+[h]`). Width is invariant across resting and hovered states.
 pub fn button_spans_on(
     btn: ActionBtn,
     hovered: bool,
     compact: bool,
     outer_bg: Option<Color>,
 ) -> Vec<Span<'static>> {
-    let (k_fg, k_bg, b_bg, ic_fg, bold) = if hovered {
-        (BASE, btn.color, blend(btn.color, 0.42), TEXT, true)
+    const CRUST: Color = Color::Rgb(0x11, 0x11, 0x1b);
+    const KEYCAP_IDLE_BG: Color = Color::Rgb(0x29, 0x2b, 0x3d);
+
+    let outer_base = outer_bg.unwrap_or(TERM_BG);
+    let has_pill = hovered || btn.primary;
+    let pill_bg = if hovered {
+        Some(mix_rgb(outer_base, btn.color, 0.22))
     } else if btn.primary {
-        (
-            btn.color,
-            blend(btn.color, 0.36),
-            blend(btn.color, 0.22),
-            btn.color,
-            true,
-        )
+        Some(mix_rgb(outer_base, btn.color, 0.14))
     } else {
-        (
-            btn.color,
-            blend(btn.color, 0.25),
-            blend(btn.color, 0.14),
-            btn.color,
-            false,
-        )
+        outer_bg
     };
-    if compact {
-        return vec![
-            pill_left_on(k_bg, outer_bg),
-            span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
-            span_styled(format!(" {}", btn.label), Some(TEXT), Some(b_bg), bold),
-            pill_right_on(b_bg, outer_bg),
-        ];
+    let key_bg = if hovered {
+        btn.color
+    } else if let Some(pbg) = pill_bg.filter(|_| btn.primary) {
+        mix_rgb(pbg, CRUST, 0.36)
+    } else {
+        KEYCAP_IDLE_BG
+    };
+    let key_fg = if hovered { CRUST } else { btn.color };
+    let plus_fg = if has_pill { btn.color } else { OV0 };
+    let label_fg = if has_pill { TEXT } else { SUB0 };
+    let bold = has_pill;
+
+    let mut spans = Vec::with_capacity(10);
+    spans.push(if let Some(pbg) = pill_bg.filter(|_| has_pill) {
+        pill_left_on(pbg, outer_bg)
+    } else {
+        span_styled(" ", None, outer_bg, false)
+    });
+
+    let push_keycap = |out: &mut Vec<Span<'static>>, part: &str| {
+        let sym = keycap_symbol(part);
+        if compact {
+            out.push(span_styled(sym, Some(key_fg), Some(key_bg), true));
+        } else {
+            out.push(pill_left_on(key_bg, pill_bg));
+            out.push(span_styled(sym, Some(key_fg), Some(key_bg), true));
+            out.push(pill_right_on(key_bg, pill_bg));
+        }
+    };
+
+    if btn.key.len() > 1 && btn.key.contains('+') {
+        for (idx, part) in btn.key.split('+').enumerate() {
+            if idx > 0 {
+                spans.push(span_styled("+", Some(plus_fg), pill_bg, false));
+            }
+            push_keycap(&mut spans, part);
+        }
+    } else {
+        push_keycap(&mut spans, btn.key);
     }
-    vec![
-        pill_left_on(k_bg, outer_bg),
-        span_styled(format!("{} ", btn.key), Some(k_fg), Some(k_bg), true),
-        span_styled(format!(" {}", btn.icon), Some(ic_fg), Some(b_bg), false),
-        span_styled(
-            format!("{}{}", icon_gap(btn.icon), btn.label),
-            Some(TEXT),
-            Some(b_bg),
-            bold,
-        ),
-        pill_right_on(b_bg, outer_bg),
-    ]
+
+    spans.push(span_styled(
+        format!(" {}", btn.label),
+        Some(label_fg),
+        pill_bg,
+        bold,
+    ));
+    spans.push(if let Some(pbg) = pill_bg.filter(|_| has_pill) {
+        pill_right_on(pbg, outer_bg)
+    } else {
+        span_styled(" ", None, outer_bg, false)
+    });
+    spans
 }
 
 pub fn button_spans(btn: ActionBtn, hovered: bool, compact: bool) -> Vec<Span<'static>> {
@@ -1593,7 +1631,7 @@ mod tests {
             assert_eq!(parts[1], "fmt=vg");
             assert_eq!(parts[2], "reply=0");
             let expected_ch = char::from_u32(expected_cp).unwrap();
-            let (want_vb, want_fit) = if crate::icons::is_rex_capsule_cp(expected_cp) {
+            let (want_vb, want_fit) = if crate::icons::is_static_rex_capsule_cp(expected_cp) {
                 ("vb=0,0,1428,1450", "fit=contain")
             } else if is_vg_wide_icon(expected_ch) {
                 ("vb=0,0,100,145", "fit=contain")
@@ -1626,5 +1664,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn style_a_keycap_buttons_single_tone_chips_and_session_icons() {
+        // Hidden+open vs tucked hidden sessions use distinct Rex Ghost capsules.
+        assert_eq!(session_icon(true, true), (ICON_GHOST_OPEN, GREEN));
+        assert_eq!(session_icon(false, true), (ICON_GHOST, SURFACE2));
+        assert_eq!(session_icon(true, false), (ICON_ATTACHED, GREEN));
+        assert_eq!(session_icon(false, false), (ICON_DETACHED, OV1));
+
+        // Single-tone chip shares one background across icon and label.
+        let chip = chip_spans(ICON_FOLDER, "~/code", PEACH);
+        assert_eq!(chip[1].style.bg, chip[2].style.bg);
+        assert!(chip[1].style.bg.is_some());
+
+        // Style A Chrome Seamless Keycap buttons keep width invariant across resting, primary, and hover.
+        let sec = ActionBtn {
+            key: "ctrl+o",
+            label: "peek",
+            color: CYAN,
+            primary: false,
+        };
+        let pri = ActionBtn { primary: true, ..sec };
+        for compact in [false, true] {
+            let idle = button_spans(sec, false, compact);
+            let primary = button_spans(pri, false, compact);
+            let hovered = button_spans(sec, true, compact);
+            assert_eq!(spans_width(&idle), spans_width(&primary));
+            assert_eq!(spans_width(&idle), spans_width(&hovered));
+            let text: String = idle.iter().map(|s| s.content.as_ref()).collect();
+            assert!(text.contains('⌃') && text.contains('+') && text.contains("o") && text.contains("peek"), "expected split symbol keycaps for ctrl+o, got: {text:?}");
+            // Resting secondary outer background stays transparent (None); primary & hover lift.
+            assert_eq!(idle[0].style.bg, None);
+            assert_eq!(primary[0].content.as_ref(), VG_BTN_L.to_string());
+            assert_eq!(hovered[0].content.as_ref(), VG_BTN_L.to_string());
+        }
+
+        let alt = ActionBtn {
+            key: "alt+n",
+            label: "new",
+            color: GREEN,
+            primary: false,
+        };
+        let alt_text: String = button_spans(alt, false, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(alt_text.contains('⌥') && alt_text.contains('+') && alt_text.contains("n"));
     }
 }

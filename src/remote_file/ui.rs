@@ -224,7 +224,6 @@ fn render_menu_rows(
         let close_pill = T::button_spans_on(
             T::ActionBtn {
                 key: "esc",
-                icon: T::ICON_CLOSE,
                 label: "close",
                 color: T::RED,
                 primary: true,
@@ -271,15 +270,14 @@ fn render_menu_rows(
         }
         let is_sel = idx == ctrl.selected.min(buttons.len().saturating_sub(1));
         let is_hov = ctrl.hovered_btn == Some(kind);
-        let (key, icon, label, col) = match kind {
-            BtnKind::Open => ("o", T::ICON_TAB, "open", T::CYAN),
-            BtnKind::Save => ("s", T::ICON_FOLDER, "save", T::GREEN),
-            _ => ("", "", "", T::SUB0),
+        let (key, label, col) = match kind {
+            BtnKind::Open => ("o", "open", T::CYAN),
+            BtnKind::Save => ("s", "save", T::GREEN),
+            _ => ("", "", T::SUB0),
         };
         let spans = T::button_spans_on(
             T::ActionBtn {
                 key,
-                icon,
                 label,
                 color: col,
                 primary: is_sel,
@@ -323,7 +321,6 @@ fn render_save_rows(
     let save_pill = T::button_spans_on(
         T::ActionBtn {
             key: "↵",
-            icon: T::ICON_CHECK,
             label: "save",
             color: T::GREEN,
             primary: true,

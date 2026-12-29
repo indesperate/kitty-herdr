@@ -17,25 +17,25 @@ fn build_host_pill(
 ) -> Vec<Span<'static>> {
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
     let (icon, icon_col) = T::host_visual(m.key == MACHINE_LOCAL, offline);
-    let (cap_bg, bg) = if is_sel {
-        (Some(T::blend(icon_col, 0.28)), Some(T::blend(icon_col, 0.14)))
+    // Chrome Seamless single-tone host tabs: transparent idle (with 1px hairline dividers),
+    // subtle neutral surface lift on selected/hover (CYAN top rail on selected), soft ruby tint when offline.
+    let bg = if is_sel {
+        Some(T::mix_rgb(T::TERM_BG, T::SURFACE0, 0.45))
     } else if is_hov {
-        (Some(T::blend(icon_col, 0.22)), Some(T::blend(icon_col, 0.12)))
+        Some(T::mix_rgb(T::TERM_BG, T::SURFACE0, 0.28))
     } else if offline {
-        (Some(T::blend(T::RED, 0.18)), Some(T::blend(T::RED, 0.08)))
+        Some(T::blend(T::RED, 0.11))
     } else {
-        (None, None)
+        None
     };
-    let label_fg = if is_sel {
+    let label_fg = if is_sel || is_hov {
         T::TEXT
     } else if offline {
         T::OV1
-    } else if is_hov {
-        T::TEXT
     } else {
         T::SUB1
     };
-    let left_cap = match cap_bg {
+    let left_cap = match bg {
         Some(cbg) if is_sel => T::pill_left_rail(cbg),
         Some(cbg) => T::pill_left(cbg),
         None if leading_divider => T::span_styled(
@@ -55,10 +55,9 @@ fn build_host_pill(
         T::span_styled(
             format!("{icon}{}", T::icon_gap(icon)),
             Some(icon_col),
-            cap_bg,
+            bg,
             false,
         ),
-        T::span_styled(" ", None, bg, false),
         T::span_styled(T::truncate(&m.label, 16), Some(label_fg), bg, is_sel),
     ];
     if m.state == "connecting" {

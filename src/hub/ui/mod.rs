@@ -41,35 +41,30 @@ const HUB_MIN_ROWS: u16 = 4;
 
 const PALETTE_PEEK: ActionBtn = ActionBtn {
     key: "ctrl+o",
-    icon: T::ICON_TERM,
     label: "peek",
     color: T::CYAN,
     primary: false,
 };
 const PALETTE_HOST: ActionBtn = ActionBtn {
     key: "tab",
-    icon: T::ICON_REMOTE,
     label: "host",
     color: T::CYAN,
     primary: false,
 };
 const PALETTE_NEW: ActionBtn = ActionBtn {
     key: "alt+n",
-    icon: T::ICON_PLUS,
     label: "new",
     color: T::GREEN,
     primary: false,
 };
 const PALETTE_HIDDEN_OFF: ActionBtn = ActionBtn {
     key: "alt+h",
-    icon: T::ICON_GHOST,
     label: "hidden",
     color: T::OV1,
     primary: false,
 };
 const PALETTE_HIDDEN_ON: ActionBtn = ActionBtn {
     key: "alt+h",
-    icon: T::ICON_GHOST,
     label: "hidden",
     color: T::CYAN,
     primary: true,

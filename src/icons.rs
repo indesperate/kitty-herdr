@@ -1,11 +1,13 @@
-//! Embedded Kitty Glyph Protocol (`25a1`, `fmt=vg`) UI chrome & Rex 5:4 capsule program icons.
+//! Embedded Kitty Glyph Protocol (`25a1`, `fmt=vg`) UI chrome & Rex 5:4 capsule icons.
 //!
-//! Atlas allocation (continuing after the 94 base UI chrome/animation glyphs `U+100000..=U+10005D`):
-//! - `U+10005E..=U+100072` (21 slots): Lucide monochrome `fg`-tinted UI chrome icons (`ICON_*`).
-//! - `U+100073..=U+10009B` (41 slots), `U+1000E8..=U+1000ED` (6 slots), & `U+1000EF..=U+1000F0` (2 slots):
-//!   Full-color Rex 5:4 (`30×24`) capsule program icons (`ICON_PROG_*`, 49 icons).
+//! Atlas allocation (continuing after the base UI chrome/animation glyphs `U+100000..=U+10005B`):
+//! - `U+10005C..=U+10005D` (2 slots): Rex 5:4 Session Attach / Detach capsules (`ICON_ATTACHED`, `ICON_DETACHED`).
+//! - `U+10005E..=U+100072` (21 slots): 20 Rex 5:4 UI chrome capsules + monochrome `fg`-tinted `ICON_CHECK` (`U+100068`).
+//! - `U+100073..=U+10009B` (41 slots), `U+1000E8..=U+1000ED` (6 slots), & `U+1000EF..=U+1000F7` (9 slots):
+//!   Full-color Rex 5:4 (`30×24`) program & Session/Activity system capsules (56 badged-pool capsules).
+//! - `U+1000A8` (1 slot) & `U+1000F8` (1 slot): Rex 5:4 Hidden Ghost (`ICON_GHOST`) & Hidden+Open Ghost (`ICON_GHOST_OPEN`).
 //!
-//! Lucide monochrome UI icons use `vb=0,0,100,145;fit=contain` (`desired_cells = 2`).
+//! Monochrome `ICON_CHECK` (`U+100068`) uses `vb=0,0,100,145;fit=contain` (`desired_cells = 2`).
 //! Full-color Rex 5:4 capsules use aspect-aware 2-cell `vb=0,0,{vb_w},1450;fit=contain`
 //! (`vb_w = floor(1450 * 2 * cell_aspect * 0.985)`) so they keep `desired_cells = 2` on every
 //! font while rendering at the exact same height as Top Bar solo capsules.
@@ -15,18 +17,42 @@ use crate::vg_atlas::svg_rrect;
 use ratatui::style::Color;
 use std::fmt::Write as _;
 
+#[cfg(test)]
+const VG_ATTACH_FIRST_CP: u32 = 0x10005C;
+#[cfg(test)]
+const VG_ATTACH_LAST_CP: u32 = 0x10005D;
 const VG_ICON_FIRST_CP: u32 = 0x10005E;
+const VG_CHECK_CP: u32 = 0x100068;
 const VG_PROG_FIRST_CP: u32 = 0x100073;
 const VG_ICON_LAST_CP: u32 = 0x10009B;
+const VG_GHOST_CP: u32 = 0x1000A8;
 const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
 const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
 const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
-pub(crate) const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F7;
+const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F7;
+const VG_GHOST_OPEN_CP: u32 = 0x1000F8;
+#[cfg(test)]
+pub(crate) const VG_STATIC_LAST_CP: u32 = VG_GHOST_OPEN_CP;
 
-/// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
+/// Whether `c` is a 2-cell UI or full-color Rex capsule icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {
     let cp = c as u32;
-    (VG_ICON_FIRST_CP..VG_PROG_FIRST_CP).contains(&cp) || is_rex_capsule_cp(cp)
+    (VG_ICON_FIRST_CP..VG_PROG_FIRST_CP).contains(&cp)
+        || is_rex_capsule_cp(cp)
+        || cp == VG_GHOST_OPEN_CP
+}
+
+/// Whether `cp` is registered using the aspect-aware Rex 5:4 static capsule layout (`vb=0,0,{vb_w},1450`).
+#[cfg(test)]
+pub(crate) fn is_static_rex_capsule_cp(cp: u32) -> bool {
+    matches!(
+        cp,
+        VG_ATTACH_FIRST_CP..=VG_ATTACH_LAST_CP
+            | VG_ICON_FIRST_CP..=0x100067
+            | 0x100069..=0x100072
+            | VG_GHOST_CP
+            | VG_GHOST_OPEN_CP
+    ) || is_rex_capsule_cp(cp)
 }
 
 /// Specification for a unified 5:4 (`30×24`, center `(15, 12)`) Rex-style program capsule.
@@ -150,8 +176,8 @@ pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
     char::from_u32(HUB_BADGED_REX_BASE + rex_capsule_slot_index(cp) as u32).unwrap_or(' ')
 }
 
-/// Whether `cp` has an explicit Rex capsule icon (`U+100073..=U+10009B`,
-/// `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F7`).
+/// Whether `cp` has an explicit badged/stackable program or Top Bar system Rex capsule
+/// (`U+100073..=U+10009B`, `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F7`).
 pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
     matches!(
         cp,
@@ -161,7 +187,7 @@ pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
     )
 }
 
-// 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
+// 20 Rex 5:4 UI chrome capsules + monochrome `ICON_CHECK` (U+10005E..=U+100072).
 
 #[cfg(test)]
 pub const ICON_SESSIONS: &str = "\u{10005e} ";
@@ -180,10 +206,7 @@ pub const ICON_TERM: &str = "\u{100069} ";
 pub(crate) const ICON_CMD: &str = "\u{10006a} ";
 pub const ICON_PLUS: &str = "\u{10006b} ";
 pub const ICON_EDIT: &str = "\u{10006c} ";
-pub const ICON_TRASH: &str = "\u{10006d} ";
-pub const ICON_SPLIT_R: &str = "\u{10006e} ";
-pub const ICON_SPLIT_D: &str = "\u{10006f} ";
-pub const ICON_CLOSE: &str = "\u{100070} ";
+// U+10006D..=U+100070 (trash, split-r, split-d, close) stay registered in REX_UI_TAIL_SPECS.
 #[cfg(test)]
 pub const ICON_HUB: &str = "\u{100071} ";
 pub const ICON_ZOOM: &str = "\u{100072} ";
@@ -252,6 +275,9 @@ const ICON_REX_ACTIVITY_BLOCKED: &str = "\u{1000f5} ";
 const ICON_REX_ACTIVITY_ERROR: &str = "\u{1000f6} ";
 const ICON_REX_ACTIVITY_DONE: &str = "\u{1000f7} ";
 
+// Hidden + Open/Attached Ghost Rex 5:4 capsule (U+1000F8).
+pub(crate) const ICON_GHOST_OPEN: &str = "\u{1000f8} ";
+
 /// Resolve the Rex 5:4 Session capsule (`ICON_REX_SESSION_REMOTE` vs `ICON_REX_SESSION_LOCAL`).
 pub fn session_rex_icon(is_remote: bool) -> &'static str {
     if is_remote {
@@ -273,52 +299,213 @@ pub fn activity_rex_icon(top_state: Option<&str>) -> &'static str {
 }
 
 const ICON_VB: &str = "0,0,100,145";
+const VG_CHECK_LAYERS: &str = "stroke=2,fg,m 4 0 0 4 2 24.5:M20 6 9 17l-5-5";
 
-const VG_UI_ICON_SPECS: &[(u32, &str)] = &[
-    // --- 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072) ---
-    // ICON_SESSIONS
-    (0x10005E, "stroke=2,fg,m 4 0 0 4 2 24.5:M17 16 H21 A1 1 0 0 1 22 17 V21 A1 1 0 0 1 21 22 H17 A1 1 0 0 1 16 21 V17 A1 1 0 0 1 17 16 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M3 16 H7 A1 1 0 0 1 8 17 V21 A1 1 0 0 1 7 22 H3 A1 1 0 0 1 2 21 V17 A1 1 0 0 1 3 16 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M10 2 H14 A1 1 0 0 1 15 3 V7 A1 1 0 0 1 14 8 H10 A1 1 0 0 1 9 7 V3 A1 1 0 0 1 10 2 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3|stroke=2,fg,m 4 0 0 4 2 24.5:M12 12V8"),
-    // ICON_INBOX
-    (0x10005F, "stroke=2,fg,m 4 0 0 4 2 24.5:M12 8V4H8|stroke=2,fg,m 4 0 0 4 2 24.5:M6 8 H18 A2 2 0 0 1 20 10 V18 A2 2 0 0 1 18 20 H6 A2 2 0 0 1 4 18 V10 A2 2 0 0 1 6 8 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M2 14h2|stroke=2,fg,m 4 0 0 4 2 24.5:M20 14h2|stroke=2,fg,m 4 0 0 4 2 24.5:M15 13v2|stroke=2,fg,m 4 0 0 4 2 24.5:M9 13v2"),
-    // ICON_BELL
-    (0x100060, "stroke=2,fg,m 4 0 0 4 2 24.5:M10.268 21a2 2 0 0 0 3.464 0|stroke=2,fg,m 4 0 0 4 2 24.5:M22 8c0-2.3-.8-4.3-2-6|stroke=2,fg,m 4 0 0 4 2 24.5:M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326|stroke=2,fg,m 4 0 0 4 2 24.5:M4 2C2.8 3.7 2 5.7 2 8"),
-    // ICON_LOCAL
-    (0x100061, "stroke=2,fg,m 4 0 0 4 2 24.5:M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z|stroke=2,fg,m 4 0 0 4 2 24.5:M20.054 15.987H3.946"),
-    // ICON_REMOTE
-    (0x100062, "stroke=2,fg,m 4 0 0 4 2 24.5:M4 2 H20 A2 2 0 0 1 22 4 V8 A2 2 0 0 1 20 10 H4 A2 2 0 0 1 2 8 V4 A2 2 0 0 1 4 2 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M4 14 H20 A2 2 0 0 1 22 16 V20 A2 2 0 0 1 20 22 H4 A2 2 0 0 1 2 20 V16 A2 2 0 0 1 4 14 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M6 6 L6.01 6|stroke=2,fg,m 4 0 0 4 2 24.5:M6 18 L6.01 18"),
-    // ICON_OFFLINE
-    (0x100063, "stroke=2,fg,m 4 0 0 4 2 24.5:m19 5 3-3|stroke=2,fg,m 4 0 0 4 2 24.5:m2 22 3-3|stroke=2,fg,m 4 0 0 4 2 24.5:M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z|stroke=2,fg,m 4 0 0 4 2 24.5:M7.5 13.5 10 11|stroke=2,fg,m 4 0 0 4 2 24.5:M10.5 16.5 13 14|stroke=2,fg,m 4 0 0 4 2 24.5:m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"),
-    // ICON_TAB
-    (0x100064, "stroke=2,fg,m 4 0 0 4 2 24.5:M4 4 H20 A2 2 0 0 1 22 6 V18 A2 2 0 0 1 20 20 H4 A2 2 0 0 1 2 18 V6 A2 2 0 0 1 4 4 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M14 4v4|stroke=2,fg,m 4 0 0 4 2 24.5:M18 4v4|stroke=2,fg,m 4 0 0 4 2 24.5:M2 8h20"),
-    // ICON_FOLDER
-    (0x100065, "stroke=2,fg,m 4 0 0 4 2 24.5:M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"),
-    // ICON_WARN
-    (0x100066, "stroke=2,fg,m 4 0 0 4 2 24.5:m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3|stroke=2,fg,m 4 0 0 4 2 24.5:M12 9v4|stroke=2,fg,m 4 0 0 4 2 24.5:M12 17h.01"),
-    // ICON_ERR
-    (0x100067, "stroke=2,fg,m 4 0 0 4 2 24.5:M2 12 A10 10 0 1 0 22 12 A10 10 0 1 0 2 12 Z|stroke=2,fg,m 4 0 0 4 2 24.5:m15 9-6 6|stroke=2,fg,m 4 0 0 4 2 24.5:m9 9 6 6"),
-    // ICON_CHECK
-    (0x100068, "stroke=2,fg,m 4 0 0 4 2 24.5:M20 6 9 17l-5-5"),
-    // ICON_TERM
-    (0x100069, "stroke=2,fg,m 4 0 0 4 2 24.5:m7 11 2-2-2-2|stroke=2,fg,m 4 0 0 4 2 24.5:M11 13h4|stroke=2,fg,m 4 0 0 4 2 24.5:M5 3 H19 A2 2 0 0 1 21 5 V19 A2 2 0 0 1 19 21 H5 A2 2 0 0 1 3 19 V5 A2 2 0 0 1 5 3 Z"),
-    // ICON_CMD
-    (0x10006A, "stroke=2,fg,m 4 0 0 4 2 24.5:M12 19h8|stroke=2,fg,m 4 0 0 4 2 24.5:m4 17 6-6-6-6"),
-    // ICON_PLUS
-    (0x10006B, "stroke=2,fg,m 4 0 0 4 2 24.5:M5 3 H19 A2 2 0 0 1 21 5 V19 A2 2 0 0 1 19 21 H5 A2 2 0 0 1 3 19 V5 A2 2 0 0 1 5 3 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M8 12h8|stroke=2,fg,m 4 0 0 4 2 24.5:M12 8v8"),
-    // ICON_EDIT
-    (0x10006C, "stroke=2,fg,m 4 0 0 4 2 24.5:M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7|stroke=2,fg,m 4 0 0 4 2 24.5:M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"),
-    // ICON_TRASH
-    (0x10006D, "stroke=2,fg,m 4 0 0 4 2 24.5:M10 11v6|stroke=2,fg,m 4 0 0 4 2 24.5:M14 11v6|stroke=2,fg,m 4 0 0 4 2 24.5:M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6|stroke=2,fg,m 4 0 0 4 2 24.5:M3 6h18|stroke=2,fg,m 4 0 0 4 2 24.5:M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"),
-    // ICON_SPLIT_R
-    (0x10006E, "stroke=2,fg,m 4 0 0 4 2 24.5:M5 3 H19 A2 2 0 0 1 21 5 V19 A2 2 0 0 1 19 21 H5 A2 2 0 0 1 3 19 V5 A2 2 0 0 1 5 3 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M12 3v18"),
-    // ICON_SPLIT_D
-    (0x10006F, "stroke=2,fg,m 4 0 0 4 2 24.5:M5 3 H19 A2 2 0 0 1 21 5 V19 A2 2 0 0 1 19 21 H5 A2 2 0 0 1 3 19 V5 A2 2 0 0 1 5 3 Z|stroke=2,fg,m 4 0 0 4 2 24.5:M3 12h18"),
-    // ICON_CLOSE
-    (0x100070, "stroke=2,fg,m 4 0 0 4 2 24.5:M18 6 6 18|stroke=2,fg,m 4 0 0 4 2 24.5:m6 6 12 12"),
-    // ICON_HUB
-    (0x100071, "stroke=2,fg,m 4 0 0 4 2 24.5:M4 5h16|stroke=2,fg,m 4 0 0 4 2 24.5:M4 12h16|stroke=2,fg,m 4 0 0 4 2 24.5:M4 19h16"),
-    // ICON_ZOOM
-    (0x100072, "stroke=2,fg,m 4 0 0 4 2 24.5:M15 3h6v6|stroke=2,fg,m 4 0 0 4 2 24.5:m21 3-7 7|stroke=2,fg,m 4 0 0 4 2 24.5:m3 21 7-7|stroke=2,fg,m 4 0 0 4 2 24.5:M9 21H3v-6"),
+/// 2 Rex 5:4 Session row attachment capsules (`U+10005C..=U+10005D`: Attached / Detached).
+const REX_SESSION_ATTACH_SPECS: &[RexCapsuleSpec] = &[
+    // 0x10005C ICON_ATTACHED — Emerald-Green Satin + Crisp White Linked Chain
+    RexCapsuleSpec {
+        cp: 0x10005C,
+        top: "#3ec97d",
+        bot: "#18874b",
+        light: false,
+        mark: "stroke=2.1/round/round,#ffffff:M13.3 8.2 H10.6 A3.8 3.8 0 0 0 10.6 15.8 H13.3 M16.7 8.2 H19.4 A3.8 3.8 0 0 1 19.4 15.8 H16.7|stroke=2.2/round/round,#ffffff:M11.6 12 H18.4",
+    },
+    // 0x10005D ICON_DETACHED — Graphite-Slate Satin + Muted Split Chain Link
+    RexCapsuleSpec {
+        cp: 0x10005D,
+        top: "#454b66",
+        bot: "#262a3d",
+        light: false,
+        mark: "stroke=2/round/round,#9aa4c2:M12.2 8.2 H10.3 A3.8 3.8 0 0 0 10.3 15.8 H12.2 M17.8 8.2 H19.7 A3.8 3.8 0 0 1 19.7 15.8 H17.8|stroke=1.6/round/round,#7f849c:M14.1 6.7 L15.9 9.1 M14.1 14.9 L15.9 17.3",
+    },
 ];
+
+/// First 10 Rex 5:4 UI chrome capsules (`U+10005E..=U+100067`, immediately preceding monochrome `ICON_CHECK`).
+const REX_UI_HEAD_SPECS: &[RexCapsuleSpec] = &[
+    // 0x10005E ICON_SESSIONS — Teal-Cyan Satin + Crisp White Layered Workspace Panes
+    RexCapsuleSpec {
+        cp: 0x10005E,
+        top: "#4fd4c7",
+        bot: "#1b8e8c",
+        light: false,
+        mark: "stroke=1.6/round/round,#ffffff85:M13.5 5.5 H20.5 A2.3 2.3 0 0 1 22.8 7.8 V12.6 A2.3 2.3 0 0 1 20.5 14.9 H13.5 A2.3 2.3 0 0 1 11.2 12.6 V7.8 A2.3 2.3 0 0 1 13.5 5.5 Z|fill=nonzero,#ffffff38:M9.5 8.8 H17.1 A2.3 2.3 0 0 1 19.4 11.1 V16.3 A2.3 2.3 0 0 1 17.1 18.6 H9.5 A2.3 2.3 0 0 1 7.2 16.3 V11.1 A2.3 2.3 0 0 1 9.5 8.8 Z|stroke=1.8/round/round,#ffffff:M9.5 8.8 H17.1 A2.3 2.3 0 0 1 19.4 11.1 V16.3 A2.3 2.3 0 0 1 17.1 18.6 H9.5 A2.3 2.3 0 0 1 7.2 16.3 V11.1 A2.3 2.3 0 0 1 9.5 8.8 Z|stroke=1.6/round/round,#ffffff:M7.8 12.1 H18.8",
+    },
+    // 0x10005F ICON_INBOX — Graphite-Slate Satin + Calm Pulse Waveform
+    RexCapsuleSpec {
+        cp: 0x10005F,
+        top: "#3f445c",
+        bot: "#25283a",
+        light: false,
+        mark: "stroke=1.9/round/round,#bac2de:M7.5 12 H10.7 L12.5 8 L15.3 16 L17.3 12 H22.5",
+    },
+    // 0x100060 ICON_BELL — Cobalt-Blue Satin + Crisp White Notification Bell
+    RexCapsuleSpec {
+        cp: 0x100060,
+        top: "#64a0fb",
+        bot: "#2b64d8",
+        light: false,
+        mark: "fill=nonzero,#ffffff33:M10.2 15.6 H19.8 C18.6 14.4 18.2 13.2 18.2 10.9 A3.2 3.2 0 1 0 11.8 10.9 C11.8 13.2 11.4 14.4 10.2 15.6 Z|stroke=1.8/round/round,#ffffff:M10.2 15.6 H19.8 C18.6 14.4 18.2 13.2 18.2 10.9 A3.2 3.2 0 1 0 11.8 10.9 C11.8 13.2 11.4 14.4 10.2 15.6 Z|stroke=1.9/round/round,#ffffff:M13.6 18.2 A1.6 1.6 0 0 0 16.4 18.2",
+    },
+    // 0x100061 ICON_LOCAL — Teal-Cyan Satin + Crisp White Laptop (distinct from SESSIONS panes)
+    RexCapsuleSpec {
+        cp: 0x100061,
+        top: "#4fd4c7",
+        bot: "#1b8e8c",
+        light: false,
+        mark: "fill=nonzero,#ffffff38:M10.1 6.3 H19.9 A1.7 1.7 0 0 1 21.6 8.0 V13.0 A1.7 1.7 0 0 1 19.9 14.7 H10.1 A1.7 1.7 0 0 1 8.4 13.0 V8.0 A1.7 1.7 0 0 1 10.1 6.3 Z|stroke=1.8/round/round,#ffffff:M10.1 6.3 H19.9 A1.7 1.7 0 0 1 21.6 8.0 V13.0 A1.7 1.7 0 0 1 19.9 14.7 H10.1 A1.7 1.7 0 0 1 8.4 13.0 V8.0 A1.7 1.7 0 0 1 10.1 6.3 Z|stroke=2.1/round/round,#ffffff:M6.6 17.3 H23.4",
+    },
+    // 0x100062 ICON_REMOTE — Mauve-Violet Satin + Crisp White Server Rack
+    RexCapsuleSpec {
+        cp: 0x100062,
+        top: "#c08bf8",
+        bot: "#7a45d6",
+        light: false,
+        mark: "fill=nonzero,#ffffff2e:M9.2 5.8 H20.8 A1.8 1.8 0 0 1 22.6 7.6 V9.2 A1.8 1.8 0 0 1 20.8 11.0 H9.2 A1.8 1.8 0 0 1 7.4 9.2 V7.6 A1.8 1.8 0 0 1 9.2 5.8 Z|stroke=1.7/round/round,#ffffff:M9.2 5.8 H20.8 A1.8 1.8 0 0 1 22.6 7.6 V9.2 A1.8 1.8 0 0 1 20.8 11.0 H9.2 A1.8 1.8 0 0 1 7.4 9.2 V7.6 A1.8 1.8 0 0 1 9.2 5.8 Z|stroke=1.7/round/round,#ffffff:M9.2 13.0 H20.8 A1.8 1.8 0 0 1 22.6 14.8 V16.4 A1.8 1.8 0 0 1 20.8 18.2 H9.2 A1.8 1.8 0 0 1 7.4 16.4 V14.8 A1.8 1.8 0 0 1 9.2 13.0 Z|fill=nonzero,#ffffff:M9.55 8.4 A1.05 1.05 0 1 0 11.65 8.4 A1.05 1.05 0 1 0 9.55 8.4 Z|fill=nonzero,#ffffff:M9.55 15.6 A1.05 1.05 0 1 0 11.65 15.6 A1.05 1.05 0 1 0 9.55 15.6 Z|stroke=1.5/round/round,#ffffff85:M14.2 8.4 H19.6 M14.2 15.6 H19.6",
+    },
+    // 0x100063 ICON_OFFLINE — Dark Ruby Satin + Slashed Server Rack
+    RexCapsuleSpec {
+        cp: 0x100063,
+        top: "#5c2d3f",
+        bot: "#341825",
+        light: false,
+        mark: "stroke=1.6/round/round,#f38ba880:M9.2 5.8 H20.8 A1.8 1.8 0 0 1 22.6 7.6 V9.2 A1.8 1.8 0 0 1 20.8 11.0 H9.2 A1.8 1.8 0 0 1 7.4 9.2 V7.6 A1.8 1.8 0 0 1 9.2 5.8 Z M9.2 13.0 H20.8 A1.8 1.8 0 0 1 22.6 14.8 V16.4 A1.8 1.8 0 0 1 20.8 18.2 H9.2 A1.8 1.8 0 0 1 7.4 16.4 V14.8 A1.8 1.8 0 0 1 9.2 13.0 Z|stroke=2.1/round/round,#f38ba8:M9.5 18.2 L20.5 5.8",
+    },
+    // 0x100064 ICON_TAB — Periwinkle Indigo Satin + Split Panes Layout
+    RexCapsuleSpec {
+        cp: 0x100064,
+        top: "#7b93fb",
+        bot: "#465fd6",
+        light: false,
+        mark: "fill=nonzero,#ffffff47:M9.3 7.1 H11.9 A1 1 0 0 1 12.9 8.1 V15.9 A1 1 0 0 1 11.9 16.9 H9.3 A1 1 0 0 1 8.3 15.9 V8.1 A1 1 0 0 1 9.3 7.1 Z|stroke=1.8/round/round,#ffffff:M9.1 5.6 H20.9 A2.3 2.3 0 0 1 23.2 7.9 V16.1 A2.3 2.3 0 0 1 20.9 18.4 H9.1 A2.3 2.3 0 0 1 6.8 16.1 V7.9 A2.3 2.3 0 0 1 9.1 5.6 Z|stroke=1.6/round/round,#ffffff:M14.4 5.8 V18.2 M14.4 12 H23.0",
+    },
+    // 0x100065 ICON_FOLDER — Warm Peach-Amber Satin + Crisp White Folder
+    RexCapsuleSpec {
+        cp: 0x100065,
+        top: "#f7ad7e",
+        bot: "#d46d3a",
+        light: false,
+        mark: "fill=nonzero,#ffffff38:M7.6 8.2 A1.7 1.7 0 0 1 9.3 6.5 H12.7 L14.4 8.3 H20.7 A1.7 1.7 0 0 1 22.4 10.0 V16.1 A1.7 1.7 0 0 1 20.7 17.8 H9.3 A1.7 1.7 0 0 1 7.6 16.1 Z|stroke=1.8/round/round,#ffffff:M7.6 8.2 A1.7 1.7 0 0 1 9.3 6.5 H12.7 L14.4 8.3 H20.7 A1.7 1.7 0 0 1 22.4 10.0 V16.1 A1.7 1.7 0 0 1 20.7 17.8 H9.3 A1.7 1.7 0 0 1 7.6 16.1 Z",
+    },
+    // 0x100066 ICON_WARN — Amber-Gold Satin + High-Contrast Dark Warning Triangle
+    RexCapsuleSpec {
+        cp: 0x100066,
+        top: "#f6c768",
+        bot: "#d48a1c",
+        light: false,
+        mark: "stroke=1.95/round/round,#2b1e08:M15 6.2 L21.8 17.5 H8.2 Z|stroke=1.9/round/round,#2b1e08:M15 10.2 V13.3|fill=nonzero,#2b1e08:M14 15.3 A1 1 0 1 0 16 15.3 A1 1 0 1 0 14 15.3 Z",
+    },
+    // 0x100067 ICON_ERR — Ruby-Red Satin + Crisp White Alert Circle
+    RexCapsuleSpec {
+        cp: 0x100067,
+        top: "#f47195",
+        bot: "#c42c57",
+        light: false,
+        mark: "stroke=1.85/round/round,#ffffff:M8.7 12 A6.3 6.3 0 1 0 21.3 12 A6.3 6.3 0 1 0 8.7 12 Z|stroke=2.1/round/round,#ffffff:M15 8.7 V12.4|fill=nonzero,#ffffff:M13.85 15.1 A1.15 1.15 0 1 0 16.15 15.1 A1.15 1.15 0 1 0 13.85 15.1 Z",
+    },
+];
+
+/// Remaining 10 Rex 5:4 UI chrome capsules (`U+100069..=U+100072`, following monochrome `ICON_CHECK`).
+const REX_UI_TAIL_SPECS: &[RexCapsuleSpec] = &[
+    // 0x100069 ICON_TERM — Ocean-Cyan Satin + Crisp White Peek Eye
+    RexCapsuleSpec {
+        cp: 0x100069,
+        top: "#45bfd8",
+        bot: "#1b7999",
+        light: false,
+        mark: "stroke=1.85/round/round,#ffffff:M6.4 12 C8.6 8.3 11.6 6.6 15 6.6 C18.4 6.6 21.4 8.3 23.6 12 C21.4 15.7 18.4 17.4 15 17.4 C11.6 17.4 8.6 15.7 6.4 12 Z|fill=nonzero,#ffffff40:M12.3 12 A2.7 2.7 0 1 0 17.7 12 A2.7 2.7 0 1 0 12.3 12 Z|stroke=1.7/round/round,#ffffff:M12.3 12 A2.7 2.7 0 1 0 17.7 12 A2.7 2.7 0 1 0 12.3 12 Z",
+    },
+    // 0x10006A ICON_CMD — Warm Amber Satin + High-Contrast Dark `>_` Kind Tag
+    RexCapsuleSpec {
+        cp: 0x10006A,
+        top: "#f5c16c",
+        bot: "#c88322",
+        light: false,
+        mark: "stroke=2.2/round/round,#2b1e08:M9.0 8.2 L13.8 12 L9.0 15.8 M15.4 15.6 H21.0",
+    },
+    // 0x10006B ICON_PLUS — Emerald-Green Satin + Crisp White `+`
+    RexCapsuleSpec {
+        cp: 0x10006B,
+        top: "#5bd98d",
+        bot: "#22964e",
+        light: false,
+        mark: "stroke=2.4/round/round,#ffffff:M15 7.4 V16.6 M10.4 12 H19.6",
+    },
+    // 0x10006C ICON_EDIT — Mauve-Violet Satin + Crisp White Pencil
+    RexCapsuleSpec {
+        cp: 0x10006C,
+        top: "#c08bf8",
+        bot: "#7a45d6",
+        light: false,
+        mark: "fill=nonzero,#ffffff33:M17.8 6.8 L20.2 9.2 L12.8 16.6 L9.6 17.4 L10.4 14.2 Z|stroke=1.8/round/round,#ffffff:M17.8 6.8 L20.2 9.2 L12.8 16.6 L9.6 17.4 L10.4 14.2 Z",
+    },
+    // 0x10006D ICON_TRASH — Ruby-Red Satin + Crisp White Trash Bin
+    RexCapsuleSpec {
+        cp: 0x10006D,
+        top: "#f47195",
+        bot: "#c42c57",
+        light: false,
+        mark: "stroke=1.8/round/round,#ffffff:M9.4 8.6 H20.6 M12.6 8.6 V7 A1 1 0 0 1 13.6 6 H16.4 A1 1 0 0 1 17.4 7 V8.6 M10.8 8.6 L11.4 17.0 A1.2 1.2 0 0 0 12.6 18.1 H17.4 A1.2 1.2 0 0 0 18.6 17.0 L19.2 8.6",
+    },
+    // 0x10006E ICON_SPLIT_R — Mint-Emerald Satin + Vertical Split Frame
+    RexCapsuleSpec {
+        cp: 0x10006E,
+        top: "#54d4a6",
+        bot: "#208c6c",
+        light: false,
+        mark: "stroke=1.8/round/round,#ffffff:M9.6 6 H20.4 A2.2 2.2 0 0 1 22.6 8.2 V15.8 A2.2 2.2 0 0 1 20.4 18 H9.6 A2.2 2.2 0 0 1 7.4 15.8 V8.2 A2.2 2.2 0 0 1 9.6 6 Z M15 6.2 V17.8",
+    },
+    // 0x10006F ICON_SPLIT_D — Violet-Indigo Satin + Horizontal Split Frame
+    RexCapsuleSpec {
+        cp: 0x10006F,
+        top: "#9b8afb",
+        bot: "#5c48c8",
+        light: false,
+        mark: "stroke=1.8/round/round,#ffffff:M9.6 6 H20.4 A2.2 2.2 0 0 1 22.6 8.2 V15.8 A2.2 2.2 0 0 1 20.4 18 H9.6 A2.2 2.2 0 0 1 7.4 15.8 V8.2 A2.2 2.2 0 0 1 9.6 6 Z M7.6 12 H22.4",
+    },
+    // 0x100070 ICON_CLOSE — Slate Satin + Crisp `×`
+    RexCapsuleSpec {
+        cp: 0x100070,
+        top: "#4a4e69",
+        bot: "#2a2d40",
+        light: false,
+        mark: "stroke=2.2/round/round,#cdd6f4:M11 8 L19 16 M19 8 L11 16",
+    },
+    // 0x100071 ICON_HUB — Teal-Cyan Satin + Crisp White Menu Bars
+    RexCapsuleSpec {
+        cp: 0x100071,
+        top: "#4fd4c7",
+        bot: "#1b8e8c",
+        light: false,
+        mark: "stroke=2.1/round/round,#ffffff:M9.4 8.2 H20.6 M9.4 12 H20.6 M9.4 15.8 H20.6",
+    },
+    // 0x100072 ICON_ZOOM — Deep Indigo-Slate Satin + Cyan Expand Arrows
+    RexCapsuleSpec {
+        cp: 0x100072,
+        top: "#3e4a6b",
+        bot: "#232a40",
+        light: false,
+        mark: "stroke=2/round/round,#94e2d5:M16.5 6.6 H21.4 V11.5 M21.4 6.6 L16.2 11.8 M13.5 17.4 H8.6 V12.5 M8.6 17.4 L13.8 12.2",
+    },
+];
+
+/// Hidden / Tucked session Ghost Rex 5:4 capsule (`U+1000A8`).
+const REX_GHOST_SPEC: RexCapsuleSpec = RexCapsuleSpec {
+    cp: VG_GHOST_CP,
+    top: "#514d73",
+    bot: "#2e2b47",
+    light: false,
+    mark: "fill=nonzero,#cdd6f433:M9.6 17.6 V11.2 A5.4 5.4 0 1 1 20.4 11.2 V17.6 L18.6 16.1 L16.8 17.6 L15.0 16.1 L13.2 17.6 L11.4 16.1 Z|stroke=1.7/round/round,#cdd6f4:M9.6 17.6 V11.2 A5.4 5.4 0 1 1 20.4 11.2 V17.6 L18.6 16.1 L16.8 17.6 L15.0 16.1 L13.2 17.6 L11.4 16.1 Z|fill=nonzero,#ffffff:M12.05 11.2 A1.05 1.05 0 1 0 14.15 11.2 A1.05 1.05 0 1 0 12.05 11.2 Z M15.85 11.2 A1.05 1.05 0 1 0 17.95 11.2 A1.05 1.05 0 1 0 15.85 11.2 Z",
+};
+
+/// Hidden + Open/Attached daemon session Ghost Rex 5:4 capsule (`U+1000F8`).
+const REX_GHOST_OPEN_SPEC: RexCapsuleSpec = RexCapsuleSpec {
+    cp: VG_GHOST_OPEN_CP,
+    top: "#35bd8e",
+    bot: "#177d5c",
+    light: false,
+    mark: "fill=nonzero,#ffffff42:M9.6 17.6 V11.2 A5.4 5.4 0 1 1 20.4 11.2 V17.6 L18.6 16.1 L16.8 17.6 L15.0 16.1 L13.2 17.6 L11.4 16.1 Z|stroke=1.75/round/round,#ffffff:M9.6 17.6 V11.2 A5.4 5.4 0 1 1 20.4 11.2 V17.6 L18.6 16.1 L16.8 17.6 L15.0 16.1 L13.2 17.6 L11.4 16.1 Z|fill=nonzero,#ffffff:M12.05 11.2 A1.05 1.05 0 1 0 14.15 11.2 A1.05 1.05 0 1 0 12.05 11.2 Z M15.85 11.2 A1.05 1.05 0 1 0 17.95 11.2 A1.05 1.05 0 1 0 15.85 11.2 Z",
+};
 
 /// 41 unified Rex 5:4 (`30×24`) program capsules (`U+100073..=U+10009B`).
 /// Every capsule shares the identical satin vertical gradient + soft neutral top bevel + subtle
@@ -1064,16 +1251,34 @@ pub(crate) fn append_badged_rex_capsule_apc(
     layout.append_capsule(out, dest_cp, spec, true);
 }
 
+/// Append registration sequences for the 2 Session Attach/Detach Rex 5:4 capsules (`U+10005C..=U+10005D`).
+pub(crate) fn append_vg_session_attach_registrations(out: &mut String, cell_aspect: f64) {
+    append_static_rex_capsules(out, REX_SESSION_ATTACH_SPECS, cell_aspect);
+}
+
 /// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for the core 62 UI &
-/// program icons (`U+10005E..=U+10009B`) to `out`.
+/// program icons (`U+10005E..=U+10009B`) to `out` in ascending codepoint order.
 pub(crate) fn append_vg_icon_registrations(out: &mut String, cell_aspect: f64) {
-    for &(cp, layers) in VG_UI_ICON_SPECS {
-        let _ = write!(
-            out,
-            "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;{layers}\x1b\\"
-        );
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    for spec in REX_UI_HEAD_SPECS {
+        layout.append_capsule(out, spec.cp, spec, false);
     }
-    append_static_rex_capsules(out, REX_CAPSULE_SPECS, cell_aspect);
+    let _ = write!(
+        out,
+        "\x1b_25a1;r;cp={VG_CHECK_CP:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;{VG_CHECK_LAYERS}\x1b\\"
+    );
+    for spec in REX_UI_TAIL_SPECS {
+        layout.append_capsule(out, spec.cp, spec, false);
+    }
+    for spec in REX_CAPSULE_SPECS {
+        layout.append_capsule(out, spec.cp, spec, false);
+    }
+}
+
+/// Append registration sequence for the Hidden Ghost Rex 5:4 capsule (`U+1000A8`).
+pub(crate) fn append_vg_ghost_registration(out: &mut String, cell_aspect: f64) {
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    layout.append_capsule(out, REX_GHOST_SPEC.cp, &REX_GHOST_SPEC, false);
 }
 
 /// Append registration sequences for the 6 extended program capsules (`U+1000E8..=U+1000ED`).
@@ -1081,18 +1286,35 @@ pub(crate) fn append_vg_ext_icon_registrations(out: &mut String, cell_aspect: f6
     append_static_rex_capsules(out, REX_CAPSULE_EXT_SPECS, cell_aspect);
 }
 
-/// Append registration sequences for the 2 additional program capsules (`U+1000EF..=U+1000F0`).
+/// Append registration sequences for the extended program/system capsules (`U+1000EF..=U+1000F7`)
+/// and the Hidden+Open Ghost capsule (`U+1000F8`).
 pub(crate) fn append_vg_ext2_icon_registrations(out: &mut String, cell_aspect: f64) {
-    append_static_rex_capsules(out, REX_CAPSULE_EXT2_SPECS, cell_aspect);
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    for spec in REX_CAPSULE_EXT2_SPECS {
+        layout.append_capsule(out, spec.cp, spec, false);
+    }
+    layout.append_capsule(out, REX_GHOST_OPEN_SPEC.cp, &REX_GHOST_OPEN_SPEC, false);
 }
 
-/// Build registration sequences for all 49 static Rex 5:4 program capsules at `cell_aspect`
-/// (used to refresh capsule sizing when terminal font aspect changes on `SIGWINCH`).
+/// Build registration sequences for all 80 static Rex 5:4 Session, UI, and program capsules at
+/// `cell_aspect` (used to refresh capsule sizing when terminal font aspect changes on `SIGWINCH`).
 pub(crate) fn vg_rex_capsule_registrations_for_aspect(cell_aspect: f64) -> String {
-    let mut out = String::with_capacity(50 * 1024);
-    append_static_rex_capsules(&mut out, REX_CAPSULE_SPECS, cell_aspect);
-    append_static_rex_capsules(&mut out, REX_CAPSULE_EXT_SPECS, cell_aspect);
-    append_static_rex_capsules(&mut out, REX_CAPSULE_EXT2_SPECS, cell_aspect);
+    let mut out = String::with_capacity(72 * 1024);
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    for table in [
+        REX_SESSION_ATTACH_SPECS,
+        REX_UI_HEAD_SPECS,
+        REX_UI_TAIL_SPECS,
+        REX_CAPSULE_SPECS,
+        REX_CAPSULE_EXT_SPECS,
+        REX_CAPSULE_EXT2_SPECS,
+    ] {
+        for spec in table {
+            layout.append_capsule(&mut out, spec.cp, spec, false);
+        }
+    }
+    layout.append_capsule(&mut out, REX_GHOST_SPEC.cp, &REX_GHOST_SPEC, false);
+    layout.append_capsule(&mut out, REX_GHOST_OPEN_SPEC.cp, &REX_GHOST_OPEN_SPEC, false);
     out
 }
 
@@ -1446,20 +1668,57 @@ mod tests {
 
     #[test]
     fn codepoint_table_is_contiguous_and_valid() {
-        assert_eq!(VG_UI_ICON_SPECS.len(), 21);
+        assert_eq!(REX_SESSION_ATTACH_SPECS.len(), 2);
+        assert_eq!(REX_UI_HEAD_SPECS.len(), 10);
+        assert_eq!(REX_UI_TAIL_SPECS.len(), 10);
         assert_eq!(REX_CAPSULE_SPECS.len(), 41);
         assert_eq!(REX_CAPSULE_EXT_SPECS.len(), 6);
         assert_eq!(REX_CAPSULE_EXT2_SPECS.len(), 9);
-        for (i, &(cp, payload)) in VG_UI_ICON_SPECS.iter().enumerate() {
-            let expected = VG_ICON_FIRST_CP + i as u32;
-            assert_eq!(cp, expected, "non-contiguous UI icon cp at index {i}");
-            assert!(is_vg_icon_cp(char::from_u32(cp).unwrap()));
-            assert!(!payload.is_empty());
+        assert!(
+            VG_CHECK_LAYERS
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b) && b != b';')
+        );
+        assert!(!is_static_rex_capsule_cp(VG_CHECK_CP));
+        assert!(is_vg_icon_cp(char::from_u32(VG_CHECK_CP).unwrap()));
+
+        for (base, table, check_vg_icon) in [
+            (VG_ATTACH_FIRST_CP, REX_SESSION_ATTACH_SPECS, false),
+            (VG_ICON_FIRST_CP, REX_UI_HEAD_SPECS, true),
+            (VG_CHECK_CP + 1, REX_UI_TAIL_SPECS, true),
+        ] {
+            for (i, spec) in table.iter().enumerate() {
+                let expected = base + i as u32;
+                assert_eq!(spec.cp, expected, "non-contiguous UI capsule cp at index {i}");
+                if check_vg_icon {
+                    assert!(is_vg_icon_cp(char::from_u32(spec.cp).unwrap()));
+                }
+                assert!(is_static_rex_capsule_cp(spec.cp));
+                assert!(!is_rex_capsule_cp(spec.cp));
+                assert!(!spec.mark.is_empty());
+                assert!(
+                    spec.mark
+                        .bytes()
+                        .all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
+                    "invalid mark char in U+{:X}",
+                    spec.cp
+                );
+            }
+        }
+        for spec in [&REX_GHOST_SPEC, &REX_GHOST_OPEN_SPEC] {
+            assert!(is_static_rex_capsule_cp(spec.cp));
+            assert!(!is_rex_capsule_cp(spec.cp));
+            assert!(!spec.mark.is_empty());
             assert!(
-                payload.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
-                "invalid payload char in U+{cp:X}"
+                spec.mark
+                    .bytes()
+                    .all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
+                "invalid mark char in U+{:X}",
+                spec.cp
             );
         }
+        assert!(is_vg_icon_cp(char::from_u32(VG_GHOST_OPEN_CP).unwrap()));
+
         let mut seen_slots = std::collections::HashSet::new();
         for (base, table, last) in [
             (VG_PROG_FIRST_CP, REX_CAPSULE_SPECS, VG_ICON_LAST_CP),
@@ -1471,6 +1730,7 @@ mod tests {
                 assert_eq!(spec.cp, expected, "non-contiguous program capsule cp at index {i}");
                 assert!(is_vg_icon_cp(char::from_u32(spec.cp).unwrap()));
                 assert!(is_rex_capsule_cp(spec.cp));
+                assert!(is_static_rex_capsule_cp(spec.cp));
                 assert_eq!(rex_capsule_spec(spec.cp).cp, spec.cp);
                 let slot = rex_capsule_slot_index(spec.cp);
                 assert!(slot < 64 && seen_slots.insert(slot), "duplicate or out-of-range badged slot {slot} for U+{:X}", spec.cp);

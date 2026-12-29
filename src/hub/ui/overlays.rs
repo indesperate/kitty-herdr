@@ -224,14 +224,12 @@ pub(super) fn render_prompt_modal(
     if btn_y + 1 < modal.bottom() {
         let b_ok = ActionBtn {
             key: "↵",
-            icon: T::ICON_CHECK,
             label: ok_lbl,
             color: accent,
             primary: true,
         };
         let b_no = ActionBtn {
             key: "esc",
-            icon: T::ICON_CLOSE,
             label: "cancel",
             color: T::OV1,
             primary: false,
@@ -293,14 +291,12 @@ pub(super) fn render_confirm_modal(
     if btn_y + 1 < modal.bottom() {
         let b_y = ActionBtn {
             key: "y",
-            icon: T::ICON_TRASH,
             label: "confirm",
             color: T::RED,
             primary: true,
         };
         let b_n = ActionBtn {
             key: "n",
-            icon: T::ICON_CLOSE,
             label: "cancel",
             color: T::OV1,
             primary: false,

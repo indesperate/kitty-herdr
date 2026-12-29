@@ -1496,6 +1496,7 @@ fn last_input_wins_mouse_keyboard_collaboration_in_compact_floats() {
         session: "dev".into(),
         window_id: Some(11),
         hc_id: "t2".into(),
+        unseen: true,
         ..Default::default()
     });
 
@@ -2029,6 +2030,7 @@ fn needs_animation_and_elapsed_refresh_scope_to_active_view_and_cache_previews()
         cwd: "/srv/app".into(),
         hc_id: "vps/t1".into(),
         status_since_ms: now_ms.saturating_sub(120_000),
+        unseen: true,
         ..Default::default()
     });
 

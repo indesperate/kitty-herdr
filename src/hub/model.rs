@@ -467,77 +467,66 @@ pub(super) fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem>
 
 const NEW_SESSION: ActionBtn = ActionBtn {
     key: "a",
-    icon: T::ICON_PLUS,
     label: "new",
     color: T::GREEN,
     primary: true,
 };
 const SPLIT_RIGHT: ActionBtn = ActionBtn {
     key: "|",
-    icon: T::ICON_SPLIT_R,
     label: "right",
     color: T::GREEN,
     primary: false,
 };
 const SPLIT_DOWN: ActionBtn = ActionBtn {
     key: "-",
-    icon: T::ICON_SPLIT_D,
     label: "down",
     color: T::MAUVE,
     primary: false,
 };
 const DELETE: ActionBtn = ActionBtn {
     key: "x",
-    icon: T::ICON_TRASH,
     label: "delete",
     color: T::RED,
     primary: false,
 };
 const PEEK: ActionBtn = ActionBtn {
     key: "p",
-    icon: T::ICON_TERM,
     label: "peek",
     color: T::CYAN,
     primary: true,
 };
 const NEW_TAB: ActionBtn = ActionBtn {
     key: "a",
-    icon: T::ICON_TAB,
     label: "tab",
     color: T::CYAN,
     primary: false,
 };
 const RENAME: ActionBtn = ActionBtn {
     key: "r",
-    icon: T::ICON_EDIT,
     label: "rename",
     color: T::MAUVE,
     primary: false,
 };
 const HIDE_SESSION: ActionBtn = ActionBtn {
     key: "H",
-    icon: T::ICON_GHOST,
     label: "hide",
     color: T::BLUE,
     primary: false,
 };
 const UNHIDE_SESSION: ActionBtn = ActionBtn {
     key: "H",
-    icon: T::ICON_GHOST,
     label: "unhide",
     color: T::CYAN,
     primary: false,
 };
 const TOGGLE_HIDDEN_OFF: ActionBtn = ActionBtn {
     key: ".",
-    icon: T::ICON_GHOST,
     label: "hidden",
     color: T::OV1,
     primary: false,
 };
 const TOGGLE_HIDDEN_ON: ActionBtn = ActionBtn {
     key: ".",
-    icon: T::ICON_GHOST,
     label: "hidden",
     color: T::CYAN,
     primary: true,
