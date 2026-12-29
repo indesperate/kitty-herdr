@@ -37,7 +37,7 @@ pub use crate::icons::{
     ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB, ICON_INBOX,
     ICON_PLUS, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB, ICON_TERM,
     ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token, is_shell_program, is_title_dir_path,
-    is_wrapper_cmd_for, program_icon, program_icon_match, program_icon_match_title,
+    is_wrapper_cmd_for, program_icon, program_icon_match_title,
 };
 use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
 

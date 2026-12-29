@@ -7,18 +7,13 @@ use crate::theme as T;
 use ratatui::{style::Color, text::Span};
 use std::borrow::Cow;
 
-fn resolve_pane_icon(app: &str, title: &str, allow_fast_title: bool) -> (&'static str, Color) {
+fn resolve_pane_icon(app: &str, title: &str) -> (&'static str, Color) {
     let raw_app = crate::protocol::collapse_ws(app);
+    if !raw_app.is_empty() {
+        return T::program_icon(&raw_app);
+    }
     let raw_title = crate::protocol::collapse_ws(title);
-    let fast_title_prog = (allow_fast_title
-        && (raw_app.is_empty() || T::is_shell_program(&raw_app))
-        && !T::is_shell_program(&raw_title))
-    .then(|| T::program_icon_match_title(&raw_title))
-    .flatten();
-    fast_title_prog
-        .or_else(|| T::program_icon_match(&raw_app))
-        .or_else(|| T::program_icon_match_title(&raw_title))
-        .unwrap_or((T::ICON_TERM, T::OV1))
+    T::program_icon_match_title(&raw_title).unwrap_or((T::ICON_TERM, T::OV1))
 }
 
 fn resolve_tab_icon_parts(
@@ -27,22 +22,23 @@ fn resolve_tab_icon_parts(
     raw_title: &str,
     raw_osc_title: &str,
 ) -> ((&'static str, Color), bool) {
-    // 0ms fast-path when daemon `app` is absent (unmanaged Kitty tab) or still reports a shell
-    // (e.g. fish already updated OSC 2 to "btop ~" or "gitui ~" right before herdr-core's
-    // 500ms watch_foreground emits "foreground").
-    let fast_title_prog = (!tab.pinned_title
+    // Always trust authoritative `app` when supplied by OSC 7501 or `herdr-core` `pane_meta` so
+    // stale Kitty OSC 2 titles left behind by TUIs like `gitui` never stick after returning to
+    // shells (`bash`, `zsh`, `nu`, etc.) that do not overwrite OSC 2 on prompt return.
+    if !raw_app.is_empty() {
+        return (T::program_icon(raw_app), false);
+    }
+    let title_prog = (!tab.pinned_title
         && raw_osc_title.is_empty()
-        && (raw_app.is_empty() || T::is_shell_program(raw_app))
         && !T::is_shell_program(raw_title))
     .then(|| T::program_icon_match_title(raw_title))
     .flatten();
 
-    let prog_icon = fast_title_prog
-        .or_else(|| T::program_icon_match(raw_app))
+    let prog_icon = title_prog
         .or_else(|| T::program_icon_match_title(raw_title))
         .unwrap_or((T::ICON_TERM, T::OV1));
 
-    (prog_icon, fast_title_prog.is_some())
+    (prog_icon, title_prog.is_some())
 }
 
 /// Resolve the solo 1-pane Rex capsule key for a tab's active program icon.
@@ -63,7 +59,7 @@ pub(super) fn resolve_tab_icon_stack_key(tab: &BarTab) -> Option<StackKey> {
     let mut cps = [0u32; MAX_STACK_ICONS];
     let count = tab.panes.len().min(MAX_STACK_ICONS);
     for (slot, pane) in cps.iter_mut().zip(tab.panes.iter()).take(count) {
-        let (icon, _) = resolve_pane_icon(&pane.app, &pane.title, true);
+        let (icon, _) = resolve_pane_icon(&pane.app, &pane.title);
         *slot = icon_str_cp(icon);
     }
     StackKey::from_cps(&cps[..count])
@@ -80,14 +76,14 @@ fn resolve_tab_icon_and_title(
     let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
     let raw_cwd = crate::protocol::collapse_ws(&tab.cwd);
 
-    let (prog_icon, has_fast_title_prog) =
+    let (prog_icon, has_title_prog) =
         resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
 
     let title = if tab.pinned_title && !raw_title.is_empty() {
         raw_title
     } else if !raw_osc_title.is_empty() {
         raw_osc_title
-    } else if has_fast_title_prog {
+    } else if has_title_prog {
         T::first_command_token(&raw_title)
             .unwrap_or(raw_title.as_str())
             .to_owned()

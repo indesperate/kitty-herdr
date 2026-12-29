@@ -629,8 +629,8 @@ mod tests {
                 },
                 BarTab {
                     tab_id: 3,
-                    title: "gitui ~/repo".into(),
-                    app: "fish".into(),
+                    title: "gitui".into(),
+                    app: "bash".into(),
                     cwd: "/srv/repo".into(),
                     ..Default::default()
                 },
@@ -696,7 +696,12 @@ mod tests {
         );
 
         let t3 = tab_text(3);
-        assert!(t3.contains(T::program_icon("git").0.trim()) && t3.contains("gitui"));
+        assert!(
+            t3.contains(T::program_icon("bash").0.trim())
+                && !t3.contains(T::program_icon("git").0.trim())
+                && t3.contains("/srv/repo")
+                && !t3.contains("gitui")
+        );
 
         let t4 = tab_text(4);
         assert!(
