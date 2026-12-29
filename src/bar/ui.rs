@@ -1,8 +1,21 @@
-use super::{BarHit, BarHover, HitKind, tab::TabPill};
+use super::{
+    BarHit, BarHover, HitKind,
+    stack::IconStackCache,
+    tab::{TabPill, TabRenderCtx, resolve_tab_icon_stack_key},
+};
 use crate::protocol::BarState;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, text::Span};
+
+pub(super) fn prepare_bar_icon_stacks(state: &BarState, icon_stacks: &mut IconStackCache) {
+    icon_stacks.begin_frame();
+    for tab in &state.tabs {
+        if let Some(key) = resolve_tab_icon_stack_key(tab) {
+            icon_stacks.resolve(key);
+        }
+    }
+}
 
 pub(super) fn is_animated(state: &BarState) -> bool {
     state.errors > 0
@@ -203,6 +216,7 @@ fn center_strip(
     hover: BarHover,
     dragging: Option<i64>,
     frame: usize,
+    icon_stacks: &IconStackCache,
 ) -> BarLine {
     let mut line = BarLine::default();
     let n = state.tabs.len();
@@ -220,20 +234,18 @@ fn center_strip(
         let first = active.saturating_sub(count / 2).min(n - count);
         let remote = split_session_display(&state.session).0.is_some();
         let max_title = (cols / 6).saturating_sub(9).clamp(6, 19);
+        let tab_ctx = TabRenderCtx {
+            max_title_w: max_title,
+            is_remote: remote,
+            hover,
+            dragging_id: dragging,
+            frame,
+            icon_stacks,
+        };
         let pills: Vec<_> = state.tabs[first..first + count]
             .iter()
             .enumerate()
-            .map(|(i, tab)| {
-                TabPill::new(
-                    tab,
-                    first + i + 1,
-                    max_title,
-                    remote,
-                    hover,
-                    dragging,
-                    frame,
-                )
-            })
+            .map(|(i, tab)| TabPill::new(tab, first + i + 1, tab_ctx))
             .collect();
         let closable = n > 1;
         let ideals: Vec<_> = pills.iter().map(|p| p.ideal_width(closable)).collect();
@@ -274,6 +286,7 @@ fn layout_bar(
     hover: BarHover,
     dragging: Option<i64>,
     frame: usize,
+    icon_stacks: &IconStackCache,
 ) -> BarLine {
     let mut line = BarLine::default();
     if cols <= 2 {
@@ -306,7 +319,7 @@ fn layout_bar(
     }
     let right_start = cols - 1 - alerts_w;
     let end = right_start - if alerts_w > 0 { 2 } else { 0 };
-    let center = center_strip(state, cols, end - line.col, hover, dragging, frame);
+    let center = center_strip(state, cols, end - line.col, hover, dragging, frame, icon_stacks);
     line.append_centered(center, cols, end);
 
     if alerts_w > 0 {
@@ -323,11 +336,19 @@ pub(super) fn render_bar(
     hover: BarHover,
     dragging_tab_id: Option<i64>,
     frame: usize,
+    icon_stacks: &IconStackCache,
 ) -> Vec<BarHit> {
     if area.is_empty() {
         return Vec::new();
     }
-    let line = layout_bar(area.width as usize, state, hover, dragging_tab_id, frame);
+    let line = layout_bar(
+        area.width as usize,
+        state,
+        hover,
+        dragging_tab_id,
+        frame,
+        icon_stacks,
+    );
     T::render_attached_tab_bar(buf, area, line.spans);
     line.hits
 }
@@ -382,8 +403,9 @@ mod tests {
         }
         state.tabs[0].active = false;
         state.tabs[31].active = true;
+        let stacks = IconStackCache::default();
         for cols in 0..=220 {
-            let layout = layout_bar(cols, &state, BarHover::default(), None, 0);
+            let layout = layout_bar(cols, &state, BarHover::default(), None, 0, &stacks);
             assert!(T::spans_width(&layout.spans) <= cols, "overflow at {cols}");
             let mut end = 0;
             for hit in &layout.hits {
@@ -480,7 +502,8 @@ mod tests {
         assert!(is_animated(&state));
         let area = Rect::new(0, 0, 140, 1);
         let mut buf = Buffer::empty(area);
-        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 6);
+        let stacks = IconStackCache::default();
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 6, &stacks);
 
         let tab_text = |id: i64| -> String {
             let h = hits
@@ -563,7 +586,7 @@ mod tests {
         };
         let render_tab_text = |st: &BarState, id: i64| -> String {
             let mut b = Buffer::empty(area);
-            let hs = render_bar(&mut b, area, st, BarHover::default(), None, 0);
+            let hs = render_bar(&mut b, area, st, BarHover::default(), None, 0, &stacks);
             let h = hs
                 .iter()
                 .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
@@ -649,7 +672,8 @@ mod tests {
         };
         let area = Rect::new(0, 0, 260, 1);
         let mut buf = Buffer::empty(area);
-        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+        let stacks = IconStackCache::default();
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
         let tab_text = |id: i64| -> String {
             let h = hits
                 .iter()
@@ -703,11 +727,12 @@ mod tests {
 
         let area1 = Rect::new(0, 0, cols, 1);
         let mut buf1 = Buffer::empty(area1);
-        let hits1 = render_bar(&mut buf1, area1, &st, BarHover::default(), Some(1), 6);
+        let stacks = IconStackCache::default();
+        let hits1 = render_bar(&mut buf1, area1, &st, BarHover::default(), Some(1), 6, &stacks);
 
         let area2 = Rect::new(0, 0, cols, 2);
         let mut buf2 = Buffer::empty(area2);
-        let hits2 = render_bar(&mut buf2, area2, &st, BarHover::default(), Some(1), 6);
+        let hits2 = render_bar(&mut buf2, area2, &st, BarHover::default(), Some(1), 6, &stacks);
         assert_eq!(hits2, hits1);
         assert_eq!(buf2[(0, 1)].symbol(), T::VG_TAB_RULE.to_string());
 
@@ -731,6 +756,7 @@ mod tests {
             },
             None,
             6,
+            &stacks,
         );
         assert_eq!(hits_hov, hits2);
 
@@ -756,7 +782,15 @@ mod tests {
         };
         assert!(!is_animated(&done_st));
         let mut buf_done = Buffer::empty(area2);
-        let hits_done = render_bar(&mut buf_done, area2, &done_st, BarHover::default(), None, 0);
+        let hits_done = render_bar(
+            &mut buf_done,
+            area2,
+            &done_st,
+            BarHover::default(),
+            None,
+            0,
+            &stacks,
+        );
         let t2 = hits_done
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
@@ -770,6 +804,7 @@ mod tests {
             BarHover::default(),
             None,
             0,
+            &stacks,
         );
         assert_eq!(hits_done, hits_idle);
     }
@@ -797,7 +832,8 @@ mod tests {
                 };
                 let area = Rect::new(0, 0, cols, 2);
                 let mut buf = Buffer::empty(area);
-                let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+                let stacks = IconStackCache::default();
+                let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
                 let tab1 = hits
                     .iter()
                     .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
@@ -849,7 +885,8 @@ mod tests {
         };
         let area = Rect::new(0, 0, cols, 2);
         let mut buf = Buffer::empty(area);
-        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0);
+        let stacks = IconStackCache::default();
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
         let span_w = |id: i64| -> usize {
             let t = hits
                 .iter()
@@ -927,6 +964,7 @@ mod tests {
             BarHover::default(),
             None,
             0,
+            &stacks,
         );
         let t1 = hits_cwd
             .iter()
@@ -941,6 +979,172 @@ mod tests {
         assert!(
             cwd_txt.contains("kitty-herdr"),
             "shortened CWD should preserve leaf directory name: {cwd_txt:?}"
+        );
+    }
+
+    #[test]
+    fn renders_rex_horizontal_overlapping_pane_icons_alongside_split_map() {
+        use crate::protocol::{BarPane, BarSplitNode};
+        use crate::bar::stack::VG_STACK_FIRST_CP;
+
+        let mut state = BarState {
+            session: "vps:dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "Fix push".into(),
+                    app: "claude".into(),
+                    active: true,
+                    layout: "splits".into(),
+                    group_ids: vec![1, 2, 3],
+                    active_group_id: Some(1),
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(1))),
+                        two: Some(Box::new(BarSplitNode::Branch {
+                            h: false,
+                            one: Some(Box::new(BarSplitNode::Leaf(2))),
+                            two: Some(Box::new(BarSplitNode::Leaf(3))),
+                        })),
+                    }),
+                    panes: vec![
+                        BarPane {
+                            app: "claude".into(),
+                            title: "Claude".into(),
+                        },
+                        BarPane {
+                            app: "nvim".into(),
+                            title: "tab.rs".into(),
+                        },
+                        BarPane {
+                            app: "fish".into(),
+                            title: "~/repo".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "~/work".into(),
+                    app: "fish".into(),
+                    active: false,
+                    layout: "splits".into(),
+                    group_ids: vec![4, 5],
+                    active_group_id: Some(4),
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(4))),
+                        two: Some(Box::new(BarSplitNode::Leaf(5))),
+                    }),
+                    // Duplicate fish panes must stay stacked (no dedupe).
+                    panes: vec![
+                        BarPane {
+                            app: "fish".into(),
+                            title: "~/a".into(),
+                        },
+                        BarPane {
+                            app: "fish".into(),
+                            title: "~/b".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 3,
+                    title: "~/single".into(),
+                    app: "fish".into(),
+                    active: false,
+                    layout: "splits".into(),
+                    group_ids: vec![6],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut stacks = IconStackCache::new(0.50);
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let apc = stacks.take_pending_apc();
+        assert!(apc.contains("cp=100100;fmt=vg;"));
+        assert!(apc.contains("cp=100103;fmt=vg;"));
+
+        let area = Rect::new(0, 0, 140, 2);
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
+
+        let tab_text = |b: &Buffer, hs: &[BarHit], id: i64| -> String {
+            let h = hs
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            (h.x0..h.x1).map(|x| b[(x, 1)].symbol()).collect()
+        };
+
+        let t1 = tab_text(&buf, &hits, 1);
+        let s1: String = [0u32, 1, 2]
+            .into_iter()
+            .map(|o| char::from_u32(VG_STACK_FIRST_CP + o).unwrap())
+            .collect();
+        assert!(t1.contains(&s1), "tab 1 missing 3-cell icon stack: {t1:?}");
+        assert!(
+            t1.contains(T::VG_SPLIT_3L),
+            "tab 1 must keep right-side split-layout map: {t1:?}"
+        );
+
+        // Cutout backdrop uses cell fg == bg == active tab tint.
+        let h1 = hits
+            .iter()
+            .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
+            .unwrap();
+        let stack_x = (h1.x0..h1.x1)
+            .find(|&x| buf[(x, 1)].symbol() == char::from_u32(VG_STACK_FIRST_CP).unwrap().to_string())
+            .unwrap();
+        assert_eq!(buf[(stack_x, 1)].fg, buf[(stack_x, 1)].bg);
+        assert_eq!(buf[(stack_x, 1)].bg, T::blend(T::CYAN, 0.14));
+
+        // Duplicate fish panes still get their own 3-cell stack + 2h split map.
+        let t2 = tab_text(&buf, &hits, 2);
+        let s2: String = [3u32, 4, 5]
+            .into_iter()
+            .map(|o| char::from_u32(VG_STACK_FIRST_CP + o).unwrap())
+            .collect();
+        assert!(t2.contains(&s2), "tab 2 duplicate fish panes should stack: {t2:?}");
+        assert!(t2.contains(T::VG_SPLIT_2H));
+
+        // Single-pane tab stays on standard 2-cell brand icon.
+        let t3 = tab_text(&buf, &hits, 3);
+        assert!(t3.contains(T::program_icon("fish").0.trim()));
+
+        // Cycling active pane brings nvim to front and registers a distinct stack slot.
+        state.tabs[0].panes.rotate_left(1);
+        state.tabs[0].active_group_id = Some(2);
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        assert!(stacks.take_pending_apc().contains("cp=100106;fmt=vg;"));
+        let mut buf2 = Buffer::empty(area);
+        let hits2 = render_bar(&mut buf2, area, &state, BarHover::default(), None, 0, &stacks);
+        let t1_after = tab_text(&buf2, &hits2, 1);
+        assert!(!t1_after.contains(&s1));
+        assert!(t1_after.contains(char::from_u32(VG_STACK_FIRST_CP + 6).unwrap()));
+
+        // Tight single-tab width degrades gracefully from 4-cell stack to 3-cell active icon before dropping icon.
+        let tight_pill = TabPill::new(
+            &state.tabs[0],
+            1,
+            TabRenderCtx {
+                max_title_w: 10,
+                is_remote: true,
+                hover: BarHover::default(),
+                dragging_id: None,
+                frame: 0,
+                icon_stacks: &stacks,
+            },
+        );
+        // prefix(3) + fallback_prog(3) + min_title(1) + close(3) = 10 -> stack(4) cannot fit, fallback(3) fits.
+        let (tight_spans, _) = tight_pill.fit(10, true);
+        let tight_txt: String = tight_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            tight_txt.contains(T::program_icon("claude").0.trim()),
+            "tight tab should fall back to 2-cell active icon: {tight_txt:?}"
         );
     }
 }

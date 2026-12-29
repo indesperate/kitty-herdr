@@ -948,6 +948,7 @@ class BarSplitAndToastTests(unittest.TestCase):
         payload = bridge._tab_payload(single, True)
         self.assertEqual(payload["group_ids"], [10])
         self.assertNotIn("active_group_id", payload)
+        self.assertNotIn("panes", payload)
         single.current_layout.layout_state.assert_not_called()
         active.program_status.most_urgent.assert_called_once()
         self.assertEqual(payload["app"], "claude")
@@ -963,16 +964,24 @@ class BarSplitAndToastTests(unittest.TestCase):
         payload = bridge._tab_payload(multi, False)
         self.assertEqual(payload["group_ids"], [10, 20])
         self.assertEqual(payload["active_group_id"], 10)
+        self.assertEqual(
+            payload["panes"],
+            [{"app": "claude", "title": "shell"}, {"title": "build"}],
+        )
         self.assertEqual(payload["splits"], {"h": False, "one": 10, "two": 20})
         self.assertTrue(payload["needs_attention"])
         self.assertEqual(payload["status_count"], 2)
         self.assertEqual(payload["status"], "blocked")
 
-        # Switching focus to the second group updates active_group_id.
+        # Switching focus to the second group updates active_group_id and brings its pane to front.
         multi.windows.active_main_group = other
         multi.windows.active_main_window = other[0]
         payload = bridge._tab_payload(multi, True)
         self.assertEqual(payload["active_group_id"], 20)
+        self.assertEqual(
+            payload["panes"],
+            [{"title": "build"}, {"app": "claude", "title": "shell"}],
+        )
 
     def test_move_tab_preserves_focus_without_recording_a_tab_switch(self) -> None:
         from herdr.bar.bridge import BarBridge
@@ -1999,6 +2008,10 @@ class PerformanceOptimizationTests(unittest.TestCase):
         self.assertEqual(payload["group_ids"], [1, 2, 3, 4, 5])
         self.assertNotIn("active_group_id", payload)
         self.assertNotIn("splits", payload)
+        self.assertEqual(
+            payload["panes"],
+            [{"title": "pane-1"}, {"title": "pane-2"}, {"title": "pane-3"}],
+        )
         layout.layout_state.assert_not_called()
 
 

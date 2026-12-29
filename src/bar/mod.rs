@@ -1,3 +1,4 @@
+mod stack;
 mod tab;
 mod ui;
 
@@ -6,10 +7,11 @@ use crate::protocol::{
 };
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use crate::theme::{ANIM_CYCLE, ANIM_INTERVAL};
+use stack::IconStackCache;
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
-use ui::{is_animated, render_bar};
+use ui::{is_animated, prepare_bar_icon_stacks, render_bar};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 const PENDING_MOVE_TTL: Duration = Duration::from_millis(150);
@@ -79,6 +81,7 @@ struct BarController {
     pointer_hand: bool,
     dirty: bool,
     outgoing: Vec<BarAction>,
+    icon_stacks: IconStackCache,
 }
 
 impl BarController {
@@ -88,6 +91,12 @@ impl BarController {
             dirty: true,
             ..Self::default()
         }
+    }
+
+    fn prepare_icon_stacks(&mut self, cell_aspect: f64) -> String {
+        self.icon_stacks.set_cell_aspect(cell_aspect);
+        prepare_bar_icon_stacks(&self.state, &mut self.icon_stacks);
+        self.icon_stacks.take_pending_apc()
     }
 
     fn dragging_tab_id(&self) -> Option<i64> {
@@ -378,6 +387,8 @@ pub fn run() -> io::Result<()> {
     loop {
         if ctrl.dirty {
             let dragging = ctrl.dragging_tab_id();
+            let apc = ctrl.prepare_icon_stacks(host.cell_aspect_ratio());
+            host.write_raw(&apc)?;
             host.draw_frame(|f| {
                 let area = f.area();
                 ctrl.bar_rows = area.height.clamp(1, 2);
@@ -388,6 +399,7 @@ pub fn run() -> io::Result<()> {
                     ctrl.hover,
                     dragging,
                     frame,
+                    &ctrl.icon_stacks,
                 );
                 None
             })?;
@@ -545,6 +557,7 @@ mod tests {
     }
 
     fn render_into_ctrl(ctrl: &mut BarController) {
+        let _ = ctrl.prepare_icon_stacks(0.50);
         let area = Rect::new(0, 0, 120, 2);
         let mut buf = Buffer::empty(area);
         ctrl.hits = render_bar(
@@ -554,6 +567,7 @@ mod tests {
             ctrl.hover,
             ctrl.dragging_tab_id(),
             0,
+            &ctrl.icon_stacks,
         );
         ctrl.dirty = false;
     }
@@ -967,6 +981,7 @@ mod tests {
             wide.group_ids = vec![1, 2];
             let original = ctrl.state.clone();
             let render = |ctrl: &mut BarController| {
+                let _ = ctrl.prepare_icon_stacks(0.50);
                 let area = Rect::new(0, 0, 71, 2);
                 ctrl.hits = render_bar(
                     &mut Buffer::empty(area),
@@ -975,6 +990,7 @@ mod tests {
                     ctrl.hover,
                     ctrl.dragging_tab_id(),
                     0,
+                    &ctrl.icon_stacks,
                 );
             };
             render(&mut ctrl);

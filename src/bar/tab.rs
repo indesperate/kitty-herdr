@@ -1,8 +1,40 @@
-use super::{BarHover, HitKind};
+use super::{
+    BarHover, HitKind,
+    stack::{IconStackCache, MAX_STACK_ICONS, StackKey, icon_str_cp},
+};
 use crate::protocol::BarTab;
 use crate::theme as T;
 use ratatui::{style::Color, text::Span};
 use std::borrow::Cow;
+
+fn resolve_pane_icon(app: &str, title: &str, allow_fast_title: bool) -> (&'static str, Color) {
+    let raw_app = crate::protocol::collapse_ws(app);
+    let raw_title = crate::protocol::collapse_ws(title);
+    let fast_title_prog = (allow_fast_title
+        && (raw_app.is_empty() || T::is_shell_program(&raw_app))
+        && !T::is_shell_program(&raw_title))
+    .then(|| T::program_icon_match_title(&raw_title))
+    .flatten();
+    fast_title_prog
+        .or_else(|| T::program_icon_match(&raw_app))
+        .or_else(|| T::program_icon_match_title(&raw_title))
+        .unwrap_or((T::ICON_TERM, T::OV1))
+}
+
+/// Resolve the ordered 2- or 3-icon stack key for multi-pane tabs (`None` for single-pane tabs).
+/// Preserves duplicates (no deduplication) with the active pane (`panes[0]`) in front.
+pub(super) fn resolve_tab_icon_stack_key(tab: &BarTab) -> Option<StackKey> {
+    if tab.panes.len() < 2 {
+        return None;
+    }
+    let mut cps = [0u32; MAX_STACK_ICONS];
+    let count = tab.panes.len().min(MAX_STACK_ICONS);
+    for (slot, pane) in cps.iter_mut().zip(tab.panes.iter()).take(count) {
+        let (icon, _) = resolve_pane_icon(&pane.app, &pane.title, true);
+        *slot = icon_str_cp(icon);
+    }
+    StackKey::from_cps(&cps[..count])
+}
 
 fn resolve_tab_icon_and_title(
     tab: &BarTab,
@@ -69,6 +101,7 @@ pub(super) struct TabPill {
     bg: Color,
     underline: Option<Color>,
     cap: Span<'static>,
+    program_stack: Option<Span<'static>>,
     program: Span<'static>,
     status: Option<Span<'static>>,
     title: Span<'static>,
@@ -76,16 +109,27 @@ pub(super) struct TabPill {
     close: Span<'static>,
 }
 
+/// Shared per-frame rendering context passed into [`TabPill::new`].
+#[derive(Clone, Copy)]
+pub(super) struct TabRenderCtx<'a> {
+    pub max_title_w: usize,
+    pub is_remote: bool,
+    pub hover: BarHover,
+    pub dragging_id: Option<i64>,
+    pub frame: usize,
+    pub icon_stacks: &'a IconStackCache,
+}
+
 impl TabPill {
-    pub fn new(
-        tab: &BarTab,
-        index: usize,
-        max_title_w: usize,
-        is_remote: bool,
-        hover: BarHover,
-        dragging_id: Option<i64>,
-        frame: usize,
-    ) -> Self {
+    pub fn new(tab: &BarTab, index: usize, ctx: TabRenderCtx<'_>) -> Self {
+        let TabRenderCtx {
+            max_title_w,
+            is_remote,
+            hover,
+            dragging_id,
+            frame,
+            icon_stacks,
+        } = ctx;
         let dragging = dragging_id == Some(tab.tab_id);
         let close_hovered = hover.tab_id == tab.tab_id && hover.kind == Some(HitKind::Close);
         let tab_hovered =
@@ -138,6 +182,18 @@ impl TabPill {
             false,
             ul,
         );
+        // Composite 3-cell overlapping icon stack uses cell `fg = body_bg` for seamless cutout backdrops.
+        let program_stack = resolve_tab_icon_stack_key(tab)
+            .and_then(|key| icon_stacks.get(key))
+            .map(|[c0, c1, c2]| {
+                T::span_full(
+                    format!("{c0}{c1}{c2} "),
+                    Some(body_bg),
+                    Some(body_bg),
+                    false,
+                    ul,
+                )
+            });
         let title = T::span_full(title, Some(title_fg), Some(body_bg), title_bold, ul);
         // Done uses the green cap and digit, never a glyph that shifts the tabs.
         let status = T::is_pulsing_state(&tab.status).then(|| {
@@ -198,6 +254,7 @@ impl TabPill {
             bg: body_bg,
             underline: ul,
             cap: left_cap,
+            program_stack,
             program,
             status,
             title,
@@ -211,8 +268,15 @@ impl TabPill {
     }
 
     pub fn ideal_width(&self, closable: bool) -> usize {
+        let program_w = self
+            .program_stack
+            .as_ref()
+            .map_or_else(
+                || T::display_width(&self.program.content),
+                |s| T::display_width(&s.content),
+            );
         self.prefix_width()
-            + T::display_width(&self.program.content)
+            + program_w
             + self.status.as_ref().map_or(0, separated_width)
             + T::display_width(&self.title.content)
             + self.badges.iter().map(separated_width).sum::<usize>()
@@ -252,7 +316,15 @@ impl TabPill {
             true
         };
         let status = self.status.filter(|s| reserve(separated_width(s)));
-        let show_program = reserve(T::display_width(&self.program.content));
+        let program = if let Some(stack) = self.program_stack
+            && reserve(T::display_width(&stack.content))
+        {
+            Some(stack)
+        } else if reserve(T::display_width(&self.program.content)) {
+            Some(self.program)
+        } else {
+            None
+        };
         self.badges.retain(|s| reserve(separated_width(s)));
         if T::display_width(&self.title.content) > remaining {
             self.title.content = T::truncate(&self.title.content, remaining).into();
@@ -261,8 +333,8 @@ impl TabPill {
         let fg = self.title.style.fg;
         let space = || T::span_full(" ", fg, Some(self.bg), false, self.underline);
         let mut spans = vec![self.cap, digit(format!("{} ", self.index))];
-        if show_program {
-            spans.push(self.program);
+        if let Some(program) = program {
+            spans.push(program);
         }
         if let Some(status) = status {
             spans.push(status);

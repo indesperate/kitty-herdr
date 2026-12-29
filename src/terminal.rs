@@ -150,6 +150,20 @@ impl ScreenGeom {
         };
         (cx, cy)
     }
+
+    fn cell_aspect_ratio(self) -> f64 {
+        if self.width_px >= self.cols
+            && self.height_px >= self.rows
+            && self.cols > 0
+            && self.rows > 0
+        {
+            let cw = f64::from(self.width_px) / f64::from(self.cols);
+            let ch = f64::from(self.height_px) / f64::from(self.rows);
+            (cw / ch).clamp(0.34, 0.72)
+        } else {
+            0.50
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,6 +674,21 @@ impl TuiHost {
         let mut out = io::stdout().lock();
         out.write_all(osc.as_bytes())?;
         out.flush()
+    }
+
+    pub fn cell_aspect_ratio(&self) -> f64 {
+        self.geom.cell_aspect_ratio()
+    }
+
+    /// Write raw terminal control sequences (e.g. dynamic `25a1` glyph registrations)
+    /// ahead of the next frame draw.
+    pub fn write_raw(&mut self, data: &str) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let backend = self.terminal.backend_mut();
+        backend.write_all(data.as_bytes())?;
+        backend.flush()
     }
 
     pub fn set_pointer_hand(&mut self, hand: bool) -> io::Result<()> {

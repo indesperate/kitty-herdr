@@ -82,33 +82,49 @@ def _tab_status(
     return fallback
 
 
-def _tab_pane_meta(
-    panes: list[_Pane],
-    active: Window | None,
+class _WinMeta(NamedTuple):
+    window: Window
+    rank: Rank
+    pane_app: str
+    pane_title: str
+    hc_app: str
+    hc_title: str
+    cwd: str
+
+
+def _capture_win_meta(
+    pane: _Pane,
     windows: WindowRegistry,
     hc_pane_meta: dict[str, PaneMeta],
+) -> _WinMeta:
+    win, record, rank = pane
+    hc_id = None
+    local_cwd = ""
+    with suppress(*RECOVERABLE_ERRORS):
+        hc_id = windows.hc_id(win)
+        local_cwd = windows.cached_cwd(win).strip()
+    hc_app, hc_title, hc_cwd = hc_pane_meta.get(hc_id or "", ("", "", ""))
+    pane_cwd = (
+        (hc_cwd or local_cwd) if hc_id and "/" in hc_id else (local_cwd or hc_cwd)
+    )
+    # A child record can inherit its program from an ancestor.
+    pane_app = win.program_status.app_for(record) if record else ""
+    pane_title = record.title.strip() if record else ""
+    if pane_title.casefold() == pane_app.casefold():
+        pane_title = ""
+    return _WinMeta(win, rank, pane_app, pane_title, hc_app, hc_title, pane_cwd)
+
+
+def _reduce_pane_meta(
+    metas: list[_WinMeta],
+    active: Window | None,
 ) -> PaneMeta:
     app = osc_title = cwd = ""
     best_app: tuple[Rank, str] | None = None
     best_title: tuple[Rank, str] | None = None
     fallback_app = fallback_title = ""
 
-    for win, record, rank in panes:
-        hc_id = None
-        local_cwd = ""
-        with suppress(*RECOVERABLE_ERRORS):
-            hc_id = windows.hc_id(win)
-            local_cwd = windows.cached_cwd(win).strip()
-        hc_app, hc_title, hc_cwd = hc_pane_meta.get(hc_id or "", ("", "", ""))
-        pane_cwd = (
-            (hc_cwd or local_cwd) if hc_id and "/" in hc_id else (local_cwd or hc_cwd)
-        )
-        # A child record can inherit its program from an ancestor.
-        pane_app = win.program_status.app_for(record) if record else ""
-        pane_title = record.title.strip() if record else ""
-        if pane_title.casefold() == pane_app.casefold():
-            pane_title = ""
-
+    for win, rank, pane_app, pane_title, hc_app, hc_title, pane_cwd in metas:
         if win is active:
             app = pane_app or hc_app
             osc_title = pane_title or hc_title
@@ -132,6 +148,30 @@ def _tab_pane_meta(
     )
 
 
+def _pane_icon_hint(
+    group: Any,
+    group_metas: list[_WinMeta],
+    active: Window | None,
+) -> dict[str, str]:
+    group_active = (
+        active
+        if active is not None and any(m.window is active for m in group_metas)
+        else getattr(group, "active_window", None)
+    )
+    app, _, _ = _reduce_pane_meta(group_metas, group_active)
+    title = group_active.title.strip() if group_active is not None else ""
+    if not title:
+        title = next(
+            (m.window.title.strip() for m in group_metas if m.window.title.strip()), ""
+        )
+    hint: dict[str, str] = {}
+    if app:
+        hint["app"] = app
+    if title:
+        hint["title"] = title
+    return hint
+
+
 def _strip_pair_bias(node: Any) -> Any:
     if not isinstance(node, dict):
         return node
@@ -140,6 +180,9 @@ def _strip_pair_bias(node: Any) -> Any:
         "one": _strip_pair_bias(node.get("one")),
         "two": _strip_pair_bias(node.get("two")),
     }
+
+
+_MAX_PANE_ICON_HINTS = 3
 
 
 class BarBridge:
@@ -204,7 +247,13 @@ class BarBridge:
         # Kitty split leaves are group IDs, not window IDs. A group may contain
         # overlays, and OS-window docks/floats are not part of the split layout.
         groups = list(tab.windows.iter_all_layoutable_groups())
-        panes = [_Pane.capture(win) for group in groups for win in group]
+        group_panes = [[_Pane.capture(win) for win in group] for group in groups]
+        panes = [p for gp in group_panes for p in gp]
+        group_metas = [
+            [_capture_win_meta(p, self._windows, self._hc_pane_meta) for p in gp]
+            for gp in group_panes
+        ]
+        all_metas = [m for gm in group_metas for m in gm]
         active = tab.windows.active_main_window
         active_group = getattr(tab.windows, "active_main_group", None)
         active_group_id = active_group.id if active_group is not None else None
@@ -219,9 +268,7 @@ class BarBridge:
         status, count, progress = _tab_status(
             panes, tab.last_focused_window_with_progress_id
         )
-        app, osc_title, cwd = _tab_pane_meta(
-            panes, active, self._windows, self._hc_pane_meta
-        )
+        app, osc_title, cwd = _reduce_pane_meta(all_metas, active)
         layout = tab.current_layout
         entry: dict[str, Any] = {
             "tab_id": tab.id,
@@ -243,6 +290,17 @@ class BarBridge:
             entry["status_count"] = count
         if progress is not None:
             entry["progress"] = progress
+        if len(groups) > 1:
+            active_idx = next(
+                (i for i, g in enumerate(groups) if g.id == active_group_id), 0
+            )
+            order = [
+                active_idx,
+                *(i for i in range(len(groups)) if i != active_idx),
+            ][:_MAX_PANE_ICON_HINTS]
+            entry["panes"] = [
+                _pane_icon_hint(groups[i], group_metas[i], active) for i in order
+            ]
         if 1 < len(groups) <= 4:
             if active_group_id is not None:
                 entry["active_group_id"] = active_group_id

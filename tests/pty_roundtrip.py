@@ -276,6 +276,55 @@ def test_bar(bin_path: str) -> None:
             f"expected Fish full-color icon in bar output: {full_bar!r}"
         )
 
+        # Multi-pane tab with `panes` dynamically registers a 3-cell composite icon stack (U+100100..=U+100102)
+        # sized to the PTY's cell aspect ratio (10x20 -> vb=0,0,714,1450) alongside the split-layout map.
+        os.write(
+            fd,
+            encode_bar_state_dcs(
+                {
+                    "session": "vps:dev",
+                    "tabs": [
+                        {
+                            "tab_id": 7,
+                            "title": "Fix push",
+                            "app": "claude",
+                            "active": True,
+                            "status": "",
+                            "layout": "splits",
+                            "group_ids": [1, 2, 3],
+                            "active_group_id": 1,
+                            "splits": {
+                                "h": True,
+                                "one": 1,
+                                "two": {"h": False, "one": 2, "two": 3},
+                            },
+                            "panes": [
+                                {"app": "claude", "title": "Claude"},
+                                {"app": "nvim", "title": "tab.rs"},
+                                {"app": "fish", "title": "~/repo"},
+                            ],
+                        },
+                    ],
+                    "errors": 0,
+                    "blocked": 0,
+                    "working": 0,
+                    "done": 0,
+                    "hub_open": False,
+                }
+            ),
+        )
+        vg_stack_glyphs = "\U00100100\U00100101\U00100102".encode()
+        stack_out = read_until_bytes(fd, vg_stack_glyphs, timeout=1.5)
+        assert b"\x1b_25a1;r;cp=100100;fmt=vg;reply=0;vb=0,0,714,1450;fit=stretch;" in stack_out, (
+            f"expected dynamic 3-cell composite stack APC registration: {stack_out!r}"
+        )
+        assert vg_stack_glyphs in stack_out, (
+            f"expected 3-cell composite stack glyphs in bar frame: {stack_out!r}"
+        )
+        assert vg_split_3l in stack_out, (
+            f"expected split-layout map alongside composite icon stack: {stack_out!r}"
+        )
+
         # Clean exit on Ctrl+C.
         os.write(fd, b"\x03")
         assert proc.wait(timeout=2.0) == 0

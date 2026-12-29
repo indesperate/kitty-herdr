@@ -6,7 +6,8 @@
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
-// - U+1000E8..=U+1003FF (792 slots): free for future custom icon sets.
+// - U+1000E8..=U+1000FF (24 slots): reserved for future static UI glyphs.
+// - U+100100..=U+1003FE (765 slots = 255 × 3-cell): dynamic on-demand Top Bar overlapping pane icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
@@ -263,7 +264,7 @@ fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
     )
 }
 
-fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
+pub(crate) fn svg_rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> String {
     let r = rad.min(w * 0.5).min(h * 0.5);
     let x1 = x + w;
     let y1 = y + h;

@@ -248,6 +248,13 @@ pub struct SplitMap {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
+pub struct BarPane {
+    pub app: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct BarTab {
     pub tab_id: i64,
     pub title: String,
@@ -264,6 +271,7 @@ pub struct BarTab {
     pub group_ids: Vec<i64>,
     pub active_group_id: Option<i64>,
     pub splits: Option<BarSplitNode>,
+    pub panes: Vec<BarPane>,
 }
 
 impl BarTab {

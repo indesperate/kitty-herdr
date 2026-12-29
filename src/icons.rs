@@ -19,6 +19,12 @@ pub(crate) fn is_vg_icon_cp(c: char) -> bool {
     matches!(c as u32, VG_ICON_FIRST_CP..=VG_ICON_LAST_CP)
 }
 
+/// Raw `fmt=vg` layer payload (in `vb=0,0,100,145`) for an embedded UI/program icon codepoint.
+pub(crate) fn vg_icon_layers(cp: u32) -> Option<&'static str> {
+    let idx = cp.checked_sub(VG_ICON_FIRST_CP)? as usize;
+    VG_ICON_SPECS.get(idx).map(|&(_, layers)| layers)
+}
+
 // 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
 
 pub const ICON_SESSIONS: &str = "\u{10005e} ";
