@@ -1,8 +1,7 @@
 use super::{
-    BossRequest, STARTUP_REMOTE_DOC_TIMEOUT, Shared, enqueue_snapshot_change, extract_machines,
-    notify_ui_dirty, refresh_machines_now,
+    BossRequest, Shared, enqueue_snapshot_change, extract_machines, notify_ui_dirty,
+    refresh_machines_now,
 };
-use crate::daemon::events::now_epoch_ms;
 use crate::daemon::get::{GetFileParams, get_file, stat_remote};
 use crate::daemon::plan::{
     DEFAULT_ENABLED_LAYOUTS, DEFAULT_LAYOUT, build_session_plan, classify_startup_plan,
@@ -23,7 +22,8 @@ use crate::daemon::store::{
 use crate::daemon::terminal::TerminalRun;
 use crate::daemon::transport::{DEFAULT_CALL_TIMEOUT, RpcError};
 use crate::protocol::{
-    StatusSnapshot, TabInfo, addr_machine, term_window_titles, term_window_titles_with_argv,
+    StatusSnapshot, TabInfo, addr_machine, now_epoch_ms, term_window_titles,
+    term_window_titles_with_argv,
 };
 use crate::session::{display_session, split_session_display, validate_session_name};
 use futures_util::future::join_all;
@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+const STARTUP_REMOTE_DOC_TIMEOUT: Duration = Duration::from_millis(250);
+
 async fn op_terminal_rm(shared: &Shared, terminal: &str) -> Result<Value, RpcError> {
     match shared
         .rpc("terminal.rm", json!({"terminal": terminal}))
@@ -43,11 +45,11 @@ async fn op_terminal_rm(shared: &Shared, terminal: &str) -> Result<Value, RpcErr
             shared.events.borrow_mut().apply_local_removed(terminal);
             Ok(Value::Null)
         }
-        Err(err) if err.class == "rpc" && err.kind == "not_found" => {
+        Err(err) if err.rpc_kind() == Some("not_found") => {
             shared.events.borrow_mut().apply_local_removed(terminal);
             Ok(Value::Null)
         }
-        Err(err) if err.class == "rpc" && err.kind == "live" => Ok(Value::Null),
+        Err(err) if err.rpc_kind() == Some("live") => Ok(Value::Null),
         Err(err) => Err(err),
     }
 }
@@ -64,13 +66,11 @@ async fn op_terminal_kill(shared: &Shared, terminal: &str) -> Result<Value, RpcE
             shared.events.borrow_mut().apply_local_removed(terminal);
             Ok(Value::Null)
         }
-        Err(err) if err.class == "rpc" && err.kind == "not_found" => {
+        Err(err) if err.rpc_kind() == Some("not_found") => {
             shared.events.borrow_mut().apply_local_removed(terminal);
             Ok(Value::Null)
         }
-        Err(err) if err.class == "rpc" && err.kind == "finished" => {
-            op_terminal_rm(shared, terminal).await
-        }
+        Err(err) if err.rpc_kind() == Some("finished") => op_terminal_rm(shared, terminal).await,
         Err(err) => Err(err),
     }
 }
@@ -197,7 +197,7 @@ async fn op_spawn_detached_tab(
         });
     let existing = match cached_snap {
         Some(v) => v,
-        None => op_store_get(shared, machine, name)
+        None => get_session_snapshot(shared, machine, name)
             .await
             .unwrap_or(Value::Null),
     };
@@ -253,7 +253,7 @@ async fn fetch_sessions_doc(
     Ok(sessions)
 }
 
-async fn op_store_get(
+async fn get_session_snapshot(
     shared: &Shared,
     machine: Option<&str>,
     name: &str,
@@ -265,7 +265,7 @@ async fn op_store_get(
         .unwrap_or(Value::Null))
 }
 
-async fn op_store_drop_sync(
+async fn drop_session_snapshot_sync(
     shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
@@ -341,8 +341,10 @@ async fn op_store_delete(
     machine: Option<&str>,
     name: &str,
 ) -> Result<Value, RpcError> {
-    let (snap_res, listing_res) =
-        tokio::join!(op_store_get(shared, machine, name), current_listing(shared));
+    let (snap_res, listing_res) = tokio::join!(
+        get_session_snapshot(shared, machine, name),
+        current_listing(shared)
+    );
     let snap = snap_res?;
     let listing = listing_res?;
     let terms = listing_terms_by_addr(Some(&listing));
@@ -382,7 +384,7 @@ async fn op_store_delete(
             op_terminal_rm(shared, addr).await
         }
     }));
-    let drop_fut = op_store_drop_sync(shared, machine, name);
+    let drop_fut = drop_session_snapshot_sync(shared, machine, name);
     let (remove_results, drop_res) = tokio::join!(remove_futs, drop_fut);
     for res in remove_results {
         res?;
@@ -534,7 +536,7 @@ async fn op_is_stream_loss(
         .await
     {
         Ok(term) => Ok(Value::Bool(term_is_lost(&term))),
-        Err(err) if err.class == "rpc" => Ok(Value::Bool(false)),
+        Err(err) if err.is_rpc() => Ok(Value::Bool(false)),
         Err(_) => Ok(Value::Bool(true)),
     }
 }
@@ -551,12 +553,7 @@ async fn op_pick_new_session_key(
     };
     let terms = listing_terms_by_addr(listing.as_ref());
     let name = pick_new_session_name(machine, open_sessions, &terms);
-    let disp = display_session(machine, &name);
-    Ok(json!({
-        "machine": machine,
-        "name": name,
-        "session": disp,
-    }))
+    Ok(json!({ "name": name }))
 }
 
 async fn op_set_session_hidden(
@@ -610,18 +607,16 @@ async fn op_set_session_hidden(
 fn cached_or_snap_hidden_for_machine(
     shared: &Shared,
     machine: Option<&str>,
-    snaps: Option<&HashMap<String, Value>>,
+    snaps: &HashMap<String, Value>,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
     if let Some(doc) = shared.mirror.borrow().cached_sessions(machine) {
         out.extend(extract_hidden_sessions(doc, machine));
     }
-    if let Some(snaps) = snaps {
-        let norm_m = machine.filter(|m| !m.is_empty());
-        for (name, snap) in snaps {
-            if is_session_entry_hidden(snap) {
-                out.insert(display_session(norm_m, name));
-            }
+    let norm_m = machine.filter(|m| !m.is_empty());
+    for (name, snap) in snaps {
+        if is_session_entry_hidden(snap) {
+            out.insert(display_session(norm_m, name));
         }
     }
     out
@@ -646,9 +641,10 @@ async fn op_plan_host_replacement(
         }
     }
     let fetched = join_all(machines.into_iter().map(|m| async move {
-        let _ = fetch_qualified_snaps_with_cap(shared, m.clone(), Some(STARTUP_REMOTE_DOC_TIMEOUT))
-            .await;
-        cached_or_snap_hidden_for_machine(shared, m.as_deref(), None)
+        let (_, snaps) =
+            fetch_qualified_snaps_with_cap(shared, m.clone(), Some(STARTUP_REMOTE_DOC_TIMEOUT))
+                .await;
+        cached_or_snap_hidden_for_machine(shared, m.as_deref(), &snaps)
     }))
     .await;
     let mut hidden_sessions = HashSet::new();
@@ -722,7 +718,7 @@ async fn op_claim_startup(shared: &Rc<Shared>) -> Result<Value, RpcError> {
         hidden_sessions.extend(cached_or_snap_hidden_for_machine(
             shared,
             m.as_deref(),
-            Some(snaps),
+            snaps,
         ));
     }
     let Some(best) = rank_best_startup_candidate(&candidates, &snaps_by_machine, &hidden_sessions)
@@ -738,6 +734,41 @@ async fn op_claim_startup(shared: &Rc<Shared>) -> Result<Value, RpcError> {
         Some(claim) => Ok(serde_json::to_value(claim).unwrap_or(Value::Null)),
         None => Ok(Value::Null),
     }
+}
+
+fn with_indexed_terms_and_machines<R>(
+    shared: &Shared,
+    fallback_listing: Option<&Value>,
+    f: impl FnOnce(
+        &HashMap<String, &Value>,
+        &HashMap<String, String>,
+        &HashMap<String, u64>,
+        &HashMap<String, u64>,
+    ) -> R,
+) -> R {
+    let ev = shared.events.borrow();
+    let seeded_view = ev.is_seeded().then(|| ev.snapshot_terms_and_machines());
+    let terms_by_addr: HashMap<String, &Value> = match &seeded_view {
+        Some((cow_terms, _)) => cow_terms
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_ref()))
+            .collect(),
+        None => listing_terms_by_addr(fallback_listing),
+    };
+    let fallback_machines;
+    let machine_states: &HashMap<String, String> = match &seeded_view {
+        Some((_, ms)) => ms,
+        None => {
+            fallback_machines = listing_machine_states(fallback_listing);
+            &fallback_machines
+        }
+    };
+    f(
+        &terms_by_addr,
+        machine_states,
+        ev.status_since_map(),
+        ev.seen_watermarks(),
+    )
 }
 
 pub(super) async fn build_hub_snapshot(
@@ -761,65 +792,51 @@ pub(super) async fn build_hub_snapshot(
                 let err_str = format!("hc: {}", err.display_message());
                 let session_tabs = build_session_tabs(&open_snaps, None);
                 let empty_hidden = HashSet::new();
-                return build_status_snapshot(SnapshotInputs {
-                    open_sessions: &open_sessions,
-                    win_by_hc_id: &win_by_hc_id,
-                    hc_listing: None,
-                    session_tabs,
-                    error: err_str,
-                    status_since_by_addr: None,
-                    seen_watermarks: None,
-                    hidden_sessions: &empty_hidden,
-                    show_hidden,
-                });
+                return build_status_snapshot(
+                    SnapshotInputs {
+                        open_sessions: &open_sessions,
+                        win_by_hc_id: &win_by_hc_id,
+                        session_tabs,
+                        error: err_str,
+                        status_since_by_addr: None,
+                        seen_watermarks: None,
+                        hidden_sessions: &empty_hidden,
+                        show_hidden,
+                    },
+                    None,
+                );
             }
         }
     };
 
-    let doc_machines = {
-        let ev = shared.events.borrow();
-        let seeded_view = fallback_listing
-            .is_none()
-            .then(|| ev.snapshot_terms_and_machines());
-        let terms_by_addr: HashMap<String, &Value> = match (&seeded_view, &fallback_listing) {
-            (Some((cow_terms, _)), _) => cow_terms
-                .iter()
-                .map(|(k, v)| (k.clone(), v.as_ref()))
-                .collect(),
-            (None, listing) => listing_terms_by_addr(listing.as_ref()),
-        };
-        let fallback_machines;
-        let machine_states: &HashMap<String, String> = match (&seeded_view, &fallback_listing) {
-            (Some((_, ms)), _) => ms,
-            (None, listing) => {
-                fallback_machines = listing_machine_states(listing.as_ref());
-                &fallback_machines
+    let doc_machines = with_indexed_terms_and_machines(
+        shared,
+        fallback_listing.as_ref(),
+        |terms_by_addr, machine_states, _, _| {
+            let mut doc_machines: Vec<Option<String>> = Vec::new();
+            let mut seen_m: HashSet<Option<String>> = HashSet::new();
+            let mut note_machine = |m: Option<String>| {
+                if seen_m.insert(m.clone())
+                    && is_machine_connected_or_unlisted(machine_states, m.as_deref())
+                {
+                    doc_machines.push(m);
+                }
+            };
+            for s in &open_sessions {
+                let (m, _) = split_session_display(s);
+                note_machine(m.map(str::to_owned));
             }
-        };
-
-        let mut doc_machines: Vec<Option<String>> = Vec::new();
-        let mut seen_m: HashSet<Option<String>> = HashSet::new();
-        let mut note_machine = |m: Option<String>| {
-            if seen_m.insert(m.clone())
-                && is_machine_connected_or_unlisted(machine_states, m.as_deref())
-            {
-                doc_machines.push(m);
+            for (addr, info) in terms_by_addr {
+                if !term_is_restorable(info) {
+                    continue;
+                }
+                if term_session_name(addr, terms_by_addr).is_some() {
+                    note_machine(addr_machine(addr).map(str::to_owned));
+                }
             }
-        };
-        for s in &open_sessions {
-            let (m, _) = split_session_display(s);
-            note_machine(m.map(str::to_owned));
-        }
-        for (addr, info) in &terms_by_addr {
-            if !term_is_restorable(info) {
-                continue;
-            }
-            if term_session_name(addr, &terms_by_addr).is_some() {
-                note_machine(addr_machine(addr).map(str::to_owned));
-            }
-        }
-        doc_machines
-    };
+            doc_machines
+        },
+    );
 
     let mut all_snaps = open_snaps;
     let mut hidden_sessions = HashSet::new();
@@ -833,7 +850,7 @@ pub(super) async fn build_hub_snapshot(
         hidden_sessions.extend(cached_or_snap_hidden_for_machine(
             shared,
             m.as_deref(),
-            Some(&snaps),
+            &snaps,
         ));
         for (name, snap) in snaps {
             let disp = display_session(m.as_deref(), &name);
@@ -841,47 +858,31 @@ pub(super) async fn build_hub_snapshot(
         }
     }
 
-    let ev = shared.events.borrow();
-    let seeded_view = if ev.is_seeded() {
-        Some(ev.snapshot_terms_and_machines())
-    } else {
-        None
-    };
-    let terms_by_addr: HashMap<String, &Value> = match (&seeded_view, &fallback_listing) {
-        (Some((cow_terms, _)), _) => cow_terms
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_ref()))
-            .collect(),
-        (None, listing) => listing_terms_by_addr(listing.as_ref()),
-    };
-    let fallback_machines;
-    let machine_states: &HashMap<String, String> = match (&seeded_view, &fallback_listing) {
-        (Some((_, ms)), _) => ms,
-        (None, listing) => {
-            fallback_machines = listing_machine_states(listing.as_ref());
-            &fallback_machines
-        }
-    };
-    let restorable: HashSet<String> = terms_by_addr
-        .iter()
-        .filter(|(_, info)| term_is_restorable(info))
-        .map(|(addr, _)| addr.clone())
-        .collect();
-    let session_tabs = build_session_tabs(&all_snaps, Some(&restorable));
-    build_status_snapshot_preindexed(
-        SnapshotInputs {
-            open_sessions: &open_sessions,
-            win_by_hc_id: &win_by_hc_id,
-            hc_listing: None,
-            session_tabs,
-            error: String::new(),
-            status_since_by_addr: Some(ev.status_since_map()),
-            seen_watermarks: Some(ev.seen_watermarks()),
-            hidden_sessions: &hidden_sessions,
-            show_hidden,
+    with_indexed_terms_and_machines(
+        shared,
+        fallback_listing.as_ref(),
+        |terms_by_addr, machine_states, status_since, seen_wm| {
+            let restorable: HashSet<String> = terms_by_addr
+                .iter()
+                .filter(|(_, info)| term_is_restorable(info))
+                .map(|(addr, _)| addr.clone())
+                .collect();
+            let session_tabs = build_session_tabs(&all_snaps, Some(&restorable));
+            build_status_snapshot_preindexed(
+                SnapshotInputs {
+                    open_sessions: &open_sessions,
+                    win_by_hc_id: &win_by_hc_id,
+                    session_tabs,
+                    error: String::new(),
+                    status_since_by_addr: Some(status_since),
+                    seen_watermarks: Some(seen_wm),
+                    hidden_sessions: &hidden_sessions,
+                    show_hidden,
+                },
+                terms_by_addr,
+                machine_states,
+            )
         },
-        &terms_by_addr,
-        machine_states,
     )
 }
 
@@ -912,18 +913,13 @@ async fn op_terminal_run(shared: &Rc<Shared>, req: &BossRequest) -> Result<Value
         argv: &req.argv,
         size: req.cols.zip(req.rows),
         keep: req.keep.unwrap_or(shell.keep),
-        rm: req.rm.unwrap_or(shell.rm),
         ..shell
     };
     let created = shared.run_terminal(run, req.timeout()).await?;
     notify_ui_dirty(shared, true);
 
     let address = created["address"].as_str().unwrap_or_default();
-    let fallback = if req.session.is_empty() {
-        display_session(machine, &req.name)
-    } else {
-        req.session.clone()
-    };
+    let fallback = display_session(machine, &req.name);
     let fb_argv = if req.fallback_argv.is_empty() {
         &req.argv
     } else {
@@ -981,17 +977,8 @@ async fn op_plan_recovery(
             {
                 shared.events.borrow_mut().apply_local_created(&fresh);
                 *term = fresh;
-                if let Some(obj) = term.as_object_mut()
-                    && let Some(raw_parent) = obj
-                        .get("parent")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                {
-                    let norm = shared.events.borrow().normalize_parent(&raw_parent);
-                    if norm != raw_parent {
-                        obj.insert("parent".to_owned(), Value::String(norm));
-                    }
+                if let Some(obj) = term.as_object_mut() {
+                    shared.events.borrow().normalize_term_parent(obj);
                 }
             }
         }
@@ -1094,11 +1081,7 @@ pub(super) async fn execute_op(shared: Rc<Shared>, req: BossRequest) -> Result<V
             op_pick_new_session_key(&shared, req.machine.as_deref(), &req.open_sessions).await
         }
         "plan_host_replacement" => {
-            let closing = if !req.session.is_empty() {
-                Some(req.session.as_str())
-            } else {
-                None
-            };
+            let closing = (!req.session.is_empty()).then_some(req.session.as_str());
             op_plan_host_replacement(&shared, closing, &req.open_sessions).await
         }
         "plan_open_session" => {

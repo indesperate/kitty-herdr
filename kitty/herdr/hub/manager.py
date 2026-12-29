@@ -38,6 +38,25 @@ _TRANSFER_FLOAT_HEIGHT = 2
 _REMOTE_FILE_FLOAT_WIDTH = 52
 _REMOTE_FILE_FLOAT_MIN_WIDTH = 28
 _REMOTE_FILE_FLOAT_HEIGHT = 3
+_FLOAT_USER_VARS = (
+    USER_VAR_HC_HUB,
+    USER_VAR_HC_BAR,
+    USER_VAR_HC_PEEK,
+    USER_VAR_HC_TOAST,
+    USER_VAR_HC_TRANSFER,
+    USER_VAR_HC_REMOTE_FILE,
+)
+
+
+def _as_float(val: Any) -> float | None:
+    if isinstance(val, int | float) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _float_opacity_matches(floating: Any, opacity: float) -> bool:
+    cur = _as_float(getattr(floating, "opacity", None))
+    return cur is not None and round(cur, 4) == opacity
 
 
 def effective_bg_opacity(os_wid: int | None = None) -> float:
@@ -46,14 +65,12 @@ def effective_bg_opacity(os_wid: int | None = None) -> float:
         fdt = kitty_fdt()
         if os_wid is not None and int(os_wid) > 0:
             with suppress(AttributeError, RuntimeError, TypeError, ValueError):
-                val = fdt.background_opacity_of(int(os_wid))
-                if isinstance(val, int | float) and not isinstance(val, bool):
-                    return max(0.0, min(1.0, float(val)))
+                if (val := _as_float(fdt.background_opacity_of(int(os_wid)))) is not None:
+                    return max(0.0, min(1.0, val))
         with suppress(AttributeError, RuntimeError, TypeError, ValueError):
             opts = fdt.get_options()
-            val = getattr(opts, "background_opacity", None)
-            if isinstance(val, int | float) and not isinstance(val, bool):
-                return max(0.0, min(1.0, float(val)))
+            if (val := _as_float(getattr(opts, "background_opacity", None))) is not None:
+                return max(0.0, min(1.0, val))
     return 1.0
 
 
@@ -200,7 +217,7 @@ class HubWindowManager:
     def is_launching_internal(self) -> bool:
         return self._launching_depth > 0
 
-    def sync_window_bg_opacity(
+    def _sync_window_bg_opacity(
         self, win: Any, *, target_opacity: float | None = None
     ) -> bool:
         if (
@@ -224,22 +241,14 @@ class HubWindowManager:
         )
         ro_grp = self._float_group_readonly(target_win)
         ro_floating = getattr(ro_grp, "floating", None) if ro_grp is not None else None
-        if ro_floating is not None:
-            cur_opacity = getattr(ro_floating, "opacity", None)
-            if (
-                isinstance(cur_opacity, int | float)
-                and not isinstance(cur_opacity, bool)
-                and round(float(cur_opacity), 4) == opacity
-            ):
-                return False
-        tab, grp = self._synced_float_tab(target_win)
-        if tab is None or grp is None or grp.floating is None:
+        if ro_floating is not None and _float_opacity_matches(ro_floating, opacity):
             return False
-        cur_opacity = getattr(grp.floating, "opacity", None)
+        tab, grp = self._synced_float_tab(target_win)
         if (
-            isinstance(cur_opacity, int | float)
-            and not isinstance(cur_opacity, bool)
-            and round(float(cur_opacity), 4) == opacity
+            tab is None
+            or grp is None
+            or grp.floating is None
+            or _float_opacity_matches(grp.floating, opacity)
         ):
             return False
         return bool(
@@ -271,7 +280,7 @@ class HubWindowManager:
             os_wid = int(getattr(cur_tm, "os_window_id", 0) or 0) or None
             opacity = round(effective_bg_opacity(os_wid), 4)
             for win in visible_wins:
-                self.sync_window_bg_opacity(win, target_opacity=opacity)
+                self._sync_window_bg_opacity(win, target_opacity=opacity)
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -324,14 +333,10 @@ class HubWindowManager:
         return self._positive_int_var(window, USER_VAR_HC_REMOTE_FILE)
 
     def is_float_window(self, window: Any) -> bool:
-        return (
-            self.is_hub_window(window)
-            or self.is_bar_window(window)
-            or self.is_peek_window(window)
-            or self.is_toast_window(window)
-            or self.is_transfer_window(window)
-            or self.is_remote_file_window(window)
-        )
+        if window is None:
+            return False
+        uv = window.user_vars
+        return any(uv.get(var) for var in _FLOAT_USER_VARS)
 
     def find_float_in_tm(self, tm: Any) -> Any:
         return next(
@@ -345,7 +350,7 @@ class HubWindowManager:
             None,
         )
 
-    def find_toast_in_tm(self, tm: Any) -> Any:
+    def _find_toast_in_tm(self, tm: Any) -> Any:
         return next(
             (w for w in self._iter_tm_floats(tm) if self.is_toast_window(w)),
             None,
@@ -453,7 +458,7 @@ class HubWindowManager:
         os_wid = int(tm.os_window_id) if tm is not None else None
         return self._ensure_chrome_window(
             tm,
-            finder=self.find_toast_in_tm,
+            finder=self._find_toast_in_tm,
             launch_args=[
                 "--type=float-os-window",
                 f"--float-spec={_toast_float_spec(os_wid)}",
@@ -493,9 +498,6 @@ class HubWindowManager:
             return False
         return bool(tab.set_float_spec(float_win, grp.floating._replace(**updates)))
 
-    def set_toast_border_color(self, toast_win: Any, color: int) -> bool:
-        return self.set_float_border_color(toast_win, color)
-
     def _hide_float_window(self, win: Any) -> bool:
         if win is None:
             return False
@@ -509,7 +511,7 @@ class HubWindowManager:
             return None
         os_wid = int(tm.os_window_id)
         self.hide_all_toasts(except_os_wid=os_wid)
-        toast_win = self.find_toast_in_tm(tm)
+        toast_win = self._find_toast_in_tm(tm)
         if toast_win is None:
             return self.ensure_toast_in_tm(tm)
         tab, grp = self._synced_float_tab(toast_win)
@@ -520,12 +522,12 @@ class HubWindowManager:
             and bool(grp.floating.hidden)
         ):
             tab.set_float_hidden(toast_win, False)
-        self.sync_window_bg_opacity(toast_win)
+        self._sync_window_bg_opacity(toast_win)
         return toast_win
 
     def hide_toast_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
-        return self._hide_float_window(self.find_toast_in_tm(tm))
+        return self._hide_float_window(self._find_toast_in_tm(tm))
 
     def hide_all_toasts(self, *, except_os_wid: int | None = None) -> bool:
         hid = False
@@ -645,7 +647,7 @@ class HubWindowManager:
             for w in self._iter_tm_floats(tm)
         )
 
-    def restore_hub_float_spec(self, os_wid: int) -> None:
+    def _restore_hub_float_spec(self, os_wid: int) -> None:
         tm = self.boss.os_window_map.get(os_wid)
         if self._has_active_peek_in_tm(tm):
             return
@@ -657,12 +659,12 @@ class HubWindowManager:
 
     def on_peek_closed(self, peek_win: Any) -> None:
         self._closing_peek_wids.discard(int(peek_win.id))
-        self.restore_hub_float_spec(int(peek_win.os_window_id))
+        self._restore_hub_float_spec(int(peek_win.os_window_id))
 
     def open_peek_in_tm(self, tm: Any, hc_id: str) -> Any:
         if tm is None or not hc_id:
             return None
-        self.close_all_peeks()
+        self._close_all_peeks()
         hub_win = self.find_float_in_tm(tm)
         if hub_win is None or not self.is_float_visible(hub_win):
             return None
@@ -685,10 +687,10 @@ class HubWindowManager:
         if win is not None:
             self.boss.focus_os_window(os_wid)
             return win
-        self.restore_hub_float_spec(os_wid)
+        self._restore_hub_float_spec(os_wid)
         return None
 
-    def close_peek_in_os_window(self, os_wid: int) -> bool:
+    def _close_peek_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
         closed = False
         for win in list(self._iter_tm_floats(tm)):
@@ -697,13 +699,13 @@ class HubWindowManager:
                 self.boss.mark_window_for_close(win)
                 closed = True
         if closed:
-            self.restore_hub_float_spec(os_wid)
+            self._restore_hub_float_spec(os_wid)
         return closed
 
-    def close_all_peeks(self) -> bool:
+    def _close_all_peeks(self) -> bool:
         closed = False
         for tm in list(self.boss.all_tab_managers):
-            if self.close_peek_in_os_window(int(tm.os_window_id)):
+            if self._close_peek_in_os_window(int(tm.os_window_id)):
                 closed = True
         return closed
 
@@ -778,7 +780,7 @@ class HubWindowManager:
         target_spec = self._float_spec_for_view(target_view, os_wid)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
-        self.close_peek_in_os_window(os_wid)
+        self._close_peek_in_os_window(os_wid)
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
@@ -810,7 +812,7 @@ class HubWindowManager:
         return win, True
 
     def hide_in_os_window(self, os_wid: int) -> bool:
-        closed_peek = self.close_peek_in_os_window(os_wid)
+        closed_peek = self._close_peek_in_os_window(os_wid)
         tm = self.boss.os_window_map.get(os_wid)
         hub_win = self.find_float_in_tm(tm)
         hid = self._hide_float_window(hub_win)

@@ -12,10 +12,6 @@ from .common import (
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     WRAPPER_TITLES,
-    SessionKey,
-    SessionSnapshot,
-    TabSnap,
-    WindowSnap,
     addr_machine,
     cancel_kitty_timer,
     find_hc_binary,
@@ -26,12 +22,13 @@ from .common import (
     parse_session_spec,
     schedule_kitty_timer,
 )
-from .rpc import HerdrClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
+    from .common import SessionKey, SessionSnapshot, TabSnap, WindowSnap
     from .hub import HubWindowManager
+    from .rpc import HerdrClient
 
 
 class WindowRegistry:
@@ -46,8 +43,8 @@ class WindowRegistry:
         on_window_bound: Callable[[Any, SessionKey], None] | None = None,
     ) -> None:
         self.boss = boss
-        self.hub = hub
-        self.client = client
+        self._hub = hub
+        self._client = client
         self._on_window_bound = on_window_bound
         self._open_url_handler: Callable[..., bool] | None = None
         self._drop_handler: (
@@ -108,7 +105,7 @@ class WindowRegistry:
     def forget_os_window(self, os_window_id: int) -> None:
         if self._last_session_os_wid == os_window_id:
             self._last_session_os_wid = None
-        self.hub.forget_os_window(os_window_id)
+        self._hub.forget_os_window(os_window_id)
 
     def shutdown(self) -> None:
         cancel_kitty_timer(self._pending_flush_timer)
@@ -117,7 +114,7 @@ class WindowRegistry:
     # --- Binding, pending tags & window titles ---
 
     @staticmethod
-    def apply_default_title(
+    def _apply_default_title(
         window: Any,
         default_title: str,
         *,
@@ -148,7 +145,7 @@ class WindowRegistry:
                 default_title, initial_title = pane_titles.get(
                     hc_id, (key.display, key.display)
                 )
-                self.apply_default_title(
+                self._apply_default_title(
                     win, default_title, initial_title=initial_title
                 )
 
@@ -156,7 +153,7 @@ class WindowRegistry:
         if (
             self._open_url_handler is None
             or window is None
-            or self.hub.is_float_window(window)
+            or self._hub.is_float_window(window)
         ):
             return
         if getattr(window, "open_url_handler", None) is None:
@@ -166,7 +163,7 @@ class WindowRegistry:
         if (
             self._drop_handler is None
             or window is None
-            or self.hub.is_float_window(window)
+            or self._hub.is_float_window(window)
         ):
             return
         if getattr(window, "_herdr_drop_wrapped", False):
@@ -198,7 +195,7 @@ class WindowRegistry:
         self._attach_open_url_handler(window)
         self._attach_drop_handler(window)
 
-    def bind(self, window: Any, key: SessionKey, address: str) -> None:
+    def _bind(self, window: Any, key: SessionKey, address: str) -> None:
         uv = window.user_vars
         if uv.get(USER_VAR_HC_SESSION) != key.display:
             window.set_user_var(USER_VAR_HC_SESSION, key.display)
@@ -210,12 +207,12 @@ class WindowRegistry:
         key, addr, is_os_window, default_title, initial_title = self._pending_tags.pop(
             int(window.id)
         )
-        self.bind(window, key, addr)
-        self.apply_default_title(window, default_title, initial_title=initial_title)
+        self._bind(window, key, addr)
+        self._apply_default_title(window, default_title, initial_title=initial_title)
         if is_os_window:
             os_wid = int(window.os_window_id)
             self.note_last_session_os_window(os_wid)
-            self.hub.focus_session_and_hide_hub(os_wid)
+            self._hub.focus_session_and_hide_hub(os_wid)
         tm = self.boss.os_window_map.get(window.os_window_id)
         if tm is not None and self._on_window_bound is not None:
             self._on_window_bound(tm, key)
@@ -294,7 +291,7 @@ class WindowRegistry:
         self, windows: Iterable[Any], closed_wids: set[int]
     ) -> bool:
         return any(
-            not self.hub.is_float_window(w)
+            not self._hub.is_float_window(w)
             and int(w.id) not in closed_wids
             and self.hc_id(w) is not None
             for w in windows
@@ -331,7 +328,7 @@ class WindowRegistry:
         if tm is None or tm in self._detaching_tms:
             return None
         for w in iter_tm_windows(tm):
-            if self.hub.is_float_window(w):
+            if self._hub.is_float_window(w):
                 continue
             if (key := self.session_key(w)) is not None:
                 return key
@@ -363,7 +360,7 @@ class WindowRegistry:
                 w
                 for tm in self.boss.all_tab_managers
                 for w in iter_tm_windows(tm)
-                if not self.hub.is_float_window(w) and self.hc_id(w) == hc_id
+                if not self._hub.is_float_window(w) and self.hc_id(w) == hc_id
             ),
             None,
         )
@@ -389,26 +386,26 @@ class WindowRegistry:
             win = self.boss.window_id_map.get(window_id)
             if (
                 win is not None
-                and not self.hub.is_float_window(win)
+                and not self._hub.is_float_window(win)
                 and int(win.os_window_id) == int(tm.os_window_id)
             ):
                 return win
         if (
             (active_tab := tm.active_tab) is not None
             and (main_win := active_tab.windows.active_main_window) is not None
-            and not self.hub.is_float_window(main_win)
+            and not self._hub.is_float_window(main_win)
         ):
             return main_win
-        if (anchor := tm.active_window) is not None and not self.hub.is_float_window(
+        if (anchor := tm.active_window) is not None and not self._hub.is_float_window(
             anchor
         ):
             return anchor
         for tab in tm.tabs:
             tab_active = tab.active_window
-            if tab_active is not None and not self.hub.is_float_window(tab_active):
+            if tab_active is not None and not self._hub.is_float_window(tab_active):
                 return tab_active
             for w in tab:
-                if not self.hub.is_float_window(w):
+                if not self._hub.is_float_window(w):
                     return w
         return None
 
@@ -427,7 +424,7 @@ class WindowRegistry:
             active_hc_id: str | None = None
 
             for w in tab:
-                if self.hub.is_float_window(w):
+                if self._hub.is_float_window(w):
                     continue
                 wid = int(w.id)
                 if exclude_wids and wid in exclude_wids:
@@ -461,16 +458,14 @@ class WindowRegistry:
 
     def _event_state_cwd(self, hc_id: str) -> tuple[str | None, bool]:
         with suppress(*RECOVERABLE_ERRORS):
-            state = self.client.event_state(hc_id)
+            state = self._client.event_state(hc_id)
             raw = state.get("cwd")
             return (str(raw) if raw else None, bool(state.get("seeded")))
         return None, False
 
     def _hc_terminal_cwd(self, hc_id: str) -> str | None:
         with suppress(*RECOVERABLE_ERRORS):
-            info = self.client.terminal_info(
-                hc_id, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
-            )
+            info = self._client.terminal_info(hc_id)
             if info is not None and (cwd := str(info.get("cwd") or "")):
                 return cwd
         return None
@@ -554,9 +549,9 @@ class WindowRegistry:
             use_launch_wrapper=False,
         )
         if win is not None:
-            self.bind(win, key, hc_id)
+            self._bind(win, key, hc_id)
             fb = " ".join((title or key.display).split())
             eff_default = default_title or fb
             eff_initial = initial_title or eff_default
-            self.apply_default_title(win, eff_default, initial_title=eff_initial)
+            self._apply_default_title(win, eff_default, initial_title=eff_initial)
         return win

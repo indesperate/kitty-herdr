@@ -34,7 +34,7 @@ fn collect_ext_files(base: &Path, dir: &Path, ext: &str, out: &mut Vec<String>) 
 }
 
 fn write_table(code: &mut String, const_name: &str, files: &[String]) {
-    writeln!(code, "pub const {const_name}: &[(&str, &str)] = &[").unwrap();
+    writeln!(code, "pub(super) const {const_name}: &[(&str, &str)] = &[").unwrap();
     for rel in files {
         writeln!(
             code,

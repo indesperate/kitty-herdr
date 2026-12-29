@@ -15,6 +15,7 @@ from herdr.common import SessionKey, parse_session_spec
 from herdr.drop import RemoteDropController, quote_paste_paths
 from herdr.recovery import RecoveryManager
 from herdr.sessions import SessionManager
+from herdr.transfer_float import TransferFloatManager
 
 
 class SessionTests(unittest.TestCase):
@@ -105,6 +106,9 @@ class PasteTests(unittest.TestCase):
             windows,
             hub,
             client,
+            transfers=TransferFloatManager(
+                windows, hub, client, is_shutting_down=lambda: False
+            ),
             is_shutting_down=lambda: False,
         )
         with patch("herdr.transfer_float.schedule_kitty_timer", return_value=None):
@@ -140,7 +144,13 @@ class PasteTests(unittest.TestCase):
         hub.is_float_window.return_value = False
 
         controller = RemoteDropController(
-            windows, hub, client, is_shutting_down=lambda: False
+            windows,
+            hub,
+            client,
+            transfers=TransferFloatManager(
+                windows, hub, client, is_shutting_down=lambda: False
+            ),
+            is_shutting_down=lambda: False,
         )
         controller.install_clipboard_hook()
         windows.boss.paste_from_clipboard()
@@ -160,7 +170,13 @@ class PasteTests(unittest.TestCase):
         hub.is_float_window.return_value = False
 
         controller = RemoteDropController(
-            windows, hub, client, is_shutting_down=lambda: False
+            windows,
+            hub,
+            client,
+            transfers=TransferFloatManager(
+                windows, hub, client, is_shutting_down=lambda: False
+            ),
+            is_shutting_down=lambda: False,
         )
         with patch(
             "herdr.drop._write_temp_image", return_value="/tmp/herdr-drop-local.png"
@@ -226,13 +242,16 @@ class PasteTests(unittest.TestCase):
             timers.append((delay, cb))
             return len(timers)
 
+        transfers = TransferFloatManager(
+            windows, hub, client, is_shutting_down=lambda: False
+        )
         controller = RemoteDropController(
             windows,
             hub,
             client,
+            transfers=transfers,
             is_shutting_down=lambda: False,
         )
-        transfers = controller.transfers
 
         # 1. Small file (<= 1 MiB) stays silent before 0.5s timer and finishes with zero float spawn.
         client.put_files_async.return_value = 20
@@ -317,62 +336,6 @@ class PasteTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
-    def test_capture_window_preview_trims_trailing_blank_lines_and_keeps_ansi(
-        self,
-    ) -> None:
-        from herdr.hub_bridge import capture_window_preview
-
-        win = Mock()
-        win.as_text.return_value = (
-            "\x1b[32mline1\x1b[0m\r\n\x1b[1;31mline2\x1b[0m\n\x1b[0m   \n\n"
-        )
-        self.assertEqual(
-            capture_window_preview(win, max_lines=5),
-            ["\x1b[32mline1\x1b[0m", "\x1b[1;31mline2\x1b[0m"],
-        )
-        self.assertEqual(
-            capture_window_preview(win, max_lines=1),
-            ["\x1b[1;31mline2\x1b[0m"],
-        )
-
-    def test_capture_window_preview_slices_bounded_historybuf_and_skips_alt_screen(
-        self,
-    ) -> None:
-        from herdr.hub_bridge import capture_window_preview
-
-        accessed: list[int] = []
-
-        def fake_line(idx: int) -> Any:
-            accessed.append(idx)
-            # Index 0 is newest scrolled-off line ("h499"), index 499 is oldest ("h0").
-            return SimpleNamespace(as_ansi=lambda: f"h{499 - idx}")
-
-        hb = SimpleNamespace(count=500, line=fake_line)
-        screen = SimpleNamespace(
-            historybuf=hb,
-            is_using_alternate_linebuf=lambda: False,
-        )
-        win = SimpleNamespace(
-            screen=screen,
-            as_text=Mock(return_value="s0\ns1\n   \n"),
-        )
-        lines = capture_window_preview(win, max_lines=6)
-        self.assertEqual(lines, ["h496", "h497", "h498", "h499", "s0", "s1"])
-        # Must only touch the 4 newest history lines (3, 2, 1, 0), never scanning all 500 lines.
-        self.assertEqual(accessed, [3, 2, 1, 0])
-
-        # Alternate screen (e.g. nvim / btop) must not prepend main-screen scrollback.
-        accessed.clear()
-        alt_win = SimpleNamespace(
-            screen=SimpleNamespace(
-                historybuf=hb,
-                is_using_alternate_linebuf=lambda: True,
-            ),
-            as_text=Mock(return_value="alt0\nalt1\n"),
-        )
-        self.assertEqual(capture_window_preview(alt_win, max_lines=6), ["alt0", "alt1"])
-        self.assertEqual(accessed, [])
-
     def test_hub_bridge_streams_deduplicated_preview_and_cancels_timer_on_hide(
         self,
     ) -> None:
@@ -475,21 +438,21 @@ class PreviewTests(unittest.TestCase):
         bridge._hub_last_snapshot = '{"entries":[]}'
 
         # 1. Hub already open in `sessions`: `alt+k` (`view="search"`) switches live to `search`!
-        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SEARCH)
+        bridge.toggle_hub(view=HUB_VIEW_SEARCH)
         hub.hide_in_os_window.assert_not_called()
         hub.show_in_tm.assert_called_with(tm, view=HUB_VIEW_SEARCH)
         written = windows.boss.child_monitor.needs_write.call_args.args[1]
         self.assertIn(b'"view":"search"', written)
 
         # 2. Pressing `alt+.` (`view="activity"`) switches live from `search` to `activity`!
-        bridge.toggle_hub(toggle=True, view=HUB_VIEW_ACTIVITY)
+        bridge.toggle_hub(view=HUB_VIEW_ACTIVITY)
         hub.hide_in_os_window.assert_not_called()
         hub.show_in_tm.assert_called_with(tm, view=HUB_VIEW_ACTIVITY)
         written = windows.boss.child_monitor.needs_write.call_args.args[1]
         self.assertIn(b'"view":"activity"', written)
 
         # 3. Pressing `alt+.` again while already in `activity` hides the float.
-        bridge.toggle_hub(toggle=True, view=HUB_VIEW_ACTIVITY)
+        bridge.toggle_hub(view=HUB_VIEW_ACTIVITY)
         hub.hide_in_os_window.assert_called_once_with(5)
 
     def test_hub_create_with_open_flag_hides_float_and_chains_open_session(
@@ -1060,14 +1023,14 @@ class BarSplitAndToastTests(unittest.TestCase):
             sent_blocked = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":10000', sent_blocked)
             self.assertIn(b'"extra_count":2', sent_blocked)
-            hub.set_toast_border_color.assert_called_with(
+            hub.set_float_border_color.assert_called_with(
                 toast_win, _TOAST_BORDER_BLOCKED
             )
 
             ctrl.on_attention({"addr": "t2", "state": "done", "unseen_count": 1})
             sent_done = windows.boss.child_monitor.needs_write.call_args.args[1]
             self.assertIn(b'"duration_ms":6000', sent_done)
-            hub.set_toast_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
+            hub.set_float_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
 
             # Hovering pauses Python's auto-hide timer and tints border cyan; leaving restores state border and rearms.
             cancel_mock.reset_mock()
@@ -1075,7 +1038,7 @@ class BarSplitAndToastTests(unittest.TestCase):
             ctrl.handle_osc(toast_win, {"action": "toast_hover", "hovered": True})
             cancel_mock.assert_called_once_with(1)
             self.assertIsNone(ctrl._hide_timer)
-            hub.set_toast_border_color.assert_called_with(
+            hub.set_float_border_color.assert_called_with(
                 toast_win, _TOAST_BORDER_HOVER
             )
 
@@ -1084,7 +1047,7 @@ class BarSplitAndToastTests(unittest.TestCase):
                 {"action": "toast_hover", "hovered": False, "remaining_ms": 2400},
             )
             self.assertEqual(sched_mock.call_args.args[0], 2.4)
-            hub.set_toast_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
+            hub.set_float_border_color.assert_called_with(toast_win, _TOAST_BORDER_DONE)
 
     def test_bar_payload_resolves_tab_app_from_osc_and_daemon_pane_meta(self) -> None:
         from herdr.bar.bridge import BarBridge
@@ -1495,7 +1458,12 @@ class RemoteFileControllerTests(unittest.TestCase):
                 client.stat_remote_async.side_effect = _stat_async
                 client.get_file_async.side_effect = _get_async
 
-                ctrl = RemoteFileController(windows, hub, client)
+                transfers = TransferFloatManager(
+                    windows, hub, client, is_shutting_down=lambda: False
+                )
+                ctrl = RemoteFileController(
+                    windows, hub, client, transfers=transfers
+                )
 
                 def _sched(delay, cb):
                     timers.append((delay, cb))
@@ -1553,9 +1521,7 @@ class RemoteFileControllerTests(unittest.TestCase):
                             {
                                 "path": "/tmp/kitty-herdr-open-abc/report.pdf",
                                 "temp_dir": "/tmp/kitty-herdr-open-abc",
-                                "kind": "file",
                                 "bytes": 5000,
-                                "route": "ssh",
                             }
                         )
                         open_mock.assert_called_once_with(
@@ -1593,16 +1559,14 @@ class RemoteFileControllerTests(unittest.TestCase):
                     hub.open_transfer_float_for_window.assert_called_once_with(
                         target_win, 800, anchor_cell=(12, 8)
                     )
-                    ctrl.transfers.handle_transfer_osc(
+                    transfers.handle_transfer_osc(
                         progress_win, {"action": "transfer_ready"}
                     )
                     get_cbs["on_reply"](
                         {
                             "path": save_dest,
                             "temp_dir": None,
-                            "kind": "dir",
                             "bytes": 4096,
-                            "route": "ssh",
                         }
                     )
                     progress_writes = [data for wid, data in written if wid == 601]
@@ -1669,7 +1633,14 @@ class RemoteFileControllerTests(unittest.TestCase):
         }
         client.stat_remote_async.return_value = 701
 
-        ctrl = RemoteFileController(windows, hub, client)
+        ctrl = RemoteFileController(
+            windows,
+            hub,
+            client,
+            transfers=TransferFloatManager(
+                windows, hub, client, is_shutting_down=lambda: False
+            ),
+        )
         self.assertTrue(
             ctrl.handle_open_url(boss, target_win, "file://vps/srv/file.log", 1)
         )
@@ -1698,7 +1669,7 @@ class RemoteFileControllerTests(unittest.TestCase):
         engine.client = Mock()
         engine.client.next_attention.return_value = None
 
-        engine.toggle_hub(toggle=True, view="search")
+        engine.toggle_hub(view="search")
         engine._remote_file.close_all_prompts.assert_called_once()
 
         engine.jump_to_attention()
@@ -1708,7 +1679,6 @@ class RemoteFileControllerTests(unittest.TestCase):
         self,
     ) -> None:
         from herdr.remote_file import RemoteFileController
-        from herdr.transfer_float import TransferFloatManager
 
         written: list[tuple[int, bytes]] = []
         timers: list[tuple[float, Any]] = []
@@ -1950,7 +1920,7 @@ class PerformanceOptimizationTests(unittest.TestCase):
             return hub_win, False
 
         hub.show_in_tm.side_effect = fake_show
-        bridge.toggle_hub(toggle=True, view=HUB_VIEW_SESSIONS)
+        bridge.toggle_hub(view=HUB_VIEW_SESSIONS)
         self.assertEqual(
             client.sync_kitty_windows.call_count,
             1,

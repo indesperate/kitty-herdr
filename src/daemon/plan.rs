@@ -1,6 +1,6 @@
 use crate::daemon::store::{
-    is_machine_connected_or_unlisted, listing_machine_states, listing_terms_by_addr, term_cwd,
-    term_is_restorable, term_label_session, term_session_name,
+    is_machine_connected_or_unlisted, is_session_entry_hidden, listing_machine_states,
+    listing_terms_by_addr, term_cwd, term_is_restorable, term_label_session, term_session_name,
 };
 use crate::protocol::{addr_machine, term_window_titles};
 use crate::session::{display_session, split_session_display, unused_session_name};
@@ -8,27 +8,27 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct PanePlan {
-    pub hc_id: String,
-    pub cwd: String,
-    pub serialized_id: i64,
-    pub default_title: String,
-    pub initial_title: String,
+#[derive(Debug, Serialize)]
+pub(super) struct PanePlan {
+    hc_id: String,
+    cwd: String,
+    serialized_id: i64,
+    default_title: String,
+    initial_title: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct TabPlan {
-    pub title: String,
-    pub layout: String,
-    pub enabled_layouts: Vec<String>,
-    pub layout_state: Option<Value>,
-    pub active_window_idx: usize,
-    pub panes: Vec<PanePlan>,
+#[derive(Debug, Serialize)]
+struct TabPlan {
+    title: String,
+    layout: String,
+    enabled_layouts: Vec<String>,
+    layout_state: Option<Value>,
+    active_window_idx: usize,
+    panes: Vec<PanePlan>,
 }
 
-pub const DEFAULT_LAYOUT: &str = "splits";
-pub const DEFAULT_ENABLED_LAYOUTS: [&str; 2] = [DEFAULT_LAYOUT, "stack"];
+pub(super) const DEFAULT_LAYOUT: &str = "splits";
+pub(super) const DEFAULT_ENABLED_LAYOUTS: [&str; 2] = [DEFAULT_LAYOUT, "stack"];
 
 impl TabPlan {
     fn new(panes: Vec<PanePlan>) -> Self {
@@ -43,23 +43,23 @@ impl TabPlan {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct SessionPlan {
-    pub machine: Option<String>,
-    pub name: String,
-    pub active_tab_index: usize,
-    pub tabs: Vec<TabPlan>,
-    pub pane_count: usize,
+#[derive(Debug, Serialize)]
+pub(super) struct SessionPlan {
+    machine: Option<String>,
+    name: String,
+    active_tab_index: usize,
+    tabs: Vec<TabPlan>,
+    pub(super) pane_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CandidateKey {
-    pub machine: Option<String>,
-    pub name: String,
+pub(super) struct CandidateKey {
+    pub(super) machine: Option<String>,
+    pub(super) name: String,
 }
 
 impl CandidateKey {
-    pub fn display(&self) -> String {
+    fn display(&self) -> String {
         display_session(self.machine.as_deref(), &self.name)
     }
 }
@@ -85,7 +85,7 @@ fn value_as_i64_lossy(v: Option<&Value>) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn build_session_plan(
+pub(super) fn build_session_plan(
     machine: Option<&str>,
     name: &str,
     snapshot: Option<&Value>,
@@ -241,7 +241,7 @@ pub fn build_session_plan(
 }
 
 /// Build a single-pane `SessionPlan` for a freshly created shell terminal.
-pub fn single_created_session_plan(
+pub(super) fn single_created_session_plan(
     machine: Option<&str>,
     name: &str,
     created: &Value,
@@ -260,7 +260,7 @@ pub fn single_created_session_plan(
 }
 
 /// Pick an unused random session name for `machine`.
-pub fn pick_new_session_name(
+pub(super) fn pick_new_session_name(
     machine: Option<&str>,
     open_sessions: &[String],
     terms_by_addr: &HashMap<String, &Value>,
@@ -284,7 +284,7 @@ pub fn pick_new_session_name(
 }
 
 /// Pick the best detached restorable session to host the floating Hub when the last open OS window closes.
-pub fn pick_host_replacement(
+pub(super) fn pick_host_replacement(
     closing_session: Option<&str>,
     open_sessions: &[String],
     listing: &Value,
@@ -323,7 +323,7 @@ pub fn pick_host_replacement(
 }
 
 /// Collect candidate detached sessions for startup restore along with fallback activity timestamps.
-pub fn collect_startup_candidates(listing: &Value) -> HashMap<CandidateKey, i64> {
+pub(super) fn collect_startup_candidates(listing: &Value) -> HashMap<CandidateKey, i64> {
     let terms_by_addr = listing_terms_by_addr(Some(listing));
     let machines = listing_machine_states(Some(listing));
     let mut candidates: HashMap<CandidateKey, i64> = HashMap::new();
@@ -355,7 +355,7 @@ pub fn collect_startup_candidates(listing: &Value) -> HashMap<CandidateKey, i64>
 }
 
 /// Pick the highest-ranked non-hidden startup candidate given per-machine session snapshots.
-pub fn rank_best_startup_candidate(
+pub(super) fn rank_best_startup_candidate(
     candidates: &HashMap<CandidateKey, i64>,
     snaps_by_machine: &HashMap<Option<String>, HashMap<String, Value>>,
     hidden_sessions: &HashSet<String>,
@@ -367,7 +367,7 @@ pub fn rank_best_startup_candidate(
                 && !snaps_by_machine
                     .get(&k.machine)
                     .and_then(|m| m.get(&k.name))
-                    .is_some_and(crate::daemon::store::is_session_entry_hidden)
+                    .is_some_and(is_session_entry_hidden)
         })
         .max_by(|(k1, fb1), (k2, fb2)| {
             let u1 = snaps_by_machine
@@ -387,9 +387,9 @@ pub fn rank_best_startup_candidate(
         .map(|(k, _)| k.clone())
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum StartupClaim {
+pub(super) enum StartupClaim {
     Single {
         machine: Option<String>,
         name: String,
@@ -410,15 +410,16 @@ pub enum StartupClaim {
 }
 
 /// Classify a `SessionPlan` into the fastest possible Kitty cold-start strategy.
-pub fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
+pub(super) fn classify_startup_plan(plan: SessionPlan) -> Option<StartupClaim> {
     if plan.pane_count == 0 || plan.tabs.is_empty() {
         return None;
     }
     if plan.pane_count == 1 && plan.tabs.len() == 1 && plan.tabs[0].title.is_empty() {
+        let pane = plan.tabs.into_iter().next()?.panes.into_iter().next()?;
         return Some(StartupClaim::Single {
             machine: plan.machine,
             name: plan.name,
-            pane: plan.tabs[0].panes[0].clone(),
+            pane,
         });
     }
     if plan.tabs.len() > 1

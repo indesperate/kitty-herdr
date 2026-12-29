@@ -3,7 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .common import cancel_kitty_timer, encode_transfer_dcs, schedule_kitty_timer
+from .common import (
+    FLOAT_BORDER_DONE,
+    FLOAT_BORDER_ERROR,
+    cancel_kitty_timer,
+    encode_transfer_dcs,
+    schedule_kitty_timer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -13,14 +19,14 @@ if TYPE_CHECKING:
     from .windows import WindowRegistry
 
 QUIET_TRANSFER_BYTES = 1 * 1024 * 1024  # 1 MiB
-QUIET_TRANSFER_DELAY = 0.5
+_QUIET_TRANSFER_DELAY = 0.5
 DONE_CLOSE_DELAY = 2.5
-CANCELLED_CLOSE_DELAY = 1.5
+_CANCELLED_CLOSE_DELAY = 1.5
 ERROR_CLOSE_DELAY = 5.0
 
 
 @dataclass(slots=True)
-class TransferState:
+class _TransferState:
     req_id: int
     target_wid: int
     label: str
@@ -53,7 +59,7 @@ class TransferFloatManager:
         self._hub = hub
         self._client = client
         self._is_shutting_down = is_shutting_down
-        self._transfers: dict[int, TransferState] = {}
+        self._transfers: dict[int, _TransferState] = {}
         self._float_wid_to_req: dict[int, int] = {}
 
     def create_state(
@@ -68,8 +74,8 @@ class TransferFloatManager:
         files_total: int = 1,
         ephemeral: bool = False,
         anchor_cell: tuple[int, int] | None = None,
-    ) -> TransferState:
-        return TransferState(
+    ) -> _TransferState:
+        return _TransferState(
             req_id=0,
             target_wid=target_wid,
             label=label,
@@ -94,7 +100,7 @@ class TransferFloatManager:
 
     def register(
         self,
-        state: TransferState,
+        state: _TransferState,
         req_id: int,
         *,
         open_immediately: bool = False,
@@ -113,7 +119,7 @@ class TransferFloatManager:
             self._ensure_float_open(state)
 
         state.quiet_timer_id = schedule_kitty_timer(
-            QUIET_TRANSFER_DELAY, _on_quiet_timer
+            _QUIET_TRANSFER_DELAY, _on_quiet_timer
         )
 
     def _write_to_float(self, wid: int, payload: dict[str, Any]) -> bool:
@@ -123,7 +129,7 @@ class TransferFloatManager:
             )
         )
 
-    def _push_payload(self, state: TransferState) -> None:
+    def _push_payload(self, state: _TransferState) -> None:
         if state.float_wid is None or not state.float_ready or not state.payload:
             return
         if not self._write_to_float(state.float_wid, state.payload):
@@ -136,7 +142,7 @@ class TransferFloatManager:
             if req_id != except_req and st.target_wid == target_wid and st.settled:
                 self.cleanup(req_id, close_float=True)
 
-    def _ensure_float_open(self, state: TransferState) -> bool:
+    def _ensure_float_open(self, state: _TransferState) -> bool:
         if self._is_shutting_down() or state.req_id <= 0:
             return False
         if state.float_launched:
@@ -183,7 +189,7 @@ class TransferFloatManager:
                 if float_win is not None:
                     self._hub.close_pane_float(float_win)
 
-    def _schedule_auto_close(self, state: TransferState, delay: float) -> None:
+    def _schedule_auto_close(self, state: _TransferState, delay: float) -> None:
         cancel_kitty_timer(state.close_timer_id)
         req_id = state.req_id
 
@@ -197,12 +203,12 @@ class TransferFloatManager:
 
     def settle(
         self,
-        state: TransferState,
+        state: _TransferState,
         *,
         phase: str,
-        message: str,
         delay: float,
         open_if_hidden: bool,
+        message: str = "",
         final_bytes: int | None = None,
     ) -> bool:
         cancel_kitty_timer(state.quiet_timer_id)
@@ -242,12 +248,10 @@ class TransferFloatManager:
             self.cleanup(state.req_id, close_float=False)
             return False
 
-        if state.float_wid is not None:
-            float_win = self._windows.boss.window_id_map.get(state.float_wid)
-            set_border = getattr(self._hub, "set_float_border_color", None)
-            if float_win is not None and callable(set_border):
-                border_col = 0x3E5045 if phase == "done" else 0x5A3B4B
-                set_border(float_win, border_col)
+        float_win = self._windows.boss.window_id_map.get(state.float_wid)
+        if float_win is not None:
+            border_col = FLOAT_BORDER_DONE if phase == "done" else FLOAT_BORDER_ERROR
+            self._hub.set_float_border_color(float_win, border_col)
         self._push_payload(state)
         self._schedule_auto_close(state, delay)
         return True
@@ -331,7 +335,7 @@ class TransferFloatManager:
             state,
             phase="cancelled",
             message="Cancelled · partial cleaned",
-            delay=CANCELLED_CLOSE_DELAY,
+            delay=_CANCELLED_CLOSE_DELAY,
             open_if_hidden=False,
         )
 
@@ -347,18 +351,18 @@ class TransferFloatManager:
         if state.settled:
             self.cleanup(req_id, close_float=False)
 
+    def _abort_transfer(self, req_id: int, state: _TransferState) -> None:
+        if not state.settled and not state.cancelled:
+            self._client.transport.cancel(req_id)
+        self.cleanup(req_id, close_float=True)
+
     def on_target_window_closed(self, target_wid: int) -> None:
         for req_id, state in list(self._transfers.items()):
-            if state.target_wid != target_wid:
-                continue
-            if not state.settled and not state.cancelled:
-                self._client.transport.cancel(req_id)
-            self.cleanup(req_id, close_float=True)
+            if state.target_wid == target_wid:
+                self._abort_transfer(req_id, state)
 
     def shutdown(self) -> None:
         for req_id, state in list(self._transfers.items()):
-            if not state.settled and not state.cancelled:
-                self._client.transport.cancel(req_id)
-            self.cleanup(req_id, close_float=True)
+            self._abort_transfer(req_id, state)
         self._transfers.clear()
         self._float_wid_to_req.clear()

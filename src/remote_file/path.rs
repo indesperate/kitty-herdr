@@ -1,26 +1,8 @@
-use crate::path_util::{candidate_name_for, expand_tilde, resolve_local_dest};
+use crate::path_util::{abbreviate_home, candidate_name_for, expand_tilde, resolve_local_dest};
 use crate::protocol::RemoteFileMessage;
 use std::fs;
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
-
-pub(super) fn abbreviate_home(path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy();
-        let trimmed = home_str.trim_end_matches('/');
-        if !trimmed.is_empty() {
-            if path == trimmed {
-                return "~".to_owned();
-            }
-            if let Some(rest) = path.strip_prefix(trimmed)
-                && rest.starts_with('/')
-            {
-                return format!("~{rest}");
-            }
-        }
-    }
-    path.to_owned()
-}
 
 pub(super) fn default_save_input(state: &RemoteFileMessage) -> String {
     let base_dir = state.default_save_dir.trim();
@@ -38,11 +20,15 @@ pub(super) fn default_save_input(state: &RemoteFileMessage) -> String {
     } else {
         Path::new(&dir).join(name).to_string_lossy().into_owned()
     };
-    abbreviate_home(&joined)
+    abbreviate_home(&joined).into_owned()
 }
 
 pub(super) fn graphemes(s: &str) -> Vec<&str> {
     s.graphemes(true).collect()
+}
+
+pub(super) fn grapheme_count(s: &str) -> usize {
+    s.graphemes(true).count()
 }
 
 pub(super) fn byte_index_at_grapheme(s: &str, g_idx: usize) -> usize {
@@ -98,8 +84,10 @@ pub(super) fn find_path_candidates(raw_input: &str) -> Option<(String, String, V
         if !name.starts_with(prefix) {
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            || entry.path().is_dir();
+        let is_dir = entry.file_type().map_or_else(
+            |_| entry.path().is_dir(),
+            |t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()),
+        );
         if is_dir {
             dirs_out.push(format!("{name}/"));
         } else {

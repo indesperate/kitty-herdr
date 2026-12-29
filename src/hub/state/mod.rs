@@ -6,13 +6,12 @@ mod search;
 mod tests;
 
 use crate::hub::activity::ActivityState;
-use crate::hub::ansi::{
-    AnsiTemplateSpan, materialize_ansi_template, parse_ansi_line, parse_ansi_template,
-};
+use crate::hub::ansi::{AnsiTemplateSpan, materialize_ansi_template, parse_ansi_template};
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
-    MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_left_rows,
-    build_machine_items, has_animated_entries, resolve_pane_program_icon, right_actions_for,
+    MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_machine_items,
+    entry_machine, has_animated_entries, resolve_pane_program_icon, right_actions_for,
+    session_machine,
 };
 use crate::hub::pending::{PendingChanges, resulting_session};
 use crate::hub::search::SearchEngine;
@@ -37,15 +36,15 @@ const TOAST_ERR_TTL_MS: u64 = 4_500;
 const TOAST_PENDING_TTL_MS: u64 = 10_000;
 
 #[derive(Debug, Clone)]
-pub struct ToastState {
-    pub text: String,
-    pub is_error: bool,
-    pub created_at: Instant,
-    pub duration: Duration,
+pub(super) struct ToastState {
+    pub(super) text: String,
+    pub(super) is_error: bool,
+    created_at: Instant,
+    duration: Duration,
 }
 
 impl ToastState {
-    pub fn slide_progress(&self, now: Instant) -> f64 {
+    pub(super) fn slide_progress(&self, now: Instant) -> f64 {
         let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis() as f64;
         (elapsed_ms / TOAST_SLIDE_MS as f64).clamp(0.0, 1.0)
     }
@@ -59,35 +58,35 @@ struct HubBadgedIconCache {
     registered_mask: u64,
 }
 
-pub struct HubController {
-    pub snapshot: StatusSnapshot,
-    pub machines: Vec<MachineItem>,
-    pub active_machine: String,
-    pub focus_col: FocusCol,
-    pub tile_selected: bool,
-    pub reveal_selection: bool,
-    pub rows: Vec<LeftRow>,
-    pub selected_key: String,
-    pub detail_sel_idx: usize,
-    pub nav_x: f64,
-    pub sessions_scroll: usize,
-    pub panes_scroll: u16,
-    pub peek_scroll: usize,
-    pub hover: Hover,
-    pub last_mouse_pos: Option<(u16, u16)>,
-    pub peek_tile_key: String,
-    pub hit_map: HitMap,
+pub(super) struct HubController {
+    pub(super) snapshot: StatusSnapshot,
+    pub(super) machines: Vec<MachineItem>,
+    pub(super) active_machine: String,
+    pub(super) focus_col: FocusCol,
+    tile_selected: bool,
+    pub(super) reveal_selection: bool,
+    pub(super) rows: Vec<LeftRow>,
+    pub(super) selected_key: String,
+    pub(super) detail_sel_idx: usize,
+    nav_x: f64,
+    pub(super) sessions_scroll: usize,
+    pub(super) panes_scroll: u16,
+    pub(super) peek_scroll: usize,
+    pub(super) hover: Hover,
+    last_mouse_pos: Option<(u16, u16)>,
+    pub(super) peek_tile_key: String,
+    pub(super) hit_map: HitMap,
     pending_tile_key: String,
     preview_cache: HashMap<i64, Vec<String>>,
     parsed_preview_cache: RefCell<HashMap<i64, ParsedPreviewEntry>>,
     inspected_window_id: Option<i64>,
-    pub(crate) search_engine: RefCell<SearchEngine>,
+    pub(super) search_engine: RefCell<SearchEngine>,
 
-    pub mode: Mode,
-    pub toast: Option<ToastState>,
-    pub anim_frame: usize,
-    pub has_snapshot: bool,
-    pub hiding: bool,
+    pub(super) mode: Mode,
+    pub(super) toast: Option<ToastState>,
+    pub(super) anim_frame: usize,
+    pub(super) has_snapshot: bool,
+    pub(super) hiding: bool,
     snapshot_animated: bool,
     next_req_id: u64,
     pending: PendingChanges,
@@ -95,8 +94,26 @@ pub struct HubController {
     badged_icons: HubBadgedIconCache,
 }
 
+fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow> {
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| {
+            e.section == "session"
+                && entry_machine(e) == machine
+                && (snapshot.show_hidden || !e.is_tucked_hidden())
+        })
+        .enumerate()
+        .map(|(i, e)| LeftRow {
+            key: e.key.clone(),
+            entry: e.clone(),
+            digit: (i < 9).then_some(i + 1),
+        })
+        .collect()
+}
+
 impl HubController {
-    pub fn new(initial_view: &str) -> Self {
+    pub(super) fn new(initial_view: &str) -> Self {
         let view = normalize_hub_view(initial_view);
         let mode = match view {
             HUB_VIEW_SEARCH => Mode::Search(SearchState::new(MACHINE_LOCAL.to_owned())),
@@ -142,7 +159,7 @@ impl HubController {
     /// Register any not-yet-uploaded badged Rex capsules (`U+100100..=U+10012F`) needed by unseen
     /// items in the current Hub/Activity snapshot for `cell_aspect`, returning APC bytes to emit
     /// before drawing the frame.
-    pub fn prepare_badged_icons(&mut self, cell_aspect: f64) -> String {
+    pub(super) fn prepare_badged_icons(&mut self, cell_aspect: f64) -> String {
         let next_vb_w = crate::icons::rex_static_vb_w(cell_aspect);
         if next_vb_w != self.badged_icons.vb_w {
             self.badged_icons.vb_w = next_vb_w;
@@ -183,47 +200,43 @@ impl HubController {
         apc
     }
 
-    pub fn take_actions(&mut self) -> Vec<HubOutgoing> {
+    pub(super) fn take_actions(&mut self) -> Vec<HubOutgoing> {
         std::mem::take(&mut self.outgoing)
     }
 
-    pub fn inspected_window_id(&self) -> Option<i64> {
+    pub(super) fn inspected_window_id(&self) -> Option<i64> {
         self.inspected_window_id
     }
 
-    pub fn preview_lines(&self, window_id: i64) -> Option<&[String]> {
+    pub(super) fn preview_lines(&self, window_id: i64) -> Option<&[String]> {
         self.preview_cache.get(&window_id).map(Vec::as_slice)
     }
 
-    pub(crate) fn render_preview_line(
+    pub(super) fn render_preview_line(
         &self,
-        window_id: Option<i64>,
+        wid: i64,
         line_idx: usize,
-        raw: &str,
         content_w: usize,
         default_bg: Color,
     ) -> Vec<Span<'static>> {
-        let Some(wid) = window_id else {
-            return parse_ansi_line(raw, content_w, default_bg);
+        let Some(lines) = self.preview_cache.get(&wid) else {
+            return Vec::new();
         };
-        let Some(total_lines) = self.preview_cache.get(&wid).map(Vec::len) else {
-            return parse_ansi_line(raw, content_w, default_bg);
+        let Some(raw) = lines.get(line_idx) else {
+            return Vec::new();
         };
-        if line_idx >= total_lines {
-            return parse_ansi_line(raw, content_w, default_bg);
-        }
         let mut cache = self.parsed_preview_cache.borrow_mut();
         let entry = cache
             .entry(wid)
-            .or_insert_with(|| (content_w, vec![None; total_lines]));
-        if entry.0 != content_w || entry.1.len() != total_lines {
-            *entry = (content_w, vec![None; total_lines]);
+            .or_insert_with(|| (content_w, vec![None; lines.len()]));
+        if entry.0 != content_w || entry.1.len() != lines.len() {
+            *entry = (content_w, vec![None; lines.len()]);
         }
         let template = entry.1[line_idx].get_or_insert_with(|| parse_ansi_template(raw, content_w));
         materialize_ansi_template(template, default_bg)
     }
 
-    pub fn apply_preview(&mut self, msg: PreviewMessage) -> bool {
+    pub(super) fn apply_preview(&mut self, msg: PreviewMessage) -> bool {
         if self.hiding || self.inspected_window_id != Some(msg.window_id) {
             return false;
         }
@@ -293,7 +306,7 @@ impl HubController {
             .retain(|wid, _| live.contains(wid));
     }
 
-    pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+    pub(super) fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
         let now = Instant::now();
         let text = text.into();
         if text.is_empty() {
@@ -324,21 +337,21 @@ impl HubController {
         });
     }
 
-    pub fn clear_toast(&mut self) {
+    fn clear_toast(&mut self) {
         self.toast = None;
     }
 
-    pub fn active_toast(&self, now: Instant) -> Option<&ToastState> {
+    pub(super) fn active_toast(&self, now: Instant) -> Option<&ToastState> {
         let t = self.toast.as_ref()?;
         (now.saturating_duration_since(t.created_at) < t.duration).then_some(t)
     }
 
     #[cfg(test)]
-    pub fn toast_text(&self) -> &str {
+    fn toast_text(&self) -> &str {
         self.toast.as_ref().map_or("", |t| t.text.as_str())
     }
 
-    pub fn tick_toast(&mut self, now: Instant) -> bool {
+    pub(super) fn tick_toast(&mut self, now: Instant) -> bool {
         let Some(t) = self.toast.as_ref() else {
             return false;
         };
@@ -349,7 +362,7 @@ impl HubController {
         false
     }
 
-    pub fn toast_next_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn toast_next_deadline(&self, now: Instant) -> Option<Instant> {
         if self.hiding {
             return None;
         }
@@ -364,31 +377,24 @@ impl HubController {
         Some(t.created_at + t.duration)
     }
 
-    pub(super) fn emit_action(&mut self, action: HubAction) {
+    fn emit_action(&mut self, action: HubAction) {
         self.outgoing.push(HubOutgoing::from(action));
     }
 
-    pub(super) fn current_os_machine(&self) -> String {
-        if self.snapshot.current_session.is_empty() {
-            MACHINE_LOCAL.to_owned()
-        } else {
-            split_session_display(&self.snapshot.current_session)
-                .0
-                .unwrap_or(MACHINE_LOCAL)
-                .to_owned()
-        }
+    fn current_os_machine(&self) -> String {
+        session_machine(&self.snapshot.current_session).to_owned()
     }
 
-    pub fn current_row(&self) -> Option<&LeftRow> {
+    pub(super) fn current_row(&self) -> Option<&LeftRow> {
         self.rows.iter().find(|r| r.key == self.selected_key)
     }
 
-    pub fn has_tile_selection(&self) -> bool {
+    pub(super) fn has_tile_selection(&self) -> bool {
         self.focus_col == FocusCol::Panes
             || (self.focus_col == FocusCol::Peek && self.tile_selected)
     }
 
-    pub fn current_tile(&self) -> Option<&Tile> {
+    fn current_tile(&self) -> Option<&Tile> {
         if self.has_tile_selection() {
             self.hit_map.tiles.get(self.detail_sel_idx)
         } else {
@@ -396,7 +402,7 @@ impl HubController {
         }
     }
 
-    pub fn needs_animation(&self) -> bool {
+    pub(super) fn needs_animation(&self) -> bool {
         if self.hiding {
             return false;
         }
@@ -420,11 +426,11 @@ impl HubController {
         }
     }
 
-    pub fn advance_anim(&mut self) {
+    pub(super) fn advance_anim(&mut self) {
         self.anim_frame = (self.anim_frame + 1) % crate::theme::ANIM_CYCLE;
     }
 
-    pub fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
+    pub(super) fn clamp_after_render(&mut self, hit_map: &HitMap) -> bool {
         let key = std::mem::take(&mut self.pending_tile_key);
         if matches!(self.mode, Mode::Search(_) | Mode::Activity(_)) || !self.has_tile_selection() {
             return false;
@@ -448,7 +454,7 @@ impl HubController {
         changed
     }
 
-    pub fn commit_render(&mut self, layout: FrameLayout) -> Option<(u16, u16)> {
+    pub(super) fn commit_render(&mut self, layout: FrameLayout) -> Option<(u16, u16)> {
         self.hit_map = layout.hit_map;
         if !self.peek_tile_key.is_empty()
             && !self
@@ -485,16 +491,45 @@ impl HubController {
         layout.cursor_xy
     }
 
-    pub fn clear_hover(&mut self) -> bool {
+    fn clear_hover(&mut self) -> bool {
         std::mem::take(&mut self.hover) != Hover::default()
     }
 
-    pub fn handle_mouse_leave(&mut self) -> bool {
+    fn focus_left_col(&mut self) -> bool {
+        self.focus_col = FocusCol::Left;
+        self.tile_selected = false;
+        self.peek_tile_key.clear();
+        self.clear_hover();
+        true
+    }
+
+    fn focus_peek_col(&mut self) -> bool {
+        self.focus_col = FocusCol::Peek;
+        self.clear_hover();
+        true
+    }
+
+    fn toggle_show_hidden(&mut self) -> bool {
+        let next = !self.snapshot.show_hidden;
+        self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
+        true
+    }
+
+    fn reject_offline_machine(&mut self, machine: Option<&str>) -> bool {
+        if self.is_machine_offline(machine) {
+            self.set_toast(format!("{} is offline", machine.unwrap_or("")), true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn handle_mouse_leave(&mut self) -> bool {
         self.last_mouse_pos = None;
         self.clear_hover()
     }
 
-    pub fn begin_hide(&mut self) {
+    pub(super) fn begin_hide(&mut self) {
         self.hiding = true;
         self.preview_cache.clear();
         self.parsed_preview_cache.borrow_mut().clear();
@@ -507,7 +542,7 @@ impl HubController {
         self.clear_hover();
     }
 
-    pub fn run_action(&mut self, action: HubAction, ok_note: impl Into<String>) {
+    fn run_action(&mut self, action: HubAction, ok_note: impl Into<String>) {
         if matches!(action, HubAction::Peek { .. }) {
             self.clear_hover();
             self.emit_action(action);
@@ -573,7 +608,7 @@ impl HubController {
         self.peek_tile_key.clear();
     }
 
-    pub fn select_machine(&mut self, machine_key: &str) -> bool {
+    fn select_machine(&mut self, machine_key: &str) -> bool {
         if !self.machines.iter().any(|m| m.key == machine_key)
             || (self.active_machine == machine_key && self.focus_col == FocusCol::Left)
         {
@@ -586,7 +621,7 @@ impl HubController {
         true
     }
 
-    pub fn move_machine(&mut self, delta: isize) -> bool {
+    fn move_machine(&mut self, delta: isize) -> bool {
         let len = self.machines.len();
         if len <= 1 {
             return false;
@@ -604,7 +639,7 @@ impl HubController {
         false
     }
 
-    pub fn select_row_key(&mut self, key: &str) -> bool {
+    pub(super) fn select_row_key(&mut self, key: &str) -> bool {
         let row_changed = self.selected_key != key;
         let changed =
             row_changed || self.focus_col != FocusCol::Left || !self.peek_tile_key.is_empty();
@@ -625,7 +660,7 @@ impl HubController {
         changed
     }
 
-    pub fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
+    fn select_tile(&mut self, idx: usize, update_nav_x: bool) -> bool {
         let Some(tile) = self.hit_map.tiles.get(idx) else {
             return false;
         };
@@ -651,7 +686,7 @@ impl HubController {
         true
     }
 
-    pub fn move_left(&mut self, delta: isize) -> bool {
+    fn move_left(&mut self, delta: isize) -> bool {
         if self.rows.is_empty() || self.selected_key.is_empty() {
             return false;
         }
@@ -668,7 +703,7 @@ impl HubController {
         false
     }
 
-    pub fn move_tile(&mut self, dir: Dir) -> bool {
+    fn move_tile(&mut self, dir: Dir) -> bool {
         let Some(nxt) = spatial_move(&self.hit_map.tiles, self.detail_sel_idx, dir, self.nav_x)
         else {
             return false;
@@ -719,7 +754,7 @@ impl HubController {
         self.selected_key = chosen.map(|r| r.key.clone()).unwrap_or_default();
     }
 
-    pub fn apply_snapshot(&mut self, msg: SnapshotMessage) -> bool {
+    pub(super) fn apply_snapshot(&mut self, msg: SnapshotMessage) -> bool {
         let SnapshotMessage {
             mut snapshot,
             shown,
@@ -785,7 +820,7 @@ impl HubController {
         !self.hiding
     }
 
-    pub fn apply_reply(&mut self, msg: ReplyMessage) -> bool {
+    pub(super) fn apply_reply(&mut self, msg: ReplyMessage) -> bool {
         let error = msg.error.filter(|s| !s.is_empty());
         let failed = error.is_some();
         let Some(id) = msg.id else { return false };
@@ -833,7 +868,7 @@ impl HubController {
         })
     }
 
-    pub(super) fn trigger_delete_target(&mut self, target: DeleteTarget) -> bool {
+    fn trigger_delete_target(&mut self, target: DeleteTarget) -> bool {
         match target {
             DeleteTarget::LeftRow(row_key) => {
                 let Some(row) = self.rows.iter().find(|r| r.key == row_key).cloned() else {
@@ -853,14 +888,14 @@ impl HubController {
         }
     }
 
-    pub(super) fn peek_terminal(&mut self, hc_id: String) -> bool {
+    fn peek_terminal(&mut self, hc_id: String) -> bool {
         if !hc_id.is_empty() {
             self.run_action(HubAction::Peek { hc_id }, "");
         }
         false
     }
 
-    pub(super) fn activate_pane(&mut self, e: &StatusEntry, session: &str) {
+    fn activate_pane(&mut self, e: &StatusEntry, session: &str) {
         if let Some(wid) = e.window_id {
             self.run_action(HubAction::Focus { window_id: wid }, "");
         } else if !e.hc_id.is_empty() {
@@ -886,7 +921,7 @@ impl HubController {
         }
     }
 
-    pub fn trigger_action(&mut self, key: &str) -> bool {
+    fn trigger_action(&mut self, key: &str) -> bool {
         let row = self.current_row().cloned();
         let allowed = key == "↵"
             || actions_for(row.as_ref(), self.focus_col, &self.snapshot)
@@ -900,18 +935,12 @@ impl HubController {
         }
 
         if key == "." {
-            let next = !self.snapshot.show_hidden;
-            self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
-            return true;
+            return self.toggle_show_hidden();
         }
 
         if key == "a" && self.focus_col != FocusCol::Panes {
             let machine = (!self.active_machine.is_empty()).then(|| self.active_machine.clone());
-            if self.is_machine_offline(machine.as_deref()) {
-                self.set_toast(
-                    format!("{} is offline", machine.as_deref().unwrap_or("")),
-                    true,
-                );
+            if self.reject_offline_machine(machine.as_deref()) {
                 return true;
             }
             return self.open_prompt(PromptState {
@@ -1014,7 +1043,7 @@ impl HubController {
         }
     }
 
-    pub(super) fn preferred_tile(&self, entry: Option<&StatusEntry>) -> usize {
+    fn preferred_tile(&self, entry: Option<&StatusEntry>) -> usize {
         entry
             .filter(|entry| !entry.hc_id.is_empty())
             .and_then(|entry| {
@@ -1026,7 +1055,7 @@ impl HubController {
             .unwrap_or_else(|| self.first_visible_tile_idx())
     }
 
-    pub(super) fn first_visible_tile_idx(&self) -> usize {
+    fn first_visible_tile_idx(&self) -> usize {
         self.hit_map
             .tiles
             .iter()

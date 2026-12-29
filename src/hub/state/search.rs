@@ -19,7 +19,7 @@ impl HubController {
         self.clear_hover();
     }
 
-    pub(crate) fn exit_search(&mut self) -> bool {
+    fn clear_search_input(&mut self) -> bool {
         let cleared = if let Mode::Search(s) = &mut self.mode
             && !s.input.value().is_empty()
         {
@@ -32,13 +32,19 @@ impl HubController {
         if cleared {
             self.clear_hover();
             self.refresh_search_results(true);
+        }
+        cleared
+    }
+
+    pub(in crate::hub) fn exit_search(&mut self) -> bool {
+        if self.clear_search_input() {
             return true;
         }
         self.run_action(HubAction::Back, "");
         false
     }
 
-    pub(crate) fn eligible_search_machines(&self, create_name: Option<&str>) -> Vec<String> {
+    fn eligible_search_machines(&self, create_name: Option<&str>) -> Vec<String> {
         self.machines
             .iter()
             .filter(|m| m.state == "connected")
@@ -58,7 +64,7 @@ impl HubController {
             .collect()
     }
 
-    pub(crate) fn can_cycle_search_host(&self, create_spec: Option<&CreateSpec>) -> bool {
+    pub(in crate::hub) fn can_cycle_search_host(&self, create_spec: Option<&CreateSpec>) -> bool {
         match create_spec {
             Some(spec) => {
                 !spec.explicit_host && self.eligible_search_machines(Some(&spec.name)).len() > 1
@@ -67,7 +73,7 @@ impl HubController {
         }
     }
 
-    pub(crate) fn refresh_search_results(&mut self, reset_sel: bool) {
+    pub(super) fn refresh_search_results(&mut self, reset_sel: bool) {
         let (query, target_machine, prev_key) = match &self.mode {
             Mode::Search(s) => (
                 s.input.value().to_owned(),
@@ -335,56 +341,33 @@ impl HubController {
             .partition_point(|(start, _)| *start <= sel_idx)
             .saturating_sub(1);
 
-        if forward {
-            if cur_g + 1 < k {
-                let (next_idx, ref next_mach) = machine_groups[cur_g + 1];
-                self.sync_search_group_target(next_mach, has_create_spec);
-                return self.select_search_index(next_idx);
-            }
-            if let Some((c_idx, ref spec)) = create_info {
-                let hosts = rotated_hosts(spec);
-                if let Some(first_host) = hosts.first() {
-                    return self.set_search_target_and_select_create(first_host);
-                }
-                return self.select_search_index(c_idx);
-            }
-            if k > 1 {
-                let (next_idx, ref next_mach) = machine_groups[0];
-                self.sync_search_group_target(next_mach, has_create_spec);
-                return self.select_search_index(next_idx);
-            }
-            false
+        let next_group = if forward {
+            (cur_g + 1 < k).then_some(cur_g + 1)
         } else {
-            if cur_g > 0 {
-                let (prev_idx, ref prev_mach) = machine_groups[cur_g - 1];
-                self.sync_search_group_target(prev_mach, has_create_spec);
-                return self.select_search_index(prev_idx);
-            }
-            if let Some((c_idx, ref spec)) = create_info {
-                let hosts = rotated_hosts(spec);
-                if let Some(last_host) = hosts.last() {
-                    return self.set_search_target_and_select_create(last_host);
-                }
-                return self.select_search_index(c_idx);
-            }
-            if k > 1 {
-                let (prev_idx, ref prev_mach) = machine_groups[k - 1];
-                self.sync_search_group_target(prev_mach, has_create_spec);
-                return self.select_search_index(prev_idx);
-            }
-            false
+            cur_g.checked_sub(1)
+        };
+        if let Some(g) = next_group {
+            let (idx, ref mach) = machine_groups[g];
+            self.sync_search_group_target(mach, has_create_spec);
+            return self.select_search_index(idx);
         }
-    }
-
-    fn toggle_search_hidden(&mut self) -> bool {
-        let next = !self.snapshot.show_hidden;
-        self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
-        true
+        if let Some((c_idx, ref spec)) = create_info {
+            let hosts = rotated_hosts(spec);
+            if let Some(host) = if forward { hosts.first() } else { hosts.last() } {
+                return self.set_search_target_and_select_create(host);
+            }
+            return self.select_search_index(c_idx);
+        }
+        if k > 1 {
+            let (idx, ref mach) = machine_groups[if forward { 0 } else { k - 1 }];
+            self.sync_search_group_target(mach, has_create_spec);
+            return self.select_search_index(idx);
+        }
+        false
     }
 
     fn create_random_session_on(&mut self, machine: Option<&str>) -> bool {
-        if self.is_machine_offline(machine) {
-            self.set_toast(format!("{} is offline", machine.unwrap_or("")), true);
+        if self.reject_offline_machine(machine) {
             return true;
         }
         let short =
@@ -502,7 +485,7 @@ impl HubController {
                 return self.create_from_search();
             }
             KeyCode::Char('h' | 'H') if ev.mods.alt && !ev.mods.ctrl => {
-                return self.toggle_search_hidden();
+                return self.toggle_show_hidden();
             }
             KeyCode::PageUp => {
                 let step = self.hit_map.palette_page_step.max(1) as isize;
@@ -526,24 +509,10 @@ impl HubController {
                 return true;
             }
             if self.hit_map.hidden_toggle.is_some_and(|r| r.contains(pos)) {
-                return self.toggle_search_hidden();
+                return self.toggle_show_hidden();
             }
             if hit.palette_clear {
-                let cleared = if let Mode::Search(s) = &mut self.mode
-                    && !s.input.value().is_empty()
-                {
-                    s.input = Input::default();
-                    s.create_host_origin = s.target_machine.clone();
-                    true
-                } else {
-                    false
-                };
-                if cleared {
-                    self.clear_hover();
-                    self.refresh_search_results(true);
-                    return true;
-                }
-                return false;
+                return self.clear_search_input();
             }
             if hit.search_inline_host_pill || hit.search_footer_host_pill {
                 return self.cycle_search_target_machine();
@@ -556,7 +525,7 @@ impl HubController {
                     "ctrl+o" => self.peek_search_selection(),
                     "tab" => self.cycle_search_target_machine(),
                     "alt+n" => self.create_from_search(),
-                    "alt+h" => self.toggle_search_hidden(),
+                    "alt+h" => self.toggle_show_hidden(),
                     _ => false,
                 };
             }

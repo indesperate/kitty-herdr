@@ -11,17 +11,16 @@ mod tests;
 
 use crate::hub::activity::ActivityState;
 use crate::hub::model::{
-    DeleteTarget, FocusCol, FrameColors, FrameLayout, HUB_MIN_ROWS, HitMap, LeftRow, Mode,
-    PrimaryOscIndex, SearchState, actions_for, activity_actions, frame_colors, right_actions_for,
-    search_left_actions, search_right_actions, tabs_and_panes_for_row,
+    DeleteTarget, FocusCol, FrameLayout, HitMap, LeftRow, Mode, PrimaryOscIndex, SearchState,
+    actions_for, right_actions_for,
 };
 use crate::hub::search::SearchTarget;
 use crate::hub::state::HubController;
-use crate::hub::tiles::{MIN_TILE_W, TileRenderParams, draw_planned_tiles, plan_tabs_tiles};
-#[cfg(test)]
-use crate::protocol::StatusSnapshot;
-use crate::protocol::{StatusEntry, now_epoch_ms};
-use crate::theme as T;
+use crate::hub::tiles::{
+    MIN_TILE_W, PaneIndex, TileRenderParams, draw_planned_tiles, plan_tabs_tiles,
+};
+use crate::protocol::{StatusEntry, StatusSnapshot, TabInfo, now_epoch_ms};
+use crate::theme::{self as T, ActionBtn};
 use activity::render_activity_pane;
 use chrome::{render_buttons, render_host_bar, render_split_action_bar, scroll_indicator_spans};
 use inspector::{render_inspector, resolve_inspected_pane};
@@ -30,11 +29,138 @@ use overlays::{render_confirm_modal, render_prompt_modal, render_toast};
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
+    style::Color,
     text::Span,
 };
 use search::render_search_pane;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+const HUB_MIN_ROWS: u16 = 4;
+
+const PALETTE_PEEK: ActionBtn = ActionBtn {
+    key: "ctrl+o",
+    icon: T::ICON_TERM,
+    label: "peek",
+    color: T::CYAN,
+    primary: false,
+};
+const PALETTE_HOST: ActionBtn = ActionBtn {
+    key: "tab",
+    icon: T::ICON_REMOTE,
+    label: "host",
+    color: T::CYAN,
+    primary: false,
+};
+const PALETTE_NEW: ActionBtn = ActionBtn {
+    key: "alt+n",
+    icon: T::ICON_PLUS,
+    label: "new",
+    color: T::GREEN,
+    primary: false,
+};
+const PALETTE_HIDDEN_OFF: ActionBtn = ActionBtn {
+    key: "alt+h",
+    icon: T::ICON_GHOST,
+    label: "hidden",
+    color: T::OV1,
+    primary: false,
+};
+const PALETTE_HIDDEN_ON: ActionBtn = ActionBtn {
+    key: "alt+h",
+    icon: T::ICON_GHOST,
+    label: "hidden",
+    color: T::CYAN,
+    primary: true,
+};
+
+fn search_left_actions(is_create_unlocked: bool, has_hc_id: bool) -> &'static [ActionBtn] {
+    if is_create_unlocked {
+        &[PALETTE_HOST, PALETTE_NEW]
+    } else if has_hc_id {
+        &[PALETTE_PEEK, PALETTE_NEW]
+    } else {
+        &[PALETTE_NEW]
+    }
+}
+
+fn search_right_actions(show_hidden: bool) -> &'static [ActionBtn] {
+    if show_hidden {
+        &[PALETTE_HIDDEN_ON]
+    } else {
+        &[PALETTE_HIDDEN_OFF]
+    }
+}
+
+fn activity_actions(has_hc_id: bool) -> &'static [ActionBtn] {
+    if has_hc_id { &[PALETTE_PEEK] } else { &[] }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameColors {
+    left: Color,
+    panes: Color,
+    peek: Color,
+    f_sessions: bool,
+    f_panes: bool,
+    f_peek: bool,
+}
+
+fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
+    let f_sessions = in_normal && active_col == FocusCol::Left;
+    let f_panes = in_normal && active_col == FocusCol::Panes;
+    let f_peek = in_normal && active_col == FocusCol::Peek;
+    let (fc, bc) = (T::CYAN, T::BORDER);
+    FrameColors {
+        left: if f_sessions { fc } else { bc },
+        panes: if f_panes { fc } else { bc },
+        peek: if f_peek { fc } else { bc },
+        f_sessions,
+        f_panes,
+        f_peek,
+    }
+}
+
+/// Session rows borrow their whole split tree (or synthesize a flat tab when
+/// live panes arrived before a layout snapshot).
+fn tabs_and_panes_for_row<'a>(
+    row: &'a LeftRow,
+    snapshot: &'a StatusSnapshot,
+) -> (Cow<'a, [TabInfo]>, PaneIndex<'a>) {
+    let session = &row.entry.session;
+    let panes = snapshot
+        .session_panes
+        .get(session)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let tabs = snapshot
+        .session_tabs
+        .get(session)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let index: PaneIndex = panes
+        .iter()
+        .filter(|p| !p.hc_id.is_empty())
+        .map(|p| (p.hc_id.as_str(), p))
+        .collect();
+
+    if !tabs.is_empty() || index.is_empty() {
+        return (Cow::Borrowed(tabs), index);
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = panes
+        .iter()
+        .filter(|p| !p.hc_id.is_empty() && seen.insert(&p.hc_id))
+        .map(|p| p.hc_id.clone())
+        .collect();
+    let tab = TabInfo {
+        active_hc_id: ids[0].clone(),
+        panes: ids,
+        splits: None,
+    };
+    (Cow::Owned(vec![tab]), index)
+}
 
 /// Snapshot lookups shared by the visible cards, compact floats, and inspector in a single frame.
 struct FrameView<'a> {
@@ -46,7 +172,7 @@ struct FrameView<'a> {
 }
 
 /// Format elapsed time since `status_since_ms` as compact `"12s"`, `"3m"`, `"1h"`, `"2d"`.
-pub(super) fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String> {
+fn format_elapsed(status_since_ms: u64, now_ms: u64) -> Option<String> {
     if status_since_ms == 0 {
         return None;
     }

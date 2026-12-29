@@ -23,8 +23,8 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
-pub const BORDER: Color = Color::Rgb(0x58, 0x5b, 0x70);
-pub const DIVIDER: Color = Color::Rgb(0x45, 0x47, 0x5a);
+pub const BORDER: Color = SURFACE2;
+pub const DIVIDER: Color = SURFACE1;
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
 pub const GREEN: Color = Color::Rgb(0xa6, 0xe3, 0xa1);
 pub const YELLOW: Color = Color::Rgb(0xf9, 0xe2, 0xaf);
@@ -41,7 +41,20 @@ pub use crate::icons::{
 };
 use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
 
-pub use crate::vg_atlas::*;
+pub use crate::vg_atlas::{
+    ICON_GHOST, ICON_SEARCH, ICON_UNSEEN, VG_FRAME_H, VG_GUTTER_BAR, VG_TAB_DIV, VG_TREE_END,
+    VG_TREE_TEE,
+};
+use crate::vg_atlas::{
+    ICON_ATTACHED, ICON_DETACHED, VG_BTN_L, VG_BTN_L_DONE, VG_BTN_L_RAIL, VG_BTN_R, VG_CAP_BL,
+    VG_CAP_BOT, VG_CAP_BR, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR, VG_DONUT_BASE, VG_DONUT_STEPS,
+    VG_FRAME_BL, VG_FRAME_BR, VG_FRAME_TL, VG_FRAME_TR, VG_FRAME_V, VG_PROG_L_EMPTY,
+    VG_PROG_L_FULL, VG_PROG_MID_BASE, VG_PROG_R_EMPTY, VG_PROG_R_FULL, VG_PROG_SHIMMER,
+    VG_RAIL_BOT, VG_RAIL_MID, VG_RAIL_TOP, VG_SLIM_PROG_L_BASE, VG_SLIM_PROG_MID_BASE,
+    VG_SLIM_PROG_R_BASE, VG_SONAR_BASE, VG_SONAR_COUNT, VG_SPINNER_BASE, VG_SPINNER_COUNT,
+    VG_TAB_TL, VG_TAB_TL_CYAN, VG_TAB_TL_GREEN, VG_TAB_TOP, VG_TAB_TOP_CYAN, VG_TAB_TOP_GREEN,
+    VG_TAB_TR, VG_TAB_TR_CYAN, VG_TAB_TR_GREEN, is_split_map_char, split_map_vg_char,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ActionBtn {
@@ -53,21 +66,10 @@ pub struct ActionBtn {
 }
 
 pub fn blend(fg: Color, alpha: f64) -> Color {
-    let (Color::Rgb(fr, fg_c, fb), Color::Rgb(br, bg_c, bb)) = (fg, BASE) else {
-        return fg;
-    };
-    let inv = 1.0 - alpha;
-    Color::Rgb(
-        (fr as f64 * alpha + br as f64 * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-        (fg_c as f64 * alpha + bg_c as f64 * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-        (fb as f64 * alpha + bb as f64 * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-    )
+    match fg {
+        Color::Rgb(..) => mix_rgb(BASE, fg, alpha),
+        _ => fg,
+    }
 }
 
 pub fn mk_style(
@@ -257,6 +259,31 @@ fn safe_rstrip(text: &str) -> &str {
     &text[..end]
 }
 
+/// Return the largest UTF-8 byte prefix of `text` fitting within `max_cols` display cells
+/// without leaving a trailing 2-cell PUA or wide `fmt=vg` icon stranded without its space.
+fn prefix_byte_len(text: &str, max_cols: usize) -> usize {
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let w = char_width(ch);
+        if used + w > max_cols {
+            break;
+        }
+        used += w;
+        cut = byte_idx + ch.len_utf8();
+    }
+    while cut > 0 {
+        if let Some(last) = text[..cut].chars().next_back()
+            && (is_pua(last) || is_vg_wide_icon(last))
+        {
+            cut -= last.len_utf8();
+            continue;
+        }
+        break;
+    }
+    cut
+}
+
 pub fn truncate(text: &str, max_cols: usize) -> String {
     if max_cols == 0 || text.is_empty() {
         return String::new();
@@ -268,28 +295,7 @@ pub fn truncate(text: &str, max_cols: usize) -> String {
     if max_cols == 1 {
         return "…".to_owned();
     }
-    let limit = max_cols - 1;
-    let mut used = 0usize;
-    let mut cut_byte = 0usize;
-    for (byte_idx, ch) in safe.char_indices() {
-        let w = char_width(ch);
-        if used + w > limit {
-            break;
-        }
-        used += w;
-        cut_byte = byte_idx + ch.len_utf8();
-    }
-    // Never leave a trailing 2-cell PUA or wide fmt=vg icon without its space.
-    while cut_byte > 0 {
-        let prefix = &safe[..cut_byte];
-        if let Some(last) = prefix.chars().next_back()
-            && (is_pua(last) || is_vg_wide_icon(last))
-        {
-            cut_byte -= last.len_utf8();
-            continue;
-        }
-        break;
-    }
+    let cut_byte = prefix_byte_len(&safe, max_cols - 1);
     let trimmed = safe_rstrip(&safe[..cut_byte]);
     format!("{trimmed}…")
 }
@@ -398,26 +404,7 @@ pub fn render_spans(
             clipped.push(sp);
             continue;
         }
-        let rem = max_w - used;
-        let mut take_w = 0usize;
-        let mut cut = 0usize;
-        for (idx, ch) in s.char_indices() {
-            let cw = char_width(ch);
-            if take_w + cw > rem {
-                break;
-            }
-            take_w += cw;
-            cut = idx + ch.len_utf8();
-        }
-        while cut > 0 {
-            if let Some(last) = s[..cut].chars().next_back()
-                && (is_pua(last) || is_vg_wide_icon(last))
-            {
-                cut -= last.len_utf8();
-                continue;
-            }
-            break;
-        }
+        let cut = prefix_byte_len(s, max_w - used);
         if cut > 0 {
             let piece = s[..cut].to_owned();
             used += display_width(&piece);
@@ -808,7 +795,7 @@ fn pulse_wave(frame: usize, period: usize) -> f64 {
 
 /// 16-frame running indicator glyph (3-dot pulsing wave default, or orbital comet via
 /// `KITTY_HERDR_SPINNER=orbital`) stepped every 2 frames (~66 ms/step at 30 FPS).
-pub fn spinner_char(frame: usize) -> char {
+fn spinner_char(frame: usize) -> char {
     let idx = (frame / 2) % VG_SPINNER_COUNT;
     char::from_u32(VG_SPINNER_BASE + idx as u32).unwrap_or('·')
 }
@@ -818,7 +805,7 @@ pub fn spinner_glyph(frame: usize) -> String {
 }
 
 /// 8-frame Sonar Radar Beacon glyph for urgent states (`error` 1.0s, `blocked` 1.4s at 30 FPS).
-pub fn sonar_char(state: &str, frame: usize) -> char {
+fn sonar_char(state: &str, frame: usize) -> char {
     let period = match state {
         "error" => 30usize,
         "blocked" => 42usize,
@@ -833,7 +820,7 @@ pub fn sonar_glyph(state: &str, frame: usize) -> String {
 }
 
 /// 17-step Radial Progress Donut glyph (`0..=100` mapped to `U+100028..=U+100038`).
-pub fn donut_char(progress: i64) -> char {
+fn donut_char(progress: i64) -> char {
     let pct = progress.clamp(0, 100) as f64;
     let step = ((pct / 100.0) * VG_DONUT_STEPS as f64).round() as usize;
     char::from_u32(VG_DONUT_BASE + step.min(VG_DONUT_STEPS) as u32).unwrap_or('○')
@@ -844,14 +831,9 @@ fn donut_glyph(progress: i64) -> String {
     format!("{} ", donut_char(progress))
 }
 
-/// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (focus-aware for exact layouts, uniform for `multi`).
-pub fn split_map_char(map: crate::protocol::SplitMap) -> char {
-    split_map_vg_char(map.kind, map.focus)
-}
-
 /// 2-cell Top Bar Tab Split-Layout Map with trailing ASCII space for Kitty `desired_cells = 2` rendering.
 pub fn split_map_glyph(map: crate::protocol::SplitMap) -> String {
-    format!("{} ", split_map_char(map))
+    format!("{} ", split_map_vg_char(map.kind, map.focus))
 }
 
 /// Seamless vertical glowing rail glyph for a `total`-row stack at 0-based `idx`.
@@ -1290,39 +1272,32 @@ pub fn short_cwd(cwd: &str, max_len: usize, remote: bool) -> String {
     }
     let trimmed = cwd.trim_end_matches('/');
     let path = if trimmed.is_empty() { "/" } else { trimmed };
-    let home = std::env::var("HOME").unwrap_or_default();
-    let home = home.trim_end_matches('/');
+    let abbrev = crate::path_util::abbreviate_home(path);
 
-    let (in_home, parts, lead): (bool, Vec<&str>, &str) = if path == "~" || path.starts_with("~/") {
-        let rel = path[1..].trim_start_matches('/');
-        (
-            true,
-            rel.split('/').filter(|p| !p.is_empty()).collect(),
-            "~/",
-        )
-    } else if !home.is_empty() && (path == home || path.starts_with(&format!("{home}/"))) {
-        let rel = path[home.len()..].trim_start_matches('/');
-        (
-            true,
-            rel.split('/').filter(|p| !p.is_empty()).collect(),
-            "~/",
-        )
-    } else {
-        let raw_parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        if remote
-            && path.starts_with('/')
-            && raw_parts.len() >= 2
-            && matches!(raw_parts[0], "home" | "Users")
-        {
-            (true, raw_parts[2..].to_vec(), "~/")
-        } else {
+    let (in_home, parts, lead): (bool, Vec<&str>, &str) =
+        if abbrev == "~" || abbrev.starts_with("~/") {
+            let rel = abbrev[1..].trim_start_matches('/');
             (
-                false,
-                raw_parts,
-                if path.starts_with('/') { "/" } else { "" },
+                true,
+                rel.split('/').filter(|p| !p.is_empty()).collect(),
+                "~/",
             )
-        }
-    };
+        } else {
+            let raw_parts: Vec<&str> = abbrev.split('/').filter(|p| !p.is_empty()).collect();
+            if remote
+                && abbrev.starts_with('/')
+                && raw_parts.len() >= 2
+                && matches!(raw_parts[0], "home" | "Users")
+            {
+                (true, raw_parts[2..].to_vec(), "~/")
+            } else {
+                (
+                    false,
+                    raw_parts,
+                    if abbrev.starts_with('/') { "/" } else { "" },
+                )
+            }
+        };
 
     if in_home && parts.is_empty() {
         return "~".to_owned();
@@ -1495,7 +1470,10 @@ mod tests {
             .content
             .chars()
             .collect();
-        assert_eq!((sp0[0], sp0[3]), (VG_SLIM_PROG_L_EMPTY, VG_SLIM_PROG_R_EMPTY));
+        assert_eq!(
+            (sp0[0] as u32, sp0[3] as u32),
+            (VG_SLIM_PROG_L_BASE, VG_SLIM_PROG_R_BASE)
+        );
         let sp_l1: Vec<char> = slim_progress_bar_spans(1.0 / 32.0, 4, GREEN, None)[0]
             .content
             .chars()
@@ -1510,7 +1488,10 @@ mod tests {
             .content
             .chars()
             .collect();
-        assert_eq!((sp1[0], sp1[3]), (VG_SLIM_PROG_L_FULL, VG_SLIM_PROG_R_FULL));
+        assert_eq!(
+            (sp1[0] as u32, sp1[3] as u32),
+            (VG_SLIM_PROG_L_BASE + 8, VG_SLIM_PROG_R_BASE + 8)
+        );
 
         let mut close_idle = Vec::new();
         push_card_close_glyph(&mut close_idle, false);
@@ -1520,6 +1501,9 @@ mod tests {
 
     #[test]
     fn glyph_protocol_vg_ui_glyphs() {
+        use crate::vg_atlas::{
+            VG_LAST_REGISTERED_CP, VG_RETIRED_CPS, vg_ui_glyph_registrations,
+        };
         for cp in 0x100000u32..=VG_LAST_REGISTERED_CP {
             let ch = char::from_u32(cp).unwrap();
             assert!(is_glyph_protocol_cp(ch), "U+{cp:X} must be in GP block");
@@ -1549,7 +1533,7 @@ mod tests {
             assert_eq!(parts[1], "fmt=vg");
             assert_eq!(parts[2], "reply=0");
             let expected_ch = char::from_u32(expected_cp).unwrap();
-            let (want_vb, want_fit) = if crate::icons::is_static_rex_prog_cp(expected_ch) {
+            let (want_vb, want_fit) = if crate::icons::is_rex_capsule_cp(expected_cp) {
                 ("vb=0,0,1428,1450", "fit=contain")
             } else if is_vg_wide_icon(expected_ch) {
                 ("vb=0,0,100,145", "fit=contain")

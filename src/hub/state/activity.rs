@@ -17,7 +17,7 @@ impl HubController {
         self.clear_hover();
     }
 
-    pub(super) fn exit_activity(&mut self) -> bool {
+    fn clear_activity_input(&mut self) -> bool {
         let cleared = if let Mode::Activity(a) = &mut self.mode
             && !a.input.value().is_empty()
         {
@@ -29,13 +29,19 @@ impl HubController {
         if cleared {
             self.clear_hover();
             self.refresh_activity_items(true);
+        }
+        cleared
+    }
+
+    pub(super) fn exit_activity(&mut self) -> bool {
+        if self.clear_activity_input() {
             return true;
         }
         self.run_action(HubAction::Back, "");
         false
     }
 
-    pub(crate) fn refresh_activity_items(&mut self, reset_sel: bool) {
+    pub(super) fn refresh_activity_items(&mut self, reset_sel: bool) {
         let (query, prev_key) = match &self.mode {
             Mode::Activity(a) => (
                 a.input.value().to_owned(),
@@ -208,20 +214,7 @@ impl HubController {
                 return true;
             }
             if hit.palette_clear {
-                let cleared = if let Mode::Activity(a) = &mut self.mode
-                    && !a.input.value().is_empty()
-                {
-                    a.input = Input::default();
-                    true
-                } else {
-                    false
-                };
-                if cleared {
-                    self.clear_hover();
-                    self.refresh_activity_items(true);
-                    return true;
-                }
-                return false;
+                return self.clear_activity_input();
             }
             if !hit.button.is_empty() {
                 return match hit.button {

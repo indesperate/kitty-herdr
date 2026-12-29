@@ -7,16 +7,16 @@ from typing import TYPE_CHECKING, Any
 from .common import (
     RECOVERABLE_ERRORS,
     SessionKey,
-    SessionSnapshot,
     addr_machine,
     log_kitty_error,
     parse_session_spec,
 )
-from .rpc import HerdrClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from .common import SessionSnapshot
+    from .rpc import HerdrClient
     from .windows import WindowRegistry
 
 _DROPPED_SESSION_TTL_SECONDS = 60.0
@@ -49,7 +49,7 @@ class RecoveryManager:
         self._resync_pending = False
 
     def _sync_pending_recovery(self) -> None:
-        pending = self.has_pending_recovery()
+        pending = self._has_pending_recovery()
         if pending != self._last_pending_recovery:
             self._last_pending_recovery = pending
             if self._on_pending_recovery_changed is not None:
@@ -115,10 +115,8 @@ class RecoveryManager:
     ) -> None:
         self._save_snapshot(tm, key, touch=True, sync=True, updated_ms=updated_ms)
 
-    def save_snapshot_notify(
-        self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
-    ) -> None:
-        self._save_snapshot(tm, key, touch=True, sync=False, updated_ms=updated_ms)
+    def save_snapshot_notify(self, tm: Any, key: SessionKey) -> None:
+        self._save_snapshot(tm, key, touch=True, sync=False)
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
@@ -128,7 +126,7 @@ class RecoveryManager:
         self.invalidate_saved_layout(key)
         self._client.drop_snapshot_notify(key)
 
-    def has_pending_recovery(self) -> bool:
+    def _has_pending_recovery(self) -> bool:
         now = time.monotonic()
         recent = list(self._recently_dropped_sessions.items())
         if any(now - ts <= _DROPPED_SESSION_TTL_SECONDS for _, ts in recent):

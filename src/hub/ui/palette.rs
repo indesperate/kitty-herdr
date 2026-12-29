@@ -1,4 +1,4 @@
-use super::overlays::render_text_input_field;
+use super::{card::CardSlice, overlays::render_text_input_field};
 use crate::hub::model::CLOSE_SLOT;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect};
@@ -77,32 +77,62 @@ pub(super) fn render_compact_input_bar(
     (cx < x + w && mid_y < buf.area.bottom()).then_some((cx, mid_y))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LineSpan {
-    pub row_start: usize,
-    pub row_end: usize,
-    pub is_header: bool,
+#[derive(Clone, Copy)]
+struct LineSpan {
+    row_start: usize,
+    row_end: usize,
+    is_header: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PaletteStripViewport {
-    pub spans: Vec<LineSpan>,
-    pub total_rows: usize,
-    pub scroll: usize,
-    pub max_scroll: usize,
-    pub has_above: bool,
-    pub has_below: bool,
-    pub page_step: usize,
+    spans: Vec<LineSpan>,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+    pub(super) has_above: bool,
+    pub(super) has_below: bool,
+    pub(super) page_step: usize,
 }
 
-/// Lay out a variable-height grouped list (1-row section headers + 3-row rounded Hub cards) as a
-/// continuous virtual row strip.
+impl PaletteStripViewport {
+    pub(super) fn visible_slices<'a, L>(
+        &'a self,
+        lines: &'a [L],
+        list_area: Rect,
+        card_h: usize,
+    ) -> impl Iterator<Item = (&'a L, CardSlice)> + 'a {
+        let v_start = self.scroll;
+        let v_end = self.scroll + list_area.height as usize;
+        lines
+            .iter()
+            .zip(self.spans.iter())
+            .filter_map(move |(line, span)| {
+                if span.row_end <= v_start || span.row_start >= v_end {
+                    return None;
+                }
+                let vis_top = span.row_start.max(v_start);
+                let vis_bot = span.row_end.min(v_end);
+                Some((
+                    line,
+                    CardSlice {
+                        x_outer: list_area.x,
+                        width_outer: list_area.width,
+                        card_h,
+                        sub_start: vis_top - span.row_start,
+                        sub_end: vis_bot - span.row_start,
+                        screen_y: list_area.y + (vis_top - v_start) as u16,
+                    },
+                ))
+            })
+    }
+}
+
+/// Lay out a variable-height grouped list (1-row section headers + `card_h`-row rounded Hub cards)
+/// as a continuous virtual row strip.
 ///
 /// Cards and headers slice cleanly at the top and bottom edges of the viewport so overflowing
 /// lists fill every row with zero trailing blank space and scroll smoothly 1 row per step, while
 /// keyboard navigation keeps the selected card (and its preceding header when scrolling up) fully
 /// visible.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn layout_palette_strip<L>(
     lines: &[L],
     list_h: usize,
@@ -110,18 +140,18 @@ pub(super) fn layout_palette_strip<L>(
     cur_scroll: usize,
     reveal_selection: bool,
     sel_line_idx: Option<usize>,
-    line_height: impl Fn(&L) -> usize,
     is_header: impl Fn(&L) -> bool,
 ) -> PaletteStripViewport {
     let page_step = (list_h / card_h.max(1)).max(1);
     let mut spans = Vec::with_capacity(lines.len());
     let mut total_rows = 0usize;
     for line in lines {
-        let lh = line_height(line);
+        let header = is_header(line);
+        let lh = if header { 1 } else { card_h };
         spans.push(LineSpan {
             row_start: total_rows,
             row_end: total_rows + lh,
-            is_header: is_header(line),
+            is_header: header,
         });
         total_rows += lh;
     }
@@ -129,7 +159,6 @@ pub(super) fn layout_palette_strip<L>(
     if lines.is_empty() || list_h == 0 {
         return PaletteStripViewport {
             spans,
-            total_rows,
             scroll: 0,
             max_scroll: 0,
             has_above: false,
@@ -162,7 +191,6 @@ pub(super) fn layout_palette_strip<L>(
 
     PaletteStripViewport {
         spans,
-        total_rows,
         scroll,
         max_scroll,
         has_above: scroll > 0,
@@ -181,13 +209,6 @@ mod tests {
         Card,
     }
 
-    fn h(r: &Row) -> usize {
-        match r {
-            Row::Hdr => 1,
-            Row::Card => 3,
-        }
-    }
-
     fn is_hdr(r: &Row) -> bool {
         matches!(r, Row::Hdr)
     }
@@ -199,27 +220,27 @@ mod tests {
 
         // At scroll=0, viewport covers rows 0..8 -> Header 0 (0..1), Card 1 (1..4), Card 2 (4..7),
         // and Header 3 (7..8), with zero dead empty space.
-        let vp0 = layout_palette_strip(&lines, 8, 3, 0, true, Some(1), h, is_hdr);
-        assert_eq!(vp0.total_rows, 11);
+        let vp0 = layout_palette_strip(&lines, 8, 3, 0, true, Some(1), is_hdr);
+        assert_eq!(vp0.spans.last().map(|s| s.row_end), Some(11));
         assert_eq!(vp0.max_scroll, 3);
         assert_eq!(vp0.scroll, 0);
         assert!(!vp0.has_above);
         assert!(vp0.has_below);
 
         // Wheel scroll by 1 row (`reveal_selection = false`) advances smoothly by 1 row.
-        let vp1 = layout_palette_strip(&lines, 8, 3, 1, false, Some(1), h, is_hdr);
+        let vp1 = layout_palette_strip(&lines, 8, 3, 1, false, Some(1), is_hdr);
         assert_eq!(vp1.scroll, 1);
         assert!(vp1.has_above);
         assert!(vp1.has_below);
 
         // Selecting bottom card (idx 4, rows 8..11) scrolls to row 3 (`11 - 8`), revealing rows 3..11.
-        let vp_bot = layout_palette_strip(&lines, 8, 3, 0, true, Some(4), h, is_hdr);
+        let vp_bot = layout_palette_strip(&lines, 8, 3, 0, true, Some(4), is_hdr);
         assert_eq!(vp_bot.scroll, 3);
         assert!(vp_bot.has_above);
         assert!(!vp_bot.has_below);
 
         // Selecting card 1 (rows 1..4) from scroll=3 pulls scroll back to 0 to include Header 0 (0..1).
-        let vp_top = layout_palette_strip(&lines, 8, 3, 3, true, Some(1), h, is_hdr);
+        let vp_top = layout_palette_strip(&lines, 8, 3, 3, true, Some(1), is_hdr);
         assert_eq!(vp_top.scroll, 0);
     }
 }

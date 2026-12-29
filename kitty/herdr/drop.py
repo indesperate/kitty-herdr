@@ -8,11 +8,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from .transfer_float import (
-    DONE_CLOSE_DELAY,
-    ERROR_CLOSE_DELAY,
-    TransferFloatManager,
-)
+from .transfer_float import DONE_CLOSE_DELAY, ERROR_CLOSE_DELAY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -20,6 +16,7 @@ if TYPE_CHECKING:
     from .common import SessionKey
     from .hub import HubWindowManager
     from .rpc import HerdrClient
+    from .transfer_float import TransferFloatManager
     from .windows import WindowRegistry
 
 _SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9/._+=:@%~,-]+$")
@@ -170,21 +167,15 @@ class RemoteDropController:
         hub: HubWindowManager,
         client: HerdrClient,
         *,
-        transfers: TransferFloatManager | None = None,
+        transfers: TransferFloatManager,
         is_shutting_down: Callable[[], bool] = lambda: False,
     ) -> None:
         self._windows = windows
         self._hub = hub
         self._client = client
         self._is_shutting_down = is_shutting_down
-        self._transfers = transfers or TransferFloatManager(
-            windows, hub, client, is_shutting_down=is_shutting_down
-        )
+        self._transfers = transfers
         self._orig_paste_from_clipboard: Callable[[], Any] | None = None
-
-    @property
-    def transfers(self) -> TransferFloatManager:
-        return self._transfers
 
     def install_clipboard_hook(self) -> None:
         if self._orig_paste_from_clipboard is not None:
@@ -240,12 +231,9 @@ class RemoteDropController:
             return
         orig_on_drop(drop)
 
-    def _paste_from_clipboard(self) -> None:
-        orig = self._orig_paste_from_clipboard
+    def _try_paste_from_clipboard(self) -> bool:
         if self._is_shutting_down():
-            if orig is not None:
-                orig()
-            return
+            return False
         boss = self._windows.boss
         win = getattr(boss, "window_for_dispatch", None) or getattr(
             boss, "active_window", None
@@ -256,32 +244,29 @@ class RemoteDropController:
             or self._hub.is_float_window(win)
             or bool(getattr(getattr(win, "screen", None), "paste_events", False))
         ):
-            if orig is not None:
-                orig()
-            return
+            return False
 
         key, hc_id = self._windows.ensure_bound(win)
         clipboard = getattr(boss, "clipboard", None)
         get_mimes = getattr(clipboard, "get_available_mime_types_for_paste", None)
         get_data = getattr(clipboard, "get_mime_data", None)
         if not callable(get_mimes) or not callable(get_data):
-            if orig is not None:
-                orig()
-            return
+            return False
 
         try:
             mimes = tuple(get_mimes() or ())
         except Exception:  # noqa: BLE001 — fall back to Kitty default paste
-            if orig is not None:
-                orig()
-            return
+            return False
 
         mime_map = {str(m).strip().lower(): str(m) for m in mimes if m}
-        if self._try_consume_mime_transfer(win, key, hc_id, mime_map, get_data):
-            return
+        return self._try_consume_mime_transfer(win, key, hc_id, mime_map, get_data)
 
-        if orig is not None:
-            orig()
+    def _paste_from_clipboard(self) -> None:
+        if (
+            not self._try_paste_from_clipboard()
+            and self._orig_paste_from_clipboard is not None
+        ):
+            self._orig_paste_from_clipboard()
 
     def _register_atexit_unlink(self, paths: list[str]) -> None:
         atexit_mgr = getattr(self._windows.boss, "atexit", None)
@@ -427,15 +412,9 @@ class RemoteDropController:
                 return
 
             if pasted_paths:
-                done_msg = (
-                    pasted_paths[0]
-                    if len(pasted_paths) == 1
-                    else f"{len(pasted_paths)} items pasted"
-                )
                 self._transfers.settle(
                     state,
                     phase="done",
-                    message=done_msg,
                     delay=DONE_CLOSE_DELAY,
                     open_if_hidden=False,
                 )

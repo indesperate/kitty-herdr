@@ -49,19 +49,14 @@ impl ToastController {
     }
 
     fn remaining_frac(&self, now: Instant) -> Option<f64> {
+        let rem = self
+            .paused_remaining
+            .or_else(|| self.deadline.map(|dl| dl.saturating_duration_since(now)))?;
         let total = self.total_duration.as_secs_f64();
-        if let Some(rem) = self.paused_remaining {
-            if total <= 0.0 {
-                return Some(0.0);
-            }
-            return Some((rem.as_secs_f64() / total).clamp(0.0, 1.0));
-        }
-        let dl = self.deadline?;
         if total <= 0.0 {
             return Some(0.0);
         }
-        let rem = dl.saturating_duration_since(now).as_secs_f64();
-        Some((rem / total).clamp(0.0, 1.0))
+        Some((rem.as_secs_f64() / total).clamp(0.0, 1.0))
     }
 
     fn is_animating(&self, now: Instant) -> bool {
@@ -236,8 +231,8 @@ fn build_header_spans(
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     // Right side: status glyph (+ optional `+N` overflow badge) + flush-right `×`.
     let mut right = Vec::new();
-    let status_seg = format!("{icon}{}", T::icon_gap(icon));
     if total_w >= 16 {
+        let status_seg = format!("{icon}{}", T::icon_gap(icon));
         right.push(T::span_styled(status_seg, Some(icon_col), None, true));
     }
     if state.extra_count > 0 && total_w >= 26 {
@@ -464,7 +459,7 @@ fn next_anim_deadline(deadline: Instant, wake: Instant) -> Instant {
     }
 }
 
-pub fn run() -> io::Result<()> {
+pub(crate) fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
     let mut ctrl = ToastController::new();
     let mut next_anim: Option<Instant> = None;
@@ -574,7 +569,7 @@ mod tests {
         );
         assert!(r0.contains("claude · vps:dev"), "row0 missing `app · session`: {r0:?}");
         let sonar_pos = r0
-            .find(T::sonar_char("blocked", 6))
+            .find(T::sonar_glyph("blocked", 6).trim())
             .expect("row0 missing right-side sonar");
         let app_pos = r0.find("claude").expect("row0 missing app");
         let plus_pos = r0.find("+2").expect("row0 missing +2 badge");
@@ -607,25 +602,18 @@ mod tests {
         assert_eq!(buf[(3, 1)].bg, Color::Reset);
 
         // Row 2: full-width slim inset capsule bar (50% filled) on Color::Reset.
-        assert!(
-            r2.starts_with(T::VG_SLIM_PROG_L_FULL) && r2.ends_with(T::VG_SLIM_PROG_R_EMPTY),
-            "row2 slim capsule bar: {r2:?}"
-        );
+        let expected_bar: String =
+            T::slim_progress_bar_spans(0.5, area.width as usize, T::YELLOW, None)
+                .into_iter()
+                .map(|s| s.content.into_owned())
+                .collect();
+        assert_eq!(r2, expected_bar, "row2 slim capsule bar");
         assert_eq!(buf[(0, 2)].fg, T::YELLOW);
         assert_eq!(buf[(0, 2)].bg, Color::Reset);
-        assert_eq!(
+        assert_ne!(
             buf[(1, 2)].symbol(),
-            char::from_u32(T::VG_SLIM_PROG_MID_BASE + 8)
-                .unwrap()
-                .to_string(),
-            "left half of 50% slim bar should be full"
-        );
-        assert_eq!(
             buf[(area.width - 2, 2)].symbol(),
-            char::from_u32(T::VG_SLIM_PROG_MID_BASE)
-                .unwrap()
-                .to_string(),
-            "right half of 50% slim bar should be empty track"
+            "50% slim bar should fill left half and leave right half empty"
         );
 
         // Hover highlights slim bar in CYAN; close-hover highlights both × and slim bar in RED.

@@ -1,11 +1,10 @@
 use super::{
     BarHover, HitKind,
-    stack::{IconStackCache, MAX_STACK_ICONS, StackKey, icon_str_cp},
+    stack::{IconStackCache, MAX_STACK_ICONS, StackGlyphs, StackKey, icon_str_cp},
 };
 use crate::protocol::BarTab;
 use crate::theme as T;
 use ratatui::{style::Color, text::Span};
-use std::borrow::Cow;
 
 fn resolve_pane_icon(app: &str, title: &str) -> (&'static str, Color) {
     let raw_app = crate::protocol::collapse_ws(app);
@@ -16,42 +15,14 @@ fn resolve_pane_icon(app: &str, title: &str) -> (&'static str, Color) {
     T::program_icon_match_title(&raw_title).unwrap_or((T::ICON_PROG_TERM, T::OV1))
 }
 
-fn resolve_tab_icon_parts(
-    tab: &BarTab,
-    raw_app: &str,
-    raw_title: &str,
-    raw_osc_title: &str,
-) -> ((&'static str, Color), bool) {
-    // Always trust authoritative `app` when supplied by OSC 7501 or `herdr-core` `pane_meta` so
-    // stale Kitty OSC 2 titles left behind by TUIs like `gitui` never stick after returning to
-    // shells (`bash`, `zsh`, `nu`, etc.) that do not overwrite OSC 2 on prompt return.
-    if !raw_app.is_empty() {
-        return (T::program_icon(raw_app), false);
-    }
-    let title_prog = (!tab.pinned_title
-        && raw_osc_title.is_empty()
-        && !T::is_shell_program(raw_title))
-    .then(|| T::program_icon_match_title(raw_title))
-    .flatten();
-
-    let prog_icon = title_prog
-        .or_else(|| T::program_icon_match_title(raw_title))
-        .unwrap_or((T::ICON_PROG_TERM, T::OV1));
-
-    (prog_icon, title_prog.is_some())
-}
-
 /// Whether an inactive tab displays the Rex Signature Blue corner dot on its front capsule.
-pub(super) fn tab_has_unseen_dot(tab: &BarTab) -> bool {
+fn tab_has_unseen_dot(tab: &BarTab) -> bool {
     !tab.active && (tab.needs_attention || tab.status == "done")
 }
 
 /// Resolve the solo 1-pane Rex capsule key for a tab's active program icon.
 pub(super) fn resolve_tab_solo_icon_key(tab: &BarTab) -> Option<StackKey> {
-    let raw_title = crate::protocol::collapse_ws(&tab.title);
-    let raw_app = crate::protocol::collapse_ws(&tab.app);
-    let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
-    let ((icon, _), _) = resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
+    let (icon, _) = resolve_pane_icon(&tab.app, &tab.title);
     StackKey::from_cps(&[icon_str_cp(icon)], tab_has_unseen_dot(tab))
 }
 
@@ -81,8 +52,22 @@ fn resolve_tab_icon_and_title(
     let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
     let raw_cwd = crate::protocol::collapse_ws(&tab.cwd);
 
-    let (prog_icon, has_title_prog) =
-        resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
+    // Always trust authoritative `app` when supplied by OSC 7501 or `herdr-core` `pane_meta` so
+    // stale Kitty OSC 2 titles left behind by TUIs like `gitui` never stick after returning to
+    // shells (`bash`, `zsh`, `nu`, etc.) that do not overwrite OSC 2 on prompt return.
+    let (prog_icon, has_title_prog) = if !raw_app.is_empty() {
+        (T::program_icon(&raw_app), false)
+    } else {
+        let matched = T::program_icon_match_title(&raw_title);
+        let has_title_prog = matched.is_some()
+            && !tab.pinned_title
+            && raw_osc_title.is_empty()
+            && !T::is_shell_program(&raw_title);
+        (
+            matched.unwrap_or((T::ICON_PROG_TERM, T::OV1)),
+            has_title_prog,
+        )
+    };
 
     let title = if tab.pinned_title && !raw_title.is_empty() {
         raw_title
@@ -118,7 +103,7 @@ fn resolve_tab_icon_and_title(
 /// the strip. Fitting pads/truncates to the exact Chrome-style fixed tab width
 /// with right-pinned split-layout map and close button.
 pub(super) struct TabPill {
-    pub id: i64,
+    pub(super) id: i64,
     elevated: bool,
     index: String,
     digit_fg: Color,
@@ -129,23 +114,23 @@ pub(super) struct TabPill {
     program: Span<'static>,
     status: Option<Span<'static>>,
     title: Span<'static>,
-    badges: Vec<Span<'static>>,
+    badge: Option<Span<'static>>,
     close: Span<'static>,
 }
 
 /// Shared per-frame rendering context passed into [`TabPill::new`].
 #[derive(Clone, Copy)]
 pub(super) struct TabRenderCtx<'a> {
-    pub max_title_w: usize,
-    pub is_remote: bool,
-    pub hover: BarHover,
-    pub dragging_id: Option<i64>,
-    pub frame: usize,
-    pub icon_stacks: &'a IconStackCache,
+    pub(super) max_title_w: usize,
+    pub(super) is_remote: bool,
+    pub(super) hover: BarHover,
+    pub(super) dragging_id: Option<i64>,
+    pub(super) frame: usize,
+    pub(super) icon_stacks: &'a IconStackCache,
 }
 
 impl TabPill {
-    pub fn new(tab: &BarTab, index: usize, ctx: TabRenderCtx<'_>) -> Self {
+    pub(super) fn new(tab: &BarTab, index: usize, ctx: TabRenderCtx<'_>) -> Self {
         let TabRenderCtx {
             max_title_w,
             is_remote,
@@ -204,6 +189,9 @@ impl TabPill {
 
         let ((icon, icon_fg), title) =
             resolve_tab_icon_and_title(tab, index, is_remote, max_title_w);
+        let stack_span = |glyphs: StackGlyphs| {
+            T::span_full(glyphs.to_padded_string(), Some(T::OV0), body_bg, false, ul)
+        };
         let unseen = tab_has_unseen_dot(tab);
         let program = StackKey::from_cps(&[icon_str_cp(icon)], unseen)
             .and_then(|key| icon_stacks.get(key))
@@ -217,29 +205,13 @@ impl TabPill {
                         ul,
                     )
                 },
-                |glyphs| {
-                    T::span_full(
-                        glyphs.to_padded_string(),
-                        Some(T::OV0),
-                        body_bg,
-                        false,
-                        ul,
-                    )
-                },
+                stack_span,
             );
         // Composite 4-cell (2-pane) or 5-cell (3-pane) Rex capsule stack uses true alpha=0
         // `clip=N,evenodd` cutouts so it renders cleanly on both transparent and tinted tabs.
         let program_stack = resolve_tab_icon_stack_key(tab)
             .and_then(|key| icon_stacks.get(key))
-            .map(|glyphs| {
-                T::span_full(
-                    glyphs.to_padded_string(),
-                    Some(T::OV0),
-                    body_bg,
-                    false,
-                    ul,
-                )
-            });
+            .map(stack_span);
         let title = T::span_full(title, Some(title_fg), body_bg, title_bold, ul);
         // Done uses the green cap and digit, never a glyph that shifts the tabs.
         let status = T::is_pulsing_state(&tab.status).then(|| {
@@ -252,12 +224,9 @@ impl TabPill {
             T::span_full(text, Some(color), body_bg, title_bold, ul)
         });
 
-        let mut badges = Vec::new();
-        if tab.is_zoomed() {
-            badges.push((
-                Cow::Borrowed(T::ICON_ZOOM),
-                if tab.active { T::CYAN } else { T::OV1 },
-            ));
+        let badge = if tab.is_zoomed() {
+            let fg = if tab.active { T::CYAN } else { T::OV1 };
+            Some(T::span_full(T::ICON_ZOOM, Some(fg), body_bg, false, ul))
         } else if let Some(split_map) = tab.split_map() {
             let split_col = if tab.active {
                 accent
@@ -266,13 +235,16 @@ impl TabPill {
             } else {
                 T::OV1
             };
-            badges.push((Cow::Owned(T::split_map_glyph(split_map)), split_col));
-        }
-
-        let badges = badges
-            .into_iter()
-            .map(|(icon, fg)| T::span_full(icon, Some(fg), body_bg, false, ul))
-            .collect();
+            Some(T::span_full(
+                T::split_map_glyph(split_map),
+                Some(split_col),
+                body_bg,
+                false,
+                ul,
+            ))
+        } else {
+            None
+        };
 
         let close_fg = if close_hovered {
             T::RED
@@ -302,12 +274,12 @@ impl TabPill {
             program,
             status,
             title,
-            badges,
+            badge,
             close,
         }
     }
 
-    pub fn is_elevated(&self) -> bool {
+    pub(super) fn is_elevated(&self) -> bool {
         self.elevated
     }
 
@@ -315,7 +287,7 @@ impl TabPill {
         self.index.len() + 2 // left cap, digit(s), space
     }
 
-    pub fn fit(
+    pub(super) fn fit(
         mut self,
         width: usize,
         closable: bool,
@@ -392,7 +364,7 @@ impl TabPill {
         } else {
             None
         };
-        self.badges.retain(|s| reserve(separated_width(s)));
+        let badge = self.badge.filter(|s| reserve(separated_width(s)));
         if T::display_width(&self.title.content) > remaining {
             self.title.content = T::truncate(&self.title.content, remaining).into();
         }
@@ -411,7 +383,7 @@ impl TabPill {
         if pad > 0 {
             spans.push(pad_span(pad));
         }
-        for badge in self.badges {
+        if let Some(badge) = badge {
             spans.push(pad_span(1));
             spans.push(badge);
         }

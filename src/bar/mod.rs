@@ -184,16 +184,11 @@ impl BarController {
     }
 
     fn expire_move(&mut self, now: Instant) {
-        if self
-            .pending_move
-            .as_ref()
-            .is_some_and(|p| now >= p.deadline)
+        if let Some(pending) = self.pending_move.take_if(|p| now >= p.deadline)
+            && apply_order(&mut self.state.tabs, &pending.boss_order)
         {
-            let pending = self.pending_move.take().unwrap();
-            if apply_order(&mut self.state.tabs, &pending.boss_order) {
-                self.hits.clear();
-                self.dirty = true;
-            }
+            self.hits.clear();
+            self.dirty = true;
         }
     }
 
@@ -256,7 +251,7 @@ impl BarController {
             return;
         };
         if !drag.active {
-            if x.abs_diff(drag.start_x) < 1 {
+            if x == drag.start_x {
                 return;
             }
             drag.active = true;
@@ -376,7 +371,7 @@ impl BarController {
     }
 }
 
-pub fn run() -> io::Result<()> {
+pub(crate) fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
     host.set_default_bg(crate::theme::BASE)?;
     let mut ctrl = BarController::new();

@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 from .common import (
     RECOVERABLE_ERRORS,
-    SessionSnapshot,
     cancel_kitty_timer,
     encode_hub_hidden_dcs,
     encode_hub_preview_dcs,
@@ -22,6 +21,7 @@ from .common import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from .common import SessionSnapshot
     from .hub import HubWindowManager
     from .rpc import HerdrClient
     from .sessions import SessionManager
@@ -87,31 +87,10 @@ def _trim_screen_lines(raw: str) -> list[str]:
     return screen_lines
 
 
-def capture_window_preview(
-    win: Any, *, max_lines: int = _PREVIEW_MAX_LINES
-) -> list[str]:
-    if win is None or max_lines <= 0:
-        return []
-    try:
-        raw = str(win.as_text(as_ansi=True, add_history=False) or "")
-    except (AttributeError, RuntimeError, TypeError):
-        return []
-    screen_lines = _trim_screen_lines(raw)
-    if len(screen_lines) >= max_lines:
-        return [line[:_PREVIEW_LINE_MAX_CHARS] for line in screen_lines[-max_lines:]]
-    hist_lines = _capture_history_tail(win, max_lines - len(screen_lines))
-    lines = hist_lines + screen_lines
-    if not screen_lines:
-        while lines and _is_blank_ansi_line(lines[-1]):
-            lines.pop()
-    return [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
-
-
 _PreviewCacheEntry = tuple[
     int,
     str,
     tuple[bool, int, int, str],
-    list[str],
     list[str],
 ]
 
@@ -230,8 +209,12 @@ class HubBridge:
                 line[:_PREVIEW_LINE_MAX_CHARS]
                 for line in screen_lines[-_PREVIEW_MAX_LINES:]
             ]
-            hist_tail = prev[3] if (prev is not None and prev[0] == target_wid and prev[2] == hist_sig) else []
-            self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_tail, lines)
+            hist_tail = (
+                prev[3]
+                if (prev is not None and prev[0] == target_wid and prev[2] == hist_sig)
+                else []
+            )
+            self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_tail)
             return lines
 
         need = _PREVIEW_MAX_LINES - len(screen_lines)
@@ -247,14 +230,14 @@ class HubBridge:
             hist_lines = hist_full[-take:] if take > 0 else []
         else:
             hist_full = _capture_history_tail(win, _PREVIEW_MAX_LINES)
-            hist_lines = hist_full[-need:] if need > 0 else []
+            hist_lines = hist_full[-need:]
 
         lines = hist_lines + screen_lines
         if not screen_lines:
             while lines and _is_blank_ansi_line(lines[-1]):
                 lines.pop()
         clipped = [line[:_PREVIEW_LINE_MAX_CHARS] for line in lines]
-        self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_full, clipped)
+        self._preview_cache[hub_wid] = (target_wid, raw, hist_sig, hist_full)
         return clipped
 
     def _push_preview(self, hub_wid: int, target_wid: int, *, force: bool) -> None:
@@ -318,12 +301,12 @@ class HubBridge:
         else:
             self.push_hub_snapshot(shown=True, view=view, target_wid=hub_wid)
 
-    def notify_hub_shown(self, hub_win: Any, *, needs_shown: bool, view: str) -> None:
+    def _notify_hub_shown(self, hub_win: Any, *, needs_shown: bool, view: str) -> None:
         hub_wid = int(hub_win.id)
         is_ready = hub_wid in self._ready_hub_wids
         cached = self._hub_last_snapshot
         if not is_ready or not needs_shown:
-            # Still booting (on_hub_ready sends shown=True) or already visible on this view.
+            # Still booting (_on_hub_ready sends shown=True) or already visible on this view.
             self.push_hub_snapshot()
             return
         self._send_shown(hub_wid, cached, view)
@@ -339,13 +322,10 @@ class HubBridge:
         if (tm := self._windows.window_tm(hub_win)) is not None:
             self._on_bar_dirty(tm)
 
-    def focus_last_session_or_hide_hub(
-        self, *, hub_window_id: int | None = None
-    ) -> None:
-        if hub_window_id is not None:
-            win = self._windows.boss.window_id_map.get(hub_window_id)
-            if win is not None and self._hub.hide_in_os_window(int(win.os_window_id)):
-                return
+    def _focus_last_session_or_hide_hub(self, hub_wid: int) -> None:
+        win = self._windows.boss.window_id_map.get(hub_wid)
+        if win is not None and self._hub.hide_in_os_window(int(win.os_window_id)):
+            return
         if self._hub.hide_all_floats():
             return
         if (os_wid := self._windows.find_last_session_os_window_id()) is not None:
@@ -354,7 +334,6 @@ class HubBridge:
     def toggle_hub(
         self,
         *,
-        toggle: bool = False,
         view: str | None = None,
         source_window_id: int | None = None,
     ) -> None:
@@ -377,8 +356,7 @@ class HubBridge:
             else self._hub.view_for_os_window(os_wid)
         )
         if (
-            toggle
-            and self._hub.is_hub_focused_in_tm(target_tm)
+            self._hub.is_hub_focused_in_tm(target_tm)
             and (view is None or self._hub.view_for_os_window(os_wid) == target_view)
         ):
             self._hub.hide_in_os_window(os_wid)
@@ -391,25 +369,19 @@ class HubBridge:
         finally:
             self._showing_hub_depth -= 1
         if win is not None:
-            self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
+            self._notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
             self._on_bar_dirty(target_tm)
 
-    def handle_hub_action(self, payload: dict[str, Any]) -> None:
+    def _handle_sync_hub_action(self, hub_wid: int, payload: dict[str, Any]) -> None:
         action = payload.get("action")
-        raw_hub_wid = payload.get("hub_window_id")
-        hub_wid = int(raw_hub_wid) if raw_hub_wid is not None else None
         if action == "back":
-            self.focus_last_session_or_hide_hub(hub_window_id=hub_wid)
+            self._focus_last_session_or_hide_hub(hub_wid)
             return
         if action == "focus" and payload.get("window_id") is not None:
             self._sessions.focus_window(int(payload["window_id"]))
             return
         if action == "peek" and payload.get("hc_id"):
-            hub_win = (
-                self._windows.boss.window_id_map.get(hub_wid)
-                if hub_wid is not None
-                else None
-            )
+            hub_win = self._windows.boss.window_id_map.get(hub_wid)
             target_tm = (
                 (self._windows.window_tm(hub_win) if hub_win is not None else None)
                 or self._windows.find_last_session_tm()
@@ -420,7 +392,7 @@ class HubBridge:
             return
         raise ValueError(f"Unsupported hub-action: {action!r}")
 
-    def collect_kitty_windows(
+    def _collect_kitty_windows(
         self,
     ) -> tuple[set[str], dict[str, dict[str, Any]], dict[str, SessionSnapshot]]:
         windows = self._windows
@@ -452,7 +424,7 @@ class HubBridge:
                     open_snaps[os_sess] = windows.snapshot_tab_manager(tm)
         return open_sessions, win_by_hc_id, open_snaps
 
-    def broadcast_snapshot(
+    def _broadcast_snapshot(
         self,
         snapshot_json: str,
         *,
@@ -487,14 +459,14 @@ class HubBridge:
         if self._is_shutting_down():
             return
         self._last_hub_push_at = time.monotonic()
-        self.broadcast_snapshot(
+        self._broadcast_snapshot(
             snapshot_json,
             shown=shown,
             view=view,
             target_wid=target_wid,
         )
 
-    def on_hub_ready(self, hub_win: Any) -> None:
+    def _on_hub_ready(self, hub_win: Any) -> None:
         hub_wid = int(hub_win.id)
         view = self._hub.view_for_os_window(int(hub_win.os_window_id))
         self._ready_hub_wids.add(hub_wid)
@@ -664,7 +636,7 @@ class HubBridge:
     def handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         if action == "ready":
-            self.on_hub_ready(hub_win)
+            self._on_hub_ready(hub_win)
             return
         hub_wid = int(hub_win.id)
         if action == "inspect":
@@ -678,7 +650,7 @@ class HubBridge:
         try:
             if self._start_async_hub_mutation(hub_wid, req_id, payload):
                 return
-            self.handle_hub_action({**payload, "hub_window_id": hub_wid})
+            self._handle_sync_hub_action(hub_wid, payload)
         except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
             self._fail_async_hub_action(hub_wid, req_id, action, exc)
             return
@@ -721,7 +693,7 @@ class HubBridge:
             return
         self._trailing_kitty_sync = False
         try:
-            open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
+            open_sessions, win_by_hc_id, open_snaps = self._collect_kitty_windows()
             sorted_sessions = sorted(open_sessions)
             hub_visible = self._hub.is_any_hub_visible()
             has_bars = self._has_live_bars()

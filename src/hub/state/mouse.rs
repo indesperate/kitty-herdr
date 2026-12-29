@@ -2,7 +2,6 @@ use super::HubController;
 use crate::hub::model::{FocusCol, HitMap, Mode, PrimaryOscIndex};
 use crate::hub::search::default_session_pane;
 use crate::hub::tiles::Tile;
-use crate::protocol::HubAction;
 use ratatui::layout::Position;
 
 impl HubController {
@@ -105,7 +104,7 @@ impl HubController {
         false
     }
 
-    pub fn handle_mouse_wheel(&mut self, cx: u16, cy: u16, up: bool) -> bool {
+    pub(in crate::hub) fn handle_mouse_wheel(&mut self, cx: u16, cy: u16, up: bool) -> bool {
         if self.hiding || !self.has_snapshot {
             return false;
         }
@@ -184,7 +183,7 @@ impl HubController {
         true
     }
 
-    pub fn handle_mouse_move(&mut self, cx: u16, cy: u16) -> bool {
+    pub(in crate::hub) fn handle_mouse_move(&mut self, cx: u16, cy: u16) -> bool {
         if self.hiding || !self.has_snapshot {
             return false;
         }
@@ -228,7 +227,7 @@ impl HubController {
         hover_changed || sel_changed || peek_changed
     }
 
-    pub fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
+    pub(in crate::hub) fn handle_click(&mut self, cx: u16, cy: u16, right: bool) -> bool {
         if self.hiding || !self.has_snapshot {
             return false;
         }
@@ -267,9 +266,7 @@ impl HubController {
             }
             if self.hit_map.hidden_toggle.is_some_and(|r| r.contains(pos)) {
                 self.focus_col = FocusCol::Left;
-                let next = !self.snapshot.show_hidden;
-                self.run_action(HubAction::SetShowHidden { show_hidden: next }, "");
-                return true;
+                return self.toggle_show_hidden();
             }
             if !hit.button.is_empty() {
                 return self.trigger_action(hit.button);
@@ -311,11 +308,7 @@ impl HubController {
 
         match (self.hit_map.column_at(pos), right) {
             (Some(FocusCol::Left), false) if self.focus_col != FocusCol::Left => {
-                self.focus_col = FocusCol::Left;
-                self.tile_selected = false;
-                self.peek_tile_key.clear();
-                self.clear_hover();
-                true
+                self.focus_left_col()
             }
             (Some(FocusCol::Panes), false) if self.focus_col != FocusCol::Panes => {
                 let idx = if self
@@ -339,9 +332,7 @@ impl HubController {
             (Some(FocusCol::Peek), false)
                 if self.focus_col != FocusCol::Peek && self.current_row().is_some() =>
             {
-                self.focus_col = FocusCol::Peek;
-                self.clear_hover();
-                true
+                self.focus_peek_col()
             }
             _ => false,
         }

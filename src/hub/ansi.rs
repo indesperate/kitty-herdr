@@ -89,7 +89,7 @@ fn resolve_style(style: Style, default_bg: Color) -> Style {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnsiTemplateSpan {
+pub(super) struct AnsiTemplateSpan {
     content: String,
     style: Style,
 }
@@ -155,7 +155,7 @@ impl vte::Perform for AnsiTemplateBuilder {
 
 /// Parse a single ANSI-styled terminal line into width-clipped template spans
 /// before resolving default foreground/background colors.
-pub fn parse_ansi_template(raw: &str, max_width: usize) -> Vec<AnsiTemplateSpan> {
+pub(super) fn parse_ansi_template(raw: &str, max_width: usize) -> Vec<AnsiTemplateSpan> {
     if max_width == 0 || raw.is_empty() {
         return Vec::new();
     }
@@ -170,7 +170,7 @@ pub fn parse_ansi_template(raw: &str, max_width: usize) -> Vec<AnsiTemplateSpan>
 }
 
 /// Resolve a cached ANSI template against `default_bg` without re-running `vte::Parser`.
-pub fn materialize_ansi_template(
+pub(super) fn materialize_ansi_template(
     template: &[AnsiTemplateSpan],
     default_bg: Color,
 ) -> Vec<Span<'static>> {
@@ -189,7 +189,8 @@ pub fn materialize_ansi_template(
 }
 
 /// Parse a single ANSI-styled terminal line into width-clipped Ratatui spans.
-pub fn parse_ansi_line(raw: &str, max_width: usize, default_bg: Color) -> Vec<Span<'static>> {
+#[cfg(test)]
+fn parse_ansi_line(raw: &str, max_width: usize, default_bg: Color) -> Vec<Span<'static>> {
     let template = parse_ansi_template(raw, max_width);
     materialize_ansi_template(&template, default_bg)
 }

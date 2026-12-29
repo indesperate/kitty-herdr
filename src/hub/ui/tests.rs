@@ -1,8 +1,9 @@
-use super::inspector::build_inspector_header;
 use super::*;
 use crate::protocol::{
-    HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, SnapshotMessage, TabInfo,
+    HUB_VIEW_ACTIVITY, HUB_VIEW_SEARCH, HUB_VIEW_SESSIONS, SnapshotMessage, StatusSnapshot,
+    TabInfo,
 };
+use crate::vg_atlas as VG;
 use ratatui::style::{Color, Modifier};
 use std::collections::HashMap;
 
@@ -162,7 +163,7 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
             }
             assert_ne!(
                 cell.symbol(),
-                T::VG_UNSEEN_DOT.to_string(),
+                T::ICON_UNSEEN.trim(),
                 "Hub Panes tile should use corner dot on capsule, not trailing standalone dot"
             );
         }
@@ -172,7 +173,7 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         "expected badged Rex capsule with fg==bg cutout in Hub Panes:\n{text}"
     );
 
-    let dot_sym = T::VG_UNSEEN_DOT.to_string();
+    let dot_sym = T::ICON_UNSEEN.trim();
     let mut found_blue_unseen_dot = false;
     for y in layout.hit_map.peek.y..layout.hit_map.peek.bottom() {
         for x in layout.hit_map.peek.x..layout.hit_map.peek.right() {
@@ -217,7 +218,7 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         "expected badged Rex capsules on unseen activity rows:\n{act_text}"
     );
     assert!(
-        !act_text.contains(T::VG_UNSEEN_DOT),
+        !act_text.contains(T::ICON_UNSEEN.trim()),
         "activity rows should use corner dot on capsule, not trailing standalone dot:\n{act_text}"
     );
 
@@ -382,7 +383,7 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         .find(|l| l.contains("t2") && l.contains("app"))
         .unwrap_or("");
     assert!(
-        header_line.contains(T::VG_ATTACHED)
+        header_line.contains(VG::ICON_ATTACHED.trim())
             && right_text.contains("BLOCKED")
             && right_text.contains("Allow cargo test?")
             && right_text.contains("Do you want to proceed?")
@@ -390,12 +391,12 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         "expected OSC + live ANSI Peek in 3-col layout:\n{right_text}"
     );
     assert!(
-        right_text.contains(T::VG_CAP_TL)
-            && right_text.contains(T::VG_CAP_TOP)
-            && right_text.contains(T::VG_CAP_TR)
-            && right_text.contains(T::VG_CAP_BL)
-            && right_text.contains(T::VG_CAP_BOT)
-            && right_text.contains(T::VG_CAP_BR),
+        right_text.contains(VG::VG_CAP_TL)
+            && right_text.contains(VG::VG_CAP_TOP)
+            && right_text.contains(VG::VG_CAP_TR)
+            && right_text.contains(VG::VG_CAP_BL)
+            && right_text.contains(VG::VG_CAP_BOT)
+            && right_text.contains(VG::VG_CAP_BR),
         "expected Kitty Glyph Protocol SVG card caps in Peek:\n{right_text}"
     );
 
@@ -418,22 +419,22 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         .map(|x| buf_live[(x, layout.hit_map.left.bottom())].symbol())
         .collect();
     assert_eq!(
-        top_row.matches(T::VG_FRAME_TL).count(),
+        top_row.matches(VG::VG_FRAME_TL).count(),
         3,
         "expected 3 precision glass boxes:\n{top_row}"
     );
     assert_eq!(
-        top_row.matches(T::VG_FRAME_TR).count(),
+        top_row.matches(VG::VG_FRAME_TR).count(),
         3,
         "expected 3 precision glass boxes:\n{top_row}"
     );
     assert_eq!(
-        bot_box_row.matches(T::VG_FRAME_BL).count(),
+        bot_box_row.matches(VG::VG_FRAME_BL).count(),
         3,
         "expected 3 precision glass box bottoms:\n{bot_box_row}"
     );
     assert_eq!(
-        bot_box_row.matches(T::VG_FRAME_BR).count(),
+        bot_box_row.matches(VG::VG_FRAME_BR).count(),
         3,
         "expected 3 precision glass box bottoms:\n{bot_box_row}"
     );
@@ -446,7 +447,7 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
     assert_eq!(left_cell.bg, T::surface_bg("error", 0, true, true, false));
     assert_eq!(
         buf_live[(layout.hit_map.left.x + 1, layout.hit_map.left.y)].symbol(),
-        T::VG_CAP_TL.to_string()
+        VG::VG_CAP_TL.to_string()
     );
 
     // Blocked tile (`t2`) has a yellow-tinted glass background and single flush col-0 rail that pulses.
@@ -464,7 +465,7 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         };
     assert_eq!(
         buf_live[(t2_tile.rect.x, t2_tile.rect.y)].symbol(),
-        T::VG_CAP_TL.to_string()
+        VG::VG_CAP_TL.to_string()
     );
     let bar_cell = &buf_live[(t2_tile.rect.x, cy)];
     assert_eq!(bar_cell.symbol(), T::VG_GUTTER_BAR.to_string());
@@ -528,7 +529,7 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         .find(|l| l.contains("t1") && l.contains("app"))
         .unwrap_or("");
     assert!(
-        t1_hdr.contains(T::VG_ATTACHED) && right_text3.contains("git status"),
+        t1_hdr.contains(VG::ICON_ATTACHED.trim()) && right_text3.contains("git status"),
         "expected plain tile 1 to show attached `t1` header and live ANSI output:\n{right_text3}"
     );
 
@@ -542,7 +543,7 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         "narrow 3-col layout missing preview:\n{n_text}"
     );
 
-    // Detached pane (`window_id: None`) renders VG_DETACHED `t1` header and detached peek hint.
+    // Detached pane (`window_id: None`) renders ICON_DETACHED `t1` header and detached peek hint.
     ctrl.snapshot.session_panes.get_mut("dev").unwrap()[0].window_id = None;
     let mut buf4 = Buffer::empty(area);
     let l4 = render_frame_at(&mut buf4, area, &ctrl, now_ms, Instant::now());
@@ -553,8 +554,8 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         .find(|l| l.contains("t1") && l.contains("app"))
         .unwrap_or("");
     assert!(
-        det_hdr.contains(T::VG_DETACHED)
-            && !det_hdr.contains(T::VG_ATTACHED)
+        det_hdr.contains(VG::ICON_DETACHED.trim())
+            && !det_hdr.contains(VG::ICON_ATTACHED.trim())
             && right_text4.contains("detached · press p to peek"),
         "expected detached tile 1 to show detached `t1` and detached peek hint:\n{right_text4}"
     );
@@ -706,12 +707,14 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
     let tile_row: String = (tile.rect.x..tile.rect.right())
         .map(|x| buf[(x, cy)].symbol())
         .collect();
+    let donut_75 = T::state_glyph_with_progress("working", Some(75), 2).0;
+    let spinner_2 = T::spinner_glyph(2);
     assert!(
-        tile_row.contains(T::donut_char(75)) && tile_row.contains("75%"),
+        tile_row.contains(donut_75.trim()) && tile_row.contains("75%"),
         "pane tile should display 75% radial donut and percentage: {tile_row:?}"
     );
     assert!(
-        !tile_row.contains(T::spinner_char(2)),
+        !tile_row.contains(spinner_2.trim()),
         "pane tile should not duplicate running wave alongside 75% donut: {tile_row:?}"
     );
 
@@ -723,7 +726,7 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
     );
     let peek_txt = buf_text(&buf, right_area);
     assert!(
-        peek_txt.contains(T::VG_PROG_L_FULL) && !peek_txt.contains('━'),
+        peek_txt.contains(VG::VG_PROG_L_FULL) && !peek_txt.contains('━'),
         "Peek should render capsule progress bar instead of '━':\n{peek_txt}"
     );
     assert!(
@@ -734,18 +737,19 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
         .lines()
         .find(|l| l.contains("tests"))
         .expect("Peek sub-agent line for tests");
+    let donut_50 = T::state_glyph_with_progress("working", Some(50), 2).0;
     assert!(
-        sub_line.contains(T::donut_char(50)) && sub_line.contains("50%"),
+        sub_line.contains(donut_50.trim()) && sub_line.contains("50%"),
         "Peek working sub-agent should render 50% radial donut and label: {sub_line:?}"
     );
     assert!(
-        !sub_line.contains(T::spinner_char(2)),
+        !sub_line.contains(spinner_2.trim()),
         "Peek working sub-agent should not duplicate running wave alongside 50% donut: {sub_line:?}"
     );
     assert!(
-        peek_txt.contains(T::VG_RAIL_TOP)
-            && peek_txt.contains(T::VG_RAIL_MID)
-            && peek_txt.contains(T::VG_RAIL_BOT)
+        peek_txt.contains(VG::VG_RAIL_TOP)
+            && peek_txt.contains(VG::VG_RAIL_MID)
+            && peek_txt.contains(VG::VG_RAIL_BOT)
             && !peek_txt.contains(T::VG_GUTTER_BAR),
         "Multi-row Peek rail should use seamless VG_RAIL_TOP/MID/BOT instead of notched VG_GUTTER_BAR:\n{peek_txt}"
     );
@@ -855,7 +859,7 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     let txt1 = buf_text(&buf1, right1);
     let hdr1 = txt1.lines().find(|l| l.contains("t1")).unwrap_or("");
     assert!(
-        hdr1.contains(T::VG_ATTACHED)
+        hdr1.contains(VG::ICON_ATTACHED.trim())
             && hdr1.contains(T::program_icon("btop").0.trim())
             && hdr1.contains("btop")
             && hdr1.contains("repo"),
@@ -884,7 +888,7 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     let txt2 = buf_text(&buf2, right2);
     let hdr2 = txt2.lines().find(|l| l.contains("t2")).unwrap_or("");
     assert!(
-        hdr2.contains(T::VG_ATTACHED)
+        hdr2.contains(VG::ICON_ATTACHED.trim())
             && hdr2.contains(T::program_icon("claude").0.trim())
             && hdr2.contains("claude"),
         "expected claude program chip in OSC pane Inspector header:\n{txt2}"
@@ -905,24 +909,6 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     assert!(
         !hdr3.contains(T::program_icon("go").0.trim()),
         "directory title ~/go must not false-match Go chip:\n{txt3}"
-    );
-
-    // 4. Narrow width degrades gracefully without panicking and keeps hc_id visible.
-    let hdr_narrow: String = build_inspector_header(
-        18,
-        "t1",
-        true,
-        false,
-        Some((T::program_icon("btop"), "btop")),
-        "/srv/repo",
-        true,
-    )
-    .into_iter()
-    .map(|s| s.content.into_owned())
-    .collect();
-    assert!(
-        hdr_narrow.contains("t1"),
-        "narrow header lost hc_id: {hdr_narrow:?}"
     );
 }
 
@@ -1413,7 +1399,7 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "missing remote machine header or hairline divider rule:\n{text}"
     );
     assert!(
-        text.contains(&format!("{}current{}", T::VG_BTN_L, T::VG_BTN_R)),
+        text.contains(&format!("{}current{}", VG::VG_BTN_L, VG::VG_BTN_R)),
         "current session row must render rounded current pill:\n{text}"
     );
     assert!(
@@ -1466,12 +1452,12 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     );
     assert_eq!(
         buf_match[(row_rect.x + 1, row_rect.y)].symbol(),
-        T::VG_CAP_TL.to_string(),
+        VG::VG_CAP_TL.to_string(),
         "top row of session card must render inset VG_CAP_TL glass rim"
     );
     assert_eq!(
         buf_match[(row_rect.x + 1, row_rect.y + 2)].symbol(),
-        T::VG_CAP_BL.to_string(),
+        VG::VG_CAP_BL.to_string(),
         "bottom row of session card must render inset VG_CAP_BL shadow cap"
     );
     let mid_y = row_rect.y + 1;
@@ -1561,7 +1547,7 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     );
     assert_eq!(
         buf[(act_card.x + 1, act_card.y)].symbol(),
-        T::VG_CAP_TL.to_string()
+        VG::VG_CAP_TL.to_string()
     );
     assert_eq!(
         buf[(act_card.x + 1, act_card.y + 1)].symbol(),
@@ -1569,7 +1555,7 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     );
     assert_eq!(
         buf[(act_card.x + 1, act_card.y + 2)].symbol(),
-        T::VG_CAP_BL.to_string()
+        VG::VG_CAP_BL.to_string()
     );
 
     let text = buf_text(&buf, area);
@@ -1611,7 +1597,7 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         cargo_idx < msg_idx
             && msg_idx < err_idx
             && !row0_txt.contains("cargo")
-            && !row0_txt.contains(T::VG_UNSEEN_DOT),
+            && !row0_txt.contains(T::ICON_UNSEEN.trim()),
         "activity row should lead with badged Rex capsule, omit redundant app name and trailing dot, and keep right status:\n{row0_txt}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
@@ -1649,7 +1635,7 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     );
     let list_txt = buf_text(&buf_empty, list_body);
     assert!(
-        !list_txt.contains(T::VG_CAP_TL) && !list_txt.contains(T::VG_CAP_BL),
+        !list_txt.contains(VG::VG_CAP_TL) && !list_txt.contains(VG::VG_CAP_BL),
         "empty activity body must not wrap placeholder in a rounded card:\n{list_txt}"
     );
     for y in list_body.top()..list_body.bottom() {
@@ -1840,7 +1826,7 @@ fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
     let h_gpu = &layout.hit_map.host_pills[2].rect;
     assert_eq!(h_local.right(), h_vps.x, "host tabs must sit flush (0-col gap)");
     assert_eq!(h_vps.right(), h_gpu.x, "host tabs must sit flush (0-col gap)");
-    assert_eq!(buf[(h_local.x, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+    assert_eq!(buf[(h_local.x, 0)].symbol(), VG::VG_TAB_TL_CYAN.to_string());
     assert_eq!(buf[(h_vps.x, 0)].symbol(), " ");
     assert_eq!(buf[(h_gpu.x, 0)].symbol(), " ");
     assert_eq!(buf[(h_vps.x, 1)].symbol(), " ");
@@ -1855,7 +1841,7 @@ fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
     ctrl.hover.host = Some("vps".into());
     let mut buf_hov = Buffer::empty(area);
     let _ = render_frame_at(&mut buf_hov, area, &ctrl, now_ms, Instant::now());
-    assert_eq!(buf_hov[(h_vps.x, 0)].symbol(), T::VG_TAB_TL.to_string());
+    assert_eq!(buf_hov[(h_vps.x, 0)].symbol(), VG::VG_TAB_TL.to_string());
     assert_eq!(buf_hov[(h_gpu.x, 1)].symbol(), " ");
 
     // Full Hub Sessions column shows the cyan `current` pill on the active OS-window session.

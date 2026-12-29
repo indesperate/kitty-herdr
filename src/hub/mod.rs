@@ -7,17 +7,17 @@ mod state;
 mod tiles;
 mod ui;
 
-use crate::hub::state::HubController;
 use crate::protocol::{BossMessage, HubAction};
 use crate::terminal::{MouseBtn, TermEvent, TuiHost};
 use crate::theme::ANIM_INTERVAL;
 use model::FrameLayout;
 use ratatui::{buffer::Buffer, layout::Rect};
+use state::HubController;
 use std::io;
 use std::time::Instant;
 use ui::{render_frame, render_loading_frame};
 
-pub fn run(initial_view: &str) -> io::Result<()> {
+pub(crate) fn run(initial_view: &str) -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
     host.set_pointer_hand(true)?;
 

@@ -1,4 +1,5 @@
 use crate::daemon::{Shared, refresh_machines_now};
+use crate::protocol::path_basename;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -13,16 +14,16 @@ pub(super) const SSH_TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 pub(super) const CHUNK_SIZE: usize = 64 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct MachineTarget {
     pub(super) name: String,
     pub(super) target: String,
-    pub(super) via: bool,
-    pub(super) network: bool,
+    via: bool,
+    network: bool,
 }
 
 impl MachineTarget {
-    pub(super) fn from_value(v: &Value) -> Option<Self> {
+    fn from_value(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         let name = obj.get("name").and_then(Value::as_str)?.trim().to_owned();
         if name.is_empty() {
@@ -47,6 +48,14 @@ impl MachineTarget {
     pub(super) fn is_ssh(&self) -> bool {
         !self.via && !self.network && !self.target.is_empty()
     }
+}
+
+fn parse_ssh_port(p_str: &str, raw: &str) -> Result<u16, String> {
+    p_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid SSH port in {raw:?}"))
 }
 
 /// Parse a `herdr-core` SSH target (`host`, `user@host`, `user@host:2222`,
@@ -81,12 +90,7 @@ pub(super) fn parse_ssh_target(raw: &str) -> Result<(String, Option<u16>), Strin
         if rest.is_empty() {
             (h, None)
         } else if let Some(p_str) = rest.strip_prefix(':') {
-            let p = p_str
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p > 0)
-                .ok_or_else(|| format!("invalid SSH port in {raw:?}"))?;
-            (h, Some(p))
+            (h, Some(parse_ssh_port(p_str, raw)?))
         } else {
             return Err(format!("invalid SSH target {raw:?}"));
         }
@@ -96,12 +100,7 @@ pub(super) fn parse_ssh_target(raw: &str) -> Result<(String, Option<u16>), Strin
         && !p_str.is_empty()
         && p_str.bytes().all(|b| b.is_ascii_digit())
     {
-        let p = p_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| format!("invalid SSH port in {raw:?}"))?;
-        (h, Some(p))
+        (h, Some(parse_ssh_port(p_str, raw)?))
     } else {
         (host_port, None)
     };
@@ -118,7 +117,7 @@ pub(super) fn parse_ssh_target(raw: &str) -> Result<(String, Option<u16>), Strin
 }
 
 pub(super) fn validate_basename(raw_path: &str, empty_context: &str) -> Result<String, String> {
-    let base = crate::protocol::path_basename(raw_path);
+    let base = path_basename(raw_path);
     if base.is_empty() || matches!(base, "." | "..") {
         return Err(format!("{empty_context} {raw_path:?}"));
     }
@@ -126,6 +125,11 @@ pub(super) fn validate_basename(raw_path: &str, empty_context: &str) -> Result<S
         return Err(format!("invalid filename {base:?}"));
     }
     Ok(base.to_owned())
+}
+
+pub(super) fn stderr_or_fallback(stderr: &[u8], fallback: impl FnOnce() -> String) -> String {
+    let err = String::from_utf8_lossy(stderr).trim().to_owned();
+    if err.is_empty() { fallback() } else { err }
 }
 
 pub(super) fn shell_single_quote(s: &str) -> String {
@@ -261,7 +265,6 @@ pub(super) struct ProgressEmitter<'a> {
     req_id: u64,
     route: &'static str,
     dest: String,
-    ephemeral: bool,
     pub(super) bytes_total: u64,
     files_total: usize,
     pub(super) bytes_sent: u64,
@@ -277,7 +280,6 @@ pub(super) struct ProgressInit {
     pub(super) req_id: u64,
     pub(super) route: &'static str,
     pub(super) dest: String,
-    pub(super) ephemeral: bool,
     pub(super) bytes_total: u64,
     pub(super) files_total: usize,
     pub(super) label: String,
@@ -291,7 +293,6 @@ impl<'a> ProgressEmitter<'a> {
             req_id: init.req_id,
             route: init.route,
             dest: init.dest,
-            ephemeral: init.ephemeral,
             bytes_total: init.bytes_total,
             files_total: init.files_total,
             bytes_sent: 0,
@@ -339,7 +340,6 @@ impl<'a> ProgressEmitter<'a> {
             "label": self.label,
             "route": self.route,
             "dest": self.dest,
-            "ephemeral": self.ephemeral,
             "bytes_sent": reported_sent,
             "bytes_total": self.bytes_total,
             "speed_bps": self.ema_bps.round() as u64,

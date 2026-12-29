@@ -992,7 +992,6 @@ def main() -> None:
             # 2. In-RAM EventLines event_state + remote CWD (ZERO terminal.get RPCs!)
             st_local = client.event_state("t1")
             assert st_local["session"] == "dev"
-            assert not st_local["lost_or_restarted"]
             assert st_local["cwd"] == "/tmp/work"
 
             st_remote = client.event_state("vps/t3")
@@ -1165,24 +1164,18 @@ def main() -> None:
             assert client.next_attention() == {
                 "addr": "vps/t1",
                 "session": "vps:api",
-                "state": "blocked",
-                "unseen_count": 5,
             }
             assert client.next_attention(exclude_addr="vps/t1") == {
                 "addr": "t1",
                 "session": "dev",
-                "state": "blocked",
-                "unseen_count": 5,
             }
 
-            # mark_seen clears unseen, writes labels["herdr.seen"], and updates next_attention / unseen_count.
+            # mark_seen clears unseen, writes labels["herdr.seen"], and updates next_attention.
             client.mark_seen("vps/t1")
             _wait_seen_label("vps/t1")
             assert client.next_attention() == {
                 "addr": "t1",
                 "session": "dev",
-                "state": "blocked",
-                "unseen_count": 4,
             }
 
             client.mark_seen("t1")
@@ -1191,8 +1184,6 @@ def main() -> None:
             assert client.next_attention() == {
                 "addr": "vps/t3",
                 "session": "vps:api",
-                "state": "error",
-                "unseen_count": 3,
             }
 
             snap_res2 = _pull_hub_snapshot(
@@ -1210,8 +1201,6 @@ def main() -> None:
             assert client.next_attention() == {
                 "addr": "t4",
                 "session": "dev",
-                "state": "done",
-                "unseen_count": 2,
             }
 
             client.mark_seen("t4")
@@ -1219,31 +1208,23 @@ def main() -> None:
             assert client.next_attention() == {
                 "addr": "t2",
                 "session": "detached",
-                "state": "done",
-                "unseen_count": 1,
             }
             # Excluding the only unseen pane falls back to still-active attention panes (`vps/t1`).
             assert client.next_attention(exclude_addr="t2") == {
                 "addr": "vps/t1",
                 "session": "vps:api",
-                "state": "blocked",
-                "unseen_count": 1,
             }
 
             client.mark_seen("t2")
             _wait_seen_label("t2")
-            # All attention panes are seen (`unseen_count: 0`), yet ctrl+; still jumps to active ones.
+            # All attention panes are seen, yet ctrl+; still jumps to active ones.
             assert client.next_attention() == {
                 "addr": "vps/t1",
                 "session": "vps:api",
-                "state": "blocked",
-                "unseen_count": 0,
             }
             assert client.next_attention(exclude_addr="vps/t1") == {
                 "addr": "t1",
                 "session": "dev",
-                "state": "blocked",
-                "unseen_count": 0,
             }
 
             # Remote mark_seen must stay anchored to the remote terminal's clock domain
@@ -1492,12 +1473,10 @@ def main() -> None:
             spawned = client.terminal_run(
                 machine=None,
                 name="work",
-                session="work",
                 argv=["/bin/sh", "-c", "cargo   check"],
                 cwd="/tmp/work",
                 size=(100, 30),
                 keep=False,
-                rm=True,
             )
             assert spawned.get("address"), f"missing spawned address: {spawned!r}"
             assert spawned.get("default_title") == "cargo check", (
@@ -1977,7 +1956,6 @@ def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
             dl_folder, _ = _run_get(
                 "sshbox", str(remote_cwd / "my folder"), dest=str(dl_dir / "saved folder")
             )
-            assert dl_folder["kind"] == "dir"
             assert dl_folder["path"] == str(dl_dir / "saved folder")
             assert (dl_dir / "saved folder" / "sub" / "hello.txt").read_bytes() == b"hello folder"
 
@@ -1995,7 +1973,6 @@ def _test_ssh_and_cwd_transfers(bin_path: str) -> None:
             assert st_via_ok["kind"] == "file" and st_via_ok["route"] == "hc" and st_via_ok["can_download"] is True
 
             dl_via_ok, _ = _run_get("viabox", str(bin_sample), dest=str(dl_dir))
-            assert dl_via_ok["route"] == "hc"
             assert Path(dl_via_ok["path"]).read_bytes() == bin_bytes
 
             st_via_big = _run_stat("viabox", str(remote_cwd / "big.bin"))

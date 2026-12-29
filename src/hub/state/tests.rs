@@ -370,8 +370,6 @@ fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
 
 #[test]
 fn preview_cache_avoids_loading_flash_and_open_peek_keeps_full_height() {
-    use crate::theme as T;
-
     let area = Rect::new(0, 0, 128, 22);
     let render = |ctrl: &mut HubController| -> Buffer {
         let mut buf = Buffer::empty(area);
@@ -408,11 +406,11 @@ fn preview_cache_avoids_loading_flash_and_open_peek_keeps_full_height() {
     let bot_y = peek.bottom() - 1;
     assert_eq!(
         buf_t1[(peek.x + 1, bot_y)].symbol(),
-        T::VG_CAP_BL.to_string()
+        crate::vg_atlas::VG_CAP_BL.to_string()
     );
     assert_eq!(
         buf_t2_loading[(peek.x + 1, bot_y)].symbol(),
-        T::VG_CAP_BL.to_string(),
+        crate::vg_atlas::VG_CAP_BL.to_string(),
         "uncached open pane must keep full card height instead of collapsing"
     );
     assert!(ctrl.apply_preview(PreviewMessage {
@@ -999,7 +997,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert_eq!(toast_buf[(tr.x, tr.y)].bg, Color::Reset);
     assert_eq!(
         toast_buf[(area.width - 1, tr.y)].symbol(),
-        crate::theme::VG_FRAME_V.to_string()
+        crate::vg_atlas::VG_FRAME_V.to_string()
     );
     ctrl.commit_render(t_layout);
     assert!(ctrl.handle_click(tr.x + 1, tr.y, false));
@@ -2090,20 +2088,8 @@ fn needs_animation_and_elapsed_refresh_scope_to_active_view_and_cache_previews()
     let bg_a = crate::theme::status_card_bg("error", 0);
     let bg_b = crate::theme::status_card_bg("error", 10);
     assert_ne!(bg_a, bg_b);
-    let spans_a = hub.render_preview_line(
-        Some(wid),
-        0,
-        "\x1b[7mrev\x1b[0m \x1b[32mok\x1b[0m",
-        20,
-        bg_a,
-    );
-    let spans_b = hub.render_preview_line(
-        Some(wid),
-        0,
-        "\x1b[7mrev\x1b[0m \x1b[32mok\x1b[0m",
-        20,
-        bg_b,
-    );
+    let spans_a = hub.render_preview_line(wid, 0, 20, bg_a);
+    let spans_b = hub.render_preview_line(wid, 0, 20, bg_b);
     assert_eq!(spans_a[0].style.fg, Some(bg_a));
     assert_eq!(spans_b[0].style.fg, Some(bg_b));
 }

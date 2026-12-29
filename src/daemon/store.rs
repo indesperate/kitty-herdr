@@ -1,17 +1,20 @@
 use crate::daemon::transport::RpcError;
 use crate::protocol::addr_machine;
-use crate::session::LABEL_KITTY_SESSION;
+use crate::session::{LABEL_KITTY_SESSION, display_session};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-pub const SESSIONS_DOC: &str = "kitty-sessions";
-pub const LABEL_HERDR_SEEN: &str = "herdr.seen";
-pub const CAS_RETRIES: usize = 4;
-pub const DETACHED_SNAPS_TTL: Duration = Duration::from_secs(10);
+pub(super) const SESSIONS_DOC: &str = "kitty-sessions";
+pub(super) const LABEL_HERDR_SEEN: &str = "herdr.seen";
+const DETACHED_SNAPS_TTL: Duration = Duration::from_secs(10);
 
-pub fn strip_machine_prefix(address: &str, machine: Option<&str>) -> String {
+fn normalize_machine_key(machine: Option<&str>) -> Option<String> {
+    machine.filter(|m| !m.is_empty()).map(str::to_owned)
+}
+
+fn strip_machine_prefix(address: &str, machine: Option<&str>) -> String {
     if let Some(m) = machine
         && !m.is_empty()
         && let Some(rest) = address.strip_prefix(m)
@@ -22,7 +25,7 @@ pub fn strip_machine_prefix(address: &str, machine: Option<&str>) -> String {
     address.to_owned()
 }
 
-pub fn qualify_address(address: &str, machine: Option<&str>) -> String {
+pub(super) fn qualify_address(address: &str, machine: Option<&str>) -> String {
     if let Some(m) = machine
         && !address.is_empty()
         && !m.is_empty()
@@ -33,7 +36,7 @@ pub fn qualify_address(address: &str, machine: Option<&str>) -> String {
     address.to_owned()
 }
 
-pub fn term_cwd(term: &Value) -> String {
+pub(super) fn term_cwd(term: &Value) -> String {
     if let Some(s) = term
         .get("foreground")
         .and_then(|fg| fg.get("cwd"))
@@ -48,14 +51,14 @@ pub fn term_cwd(term: &Value) -> String {
         .to_owned()
 }
 
-pub fn term_label_session(term: &Value) -> Option<&str> {
+pub(super) fn term_label_session(term: &Value) -> Option<&str> {
     term.get("labels")
         .and_then(|l| l.get(LABEL_KITTY_SESSION))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
 }
 
-pub fn parse_seen_label(labels: &Value) -> Option<u64> {
+pub(super) fn parse_seen_label(labels: &Value) -> Option<u64> {
     let val = labels.get(LABEL_HERDR_SEEN)?;
     if let Some(s) = val.as_str() {
         s.trim().parse::<u64>().ok()
@@ -64,11 +67,11 @@ pub fn parse_seen_label(labels: &Value) -> Option<u64> {
     }
 }
 
-pub fn term_seen_ms(term: &Value) -> Option<u64> {
+pub(super) fn term_seen_ms(term: &Value) -> Option<u64> {
     term.get("labels").and_then(parse_seen_label)
 }
 
-pub fn osc_state_urgency(state: &str) -> u8 {
+pub(super) fn osc_state_urgency(state: &str) -> u8 {
     match state {
         "blocked" => 4,
         "error" => 3,
@@ -81,7 +84,7 @@ pub fn osc_state_urgency(state: &str) -> u8 {
 /// Return the highest-urgency non-empty OSC 7501 status across root `status`
 /// and keyed `records` (preferring root on ties, then lexicographically
 /// smallest record id for determinism).
-pub fn term_effective_status(term: &Value) -> Option<(&str, &Map<String, Value>)> {
+pub(super) fn term_effective_status(term: &Value) -> Option<(&str, &Map<String, Value>)> {
     type StatusCandidate<'a> = (u8, bool, &'a str, &'a str, &'a Map<String, Value>);
     let mut best: Option<StatusCandidate<'_>> = None;
 
@@ -122,26 +125,26 @@ pub fn term_effective_status(term: &Value) -> Option<(&str, &Map<String, Value>)
     best.map(|(_, _, _, state, obj)| (state, obj))
 }
 
-pub fn term_effective_state(term: &Value) -> &str {
+pub(super) fn term_effective_state(term: &Value) -> &str {
     term_effective_status(term).map_or("", |(s, _)| s)
 }
 
-pub fn term_is_restorable(term: &Value) -> bool {
+pub(super) fn term_is_restorable(term: &Value) -> bool {
     term.get("state").and_then(Value::as_str) == Some("live")
 }
 
-pub fn term_is_live_with_pid(term: &Value) -> bool {
+pub(super) fn term_is_live_with_pid(term: &Value) -> bool {
     term.get("state").and_then(Value::as_str) == Some("live")
         && term.get("pid").is_some_and(|p| !p.is_null())
 }
 
-pub fn term_is_lost(term: &Value) -> bool {
+pub(super) fn term_is_lost(term: &Value) -> bool {
     term.get("state").and_then(Value::as_str) == Some("live")
         && (term.get("pid").is_none_or(Value::is_null)
             || term.get("reason").is_some_and(|r| !r.is_null()))
 }
 
-pub fn listing_terms_by_addr(listing: Option<&Value>) -> HashMap<String, &Value> {
+pub(super) fn listing_terms_by_addr(listing: Option<&Value>) -> HashMap<String, &Value> {
     let mut out = HashMap::new();
     let Some(terms) = listing
         .and_then(|v| v.get("terminals"))
@@ -161,14 +164,8 @@ pub fn listing_terms_by_addr(listing: Option<&Value>) -> HashMap<String, &Value>
     out
 }
 
-pub fn listing_machine_states(listing: Option<&Value>) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Some(machines) = listing
-        .and_then(|v| v.get("machines"))
-        .and_then(Value::as_array)
-    else {
-        return out;
-    };
+pub(super) fn machine_states_from_slice(machines: &[Value]) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(machines.len());
     for m in machines {
         if let Some(name) = m
             .get("name")
@@ -186,7 +183,15 @@ pub fn listing_machine_states(listing: Option<&Value>) -> HashMap<String, String
     out
 }
 
-pub fn is_machine_connected_or_unlisted(
+pub(super) fn listing_machine_states(listing: Option<&Value>) -> HashMap<String, String> {
+    listing
+        .and_then(|v| v.get("machines"))
+        .and_then(Value::as_array)
+        .map(|machines| machine_states_from_slice(machines))
+        .unwrap_or_default()
+}
+
+pub(super) fn is_machine_connected_or_unlisted(
     machine_states: &HashMap<String, String>,
     machine: Option<&str>,
 ) -> bool {
@@ -199,7 +204,10 @@ pub fn is_machine_connected_or_unlisted(
     })
 }
 
-pub fn term_session_name(addr: &str, terms_by_addr: &HashMap<String, &Value>) -> Option<String> {
+pub(super) fn term_session_name(
+    addr: &str,
+    terms_by_addr: &HashMap<String, &Value>,
+) -> Option<String> {
     let mut cur = addr.to_owned();
     let mut visited = HashSet::new();
     while !cur.is_empty() && visited.insert(cur.clone()) {
@@ -221,7 +229,7 @@ pub fn term_session_name(addr: &str, terms_by_addr: &HashMap<String, &Value>) ->
     None
 }
 
-pub fn session_addresses(
+pub(super) fn session_addresses(
     machine: Option<&str>,
     name: &str,
     terms_by_addr: &HashMap<String, &Value>,
@@ -238,9 +246,20 @@ pub fn session_addresses(
     out
 }
 
-pub fn rewrite_snapshot_addresses(snapshot: &Value, machine: Option<&str>, qualify: bool) -> Value {
+pub(super) fn rewrite_snapshot_addresses(
+    snapshot: &Value,
+    machine: Option<&str>,
+    qualify: bool,
+) -> Value {
     let Some(m) = machine.filter(|m| !m.is_empty()) else {
         return snapshot.clone();
+    };
+    let rewrite = |s: &str| {
+        if qualify {
+            qualify_address(s, Some(m))
+        } else {
+            strip_machine_prefix(s, Some(m))
+        }
     };
     let mut cloned = snapshot.clone();
     if let Some(tabs) = cloned.get_mut("tabs").and_then(Value::as_array_mut) {
@@ -249,26 +268,15 @@ pub fn rewrite_snapshot_addresses(snapshot: &Value, machine: Option<&str>, quali
                 .get("active_hc_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    if qualify {
-                        qualify_address(s, Some(m))
-                    } else {
-                        strip_machine_prefix(s, Some(m))
-                    }
-                })
+                .map(rewrite)
                 && let Some(obj) = tab.as_object_mut()
             {
                 obj.insert("active_hc_id".to_owned(), Value::String(active));
             }
             if let Some(wins) = tab.get_mut("windows").and_then(Value::as_array_mut) {
                 for w in wins {
-                    if let Some(hc) = w.get("hc_id").and_then(Value::as_str).map(|s| {
-                        if qualify {
-                            qualify_address(s, Some(m))
-                        } else {
-                            strip_machine_prefix(s, Some(m))
-                        }
-                    }) && let Some(obj) = w.as_object_mut()
+                    if let Some(hc) = w.get("hc_id").and_then(Value::as_str).map(rewrite)
+                        && let Some(obj) = w.as_object_mut()
                     {
                         obj.insert("hc_id".to_owned(), Value::String(hc));
                     }
@@ -283,7 +291,7 @@ fn same_layout(left: &Value, right: &Value) -> bool {
     left["active_tab_index"] == right["active_tab_index"] && left["tabs"] == right["tabs"]
 }
 
-pub fn parse_sessions_doc(doc_reply: &Value) -> (Map<String, Value>, i64) {
+pub(super) fn parse_sessions_doc(doc_reply: &Value) -> (Map<String, Value>, i64) {
     let sessions = doc_reply
         .get("value")
         .and_then(Value::as_object)
@@ -296,11 +304,11 @@ pub fn parse_sessions_doc(doc_reply: &Value) -> (Map<String, Value>, i64) {
     (sessions, version)
 }
 
-pub fn is_session_entry_hidden(val: &Value) -> bool {
+pub(super) fn is_session_entry_hidden(val: &Value) -> bool {
     val.get("hidden").and_then(Value::as_bool) == Some(true)
 }
 
-pub fn extract_hidden_sessions(
+pub(super) fn extract_hidden_sessions(
     sessions: &Map<String, Value>,
     machine: Option<&str>,
 ) -> HashSet<String> {
@@ -308,11 +316,11 @@ pub fn extract_hidden_sessions(
     sessions
         .iter()
         .filter(|(name, val)| !name.starts_with('_') && is_session_entry_hidden(val))
-        .map(|(name, _)| crate::session::display_session(norm_m, name))
+        .map(|(name, _)| display_session(norm_m, name))
         .collect()
 }
 
-pub fn qualify_all_snapshots(
+pub(super) fn qualify_all_snapshots(
     sessions: &Map<String, Value>,
     machine: Option<&str>,
 ) -> HashMap<String, Value> {
@@ -329,33 +337,49 @@ pub fn qualify_all_snapshots(
 }
 
 #[derive(Default)]
-pub struct DetachedSnapsCache {
+pub(super) struct DetachedSnapsCache {
     entries: HashMap<Option<String>, (Instant, HashMap<String, Value>)>,
 }
 
 impl DetachedSnapsCache {
-    pub fn get(&self, machine: Option<&str>, now: Instant) -> Option<&HashMap<String, Value>> {
-        let key = machine.map(str::to_owned);
+    pub(super) fn get(
+        &self,
+        machine: Option<&str>,
+        now: Instant,
+    ) -> Option<&HashMap<String, Value>> {
+        let key = normalize_machine_key(machine);
         let (ts, snaps) = self.entries.get(&key)?;
-        if machine.is_none() || now.duration_since(*ts) < DETACHED_SNAPS_TTL {
+        if key.is_none() || now.duration_since(*ts) < DETACHED_SNAPS_TTL {
             Some(snaps)
         } else {
             None
         }
     }
 
-    pub fn get_stale(&self, machine: Option<&str>) -> Option<&HashMap<String, Value>> {
-        let key = machine.map(str::to_owned);
-        self.entries.get(&key).map(|(_, snaps)| snaps)
-    }
-
-    pub fn put(&mut self, machine: Option<&str>, snaps: HashMap<String, Value>, now: Instant) {
+    pub(super) fn get_stale(&self, machine: Option<&str>) -> Option<&HashMap<String, Value>> {
         self.entries
-            .insert(machine.map(str::to_owned), (now, snaps));
+            .get(&normalize_machine_key(machine))
+            .map(|(_, snaps)| snaps)
     }
 
-    pub fn upsert(&mut self, machine: Option<&str>, name: &str, snap: Value, now: Instant) {
-        let key = machine.map(str::to_owned);
+    pub(super) fn put(
+        &mut self,
+        machine: Option<&str>,
+        snaps: HashMap<String, Value>,
+        now: Instant,
+    ) {
+        self.entries
+            .insert(normalize_machine_key(machine), (now, snaps));
+    }
+
+    pub(super) fn upsert(
+        &mut self,
+        machine: Option<&str>,
+        name: &str,
+        snap: Value,
+        now: Instant,
+    ) {
+        let key = normalize_machine_key(machine);
         if let Some((ts, snaps)) = self.entries.get_mut(&key) {
             *ts = now;
             snaps.insert(name.to_owned(), snap);
@@ -366,24 +390,23 @@ impl DetachedSnapsCache {
         }
     }
 
-    pub fn remove(&mut self, machine: Option<&str>, name: &str) {
-        let key = machine.map(str::to_owned);
-        if let Some((_, snaps)) = self.entries.get_mut(&key) {
+    pub(super) fn remove(&mut self, machine: Option<&str>, name: &str) {
+        if let Some((_, snaps)) = self.entries.get_mut(&normalize_machine_key(machine)) {
             snaps.remove(name);
         }
     }
 
-    pub fn invalidate(&mut self, machine: Option<&str>) {
-        self.entries.remove(&machine.map(str::to_owned));
+    pub(super) fn invalidate(&mut self, machine: Option<&str>) {
+        self.entries.remove(&normalize_machine_key(machine));
     }
 
-    pub fn invalidate_all(&mut self) {
+    pub(super) fn invalidate_all(&mut self) {
         self.entries.clear();
     }
 }
 
 #[derive(Debug)]
-pub enum SlotWaiter {
+enum SlotWaiter {
     Save {
         name: String,
         tx: oneshot::Sender<Result<Value, RpcError>>,
@@ -394,7 +417,7 @@ pub enum SlotWaiter {
 }
 
 impl SlotWaiter {
-    pub fn resolve_ok(self, changed_keys: &HashSet<String>) {
+    fn resolve_ok(self, changed_keys: &HashSet<String>) {
         match self {
             Self::Save { name, tx } => {
                 let _ = tx.send(Ok(Value::Bool(changed_keys.contains(&name))));
@@ -405,7 +428,7 @@ impl SlotWaiter {
         }
     }
 
-    pub fn resolve_err(self, err: &RpcError) {
+    fn resolve_err(self, err: &RpcError) {
         match self {
             Self::Save { tx, .. } | Self::Drop { tx } => {
                 let _ = tx.send(Err(err.clone()));
@@ -415,32 +438,55 @@ impl SlotWaiter {
 }
 
 #[derive(Default)]
-pub struct MachineSlot {
-    pub pending_saves: HashMap<String, (Value, bool)>,
-    pub pending_drops: HashSet<String>,
-    pub flushing: bool,
-    pub cached_doc: Option<(Map<String, Value>, i64)>,
-    pub connected_since: Option<Value>,
-    pub waiters: Vec<SlotWaiter>,
+struct MachineSlot {
+    pending_saves: HashMap<String, (Value, bool)>,
+    pending_drops: HashSet<String>,
+    flushing: bool,
+    cached_doc: Option<(Map<String, Value>, i64)>,
+    connected_since: Option<Value>,
+    waiters: Vec<SlotWaiter>,
     invalidation_gen: u64,
     last_doc_event_version: Option<i64>,
 }
 
 impl MachineSlot {
-    pub fn has_pending(&self) -> bool {
+    fn has_pending(&self) -> bool {
         !self.pending_saves.is_empty() || !self.pending_drops.is_empty() || !self.waiters.is_empty()
+    }
+
+    fn invalidate(&mut self, event_version: Option<i64>) {
+        self.cached_doc = None;
+        self.invalidation_gen = self.invalidation_gen.wrapping_add(1);
+        self.last_doc_event_version = event_version;
     }
 }
 
-pub struct FlushBatch {
-    pub saves: HashMap<String, (Value, bool)>,
-    pub drops: HashSet<String>,
-    pub waiters: Vec<SlotWaiter>,
+pub(super) struct FlushBatch {
+    saves: HashMap<String, (Value, bool)>,
+    drops: HashSet<String>,
+    waiters: Vec<SlotWaiter>,
+}
+
+impl FlushBatch {
+    pub(super) fn resolve_ok(self, changed_keys: &HashSet<String>) {
+        for w in self.waiters {
+            w.resolve_ok(changed_keys);
+        }
+    }
+
+    /// Resolve all waiting callers with `err`. Returns `true` if at least one waiter was notified.
+    pub(super) fn resolve_err(self, err: &RpcError) -> bool {
+        let had_waiters = !self.waiters.is_empty();
+        for w in self.waiters {
+            w.resolve_err(err);
+        }
+        had_waiters
+    }
 }
 
 /// Apply a coalesced batch onto `base`, preserving all unrelated / unknown keys untouched.
 /// Returns `(next_doc, changed_save_keys, doc_changed)`.
-pub fn apply_batch(
+pub(super) fn apply_batch(
     base: &Map<String, Value>,
     batch: &FlushBatch,
 ) -> (Map<String, Value>, HashSet<String>, bool) {
@@ -486,19 +532,15 @@ pub fn apply_batch(
 }
 
 #[derive(Default)]
-pub struct MirrorSync {
+pub(super) struct MirrorSync {
     slots: HashMap<Option<String>, MachineSlot>,
     global_gen: u64,
 }
 
 impl MirrorSync {
-    fn machine_key(machine: Option<&str>) -> Option<String> {
-        machine.filter(|m| !m.is_empty()).map(str::to_owned)
-    }
-
     /// Enqueue a session snapshot save into the machine's single coalescing slot.
     /// Returns `true` if no flush is currently running for this machine and the caller should start one.
-    pub fn enqueue_save(
+    pub(super) fn enqueue_save(
         &mut self,
         machine: Option<&str>,
         name: &str,
@@ -506,7 +548,7 @@ impl MirrorSync {
         touch: bool,
         waiter: Option<oneshot::Sender<Result<Value, RpcError>>>,
     ) -> bool {
-        let key = Self::machine_key(machine);
+        let key = normalize_machine_key(machine);
         let portable = rewrite_snapshot_addresses(snapshot, key.as_deref(), false);
         let slot = self.slots.entry(key).or_default();
         slot.pending_drops.remove(name);
@@ -533,13 +575,13 @@ impl MirrorSync {
 
     /// Enqueue a session snapshot drop into the machine's single coalescing slot.
     /// Returns `true` if no flush is currently running for this machine and the caller should start one.
-    pub fn enqueue_drop(
+    pub(super) fn enqueue_drop(
         &mut self,
         machine: Option<&str>,
         name: &str,
         waiter: Option<oneshot::Sender<Result<Value, RpcError>>>,
     ) -> bool {
-        let key = Self::machine_key(machine);
+        let key = normalize_machine_key(machine);
         let slot = self.slots.entry(key).or_default();
         slot.pending_saves.remove(name);
         slot.pending_drops.insert(name.to_owned());
@@ -556,8 +598,8 @@ impl MirrorSync {
 
     /// Take the next pending batch for a machine's active flush loop.
     /// Clears `slot.flushing` and returns `None` when nothing remains.
-    pub fn take_batch(&mut self, machine: Option<&str>) -> Option<FlushBatch> {
-        let key = Self::machine_key(machine);
+    pub(super) fn take_batch(&mut self, machine: Option<&str>) -> Option<FlushBatch> {
+        let key = normalize_machine_key(machine);
         let slot = self.slots.get_mut(&key)?;
         if !slot.has_pending() {
             slot.flushing = false;
@@ -570,8 +612,8 @@ impl MirrorSync {
         })
     }
 
-    pub fn is_busy(&self, machine: Option<&str>) -> bool {
-        let key = Self::machine_key(machine);
+    pub(super) fn is_busy(&self, machine: Option<&str>) -> bool {
+        let key = normalize_machine_key(machine);
         self.slots
             .get(&key)
             .is_some_and(|s| s.flushing || s.has_pending())
@@ -579,12 +621,12 @@ impl MirrorSync {
 
     /// Overlay queued (not-yet-flushed) saves and drops onto a qualified snapshot map so
     /// completing an earlier batch never regresses optimistic local writes in `detached_cache`.
-    pub fn apply_pending_to_qualified(
+    pub(super) fn apply_pending_to_qualified(
         &self,
         machine: Option<&str>,
         snaps: &mut HashMap<String, Value>,
     ) {
-        let key = Self::machine_key(machine);
+        let key = normalize_machine_key(machine);
         let Some(slot) = self.slots.get(&key) else {
             return;
         };
@@ -601,8 +643,8 @@ impl MirrorSync {
         }
     }
 
-    pub fn invalidation_gen(&self, machine: Option<&str>) -> u64 {
-        let key = Self::machine_key(machine);
+    pub(super) fn invalidation_gen(&self, machine: Option<&str>) -> u64 {
+        let key = normalize_machine_key(machine);
         let slot_gen = self
             .slots
             .get(&key)
@@ -611,13 +653,13 @@ impl MirrorSync {
         self.global_gen.wrapping_add(slot_gen)
     }
 
-    pub fn cached_doc(&self, machine: Option<&str>) -> Option<(Map<String, Value>, i64)> {
-        let key = Self::machine_key(machine);
+    pub(super) fn cached_doc(&self, machine: Option<&str>) -> Option<(Map<String, Value>, i64)> {
+        let key = normalize_machine_key(machine);
         self.slots.get(&key)?.cached_doc.clone()
     }
 
-    pub fn cached_sessions(&self, machine: Option<&str>) -> Option<&Map<String, Value>> {
-        let key = Self::machine_key(machine);
+    pub(super) fn cached_sessions(&self, machine: Option<&str>) -> Option<&Map<String, Value>> {
+        let key = normalize_machine_key(machine);
         self.slots
             .get(&key)?
             .cached_doc
@@ -627,14 +669,14 @@ impl MirrorSync {
 
     /// Store a freshly read or written document in the slot cache if no concurrent invalidation
     /// superseded it. Recognizes our own `doc` event echo when `version` matches.
-    pub fn set_cached_doc(
+    pub(super) fn set_cached_doc(
         &mut self,
         machine: Option<&str>,
         sessions: Map<String, Value>,
         version: i64,
         gen_before: u64,
     ) {
-        let key = Self::machine_key(machine);
+        let key = normalize_machine_key(machine);
         let global = self.global_gen;
         let slot = self.slots.entry(key).or_default();
         let cur_gen = global.wrapping_add(slot.invalidation_gen);
@@ -648,29 +690,24 @@ impl MirrorSync {
 
     /// Handle a `doc` event for `kitty-sessions` on `machine`.
     /// Returns `false` if the event echoes our already-cached version.
-    pub fn on_doc_changed(&mut self, machine: Option<&str>, version: Option<i64>) -> bool {
-        let key = Self::machine_key(machine);
+    pub(super) fn on_doc_changed(&mut self, machine: Option<&str>, version: Option<i64>) -> bool {
+        let key = normalize_machine_key(machine);
         let slot = self.slots.entry(key).or_default();
         if let Some(v) = version
             && slot.cached_doc.as_ref().is_some_and(|(_, cv)| *cv == v)
         {
             return false;
         }
-        slot.cached_doc = None;
-        slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
-        slot.last_doc_event_version = version;
+        slot.invalidate(version);
         true
     }
 
-    pub fn invalidate(&mut self, machine: Option<&str>) {
-        let key = Self::machine_key(machine);
-        let slot = self.slots.entry(key).or_default();
-        slot.cached_doc = None;
-        slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
-        slot.last_doc_event_version = None;
+    pub(super) fn invalidate(&mut self, machine: Option<&str>) {
+        let key = normalize_machine_key(machine);
+        self.slots.entry(key).or_default().invalidate(None);
     }
 
-    pub fn invalidate_all(&mut self) {
+    pub(super) fn invalidate_all(&mut self) {
         self.global_gen = self.global_gen.wrapping_add(1);
         for slot in self.slots.values_mut() {
             slot.cached_doc = None;
@@ -680,7 +717,7 @@ impl MirrorSync {
 
     /// Update tracked `connected_since` timestamps from `machine.list`.
     /// Any machine whose `connected_since` changed (or disappeared) has its cached doc invalidated.
-    pub fn observe_machines(&mut self, machines: &[Value]) {
+    pub(super) fn observe_machines(&mut self, machines: &[Value]) {
         let mut seen = HashSet::new();
         for m in machines {
             let Some(name) = m
@@ -699,9 +736,7 @@ impl MirrorSync {
             let slot = self.slots.entry(key).or_default();
             if slot.connected_since != new_cs {
                 if slot.connected_since.is_some() || slot.cached_doc.is_some() {
-                    slot.cached_doc = None;
-                    slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
-                    slot.last_doc_event_version = None;
+                    slot.invalidate(None);
                 }
                 slot.connected_since = new_cs;
             }
@@ -711,10 +746,8 @@ impl MirrorSync {
                 && !seen.contains(name)
                 && (slot.connected_since.is_some() || slot.cached_doc.is_some())
             {
-                slot.cached_doc = None;
                 slot.connected_since = None;
-                slot.invalidation_gen = slot.invalidation_gen.wrapping_add(1);
-                slot.last_doc_event_version = None;
+                slot.invalidate(None);
             }
         }
     }

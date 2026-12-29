@@ -1,4 +1,24 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
+
+/// Replace a leading current-user home directory prefix with `~`.
+pub(crate) fn abbreviate_home(path: &str) -> Cow<'_, str> {
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        let trimmed = home_str.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            if path == trimmed {
+                return Cow::Borrowed("~");
+            }
+            if let Some(rest) = path.strip_prefix(trimmed)
+                && rest.starts_with('/')
+            {
+                return Cow::Owned(format!("~{rest}"));
+            }
+        }
+    }
+    Cow::Borrowed(path)
+}
 
 /// Expand a leading `~` or `~/` against the current user's home directory.
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
@@ -88,6 +108,20 @@ pub(crate) fn candidate_name_for(name: &str, attempt: usize, is_dir: bool) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abbreviate_home_replaces_exact_or_nested_home_prefix() {
+        assert_eq!(abbreviate_home("/tmp/work"), "/tmp/work");
+        if let Some(home) = dirs::home_dir() {
+            let h = home.to_string_lossy();
+            let h = h.trim_end_matches('/');
+            if !h.is_empty() {
+                assert_eq!(abbreviate_home(h), "~");
+                assert_eq!(abbreviate_home(&format!("{h}/proj/a")), "~/proj/a");
+                assert_eq!(abbreviate_home(&format!("{h}_other")), format!("{h}_other"));
+            }
+        }
+    }
 
     #[test]
     fn candidate_name_handles_files_dotfiles_and_directories() {

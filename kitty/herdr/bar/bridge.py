@@ -29,20 +29,19 @@ class _ToggleHubFn(Protocol):
     def __call__(
         self,
         *,
-        toggle: bool = False,
         view: str | None = None,
         source_window_id: int | None = None,
     ) -> None: ...
 
 
-PaneMeta = tuple[str, str, str]
-Rank = tuple[int, int]
+_PaneMeta = tuple[str, str, str]
+_Rank = tuple[int, int]
 
 
 class _Pane(NamedTuple):
     window: Window
     record: Record | None
-    rank: Rank
+    rank: _Rank
 
     @classmethod
     def capture(cls, window: Window) -> _Pane:
@@ -84,7 +83,7 @@ def _tab_status(
 
 class _WinMeta(NamedTuple):
     window: Window
-    rank: Rank
+    rank: _Rank
     pane_app: str
     pane_title: str
     hc_app: str
@@ -95,7 +94,7 @@ class _WinMeta(NamedTuple):
 def _capture_win_meta(
     pane: _Pane,
     windows: WindowRegistry,
-    hc_pane_meta: dict[str, PaneMeta],
+    hc_pane_meta: dict[str, _PaneMeta],
 ) -> _WinMeta:
     win, record, rank = pane
     hc_id = None
@@ -118,10 +117,10 @@ def _capture_win_meta(
 def _reduce_pane_meta(
     metas: list[_WinMeta],
     active: Window | None,
-) -> PaneMeta:
+) -> _PaneMeta:
     app = osc_title = cwd = ""
-    best_app: tuple[Rank, str] | None = None
-    best_title: tuple[Rank, str] | None = None
+    best_app: tuple[_Rank, str] | None = None
+    best_title: tuple[_Rank, str] | None = None
     fallback_app = fallback_title = ""
 
     for win, rank, pane_app, pane_title, hc_app, hc_title, pane_cwd in metas:
@@ -209,7 +208,7 @@ class BarBridge:
         self._ready_wids: set[int] = set()
         self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._hc_pane_meta: dict[str, PaneMeta] = {}
+        self._hc_pane_meta: dict[str, _PaneMeta] = {}
         self._cooldown_timer: int | None = None
         self._trailing_os_wids: set[int] = set()
         self._trailing_all = False
@@ -227,7 +226,7 @@ class BarBridge:
     def on_daemon_bar_meta(
         self,
         counts: tuple[int, int, int, int],
-        pane_meta: dict[str, PaneMeta] | None = None,
+        pane_meta: dict[str, _PaneMeta] | None = None,
     ) -> None:
         changed = counts != self._global_counts
         self._global_counts = counts
@@ -340,7 +339,7 @@ class BarBridge:
         if self._write_to_bar(bar_wid, frame):
             self._last_sent[bar_wid] = frame
 
-    def push_all(self) -> None:
+    def _push_all(self) -> None:
         if self._is_shutting_down():
             return
         for tm in list(self._windows.boss.all_tab_managers):
@@ -362,7 +361,7 @@ class BarBridge:
         if self._is_shutting_down() or (not push_all and not os_wids):
             return
         if push_all:
-            self.push_all()
+            self._push_all()
         else:
             for os_wid in os_wids:
                 if (target := self._windows.boss.os_window_map.get(os_wid)) is not None:
@@ -379,12 +378,12 @@ class BarBridge:
                 self._trailing_os_wids.add(int(tm.os_window_id))
             return
         if tm is None:
-            self.push_all()
+            self._push_all()
         else:
             self.push_for_tm(tm)
         self._arm_cooldown()
 
-    def on_ready(self, bar_win: Any) -> None:
+    def _on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
         had_bars = bool(self._ready_wids)
         self._ready_wids.add(bar_wid)
@@ -419,7 +418,7 @@ class BarBridge:
     def handle_osc(self, bar_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         if action == "bar_ready":
-            self.on_ready(bar_win)
+            self._on_ready(bar_win)
             return
         tm = self._windows.window_tm(bar_win)
         if tm is None:
@@ -430,7 +429,6 @@ class BarBridge:
         if action == "toggle_hub":
             raw_view = payload.get("view")
             self._toggle_hub(
-                toggle=True,
                 view=str(raw_view) if raw_view else None,
                 source_window_id=int(bar_win.id),
             )

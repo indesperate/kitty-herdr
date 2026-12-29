@@ -59,14 +59,15 @@ fn build_header(
         left.push(T::span_styled(icon_prefix, Some(icon_col), None, true));
         used += icon_w;
     }
-    if !prefix_word.is_empty() && used + T::display_width(prefix_word) + 3 <= left_budget {
+    let prefix_w = T::display_width(prefix_word);
+    if prefix_w > 0 && used + prefix_w + 3 <= left_budget {
         left.push(T::span_styled(
             prefix_word.to_owned(),
             Some(T::GREEN),
             None,
             true,
         ));
-        used += T::display_width(prefix_word);
+        used += prefix_w;
     }
     let text_budget = left_budget.saturating_sub(used);
     if text_budget > 0 {
@@ -354,7 +355,7 @@ fn render_save_rows(
     };
 
     let mut r2 = Vec::new();
-    if hint_budget >= 6 {
+    let bx = if hint_budget >= 6 {
         let trunc = T::truncate(&hint_text, hint_budget);
         let used = T::display_width(&trunc);
         r2.push(T::span_styled(trunc, Some(hint_col), None, false));
@@ -362,18 +363,14 @@ fn render_save_rows(
         if pad > 0 {
             r2.push(Span::raw(" ".repeat(pad)));
         }
-        let bx = content_x + (used + pad) as u16;
-        hit_map
-            .buttons
-            .push((BtnKind::ConfirmSave, row2, bx, bx + pill_w as u16));
-        r2.extend(save_pill);
+        content_x + (used + pad) as u16
     } else {
-        let bx = content_x;
-        hit_map
-            .buttons
-            .push((BtnKind::ConfirmSave, row2, bx, bx + pill_w as u16));
-        r2.extend(save_pill);
-    }
+        content_x
+    };
+    hit_map
+        .buttons
+        .push((BtnKind::ConfirmSave, row2, bx, bx + pill_w as u16));
+    r2.extend(save_pill);
     T::render_spans(buf, content_x, row2, content_w, r2, None);
     cursor_pos
 }

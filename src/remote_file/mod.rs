@@ -6,7 +6,7 @@ use crate::protocol::{BossMessage, RemoteFileAction, RemoteFileMessage};
 use crate::terminal::{KeyCode, KeyEvent, MouseBtn, TermEvent, TuiHost};
 use crate::theme::{ANIM_CYCLE, ANIM_INTERVAL};
 use path::{
-    byte_index_at_grapheme, default_save_input, find_path_candidates, graphemes,
+    byte_index_at_grapheme, default_save_input, find_path_candidates, grapheme_count,
     longest_common_prefix,
 };
 use ratatui::layout::Rect;
@@ -57,12 +57,6 @@ struct RemoteFileController {
     anim_frame: usize,
     pressed_btn: Option<(MouseBtn, Option<BtnKind>, bool)>,
     outgoing: Vec<RemoteFileAction>,
-}
-
-impl Default for RemoteFileController {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl RemoteFileController {
@@ -119,7 +113,7 @@ impl RemoteFileController {
         if self.input.is_empty() {
             self.input = default_save_input(&self.state);
         }
-        self.cursor = graphemes(&self.input).len();
+        self.cursor = grapheme_count(&self.input);
         self.tab_state = None;
         self.hovered_btn = None;
         self.dirty = true;
@@ -175,7 +169,7 @@ impl RemoteFileController {
         }
         let byte_idx = byte_index_at_grapheme(&self.input, self.cursor);
         self.input.insert_str(byte_idx, &clean);
-        self.cursor += graphemes(&clean).len();
+        self.cursor += grapheme_count(&clean);
         self.tab_state = None;
         self.dirty = true;
     }
@@ -193,7 +187,7 @@ impl RemoteFileController {
     }
 
     fn delete_next_grapheme(&mut self) {
-        let len = graphemes(&self.input).len();
+        let len = grapheme_count(&self.input);
         if self.cursor >= len {
             return;
         }
@@ -213,7 +207,7 @@ impl RemoteFileController {
         let trimmed = prefix.trim_end_matches('/');
         let cut = trimmed.rfind('/').map(|i| i + 1).unwrap_or(0);
         self.input.replace_range(cut..end, "");
-        self.cursor = graphemes(&self.input[..cut]).len();
+        self.cursor = grapheme_count(&self.input[..cut]);
         self.tab_state = None;
         self.dirty = true;
     }
@@ -231,7 +225,7 @@ impl RemoteFileController {
             };
             tab.index = Some(next);
             self.input = format!("{}{}", tab.base_dir_display, tab.candidates[next]);
-            self.cursor = graphemes(&self.input).len();
+            self.cursor = grapheme_count(&self.input);
             self.dirty = true;
             return;
         }
@@ -241,30 +235,25 @@ impl RemoteFileController {
         };
         if candidates.len() == 1 {
             self.input = format!("{dir_display}{}", candidates[0]);
-            self.cursor = graphemes(&self.input).len();
+            self.cursor = grapheme_count(&self.input);
             self.tab_state = None;
             self.dirty = true;
             return;
         }
         let lcp = longest_common_prefix(&candidates);
-        if lcp.len() > prefix.len() {
-            self.input = format!("{dir_display}{lcp}");
-            self.cursor = graphemes(&self.input).len();
-            self.tab_state = Some(TabCompletion {
-                base_dir_display: dir_display,
-                candidates,
-                index: None,
-            });
+        let (suffix, index) = if lcp.len() > prefix.len() {
+            (lcp, None)
         } else {
             let start = if forward { 0 } else { candidates.len() - 1 };
-            self.input = format!("{dir_display}{}", candidates[start]);
-            self.cursor = graphemes(&self.input).len();
-            self.tab_state = Some(TabCompletion {
-                base_dir_display: dir_display,
-                candidates,
-                index: Some(start),
-            });
-        }
+            (candidates[start].clone(), Some(start))
+        };
+        self.input = format!("{dir_display}{suffix}");
+        self.cursor = grapheme_count(&self.input);
+        self.tab_state = Some(TabCompletion {
+            base_dir_display: dir_display,
+            candidates,
+            index,
+        });
         self.dirty = true;
     }
 
@@ -295,7 +284,7 @@ impl RemoteFileController {
                     self.enter_save_mode();
                 }
             }
-            KeyCode::Left | KeyCode::Char('h') if !key.mods.has_non_shift() => {
+            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') if !key.mods.has_non_shift() => {
                 if !buttons.is_empty() {
                     self.selected = (self.selected + buttons.len() - 1) % buttons.len();
                     self.dirty = true;
@@ -304,12 +293,6 @@ impl RemoteFileController {
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') if !key.mods.has_non_shift() => {
                 if !buttons.is_empty() {
                     self.selected = (self.selected + 1) % buttons.len();
-                    self.dirty = true;
-                }
-            }
-            KeyCode::BackTab if !key.mods.has_non_shift() => {
-                if !buttons.is_empty() {
-                    self.selected = (self.selected + buttons.len() - 1) % buttons.len();
                     self.dirty = true;
                 }
             }
@@ -324,7 +307,7 @@ impl RemoteFileController {
     }
 
     fn handle_save_key(&mut self, key: KeyEvent) {
-        let len = graphemes(&self.input).len();
+        let len = grapheme_count(&self.input);
         match key.code {
             KeyCode::Escape => {
                 self.mode = PromptMode::Menu;
@@ -349,25 +332,17 @@ impl RemoteFileController {
                     self.dirty = true;
                 }
             }
-            KeyCode::Home => {
+            KeyCode::Home | KeyCode::Char('a') if key.code == KeyCode::Home || key.mods.ctrl => {
                 if self.cursor != 0 {
                     self.cursor = 0;
                     self.dirty = true;
                 }
             }
-            KeyCode::End => {
+            KeyCode::End | KeyCode::Char('e') if key.code == KeyCode::End || key.mods.ctrl => {
                 if self.cursor != len {
                     self.cursor = len;
                     self.dirty = true;
                 }
-            }
-            KeyCode::Char('a') if key.mods.ctrl => {
-                self.cursor = 0;
-                self.dirty = true;
-            }
-            KeyCode::Char('e') if key.mods.ctrl => {
-                self.cursor = len;
-                self.dirty = true;
             }
             KeyCode::Char('u') if key.mods.ctrl => {
                 let end = byte_index_at_grapheme(&self.input, self.cursor);
@@ -392,8 +367,8 @@ impl RemoteFileController {
                 return true;
             }
             TermEvent::Resize => self.dirty = true,
-            TermEvent::Boss(msg) => match *msg {
-                BossMessage::RemoteFile(new_state) => {
+            TermEvent::Boss(msg) => {
+                if let BossMessage::RemoteFile(new_state) = *msg {
                     let was_probing = self.state.kind == "probing";
                     let new_req = new_state.req_id != self.state.req_id;
                     self.state = new_state;
@@ -408,12 +383,7 @@ impl RemoteFileController {
                     }
                     self.dirty = true;
                 }
-                BossMessage::Hidden => {
-                    self.state.kind.clear();
-                    self.dirty = true;
-                }
-                _ => {}
-            },
+            }
             TermEvent::Key(key) => match self.mode {
                 PromptMode::Menu => self.handle_menu_key(key),
                 PromptMode::SavePath => self.handle_save_key(key),
@@ -483,7 +453,7 @@ impl RemoteFileController {
     }
 }
 
-pub fn run() -> io::Result<()> {
+pub(crate) fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
     let mut ctrl = RemoteFileController::new();
     let mut next_anim: Option<Instant> = None;
@@ -582,7 +552,7 @@ mod tests {
         assert!(cursor.is_none());
         let r0 = row_text(&buf, 0);
         assert!(
-            !r0.contains(crate::theme::VG_CAP_TL),
+            !r0.contains(crate::vg_atlas::VG_CAP_TL),
             "native-chrome remote-file must not draw VG_CAP_* rows: {r0:?}"
         );
         assert!(r0.contains("report.pdf"), "row0: {r0:?}");
@@ -640,7 +610,7 @@ mod tests {
         assert_eq!(cy, 1);
         assert_eq!(
             save_buf[(0, cy)].symbol(),
-            crate::theme::VG_BTN_L_RAIL.to_string()
+            crate::vg_atlas::VG_BTN_L_RAIL.to_string()
         );
         assert_eq!(save_buf[(0, cy)].bg, Color::Reset);
         assert_eq!(save_buf[(cx, cy)].bg, crate::theme::SURFACE0);
@@ -687,7 +657,7 @@ mod tests {
         ))));
         ctrl.enter_save_mode();
         ctrl.input = format!("{}/al", dir.path().display());
-        ctrl.cursor = graphemes(&ctrl.input).len();
+        ctrl.cursor = grapheme_count(&ctrl.input);
 
         // First Tab extends to longest common prefix `alpha_`.
         ctrl.handle_event(TermEvent::Key(KeyEvent {

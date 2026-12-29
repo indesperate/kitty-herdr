@@ -9,7 +9,6 @@ from .common import (
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
-    SessionKey,
     find_hc_binary,
     find_ui_binary,
     kitty_fdt,
@@ -20,6 +19,8 @@ from .engine import get_engine
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from .common import SessionKey
 
 _F = TypeVar("_F", bound="Callable[..., Any]")
 _SKIP_LAUNCH_BINS = WRAPPER_BIN_NAMES | {"kitty", "kitten"}
@@ -41,7 +42,7 @@ def _load_result_handler() -> Any:
         return _fallback
 
 
-result_handler = _load_result_handler()
+_result_handler = _load_result_handler()
 
 
 def prefix_for_launch(ctx: Any) -> list[str] | None:
@@ -161,7 +162,7 @@ def main(_args: list[str]) -> str | None:
     return None
 
 
-@result_handler(no_ui=True)
+@_result_handler(no_ui=True)
 def handle_result(
     args: list[str], _answer: str | None, target_window_id: int, boss: Any
 ) -> None:
@@ -172,7 +173,6 @@ def handle_result(
     try:
         if cmd == "hub-toggle":
             engine.toggle_hub(
-                toggle=True,
                 view=cmd_args[1] if len(cmd_args) > 1 else None,
                 source_window_id=target_window_id,
             )

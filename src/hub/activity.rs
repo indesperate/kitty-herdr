@@ -1,13 +1,12 @@
-use crate::hub::model::{MACHINE_LOCAL, PrimaryOscIndex, entry_machine};
+use crate::hub::model::{PrimaryOscIndex, entry_machine, session_machine, tucked_session_set};
 use crate::hub::search::SearchEngine;
 use crate::protocol::{StatusEntry, StatusSnapshot};
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::style::Color;
-use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ActivityGroupKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivityGroupKind {
     Error = 0,
     Blocked = 1,
     Working = 2,
@@ -25,7 +24,7 @@ impl ActivityGroupKind {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Error => "Error",
             Self::Blocked => "Blocked",
@@ -34,7 +33,7 @@ impl ActivityGroupKind {
         }
     }
 
-    pub fn color(self) -> Color {
+    pub(super) fn color(self) -> Color {
         match self {
             Self::Error => T::RED,
             Self::Blocked => T::YELLOW,
@@ -45,23 +44,23 @@ impl ActivityGroupKind {
 }
 
 #[derive(Debug, Clone)]
-pub struct ActivityItem {
-    pub key: String,
-    pub entry: StatusEntry,
-    pub group: ActivityGroupKind,
+pub(super) struct ActivityItem {
+    pub(super) key: String,
+    pub(super) entry: StatusEntry,
+    pub(super) group: ActivityGroupKind,
 }
 
 #[derive(Debug, Clone)]
-pub struct ActivityState {
-    pub input: tui_input::Input,
-    pub items: Vec<ActivityItem>,
-    pub sel_idx: usize,
-    pub scroll: usize,
-    pub reveal_selection: bool,
+pub(super) struct ActivityState {
+    pub(super) input: tui_input::Input,
+    pub(super) items: Vec<ActivityItem>,
+    pub(super) sel_idx: usize,
+    pub(super) scroll: usize,
+    pub(super) reveal_selection: bool,
 }
 
 impl ActivityState {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             input: tui_input::Input::default(),
             items: Vec::new(),
@@ -71,32 +70,21 @@ impl ActivityState {
         }
     }
 
-    pub fn selected(&self) -> Option<&ActivityItem> {
+    pub(super) fn selected(&self) -> Option<&ActivityItem> {
         self.items.get(self.sel_idx)
     }
 }
 
 /// Build status-grouped Activity items across all connected machines (`Error -> Blocked -> Working -> Done`),
 /// optionally filtered live by `raw_query` via `nucleo-matcher`.
-pub fn build_activity_items(
+pub(super) fn build_activity_items(
     engine: &mut SearchEngine,
     raw_query: &str,
     snapshot: &StatusSnapshot,
 ) -> Vec<ActivityItem> {
     let osc_index = PrimaryOscIndex::build(&snapshot.entries);
-    let tucked_sessions: HashSet<&str> = snapshot
-        .entries
-        .iter()
-        .filter(|e| e.section == "session" && e.is_tucked_hidden())
-        .map(|e| e.session.as_str())
-        .collect();
-    let cur_machine = if snapshot.current_session.is_empty() {
-        MACHINE_LOCAL
-    } else {
-        split_session_display(&snapshot.current_session)
-            .0
-            .unwrap_or(MACHINE_LOCAL)
-    };
+    let tucked_sessions = tucked_session_set(snapshot);
+    let cur_machine = session_machine(&snapshot.current_session);
     let has_positive = engine.has_positive_atoms(raw_query);
 
     let mut buckets: [Vec<ActivityItem>; 4] = Default::default();
@@ -117,11 +105,7 @@ pub fn build_activity_items(
             let host_label = if machine.is_empty() { "local" } else { machine };
             let (_, short_sess) = split_session_display(&entry.session);
             let host_slug = format!("{host_label}:{short_sess}");
-            let short_cwd = if entry.cwd.is_empty() {
-                String::new()
-            } else {
-                T::short_cwd(&entry.cwd, 64, !machine.is_empty())
-            };
+            let short_cwd = T::short_cwd(&entry.cwd, 64, !machine.is_empty());
             let fields = [
                 (20, entry.app.as_str(), false),
                 (18, entry.msg.as_str(), false),
@@ -156,11 +140,7 @@ pub fn build_activity_items(
         });
     }
 
-    let mut out = Vec::new();
-    for bucket in buckets {
-        out.extend(bucket);
-    }
-    out
+    buckets.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

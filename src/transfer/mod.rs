@@ -5,11 +5,11 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use std::io;
 use std::time::Instant;
 
-pub fn is_active_phase(phase: &str) -> bool {
+fn is_active_phase(phase: &str) -> bool {
     matches!(phase, "uploading" | "downloading" | "finalizing")
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -39,7 +39,7 @@ fn format_eta(secs: u64) -> String {
     }
 }
 
-pub fn transfer_percent(state: &TransferMessage) -> Option<i64> {
+fn transfer_percent(state: &TransferMessage) -> Option<i64> {
     match state.phase.as_str() {
         "done" => Some(100),
         "finalizing" => Some(99),
@@ -68,22 +68,22 @@ struct TransferController {
 }
 
 impl TransferController {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             dirty: true,
             ..Self::default()
         }
     }
 
-    pub fn take_actions(&mut self) -> Vec<TransferAction> {
+    fn take_actions(&mut self) -> Vec<TransferAction> {
         std::mem::take(&mut self.outgoing)
     }
 
-    pub fn is_animating(&self) -> bool {
+    fn is_animating(&self) -> bool {
         is_active_phase(&self.state.phase)
     }
 
-    pub fn advance_anim(&mut self) {
+    fn advance_anim(&mut self) {
         self.anim_frame = (self.anim_frame + 1) % ANIM_CYCLE;
     }
 
@@ -92,12 +92,12 @@ impl TransferController {
     }
 
     /// Process a single terminal event; returns `true` if the loop should exit.
-    pub fn handle_event(&mut self, ev: TermEvent) -> bool {
+    fn handle_event(&mut self, ev: TermEvent) -> bool {
         match ev {
             TermEvent::Quit | TermEvent::Interrupt | TermEvent::Eot => return true,
             TermEvent::Resize => self.dirty = true,
-            TermEvent::Boss(msg) => match *msg {
-                BossMessage::Transfer(new_state) => {
+            TermEvent::Boss(msg) => {
+                if let BossMessage::Transfer(new_state) = *msg {
                     let active = is_active_phase(&new_state.phase);
                     let was_active = is_active_phase(&self.state.phase);
                     self.state = new_state;
@@ -109,18 +109,7 @@ impl TransferController {
                     }
                     self.dirty = true;
                 }
-                BossMessage::Hidden => {
-                    if self.hovered || !self.state.phase.is_empty() {
-                        self.dirty = true;
-                    }
-                    self.state.phase.clear();
-                    self.hovered = false;
-                    self.cancel_hovered = false;
-                    self.pointer_hand = false;
-                    self.pressed = None;
-                }
-                _ => {}
-            },
+            }
             TermEvent::MouseMove { x, y } => {
                 let on_cancel = self.is_cancel_hit(x, y);
                 if !self.hovered || self.cancel_hovered != on_cancel {
@@ -176,11 +165,11 @@ impl TransferController {
     }
 }
 
-fn phase_visuals(phase: &str, frame: usize) -> (String, Color, Color) {
+fn phase_visuals(phase: &str, frame: usize) -> (String, Color) {
     match phase {
-        "done" => (T::ICON_CHECK.to_owned(), T::GREEN, T::GREEN),
-        "error" | "cancelled" => (T::ICON_ERR.to_owned(), T::RED, T::RED),
-        _ => (T::spinner_glyph(frame), T::BLUE, T::BLUE),
+        "done" => (T::ICON_CHECK.to_owned(), T::GREEN),
+        "error" | "cancelled" => (T::ICON_ERR.to_owned(), T::RED),
+        _ => (T::spinner_glyph(frame), T::BLUE),
     }
 }
 
@@ -261,7 +250,7 @@ fn build_row0_spans(
     (left, right)
 }
 
-fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
+fn build_active_stats(state: &TransferMessage, pct: i64, max_w: usize) -> String {
     if state.phase == "finalizing" {
         return if max_w >= 15 {
             "99% · finalizing".to_owned()
@@ -271,14 +260,6 @@ fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
             "99%".to_owned()
         };
     }
-    let Some(pct) = transfer_percent(state) else {
-        return if state.bytes_sent > 0 {
-            format_bytes(state.bytes_sent)
-        } else {
-            "sending…".to_owned()
-        };
-    };
-    let mut parts = vec![format!("{pct}%")];
     if state.speed_bps > 0 {
         let speed = format!("{}/s", format_bytes(state.speed_bps));
         let rem = state.bytes_total.saturating_sub(state.bytes_sent);
@@ -301,7 +282,7 @@ fn build_active_stats(state: &TransferMessage, max_w: usize) -> String {
             return sized;
         }
     }
-    parts.pop().unwrap_or_default()
+    format!("{pct}%")
 }
 
 fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
@@ -328,6 +309,40 @@ fn build_done_stats(state: &TransferMessage, max_w: usize) -> String {
     "100%".to_owned()
 }
 
+fn progress_row_spans(
+    pct: i64,
+    stats: String,
+    bar_color: Color,
+    rest_color: Color,
+    frame: usize,
+    shimmer: bool,
+    content_w: usize,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let stats_w = T::display_width(&stats);
+    let bar_w = content_w.saturating_sub(stats_w + 1);
+    let left = if bar_w >= 4 {
+        T::progress_bar_spans(pct, bar_w.min(22), bar_color, Color::Reset, frame, shimmer)
+    } else {
+        Vec::new()
+    };
+    let pct_prefix = format!("{pct}%");
+    let mut right = Vec::new();
+    if let Some(rest) = stats.strip_prefix(&pct_prefix) {
+        right.push(T::span_styled(pct_prefix, Some(bar_color), None, true));
+        if !rest.is_empty() {
+            right.push(T::span_styled(
+                rest.to_owned(),
+                Some(rest_color),
+                None,
+                false,
+            ));
+        }
+    } else {
+        right.push(T::span_styled(stats, Some(rest_color), None, false));
+    }
+    (left, right)
+}
+
 fn build_row1_spans(
     state: &TransferMessage,
     content_w: usize,
@@ -338,47 +353,18 @@ fn build_row1_spans(
     }
     match state.phase.as_str() {
         "done" => {
-            let stats_budget = content_w.saturating_sub(8);
-            let stats = build_done_stats(state, stats_budget);
-            let stats_w = T::display_width(&stats);
-            let bar_w = content_w.saturating_sub(stats_w + 1);
-            let left = if bar_w >= 4 {
-                T::progress_bar_spans(100, bar_w.min(22), T::GREEN, Color::Reset, 0, false)
-            } else {
-                Vec::new()
-            };
-            let mut right = Vec::new();
-            if let Some(rest) = stats.strip_prefix("100%") {
-                right.push(T::span_styled("100%", Some(T::GREEN), None, true));
-                if !rest.is_empty() {
-                    right.push(T::span_styled(rest.to_owned(), Some(T::GREEN), None, false));
-                }
-            } else {
-                right.push(T::span_styled(stats, Some(T::GREEN), None, false));
-            }
-            (left, right)
+            let stats = build_done_stats(state, content_w.saturating_sub(8));
+            progress_row_spans(100, stats, T::GREEN, T::GREEN, 0, false, content_w)
         }
-        "cancelled" => {
+        "cancelled" | "error" => {
             let msg = collapse_ws(&state.message);
-            let text = if msg.is_empty() {
+            let fallback = if state.phase == "cancelled" {
                 "Cancelled · partial cleaned"
             } else {
-                msg.as_str()
-            };
-            (
-                vec![T::span_styled(
-                    T::truncate(text, content_w),
-                    Some(T::RED),
-                    None,
-                    false,
-                )],
-                Vec::new(),
-            )
-        }
-        "error" => {
-            let msg = collapse_ws(&state.message);
-            let text = if msg.is_empty() {
                 "Transfer failed"
+            };
+            let text = if msg.is_empty() {
+                fallback
             } else {
                 msg.as_str()
             };
@@ -394,26 +380,8 @@ fn build_row1_spans(
         }
         _ => {
             if let Some(pct) = transfer_percent(state) {
-                let stats_budget = content_w.saturating_sub(8);
-                let stats = build_active_stats(state, stats_budget);
-                let stats_w = T::display_width(&stats);
-                let bar_w = content_w.saturating_sub(stats_w + 1);
-                let left = if bar_w >= 4 {
-                    T::progress_bar_spans(pct, bar_w.min(22), T::BLUE, Color::Reset, frame, true)
-                } else {
-                    Vec::new()
-                };
-                let pct_prefix = format!("{pct}%");
-                let mut right = Vec::new();
-                if let Some(rest) = stats.strip_prefix(&pct_prefix) {
-                    right.push(T::span_styled(pct_prefix, Some(T::BLUE), None, true));
-                    if !rest.is_empty() {
-                        right.push(T::span_styled(rest.to_owned(), Some(T::SUB1), None, false));
-                    }
-                } else {
-                    right.push(T::span_styled(stats, Some(T::SUB1), None, false));
-                }
-                (left, right)
+                let stats = build_active_stats(state, pct, content_w.saturating_sub(8));
+                progress_row_spans(pct, stats, T::BLUE, T::SUB1, frame, true, content_w)
             } else {
                 let text = if state.bytes_sent > 0 {
                     if state.speed_bps > 0 {
@@ -452,6 +420,21 @@ fn build_row1_spans(
     }
 }
 
+fn render_split_row(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+) {
+    let right_w = T::spans_width(&right).min(area.width as usize) as u16;
+    let left_max = area.width.saturating_sub(right_w);
+    T::render_spans(buf, area.x, y, left_max, left, None);
+    if right_w > 0 {
+        T::render_spans(buf, area.right() - right_w, y, right_w, right, None);
+    }
+}
+
 /// Render the 2-row floating transfer card (`46×2` inside Kitty's native 1pt rounded chrome,
 /// painting all normal cells with `Color::Reset` over `OSC 11` `default_bg`) and return the clickable `×` `Rect`.
 fn render_transfer(
@@ -465,7 +448,7 @@ fn render_transfer(
         return None;
     }
     T::clear_rect(buf, area);
-    let (icon, accent, icon_col) = phase_visuals(&state.phase, frame);
+    let (icon, accent) = phase_visuals(&state.phase, frame);
 
     if area.width < 10 || area.height < 2 {
         let pct = transfer_percent(state)
@@ -483,46 +466,17 @@ fn render_transfer(
         return None;
     }
 
-    let (r0_left, r0_right) = build_row0_spans(
-        state,
-        area.width as usize,
-        &icon,
-        icon_col,
-        cancel_hovered,
-    );
-    let r0_right_w = T::spans_width(&r0_right).min(area.width as usize) as u16;
-    let r0_left_max = area.width.saturating_sub(r0_right_w);
-    T::render_spans(buf, area.x, area.y, r0_left_max, r0_left, None);
-    if r0_right_w > 0 {
-        T::render_spans(
-            buf,
-            area.right() - r0_right_w,
-            area.y,
-            r0_right_w,
-            r0_right,
-            None,
-        );
-    }
+    let (r0_left, r0_right) =
+        build_row0_spans(state, area.width as usize, &icon, accent, cancel_hovered);
+    render_split_row(buf, area, area.y, r0_left, r0_right);
 
     let (r1_left, r1_right) = build_row1_spans(state, area.width as usize, frame);
-    let r1_right_w = T::spans_width(&r1_right).min(area.width as usize) as u16;
-    let r1_left_max = area.width.saturating_sub(r1_right_w);
-    T::render_spans(buf, area.x, area.y + 1, r1_left_max, r1_left, None);
-    if r1_right_w > 0 {
-        T::render_spans(
-            buf,
-            area.right() - r1_right_w,
-            area.y + 1,
-            r1_right_w,
-            r1_right,
-            None,
-        );
-    }
+    render_split_row(buf, area, area.y + 1, r1_left, r1_right);
 
     Some(Rect::new(area.right() - 3, area.y, 3, 1))
 }
 
-pub fn run() -> io::Result<()> {
+pub(crate) fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
     let mut ctrl = TransferController::new();
     let mut next_anim: Option<Instant> = None;
@@ -618,7 +572,7 @@ mod tests {
         let r0 = row_text(&buf, 0);
         let r1 = row_text(&buf, 1);
         assert!(
-            !r0.contains(T::VG_CAP_TL) && !r1.contains(T::VG_CAP_BL),
+            !r0.contains(crate::vg_atlas::VG_CAP_TL) && !r1.contains(crate::vg_atlas::VG_CAP_BL),
             "native-chrome transfer must not draw self-drawn VG_CAP_* rows"
         );
         assert!(r0.contains("dataset.tar.gz"), "row0: {r0:?}");
@@ -734,8 +688,5 @@ mod tests {
             ctrl.take_actions(),
             vec![TransferAction::DismissTransfer { req_id: 42 }]
         );
-
-        ctrl.handle_event(TermEvent::Boss(Box::new(BossMessage::Hidden)));
-        assert!(!ctrl.is_animating());
     }
 }

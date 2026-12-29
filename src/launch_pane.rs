@@ -7,6 +7,7 @@ use crate::session::display_session;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::Args;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -17,46 +18,43 @@ use std::time::Duration;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_HISTORY: &str = "2000";
 
-#[derive(Debug, Clone, Args)]
-pub struct LaunchPaneArgs {
+#[derive(Debug, Args)]
+pub(crate) struct LaunchPaneArgs {
     /// Target herdr-core machine name.
     #[arg(long, value_name = "MACHINE")]
-    pub machine: String,
+    machine: String,
     /// Kitty session name (without machine prefix).
     #[arg(long, value_name = "SESSION")]
-    pub session: String,
+    session: String,
     /// Initial working directory on the remote machine.
     #[arg(long, value_name = "CWD")]
-    pub cwd: Option<String>,
+    cwd: Option<String>,
     /// Initial terminal columns.
     #[arg(long, value_name = "COLS")]
-    pub cols: Option<u16>,
+    cols: Option<u16>,
     /// Initial terminal rows.
     #[arg(long, value_name = "ROWS")]
-    pub rows: Option<u16>,
-    /// Keep terminal alive when the process exits.
+    rows: Option<u16>,
+    /// Launch the remote default shell (keeps terminal alive on exit and ignores Kitty-appended local shell argv).
     #[arg(long)]
-    pub keep: bool,
-    /// Launch the remote default shell (implies --keep and ignores Kitty-appended local shell argv).
-    #[arg(long)]
-    pub default_shell: bool,
+    default_shell: bool,
     /// Override herdr-core Unix socket path.
     #[arg(long, value_name = "PATH")]
-    pub socket: Option<PathBuf>,
+    socket: Option<PathBuf>,
     /// Optional command argv to run instead of the remote default shell.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
         value_name = "ARGV"
     )]
-    pub argv: Vec<String>,
+    argv: Vec<String>,
 }
 
 impl LaunchPaneArgs {
     fn terminal_run(&self, fallback_size: Option<(u16, u16)>) -> TerminalRun<'_> {
         TerminalRun {
             argv: if self.default_shell { &[] } else { &self.argv },
-            keep: self.keep || self.default_shell,
+            keep: self.default_shell,
             size: self
                 .cols
                 .zip(self.rows)
@@ -68,7 +66,7 @@ impl LaunchPaneArgs {
 }
 
 /// Format Kitty `OSC 1337 SetUserVar` (`hc_id`, `hc_session`) and `OSC 0` title sequences.
-pub fn format_pane_osc(address: &str, machine: &str, session: &str, title: &str) -> String {
+fn format_pane_osc(address: &str, machine: &str, session: &str, title: &str) -> String {
     let session_display = display_session(Some(machine), session);
     let id_b64 = B64.encode(address.as_bytes());
     let sess_b64 = B64.encode(session_display.as_bytes());
@@ -78,7 +76,7 @@ pub fn format_pane_osc(address: &str, machine: &str, session: &str, title: &str)
         "\x1b]1337;SetUserVar=hc_id={id_b64}\x07\x1b]1337;SetUserVar=hc_session={sess_b64}\x07"
     );
     if !clean_title.is_empty() {
-        out.push_str(&format!("\x1b]0;{clean_title}\x07"));
+        let _ = write!(out, "\x1b]0;{clean_title}\x07");
     }
     out
 }
@@ -121,7 +119,7 @@ fn send_line_rpc(
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
 
-pub fn create_remote_terminal(
+fn create_remote_terminal(
     sock_path: &Path,
     args: &LaunchPaneArgs,
     fallback_size: Option<(u16, u16)>,
@@ -187,7 +185,7 @@ fn try_launch(args: &LaunchPaneArgs) -> Result<(), String> {
     Err(format!("failed to exec {}: {err}", hc_bin.display()))
 }
 
-pub fn run(args: LaunchPaneArgs) -> io::Result<()> {
+pub(crate) fn run(args: LaunchPaneArgs) -> io::Result<()> {
     match try_launch(&args) {
         Ok(()) => Ok(()),
         Err(msg) => {
@@ -271,7 +269,6 @@ mod tests {
             "gpu",
             "--session",
             "train",
-            "--keep",
             "--",
             "nvim",
             "-u",
@@ -281,7 +278,7 @@ mod tests {
         .unwrap()
         .args;
         let cparams = custom.terminal_run(Some((80, 24))).params();
-        assert_eq!(cparams["keep"], true);
+        assert_eq!(cparams["keep"], false);
         assert_eq!(cparams["argv"], json!(["nvim", "-u", "NONE", "main.rs"]));
         assert_eq!(cparams["size"], json!({"cols": 80, "rows": 24}));
     }
@@ -354,7 +351,6 @@ mod tests {
             cwd: Some("/srv/app".to_owned()),
             cols: Some(100),
             rows: Some(30),
-            keep: false,
             default_shell: false,
             socket: Some(sock.clone()),
             argv: vec!["htop".to_owned()],

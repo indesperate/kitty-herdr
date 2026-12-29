@@ -50,7 +50,7 @@ pub(super) fn readline_input_request(
     }
 }
 
-pub(super) fn insert_clean_paste(input: &mut Input, clean: &str) {
+fn insert_clean_paste(input: &mut Input, clean: &str) {
     let cursor = input.cursor();
     let mut value = input.value().to_owned();
     let at = value
@@ -62,7 +62,7 @@ pub(super) fn insert_clean_paste(input: &mut Input, clean: &str) {
 }
 
 impl HubController {
-    pub fn cancel_mode(&mut self) -> bool {
+    pub(super) fn cancel_mode(&mut self) -> bool {
         self.mode = Mode::Normal;
         self.clear_hover();
         true
@@ -79,7 +79,7 @@ impl HubController {
         true
     }
 
-    pub(super) fn edit_prompt(&mut self, request: InputRequest) -> bool {
+    fn edit_prompt(&mut self, request: InputRequest) -> bool {
         let Mode::Prompt(prompt) = &mut self.mode else {
             return false;
         };
@@ -144,7 +144,7 @@ impl HubController {
         }))
     }
 
-    pub fn submit_prompt(&mut self) -> bool {
+    pub(super) fn submit_prompt(&mut self) -> bool {
         let Mode::Prompt(prompt) = &self.mode else {
             return false;
         };
@@ -164,7 +164,7 @@ impl HubController {
         true
     }
 
-    pub fn confirm_delete(&mut self, yes: bool) -> bool {
+    pub(super) fn confirm_delete(&mut self, yes: bool) -> bool {
         let Mode::ConfirmRm(cf) = std::mem::take(&mut self.mode) else {
             return false;
         };
@@ -182,7 +182,7 @@ impl HubController {
         true
     }
 
-    pub fn handle_interrupt(&mut self) -> bool {
+    pub(in crate::hub) fn handle_interrupt(&mut self) -> bool {
         if matches!(self.mode, Mode::Search(_)) {
             return self.exit_search();
         }
@@ -196,7 +196,7 @@ impl HubController {
         false
     }
 
-    pub fn handle_eot(&mut self) -> bool {
+    pub(in crate::hub) fn handle_eot(&mut self) -> bool {
         if matches!(self.mode, Mode::Prompt(_)) {
             return self.edit_prompt(InputRequest::DeleteNextChar);
         }
@@ -218,7 +218,7 @@ impl HubController {
 
     /// Cycle focus across Full Hub columns (`Sessions -> Panes -> Peek -> Sessions`, or reverse),
     /// skipping `Panes` when empty or collapsed.
-    pub fn cycle_focus_col(&mut self, forward: bool) -> bool {
+    fn cycle_focus_col(&mut self, forward: bool) -> bool {
         if self.current_row().is_none() {
             return false;
         }
@@ -232,13 +232,7 @@ impl HubController {
             (FocusCol::Peek, false, true) => FocusCol::Panes,
         };
         match target {
-            FocusCol::Left => {
-                self.focus_col = FocusCol::Left;
-                self.tile_selected = false;
-                self.peek_tile_key.clear();
-                self.clear_hover();
-                true
-            }
+            FocusCol::Left => self.focus_left_col(),
             FocusCol::Panes => {
                 if self.tile_selected
                     && self.peek_tile_key.is_empty()
@@ -255,15 +249,11 @@ impl HubController {
                 };
                 self.select_tile(self.preferred_tile(entry), true)
             }
-            FocusCol::Peek => {
-                self.focus_col = FocusCol::Peek;
-                self.clear_hover();
-                true
-            }
+            FocusCol::Peek => self.focus_peek_col(),
         }
     }
 
-    pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
+    pub(in crate::hub) fn handle_key(&mut self, ev: KeyEvent) -> bool {
         if self.hiding {
             return false;
         }
@@ -335,7 +325,7 @@ impl HubController {
         readline_input_request(ev, true).is_some_and(|r| self.edit_prompt(r))
     }
 
-    pub(crate) fn handle_char(&mut self, ch: char) -> bool {
+    pub(in crate::hub) fn handle_char(&mut self, ch: char) -> bool {
         if matches!(self.mode, Mode::ConfirmRm(_)) {
             return self.confirm_delete(ch.eq_ignore_ascii_case(&'y'));
         }
@@ -365,11 +355,7 @@ impl HubController {
                         self.clear_hover();
                         return true;
                     }
-                    self.focus_col = FocusCol::Left;
-                    self.tile_selected = false;
-                    self.peek_tile_key.clear();
-                    self.clear_hover();
-                    true
+                    self.focus_left_col()
                 }
                 'j' => self.step_peek_scroll(false, 1),
                 'k' => self.step_peek_scroll(true, 1),
@@ -383,11 +369,7 @@ impl HubController {
                     if self.move_tile(Dir::Left) {
                         return true;
                     }
-                    self.focus_col = FocusCol::Left;
-                    self.tile_selected = false;
-                    self.peek_tile_key.clear();
-                    self.clear_hover();
-                    true
+                    self.focus_left_col()
                 }
                 'j' => self.move_tile(Dir::Down),
                 'k' => self.move_tile(Dir::Up),
@@ -395,9 +377,7 @@ impl HubController {
                     if self.move_tile(Dir::Right) {
                         return true;
                     }
-                    self.focus_col = FocusCol::Peek;
-                    self.clear_hover();
-                    true
+                    self.focus_peek_col()
                 }
                 '1'..='9' => {
                     let ti = (ch as usize) - ('1' as usize);
@@ -423,9 +403,7 @@ impl HubController {
                         return self.select_tile(self.preferred_tile(entry), true);
                     }
                     if self.current_row().is_some() {
-                        self.focus_col = FocusCol::Peek;
-                        self.clear_hover();
-                        return true;
+                        return self.focus_peek_col();
                     }
                     false
                 }
@@ -451,7 +429,7 @@ impl HubController {
         }
     }
 
-    pub fn handle_text(&mut self, text: &str, bracketed_paste: bool) -> bool {
+    pub(in crate::hub) fn handle_text(&mut self, text: &str, bracketed_paste: bool) -> bool {
         if self.hiding || text.is_empty() {
             return false;
         }

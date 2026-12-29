@@ -23,116 +23,108 @@
 use crate::protocol::SplitKind;
 
 // 1. Glass-rim + drop-shadow rounded card caps & pill endcaps (U+100000..=U+100007).
-pub const VG_CAP_TL: char = '\u{100000}';
-pub const VG_CAP_TR: char = '\u{100001}';
-pub const VG_CAP_BL: char = '\u{100002}';
-pub const VG_CAP_BR: char = '\u{100003}';
-pub const VG_CAP_TOP: char = '\u{100004}';
-pub const VG_CAP_BOT: char = '\u{100005}';
-pub const VG_BTN_L: char = '\u{100006}';
-pub const VG_BTN_R: char = '\u{100007}';
+pub(crate) const VG_CAP_TL: char = '\u{100000}';
+pub(crate) const VG_CAP_TR: char = '\u{100001}';
+pub(crate) const VG_CAP_BL: char = '\u{100002}';
+pub(crate) const VG_CAP_BR: char = '\u{100003}';
+pub(crate) const VG_CAP_TOP: char = '\u{100004}';
+pub(crate) const VG_CAP_BOT: char = '\u{100005}';
+pub(crate) const VG_BTN_L: char = '\u{100006}';
+pub(crate) const VG_BTN_R: char = '\u{100007}';
 
 // 2. Precision glass frame, glowing rounded gutter bar & curved tree end (U+100008..=U+10000F).
-pub const VG_FRAME_TL: char = '\u{100008}';
-pub const VG_FRAME_TR: char = '\u{100009}';
-pub const VG_FRAME_BL: char = '\u{10000A}';
-pub const VG_FRAME_BR: char = '\u{10000B}';
+pub(crate) const VG_FRAME_TL: char = '\u{100008}';
+pub(crate) const VG_FRAME_TR: char = '\u{100009}';
+pub(crate) const VG_FRAME_BL: char = '\u{10000A}';
+pub(crate) const VG_FRAME_BR: char = '\u{10000B}';
 pub const VG_FRAME_H: char = '\u{10000C}';
-pub const VG_FRAME_V: char = '\u{10000D}';
+pub(crate) const VG_FRAME_V: char = '\u{10000D}';
 pub const VG_GUTTER_BAR: char = '\u{10000E}';
 pub const VG_TREE_END: char = '\u{10000F}';
 
 // 3. 16-frame Running Indicator — 3-dot pulsing wave default, orbital comet via KITTY_HERDR_SPINNER=orbital (U+100010..=U+10001F).
-pub const VG_SPINNER_BASE: u32 = 0x100010;
-pub const VG_SPINNER_COUNT: usize = 16;
+pub(crate) const VG_SPINNER_BASE: u32 = 0x100010;
+pub(crate) const VG_SPINNER_COUNT: usize = 16;
 
 // 4. 8-frame Sonar Radar Beacon for blocked/error alerts (U+100020..=U+100027).
-pub const VG_SONAR_BASE: u32 = 0x100020;
-pub const VG_SONAR_COUNT: usize = 8;
+pub(crate) const VG_SONAR_BASE: u32 = 0x100020;
+pub(crate) const VG_SONAR_COUNT: usize = 8;
 
 // 5. 17-step Radial Progress Donut 0%..100% (U+100028..=U+100038).
-pub const VG_DONUT_BASE: u32 = 0x100028;
-pub const VG_DONUT_STEPS: usize = 16; // 0..=16 inclusive = 17 glyphs
+pub(crate) const VG_DONUT_BASE: u32 = 0x100028;
+pub(crate) const VG_DONUT_STEPS: usize = 16; // 0..=16 inclusive = 17 glyphs
 
 // 6. Curved sub-agent tree mid-branch `├` (U+100039).
 pub const VG_TREE_TEE: char = '\u{100039}';
 
 // 7. Sub-cell Capsule Progress Bar + Shimmer (U+10003A..=U+100047, 14 slots).
-pub const VG_PROG_L_EMPTY: char = '\u{10003A}';
-pub const VG_PROG_L_FULL: char = '\u{10003B}';
-pub const VG_PROG_R_EMPTY: char = '\u{10003C}';
-pub const VG_PROG_R_FULL: char = '\u{10003D}';
-pub const VG_PROG_MID_BASE: u32 = 0x10003E; // 9 glyphs: 0/8..=8/8 (U+10003E..=U+100046)
-pub const VG_PROG_SHIMMER: char = '\u{100047}';
+pub(crate) const VG_PROG_L_EMPTY: char = '\u{10003A}';
+pub(crate) const VG_PROG_L_FULL: char = '\u{10003B}';
+pub(crate) const VG_PROG_R_EMPTY: char = '\u{10003C}';
+pub(crate) const VG_PROG_R_FULL: char = '\u{10003D}';
+pub(crate) const VG_PROG_MID_BASE: u32 = 0x10003E; // 9 glyphs: 0/8..=8/8 (U+10003E..=U+100046)
+pub(crate) const VG_PROG_SHIMMER: char = '\u{100047}';
 
 // 8. Top Bar 1:1 Tab Split-Layout Maps: base slot-0 + uniform `multi` (U+100048..=U+10004F);
 //    additional focus slots & 3h/3v/4l/4r/4t/4b/4h/4v maps continue at U+1000BD..=U+1000E7.
-pub const VG_SPLIT_2H: char = '\u{100048}';
-pub const VG_SPLIT_2V: char = '\u{100049}';
-pub const VG_SPLIT_3L: char = '\u{10004A}';
-pub const VG_SPLIT_3R: char = '\u{10004B}';
-pub const VG_SPLIT_3T: char = '\u{10004C}';
-pub const VG_SPLIT_3B: char = '\u{10004D}';
-pub const VG_SPLIT_4G: char = '\u{10004E}';
-pub const VG_SPLIT_MULTI: char = '\u{10004F}';
+const VG_SPLIT_2H: char = '\u{100048}';
+const VG_SPLIT_2V: char = '\u{100049}';
+const VG_SPLIT_3L: char = '\u{10004A}';
+const VG_SPLIT_3R: char = '\u{10004B}';
+const VG_SPLIT_3T: char = '\u{10004C}';
+const VG_SPLIT_3B: char = '\u{10004D}';
+const VG_SPLIT_4G: char = '\u{10004E}';
+const VG_SPLIT_MULTI: char = '\u{10004F}';
 
 // 9. Slim Inset Capsule Progress Bar for Floating Toast (27 slots: 0/8..=8/8 middle segments in
 //    U+100050..=U+100058 + 0/8..=8/8 rounded left/right endcaps in U+1000AB..=U+1000BC, 1-cell stretch).
-pub const VG_SLIM_PROG_MID_BASE: u32 = 0x100050; // 9 glyphs: 0/8..=8/8 (U+100050..=U+100058)
+pub(crate) const VG_SLIM_PROG_MID_BASE: u32 = 0x100050; // 9 glyphs: 0/8..=8/8 (U+100050..=U+100058)
 
 // 10. Seamless multi-row glowing vertical rail segments for Peek & tall tiles (U+100059..=U+10005B).
-pub const VG_RAIL_TOP: char = '\u{100059}';
-pub const VG_RAIL_MID: char = '\u{10005A}';
-pub const VG_RAIL_BOT: char = '\u{10005B}';
+pub(crate) const VG_RAIL_TOP: char = '\u{100059}';
+pub(crate) const VG_RAIL_MID: char = '\u{10005A}';
+pub(crate) const VG_RAIL_BOT: char = '\u{10005B}';
 
 // 11. Attached / Detached chain-link icons (U+10005C..=U+10005D, 2-cell cap-height icons).
-pub const VG_ATTACHED: char = '\u{10005C}';
-pub const VG_DETACHED: char = '\u{10005D}';
-pub const ICON_ATTACHED: &str = "\u{10005C} ";
-pub const ICON_DETACHED: &str = "\u{10005D} ";
+const VG_ATTACHED: char = '\u{10005C}';
+const VG_DETACHED: char = '\u{10005D}';
+pub(crate) const ICON_ATTACHED: &str = "\u{10005C} ";
+pub(crate) const ICON_DETACHED: &str = "\u{10005D} ";
 
 // 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row tab top caps (U+10009C..=U+1000A7, 1-cell stretch).
 // `VG_BTN_L_RAIL` and `VG_BTN_L_DONE` serve both as 1-row pill left caps (with CYAN/GREEN rails)
 // and as logical sentinels rewritten by `theme::render_attached_tab_bar` into 2-row `VG_TAB_*_CYAN`/`GREEN` caps.
 // Note: U+1000A3 (formerly `VG_TAB_RULE`) is retired to preserve stable codepoints for U+1000A4..=U+1000F0.
-pub const VG_BTN_L_RAIL: char = '\u{10009C}';
-pub const VG_TAB_TL: char = '\u{10009D}';
-pub const VG_TAB_TOP: char = '\u{10009E}';
-pub const VG_TAB_TR: char = '\u{10009F}';
-pub const VG_TAB_TL_CYAN: char = '\u{1000A0}';
-pub const VG_TAB_TOP_CYAN: char = '\u{1000A1}';
-pub const VG_TAB_TR_CYAN: char = '\u{1000A2}';
+pub(crate) const VG_BTN_L_RAIL: char = '\u{10009C}';
+pub(crate) const VG_TAB_TL: char = '\u{10009D}';
+pub(crate) const VG_TAB_TOP: char = '\u{10009E}';
+pub(crate) const VG_TAB_TR: char = '\u{10009F}';
+pub(crate) const VG_TAB_TL_CYAN: char = '\u{1000A0}';
+pub(crate) const VG_TAB_TOP_CYAN: char = '\u{1000A1}';
+pub(crate) const VG_TAB_TR_CYAN: char = '\u{1000A2}';
 #[cfg(test)]
-pub const VG_RETIRED_CPS: &[u32] = &[0x1000A3];
-pub const VG_TAB_TL_GREEN: char = '\u{1000A4}';
-pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
-pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
-pub const VG_BTN_L_DONE: char = '\u{1000A7}';
+pub(crate) const VG_RETIRED_CPS: &[u32] = &[0x1000A3];
+pub(crate) const VG_TAB_TL_GREEN: char = '\u{1000A4}';
+pub(crate) const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
+pub(crate) const VG_TAB_TR_GREEN: char = '\u{1000A6}';
+pub(crate) const VG_BTN_L_DONE: char = '\u{1000A7}';
 
 // 14. Hidden / Daemon session Ghost icon (U+1000A8), Search magnifying glass (U+1000A9),
 //     and Rex Signature Blue glossy Unseen dot (U+1000AA).
-pub const VG_GHOST: char = '\u{1000A8}';
+const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
-pub const VG_SEARCH: char = '\u{1000A9}';
+const VG_SEARCH: char = '\u{1000A9}';
 pub const ICON_SEARCH: &str = "\u{1000A9} ";
-pub const VG_UNSEEN_DOT: char = '\u{1000AA}';
+const VG_UNSEEN_DOT: char = '\u{1000AA}';
 pub const ICON_UNSEEN: &str = "\u{1000AA} ";
 
 // 15. Slim Inset Capsule Progress Bar rounded endcaps (18 slots: 0/8..=8/8 left in
 //     U+1000AB..=U+1000B3 and 0/8..=8/8 right in U+1000B4..=U+1000BC, 1-cell stretch).
-pub const VG_SLIM_PROG_L_BASE: u32 = 0x1000AB; // 9 glyphs: 0/8..=8/8 (U+1000AB..=U+1000B3)
-pub const VG_SLIM_PROG_R_BASE: u32 = 0x1000B4; // 9 glyphs: 0/8..=8/8 (U+1000B4..=U+1000BC)
-#[cfg(test)]
-pub const VG_SLIM_PROG_L_EMPTY: char = '\u{1000AB}';
-#[cfg(test)]
-pub const VG_SLIM_PROG_L_FULL: char = '\u{1000B3}';
-#[cfg(test)]
-pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000B4}';
-#[cfg(test)]
-pub const VG_SLIM_PROG_R_FULL: char = '\u{1000BC}';
+pub(crate) const VG_SLIM_PROG_L_BASE: u32 = 0x1000AB; // 9 glyphs: 0/8..=8/8 (U+1000AB..=U+1000B3)
+pub(crate) const VG_SLIM_PROG_R_BASE: u32 = 0x1000B4; // 9 glyphs: 0/8..=8/8 (U+1000B4..=U+1000BC)
 
 // 16. Focus-aware split-layout variants & extended topologies (U+1000BD..=U+1000E7, 43 slots).
-pub const VG_SPLIT_EXTRA_FIRST_CP: u32 = 0x1000BD;
+const VG_SPLIT_EXTRA_FIRST_CP: u32 = 0x1000BD;
 
 const SPLIT_BASE_SLOTS: [(char, SplitKind, Option<usize>); 8] = [
     (VG_SPLIT_2H, SplitKind::H2, Some(0)),
@@ -191,17 +183,17 @@ const SPLIT_EXTRA_SLOTS: [(SplitKind, usize); 43] = [
     (SplitKind::V4, 3),
 ];
 
-pub const VG_SPLIT_EXTRA_LAST_CP: u32 =
+const VG_SPLIT_EXTRA_LAST_CP: u32 =
     VG_SPLIT_EXTRA_FIRST_CP + SPLIT_EXTRA_SLOTS.len() as u32 - 1;
 
 // 17. Chrome Seamless 1px vertical hairline tab divider (U+1000EE, 1-cell stretch).
 pub const VG_TAB_DIV: char = '\u{1000EE}';
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_PROG_EXT2_LAST_CP;
+pub(crate) const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_PROG_EXT2_LAST_CP;
 
 /// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
-pub fn is_split_map_char(c: char) -> bool {
+pub(crate) fn is_split_map_char(c: char) -> bool {
     matches!(
         c as u32,
         0x100048..=0x10004F | VG_SPLIT_EXTRA_FIRST_CP..=VG_SPLIT_EXTRA_LAST_CP
@@ -209,7 +201,7 @@ pub fn is_split_map_char(c: char) -> bool {
 }
 
 /// Resolve the focus-aware `fmt=vg` split-layout glyph for `(kind, focus_slot)`.
-pub fn split_map_vg_char(kind: SplitKind, focus: Option<usize>) -> char {
+pub(crate) fn split_map_vg_char(kind: SplitKind, focus: Option<usize>) -> char {
     if kind == SplitKind::Multi {
         return VG_SPLIT_MULTI;
     }
@@ -242,13 +234,75 @@ pub fn split_map_vg_char(kind: SplitKind, focus: Option<usize>) -> char {
     char::from_u32(cp).unwrap_or(VG_SPLIT_MULTI)
 }
 
-pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
+pub(crate) const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
+
+const STRETCH_VB: &str = "0,0,100,400";
+const ICON_VB: &str = "0,0,100,145";
 
 fn push_vg(out: &mut String, cp: u32, vb: &str, fit: &str, layers: &str) {
     use std::fmt::Write as _;
     let _ = write!(
         out,
         "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={vb};fit={fit};{layers}\x1b\\"
+    );
+}
+
+fn push_eighth_bar_segments(out: &mut String, base_cp: u32, y0: u32, y1: u32, empty_alpha: &str) {
+    for e in 0..=8u32 {
+        let layers = if e == 0 {
+            format!("fill=nonzero,fg@{empty_alpha}:M0 {y0} H100 V{y1} H0 Z")
+        } else if e == 8 {
+            format!("fill=nonzero,fg:M0 {y0} H100 V{y1} H0 Z")
+        } else {
+            let x = (e as f64) * 12.5;
+            format!(
+                "fill=nonzero,fg@{empty_alpha}:M0 {y0} H100 V{y1} H0 Z|fill=nonzero,fg:M0 {y0} H{x:.1} V{y1} H0 Z"
+            )
+        };
+        push_vg(out, base_cp + e, STRETCH_VB, "stretch", &layers);
+    }
+}
+
+fn push_rail_btn_l(out: &mut String, cp: char, solid_hex: &str, wash_hex: &str) {
+    let layers = format!(
+        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 {wash_hex} / 1 {solid_hex}00):M48 84 H100 V316 H48 Z|fill=nonzero,{solid_hex}:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z"
+    );
+    push_vg(out, cp as u32, STRETCH_VB, "stretch", &layers);
+}
+
+fn push_accent_tab_caps(
+    out: &mut String,
+    tl: char,
+    top: char,
+    tr: char,
+    solid_hex: &str,
+    wash_hex: &str,
+) {
+    let accent = format!(
+        "fill=nonzero,lin(0 240 0 384 / 0 {wash_hex} / 1 {solid_hex}00):M0 240 H100 V384 H0 Z|fill=nonzero,{solid_hex}:M0 240 H100 V274 H0 Z"
+    );
+    const TL_SHAPE: &str = "M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z";
+    const TR_SHAPE: &str = "M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z";
+    push_vg(
+        out,
+        tl as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{TL_SHAPE}|clip=2,nonzero:{TL_SHAPE}|{accent}"),
+    );
+    push_vg(
+        out,
+        top as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:M0 240 H100 V400 H0 Z|{accent}"),
+    );
+    push_vg(
+        out,
+        tr as u32,
+        STRETCH_VB,
+        "stretch",
+        &format!("fill=nonzero,fg:{TR_SHAPE}|clip=2,nonzero:{TR_SHAPE}|{accent}"),
     );
 }
 
@@ -317,24 +371,22 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 238-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000ED`) using default `0.50` font cell aspect ratio.
+/// Build APC registration sequences for the full 240-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000F0`, with `U+1000A3` retired) using default `0.50` font cell aspect ratio.
 #[cfg(test)]
-pub fn vg_ui_glyph_registrations() -> String {
+pub(crate) fn vg_ui_glyph_registrations() -> String {
     vg_ui_glyph_registrations_for_aspect(0.50)
 }
 
-/// Build APC registration sequences for the full 238-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000ED`: base chrome/animation/attach glyphs, 21 Lucide UI and 47 full-color
-/// Rex 5:4 capsules sized to `cell_aspect`, 12 Top Bar pill-rail & attached 2-row tab cap/rule
-/// glyphs, Ghost/Search/Eye, 27-glyph slim inset capsule progress bar, and 43 focus-aware
-/// split-layout map variants), registered once per terminal session with `reply=0`.
-pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
+/// Build APC registration sequences for the full 240-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000F0`, with `U+1000A3` retired: base chrome/animation/attach glyphs, 21 Lucide
+/// UI and 49 full-color Rex 5:4 capsules sized to `cell_aspect`, Top Bar pill-rail & attached 2-row
+/// tab caps, Ghost/Search/Unseen dot, 27-glyph slim inset capsule progress bar, 43 focus-aware
+/// split-layout map variants, and tab hairline divider), registered once per session with `reply=0`.
+pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
     let mut out = String::with_capacity(96 * 1024);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
-    const STRETCH_VB: &str = "0,0,100,400";
-    const ICON_VB: &str = "0,0,100,145";
 
     push_vg(
         &mut out,
@@ -551,25 +603,7 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "stretch",
         &format!("fill=nonzero,fg:{PROG_R_PATH}"),
     );
-    for e in 0..=8u32 {
-        let layers = if e == 0 {
-            "fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z".to_owned()
-        } else if e == 8 {
-            "fill=nonzero,fg:M0 120 H100 V280 H0 Z".to_owned()
-        } else {
-            let x = (e as f64) * 12.5;
-            format!(
-                "fill=nonzero,fg@0.20:M0 120 H100 V280 H0 Z|fill=nonzero,fg:M0 120 H{x:.1} V280 H0 Z"
-            )
-        };
-        push_vg(
-            &mut out,
-            VG_PROG_MID_BASE + e,
-            STRETCH_VB,
-            "stretch",
-            &layers,
-        );
-    }
+    push_eighth_bar_segments(&mut out, VG_PROG_MID_BASE, 120, 280, "0.20");
     push_vg(
         &mut out,
         VG_PROG_SHIMMER as u32,
@@ -591,25 +625,7 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
 
     // 9. Slim Inset Capsule Progress Bar middle segments 0/8..=8/8 (U+100050..=U+100058, 1-cell stretch).
     // Positioned at y=200..264 (16% of cell height) for sleek toast footer separation below body text.
-    for e in 0..=8u32 {
-        let layers = if e == 0 {
-            "fill=nonzero,fg@0.18:M0 200 H100 V264 H0 Z".to_owned()
-        } else if e == 8 {
-            "fill=nonzero,fg:M0 200 H100 V264 H0 Z".to_owned()
-        } else {
-            let x = (e as f64) * 12.5;
-            format!(
-                "fill=nonzero,fg@0.18:M0 200 H100 V264 H0 Z|fill=nonzero,fg:M0 200 H{x:.1} V264 H0 Z"
-            )
-        };
-        push_vg(
-            &mut out,
-            VG_SLIM_PROG_MID_BASE + e,
-            STRETCH_VB,
-            "stretch",
-            &layers,
-        );
-    }
+    push_eighth_bar_segments(&mut out, VG_SLIM_PROG_MID_BASE, 200, 264, "0.18");
 
     // 10. Seamless multi-row glowing vertical rail segments (U+100059..=U+10005B).
     push_vg(
@@ -672,13 +688,7 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
     //     (U+10009C..=U+1000A7; U+1000A3 retired).
     // 1-row rail spans y=72..328 (64% height) cleanly inside VG_BTN_L's rounded corner curve;
     // in 2-row attached tab mode, `render_attached_tab_bar` matches this sentinel to draw `VG_TAB_*_CYAN`.
-    push_vg(
-        &mut out,
-        VG_BTN_L_RAIL as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #94e2d547 / 1 #94e2d500):M48 84 H100 V316 H48 Z|fill=nonzero,#94e2d5:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
-    );
+    push_rail_btn_l(&mut out, VG_BTN_L_RAIL, "#94e2d5", "#94e2d547");
     // Attached 2-row tab top caps occupy bottom 40% of Row 0 (y=240..400, circular rx=76/ry=144)
     // leaving 60% open breathing air above tabs with padding-v=0 and full 1.0x text on Row 1.
     push_vg(
@@ -703,57 +713,25 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=1,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 240 L24 240 C66.0 240 100 304.5 100 384",
     );
     // Focused/dragged tab top caps carry a clipped (clip=2) ~2px glowing CYAN top accent bar + soft downward wash.
-    push_vg(
+    push_accent_tab_caps(
         &mut out,
-        VG_TAB_TL_CYAN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_TAB_TOP_CYAN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_TAB_TR_CYAN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
+        VG_TAB_TL_CYAN,
+        VG_TAB_TOP_CYAN,
+        VG_TAB_TR_CYAN,
+        "#94e2d5",
+        "#94e2d53a",
     );
     // Inactive `done` tab top caps carry a clipped (clip=2) ~2px calm GREEN top accent bar + soft downward wash (zero-width, 0px slide).
-    push_vg(
+    push_accent_tab_caps(
         &mut out,
-        VG_TAB_TL_GREEN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|clip=2,nonzero:M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_TAB_TOP_GREEN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
-    );
-    push_vg(
-        &mut out,
-        VG_TAB_TR_GREEN as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #a6e3a134 / 1 #a6e3a100):M0 240 H100 V384 H0 Z|fill=nonzero,#a6e3a1:M0 240 H100 V274 H0 Z",
+        VG_TAB_TL_GREEN,
+        VG_TAB_TOP_GREEN,
+        VG_TAB_TR_GREEN,
+        "#a6e3a1",
+        "#a6e3a134",
     );
     // 1-row left endcap with calm GREEN vertical rail for inactive `done` tabs (and 2-row sentinel for `VG_TAB_*_GREEN`).
-    push_vg(
-        &mut out,
-        VG_BTN_L_DONE as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|clip=3,nonzero:M100 0 L76 0 C41.8 0 14 50.1 14 112 L14 288 C14 349.9 41.8 400 76 400 L100 400 Z|fill=nonzero,lin(14 0 100 0 / 0 #cdd6f426 / 1 #cdd6f400):M14 0 H100 V40 H14 Z|fill=nonzero,lin(48 0 100 0 / 0 #a6e3a142 / 1 #a6e3a100):M48 84 H100 V316 H48 Z|fill=nonzero,#a6e3a1:M28 104 C28 86 38 72 50 72 C62 72 72 86 72 104 L72 296 C72 314 62 328 50 328 C38 328 28 314 28 296 Z",
-    );
+    push_rail_btn_l(&mut out, VG_BTN_L_DONE, "#a6e3a1", "#a6e3a142");
 
     // 14. Hidden / Daemon session Ghost icon (U+1000A8, Lucide 24x24 mapped to vb=0,0,100,145).
     push_vg(

@@ -9,27 +9,28 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from .common import (
+    FLOAT_BORDER_ERROR,
     HOME,
     RECOVERABLE_ERRORS,
     encode_remote_file_dcs,
     kitty_fdt,
 )
-from .rpc import HerdrClient
 from .transfer_float import (
     DONE_CLOSE_DELAY,
     ERROR_CLOSE_DELAY,
     QUIET_TRANSFER_BYTES,
-    TransferFloatManager,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .hub import HubWindowManager
+    from .rpc import HerdrClient
+    from .transfer_float import TransferFloatManager
     from .windows import WindowRegistry
 
 
-class MachineInfo(NamedTuple):
+class _MachineInfo(NamedTuple):
     name: str
     target: str
     via: bool = False
@@ -42,13 +43,13 @@ def _allow_hyperlinks() -> bool:
     return True
 
 
-def parse_machine_info(raw: Any) -> MachineInfo | None:
+def _parse_machine_info(raw: Any) -> _MachineInfo | None:
     if not isinstance(raw, dict):
         return None
     name = str(raw.get("name") or "").strip()
     if not name:
         return None
-    return MachineInfo(
+    return _MachineInfo(
         name=name,
         target=str(raw.get("target") or "").strip(),
         via=bool(raw.get("via", False)),
@@ -74,7 +75,7 @@ def _parse_file_url(url: str, *, hyperlink_id: int) -> str | None:
     return path or None
 
 
-def resolve_remote_path(
+def _resolve_remote_path(
     raw_path: str,
     *,
     remote_cwd: str | None = None,
@@ -111,7 +112,7 @@ def _download_dir_store_path() -> str:
     return os.path.join(cache_root, "kitty-herdr", "download-dir.txt")
 
 
-def load_default_save_dir() -> str:
+def _load_default_save_dir() -> str:
     with suppress(OSError):
         with open(_download_dir_store_path(), encoding="utf-8") as fh:
             saved = fh.read().strip()
@@ -189,29 +190,20 @@ class RemoteFileController:
         hub: HubWindowManager,
         client: HerdrClient,
         *,
-        transfers: TransferFloatManager | None = None,
+        transfers: TransferFloatManager,
         is_shutting_down: Callable[[], bool] = lambda: False,
     ) -> None:
         self._windows = windows
         self._hub = hub
         self._client = client
         self._is_shutting_down = is_shutting_down
-        self._transfers = transfers or TransferFloatManager(
-            windows, hub, client, is_shutting_down=is_shutting_down
-        )
+        self._transfers = transfers
         self._prompt_seq = 0
         self._prompts: dict[int, _PromptState] = {}
         self._prompt_float_wid_to_id: dict[int, int] = {}
 
-    @property
-    def transfers(self) -> TransferFloatManager:
-        return self._transfers
-
-    def _lookup_machine(self, machine_name: str) -> MachineInfo | None:
-        raw = self._client.lookup_machine(
-            machine_name, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
-        )
-        return parse_machine_info(raw)
+    def _lookup_machine(self, machine_name: str) -> _MachineInfo | None:
+        return _parse_machine_info(self._client.lookup_machine(machine_name))
 
     def _write_dcs(self, wid: int, raw: bytes) -> bool:
         return bool(self._windows.boss.child_monitor.needs_write(wid, raw))
@@ -303,7 +295,7 @@ class RemoteFileController:
             if raw_path.startswith("/")
             else self._windows.resolve_cwd(window, target_machine=key.machine)
         )
-        remote_path = resolve_remote_path(raw_path, remote_cwd=remote_cwd)
+        remote_path = _resolve_remote_path(raw_path, remote_cwd=remote_cwd)
         if remote_path is None:
             return False
         name = _remote_basename(remote_path)
@@ -341,7 +333,7 @@ class RemoteFileController:
                 "size": 0,
                 "route": route_hint,
                 "can_download": False,
-                "default_save_dir": load_default_save_dir(),
+                "default_save_dir": _load_default_save_dir(),
                 "error": "",
             },
         )
@@ -365,13 +357,25 @@ class RemoteFileController:
         def _sync_prompt_border(cur: _PromptState) -> None:
             if cur.float_wid is None:
                 return
-            is_err = cur.kind in ("error", "missing") or not cur.can_download
-            if not is_err:
+            if cur.kind not in ("error", "missing") and cur.can_download:
                 return
             float_win = boss.window_id_map.get(cur.float_wid)
-            set_border = getattr(self._hub, "set_float_border_color", None)
-            if float_win is not None and callable(set_border):
-                set_border(float_win, 0x5A3B4B, active_color=0x5A3B4B)
+            if float_win is not None:
+                self._hub.set_float_border_color(
+                    float_win, FLOAT_BORDER_ERROR, active_color=FLOAT_BORDER_ERROR
+                )
+
+        def _apply_stat_error(cur: _PromptState, error: str) -> None:
+            cur.kind = "error"
+            cur.can_download = False
+            cur.payload = {
+                **cur.payload,
+                "kind": "error",
+                "can_download": False,
+                "error": error,
+            }
+            _sync_prompt_border(cur)
+            self._push_prompt_payload(cur)
 
         def _on_stat_reply(res: Any) -> None:
             cur = self._prompts.get(prompt_id)
@@ -379,16 +383,7 @@ class RemoteFileController:
                 return
             cur.probe_req_id = None
             if not isinstance(res, dict):
-                cur.kind = "error"
-                cur.can_download = False
-                cur.payload = {
-                    **cur.payload,
-                    "kind": "error",
-                    "can_download": False,
-                    "error": "Invalid stat reply from daemon",
-                }
-                _sync_prompt_border(cur)
-                self._push_prompt_payload(cur)
+                _apply_stat_error(cur, "Invalid stat reply from daemon")
                 return
             kind = str(res.get("kind") or "error")
             size = int(res.get("size") or 0)
@@ -415,16 +410,7 @@ class RemoteFileController:
             if cur is None or self._is_shutting_down():
                 return
             cur.probe_req_id = None
-            cur.kind = "error"
-            cur.can_download = False
-            cur.payload = {
-                **cur.payload,
-                "kind": "error",
-                "can_download": False,
-                "error": str(exc) or type(exc).__name__,
-            }
-            _sync_prompt_border(cur)
-            self._push_prompt_payload(cur)
+            _apply_stat_error(cur, str(exc) or type(exc).__name__)
 
         try:
             prompt.probe_req_id = self._client.stat_remote_async(
@@ -502,7 +488,7 @@ class RemoteFileController:
             )
             if prompt is not None and prompt.can_download:
                 if not dest:
-                    dest = os.path.join(load_default_save_dir(), prompt.name)
+                    dest = os.path.join(_load_default_save_dir(), prompt.name)
                 save_last_download_dir(dest, is_dir=(prompt.kind == "dir"))
                 self._start_download(prompt, open_temp=False, dest=dest)
             return
@@ -566,23 +552,13 @@ class RemoteFileController:
             dl_bytes = int(res.get("bytes") or 0)
             if open_temp:
                 open_local_file(self._windows.boss, local_path, temp_dir=temp_dir)
-                self._transfers.settle(
-                    state,
-                    phase="done",
-                    message=local_path,
-                    delay=DONE_CLOSE_DELAY,
-                    open_if_hidden=False,
-                    final_bytes=dl_bytes,
-                )
-            else:
-                self._transfers.settle(
-                    state,
-                    phase="done",
-                    message=local_path,
-                    delay=DONE_CLOSE_DELAY,
-                    open_if_hidden=True,
-                    final_bytes=dl_bytes,
-                )
+            self._transfers.settle(
+                state,
+                phase="done",
+                delay=DONE_CLOSE_DELAY,
+                open_if_hidden=not open_temp,
+                final_bytes=dl_bytes,
+            )
 
         def _on_error(exc: Exception) -> None:
             nonlocal finished

@@ -1,20 +1,7 @@
 use crate::hub::model::{Hit, HitMap, MACHINE_LOCAL, MachineItem};
 use crate::hub::state::HubController;
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
-
-pub(super) fn summary_icon_span(
-    status: &str,
-    progress: Option<i64>,
-    bg: Color,
-    frame: usize,
-) -> Option<Span<'static>> {
-    T::is_program_status(status).then(|| {
-        let (g, col) = T::state_glyph_with_progress(status, progress, frame);
-        let bold = matches!(status, "error" | "blocked");
-        T::span_styled(format!(" {g}"), Some(col), Some(bg), bold)
-    })
-}
+use ratatui::{buffer::Buffer, layout::Rect, text::Span};
 
 fn host_pill_elevated(m: &MachineItem, is_sel: bool, is_hov: bool) -> bool {
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
@@ -185,6 +172,48 @@ pub(super) fn scroll_indicator_spans(
         (false, false) => return Vec::new(),
     };
     vec![T::span_fg(txt, if focused { T::SUB0 } else { T::OV1 })]
+}
+
+/// Build the top-right border header combining the clickable `[👻 N]` hidden-sessions toggle
+/// (registering `hit_map.hidden_toggle`) and any scroll indicator arrows.
+pub(super) fn build_hidden_header_right(
+    area: Rect,
+    left_w: usize,
+    tucked: usize,
+    show_hidden: bool,
+    scroll_hint: Vec<Span<'static>>,
+    hit_map: &mut HitMap,
+) -> Vec<Span<'static>> {
+    let mut right_spans = Vec::new();
+    let mut ghost_w = 0usize;
+    if tucked > 0 || show_hidden {
+        let (col, bold) = if show_hidden {
+            (T::CYAN, true)
+        } else {
+            (T::OV0, false)
+        };
+        let ghost = T::span_styled(
+            format!("{}{}{}", T::ICON_GHOST, T::icon_gap(T::ICON_GHOST), tucked),
+            Some(col),
+            None,
+            bold,
+        );
+        ghost_w = T::display_width(ghost.content.as_ref());
+        right_spans.push(ghost);
+    }
+    if !scroll_hint.is_empty() {
+        if !right_spans.is_empty() {
+            right_spans.push(Span::raw(" "));
+        }
+        right_spans.extend(scroll_hint);
+    }
+    if ghost_w > 0
+        && area.height >= 2
+        && let Some(rx) = T::frame_header_right_x(area, left_w, T::spans_width(&right_spans))
+    {
+        hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
+    }
+    right_spans
 }
 
 /// Lay out hits from the same spans that are painted. Dialog actions align

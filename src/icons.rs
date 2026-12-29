@@ -2,8 +2,8 @@
 //!
 //! Atlas allocation (continuing after the 94 base UI chrome/animation glyphs `U+100000..=U+10005D`):
 //! - `U+10005E..=U+100072` (21 slots): Lucide monochrome `fg`-tinted UI chrome icons (`ICON_*`).
-//! - `U+100073..=U+10009B` (41 slots) & `U+1000E8..=U+1000ED` (6 slots): Full-color Rex 5:4 (`30×24`)
-//!   capsule program icons (`ICON_PROG_*`, 47 icons).
+//! - `U+100073..=U+10009B` (41 slots), `U+1000E8..=U+1000ED` (6 slots), & `U+1000EF..=U+1000F0` (2 slots):
+//!   Full-color Rex 5:4 (`30×24`) capsule program icons (`ICON_PROG_*`, 49 icons).
 //!
 //! Lucide monochrome UI icons use `vb=0,0,100,145;fit=contain` (`desired_cells = 2`).
 //! Full-color Rex 5:4 capsules use aspect-aware 2-cell `vb=0,0,{vb_w},1450;fit=contain`
@@ -18,19 +18,15 @@ use std::fmt::Write as _;
 const VG_ICON_FIRST_CP: u32 = 0x10005E;
 const VG_PROG_FIRST_CP: u32 = 0x100073;
 const VG_ICON_LAST_CP: u32 = 0x10009B;
-pub(crate) const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
-pub(crate) const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
-pub(crate) const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
+const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
+const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
+const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
 pub(crate) const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F0;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {
-    matches!(
-        c as u32,
-        VG_ICON_FIRST_CP..=VG_ICON_LAST_CP
-            | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
-            | VG_PROG_EXT2_FIRST_CP..=VG_PROG_EXT2_LAST_CP
-    )
+    let cp = c as u32;
+    (VG_ICON_FIRST_CP..VG_PROG_FIRST_CP).contains(&cp) || is_rex_capsule_cp(cp)
 }
 
 /// Specification for a unified 5:4 (`30×24`, center `(15, 12)`) Rex-style program capsule.
@@ -78,18 +74,6 @@ pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
         return spec;
     }
     &FALLBACK_TERM_CAPSULE
-}
-
-/// Whether `cp` is one of the 49 static full-color Rex 5:4 program capsules
-/// (`U+100073..=U+10009B`, `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F0`).
-#[cfg(test)]
-pub(crate) fn is_static_rex_prog_cp(c: char) -> bool {
-    matches!(
-        c as u32,
-        VG_PROG_FIRST_CP..=VG_ICON_LAST_CP
-            | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
-            | VG_PROG_EXT2_FIRST_CP..=VG_PROG_EXT2_LAST_CP
-    )
 }
 
 /// Canonical `30×24` Rex top-right corner cutout unseen dot geometry (Rex Signature Blue).
@@ -179,16 +163,16 @@ pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
 pub const ICON_SESSIONS: &str = "\u{10005e} ";
 pub const ICON_INBOX: &str = "\u{10005f} ";
 pub const ICON_BELL: &str = "\u{100060} ";
-pub const ICON_LOCAL: &str = "\u{100061} ";
+pub(crate) const ICON_LOCAL: &str = "\u{100061} ";
 pub const ICON_REMOTE: &str = "\u{100062} ";
-pub const ICON_OFFLINE: &str = "\u{100063} ";
+pub(crate) const ICON_OFFLINE: &str = "\u{100063} ";
 pub const ICON_TAB: &str = "\u{100064} ";
 pub const ICON_FOLDER: &str = "\u{100065} ";
 pub const ICON_WARN: &str = "\u{100066} ";
 pub const ICON_ERR: &str = "\u{100067} ";
 pub const ICON_CHECK: &str = "\u{100068} ";
 pub const ICON_TERM: &str = "\u{100069} ";
-pub const ICON_CMD: &str = "\u{10006a} ";
+pub(crate) const ICON_CMD: &str = "\u{10006a} ";
 pub const ICON_PLUS: &str = "\u{10006b} ";
 pub const ICON_EDIT: &str = "\u{10006c} ";
 pub const ICON_TRASH: &str = "\u{10006d} ";
@@ -702,7 +686,7 @@ const REX_CAPSULE_EXT2_SPECS: &[RexCapsuleSpec] = &[
     },
 ];
 
-pub(crate) fn fmt_vg_num(out: &mut String, value: f64) {
+fn fmt_vg_num(out: &mut String, value: f64) {
     let rounded = if value.abs() < 5e-5 { 0.0 } else { value };
     let mut tmp = format!("{rounded:.4}");
     if tmp.contains('.') {
@@ -835,6 +819,16 @@ pub(crate) fn append_rex_mark_layers(
     count
 }
 
+fn vg_scale_translate_mat(scale: f64, tx: f64, ty: f64) -> String {
+    let mut scale_s = String::new();
+    let mut tx_s = String::new();
+    let mut ty_s = String::new();
+    fmt_vg_num(&mut scale_s, scale);
+    fmt_vg_num(&mut tx_s, tx);
+    fmt_vg_num(&mut ty_s, ty);
+    format!("m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}")
+}
+
 /// Append the 2 glossy Rex Signature Blue corner unseen dot fill layers (`#74c0ff → #2578e6` +
 /// top white specular sheen) mapped from canonical `30×24` space. Pairs with a true alpha=0
 /// `clip=N,evenodd` cutout around the underlying capsule so it works on any transparent or tinted bg.
@@ -845,19 +839,14 @@ pub(crate) fn append_rex_unseen_dot_fill_layers(
     tx: f64,
     ty: f64,
 ) {
-    let mut scale_s = String::new();
-    let mut tx_s = String::new();
-    let mut ty_s = String::new();
-    fmt_vg_num(&mut scale_s, scale);
-    fmt_vg_num(&mut tx_s, tx);
-    fmt_vg_num(&mut ty_s, ty);
+    let mat = vg_scale_translate_mat(scale, tx, ty);
     if *has_layer {
         out.push('|');
     }
     *has_layer = true;
     let _ = write!(
         out,
-        "fill=nonzero,lin(25.5 0.1 25.5 8.1 / 0 #74c0ff / 1 #2578e6),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}|fill=nonzero,lin(25.5 0.1 25.5 4.1 / 0 #ffffff80 / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}"
+        "fill=nonzero,lin(25.5 0.1 25.5 8.1 / 0 #74c0ff / 1 #2578e6),{mat}:{REX_DOT_FILL_PATH}|fill=nonzero,lin(25.5 0.1 25.5 4.1 / 0 #ffffff80 / 1 #ffffff00),{mat}:{REX_DOT_FILL_PATH}"
     );
 }
 
@@ -880,9 +869,7 @@ struct RexStaticLayout {
     scale: f64,
     tx: f64,
     ty: f64,
-    scale_s: String,
-    tx_s: String,
-    ty_s: String,
+    mat: String,
     body_rect: String,
     rim_rect: String,
 }
@@ -898,20 +885,12 @@ impl RexStaticLayout {
         let scale = base_h / 24.0;
         let tx = (vb_wf - base_w) * 0.5;
         let ty = (vb_hf - base_h) * 0.5;
-        let mut scale_s = String::new();
-        let mut tx_s = String::new();
-        let mut ty_s = String::new();
-        fmt_vg_num(&mut scale_s, scale);
-        fmt_vg_num(&mut tx_s, tx);
-        fmt_vg_num(&mut ty_s, ty);
         Self {
             vb_w,
             scale,
             tx,
             ty,
-            scale_s,
-            tx_s,
-            ty_s,
+            mat: vg_scale_translate_mat(scale, tx, ty),
             body_rect: svg_rrect(1.2, 1.2, 27.6, 21.6, 6.0),
             rim_rect: svg_rrect(1.75, 1.75, 26.5, 20.5, 5.45),
         }
@@ -934,23 +913,14 @@ impl RexStaticLayout {
         let mut cap_buf = String::with_capacity(512);
         let _ = write!(
             cap_buf,
-            "fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {} 0 0 {} {} {}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {} 0 0 {} {} {}:{}|stroke=0.9/round/round,{rim},m {} 0 0 {} {} {}:{}",
+            "fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),{}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),{}:{}|stroke=0.9/round/round,{rim},{}:{}",
             spec.top,
             spec.bot,
-            self.scale_s,
-            self.scale_s,
-            self.tx_s,
-            self.ty_s,
+            self.mat,
             self.body_rect,
-            self.scale_s,
-            self.scale_s,
-            self.tx_s,
-            self.ty_s,
+            self.mat,
             self.body_rect,
-            self.scale_s,
-            self.scale_s,
-            self.tx_s,
-            self.ty_s,
+            self.mat,
             self.rim_rect,
         );
         let mut has_cap_layer = true;
@@ -1319,11 +1289,11 @@ fn resolve_primary_command(app_or_title: &str, reject_title_paths: bool) -> Opti
     Some((first, saw_wrapper))
 }
 
-/// Match `app_or_cmd` against the 41 embedded full-color program icons (covering 43 programs),
-/// unwrapping shell/env/runtime wrappers (`sudo`, `env`, `oscrun`, `kitten ssh`, `node .../pi`,
-/// `sh -c ...`) and skipping leading decorative status symbols (e.g. `"✳ Claude Code"`).
+/// Match `app_or_cmd` against the embedded full-color program icons, unwrapping shell/env/runtime
+/// wrappers (`sudo`, `env`, `oscrun`, `kitten ssh`, `node .../pi`, `sh -c ...`) and skipping
+/// leading decorative status symbols (e.g. `"✳ Claude Code"`).
 /// Returns `None` when no known program matches.
-pub fn program_icon_match(app_or_cmd: &str) -> Option<(&'static str, Color)> {
+fn program_icon_match(app_or_cmd: &str) -> Option<(&'static str, Color)> {
     let (primary, _) = resolve_primary_command(app_or_cmd, false)?;
     match_prog_name(&primary)
 }

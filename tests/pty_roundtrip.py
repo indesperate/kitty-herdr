@@ -104,6 +104,7 @@ def spawn_in_pty(
         stdout=slave,
         stderr=slave,
         close_fds=True,
+        start_new_session=True,
     )
     os.close(slave)
     return proc, master

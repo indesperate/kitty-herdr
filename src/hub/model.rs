@@ -2,33 +2,32 @@ use crate::hub::activity::ActivityState;
 use crate::hub::search::{CreateSpec, SearchItem};
 use crate::hub::tiles::Tile;
 use crate::protocol::{
-    HubAction, StatusEntry, StatusSnapshot, TabInfo, addr_machine, collapse_ws, primary_osc_entries,
+    HubAction, StatusEntry, StatusSnapshot, addr_machine, collapse_ws, primary_osc_entries,
 };
 use crate::session::split_session_display;
 use crate::theme::{self as T, ActionBtn};
 use ratatui::{
     layout::{Position, Rect},
     style::Color,
+    text::Span,
 };
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-pub const HUB_MIN_ROWS: u16 = 4;
-pub const MACHINE_LOCAL: &str = "";
-pub const CLOSE_SLOT: &str = " \u{00d7} ";
-pub const CLOSE_SLOT_BLANK: &str = "   ";
-pub const DELETE_MIN_W: usize = 10;
-pub const DELETE_RESERVE_W: usize = 22;
+pub(super) const MACHINE_LOCAL: &str = "";
+pub(super) const CLOSE_SLOT: &str = " \u{00d7} ";
+const CLOSE_SLOT_BLANK: &str = "   ";
+pub(super) const DELETE_MIN_W: usize = 10;
+pub(super) const DELETE_RESERVE_W: usize = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusCol {
+pub(super) enum FocusCol {
     Left,
     Panes,
     Peek,
 }
 
 #[derive(Debug, Default)]
-pub enum Mode {
+pub(super) enum Mode {
     #[default]
     Normal,
     Prompt(PromptState),
@@ -38,19 +37,19 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone)]
-pub struct SearchState {
-    pub input: tui_input::Input,
-    pub results: Vec<SearchItem>,
-    pub create_spec: Option<CreateSpec>,
-    pub target_machine: String,
-    pub create_host_origin: String,
-    pub sel_idx: usize,
-    pub scroll: usize,
-    pub reveal_selection: bool,
+pub(super) struct SearchState {
+    pub(super) input: tui_input::Input,
+    pub(super) results: Vec<SearchItem>,
+    pub(super) create_spec: Option<CreateSpec>,
+    pub(super) target_machine: String,
+    pub(super) create_host_origin: String,
+    pub(super) sel_idx: usize,
+    pub(super) scroll: usize,
+    pub(super) reveal_selection: bool,
 }
 
 impl SearchState {
-    pub fn new(target_machine: String) -> Self {
+    pub(super) fn new(target_machine: String) -> Self {
         Self {
             input: tui_input::Input::default(),
             results: Vec::new(),
@@ -63,58 +62,58 @@ impl SearchState {
         }
     }
 
-    pub fn selected(&self) -> Option<&SearchItem> {
+    pub(super) fn selected(&self) -> Option<&SearchItem> {
         self.results.get(self.sel_idx)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptKind {
+pub(super) enum PromptKind {
     New,
     Rename,
 }
 
 #[derive(Debug, Clone)]
-pub struct MachineItem {
-    pub key: String, // "" = local, else remote machine name
-    pub label: String,
-    pub state: String,
-    pub status: String,
+pub(super) struct MachineItem {
+    pub(super) key: String, // "" = local, else remote machine name
+    pub(super) label: String,
+    pub(super) state: String,
+    pub(super) status: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct LeftRow {
-    pub key: String,
-    pub entry: StatusEntry,
-    pub digit: Option<usize>,
+pub(super) struct LeftRow {
+    pub(super) key: String,
+    pub(super) entry: StatusEntry,
+    pub(super) digit: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
-pub struct PromptState {
-    pub kind: PromptKind,
-    pub input: tui_input::Input,
-    pub machine: Option<String>,
-    pub session_key: String,
-    pub error: String,
+pub(super) struct PromptState {
+    pub(super) kind: PromptKind,
+    pub(super) input: tui_input::Input,
+    pub(super) machine: Option<String>,
+    pub(super) session_key: String,
+    pub(super) error: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct ConfirmState {
-    pub target_name: String,
-    pub action: HubAction,
-    pub ok_note: String,
+pub(super) struct ConfirmState {
+    pub(super) target_name: String,
+    pub(super) action: HubAction,
+    pub(super) ok_note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeleteTarget {
+pub(super) enum DeleteTarget {
     LeftRow(String),
     Tile(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hit<T> {
-    pub rect: Rect,
-    pub target: T,
+pub(super) struct Hit<T> {
+    pub(super) rect: Rect,
+    pub(super) target: T,
 }
 
 fn target_at<T>(hits: &[Hit<T>], pos: Position) -> Option<&T> {
@@ -124,68 +123,68 @@ fn target_at<T>(hits: &[Hit<T>], pos: Position) -> Option<&T> {
 }
 
 #[derive(Default, PartialEq, Eq)]
-pub struct Hover {
-    pub host: Option<String>,
-    pub left: String,
-    pub tile: String,
-    pub palette_row: String,
-    pub palette_clear: bool,
-    pub search_inline_host_pill: bool,
-    pub search_footer_host_pill: bool,
-    pub search_footer_create: bool,
-    pub button: &'static str,
-    pub delete: Option<DeleteTarget>,
+pub(super) struct Hover {
+    pub(super) host: Option<String>,
+    pub(super) left: String,
+    pub(super) tile: String,
+    pub(super) palette_row: String,
+    pub(super) palette_clear: bool,
+    pub(super) search_inline_host_pill: bool,
+    pub(super) search_footer_host_pill: bool,
+    pub(super) search_footer_create: bool,
+    pub(super) button: &'static str,
+    pub(super) delete: Option<DeleteTarget>,
 }
 
 #[derive(Default)]
-pub struct FrameLayout {
-    pub hit_map: HitMap,
-    pub sessions_scroll: usize,
-    pub palette_scroll: usize,
-    pub panes_scroll: u16,
-    pub peek_scroll: usize,
-    pub cursor_xy: Option<(u16, u16)>,
-    pub inspected_window_id: Option<i64>,
+pub(super) struct FrameLayout {
+    pub(super) hit_map: HitMap,
+    pub(super) sessions_scroll: usize,
+    pub(super) palette_scroll: usize,
+    pub(super) panes_scroll: u16,
+    pub(super) peek_scroll: usize,
+    pub(super) cursor_xy: Option<(u16, u16)>,
+    pub(super) inspected_window_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct HitMap {
-    pub host_pills: Vec<Hit<String>>,
-    pub left_rows: Vec<Hit<String>>,
-    pub sessions_max_scroll: usize,
-    pub palette_rows: Vec<Hit<String>>,
-    pub palette_clear: Option<Rect>,
-    pub palette_box: Rect,
-    pub palette_max_scroll: usize,
-    pub palette_page_step: usize,
-    pub search_inline_host_pill: Option<Rect>,
-    pub search_footer_host_pill: Option<Rect>,
-    pub search_footer_create: Option<Rect>,
-    pub tiles: Vec<Tile>,
-    pub panes_snap_ys: Vec<u16>,
-    pub peek_max_scroll: usize,
-    pub peek_page_step: usize,
-    pub peek_bottom_anchored: bool,
-    pub inspected_entry: Option<StatusEntry>,
-    pub buttons: Vec<Hit<&'static str>>,
-    pub hidden_toggle: Option<Rect>,
-    pub delete_hits: Vec<Hit<DeleteTarget>>,
-    pub left: Rect,
-    pub panes: Rect,
-    pub peek: Rect,
-    pub modal_rect: Option<Rect>,
-    pub toast_rect: Option<Rect>,
+pub(super) struct HitMap {
+    pub(super) host_pills: Vec<Hit<String>>,
+    pub(super) left_rows: Vec<Hit<String>>,
+    pub(super) sessions_max_scroll: usize,
+    pub(super) palette_rows: Vec<Hit<String>>,
+    pub(super) palette_clear: Option<Rect>,
+    pub(super) palette_box: Rect,
+    pub(super) palette_max_scroll: usize,
+    pub(super) palette_page_step: usize,
+    pub(super) search_inline_host_pill: Option<Rect>,
+    pub(super) search_footer_host_pill: Option<Rect>,
+    pub(super) search_footer_create: Option<Rect>,
+    pub(super) tiles: Vec<Tile>,
+    pub(super) panes_snap_ys: Vec<u16>,
+    pub(super) peek_max_scroll: usize,
+    pub(super) peek_page_step: usize,
+    pub(super) peek_bottom_anchored: bool,
+    pub(super) inspected_entry: Option<StatusEntry>,
+    pub(super) buttons: Vec<Hit<&'static str>>,
+    pub(super) hidden_toggle: Option<Rect>,
+    pub(super) delete_hits: Vec<Hit<DeleteTarget>>,
+    pub(super) left: Rect,
+    pub(super) panes: Rect,
+    pub(super) peek: Rect,
+    pub(super) modal_rect: Option<Rect>,
+    pub(super) toast_rect: Option<Rect>,
 }
 
 impl HitMap {
     /// Whether `pos` falls inside an inner box `area` or its 1-row top/bottom glass borders.
-    pub fn box_contains(area: Rect, pos: Position) -> bool {
+    pub(super) fn box_contains(area: Rect, pos: Position) -> bool {
         !area.is_empty()
             && (area.x..area.right()).contains(&pos.x)
             && (area.y.saturating_sub(1)..=area.bottom()).contains(&pos.y)
     }
 
-    pub fn column_at(&self, pos: Position) -> Option<FocusCol> {
+    pub(super) fn column_at(&self, pos: Position) -> Option<FocusCol> {
         // Include the header and bottom border, but not the host or action bars.
         [
             (self.left, FocusCol::Left),
@@ -197,13 +196,13 @@ impl HitMap {
         .map(|(_, column)| column)
     }
 
-    pub fn button_at(&self, pos: Position) -> &'static str {
+    pub(super) fn button_at(&self, pos: Position) -> &'static str {
         target_at(&self.buttons, pos).copied().unwrap_or_default()
     }
 
     /// Both clicks and hover resolve against the last painted frame. Use
     /// stable row keys, not indices into a potentially newer snapshot.
-    pub fn hover_at(&self, pos: Position) -> Hover {
+    pub(super) fn hover_at(&self, pos: Position) -> Hover {
         let button = self.button_at(pos);
         if self.modal_rect.is_some() || !button.is_empty() {
             return Hover {
@@ -237,28 +236,13 @@ impl HitMap {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct FrameColors {
-    pub left: Color,
-    pub panes: Color,
-    pub peek: Color,
-    pub f_sessions: bool,
-    pub f_panes: bool,
-    pub f_peek: bool,
-}
-
-pub fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
-    let f_sessions = in_normal && active_col == FocusCol::Left;
-    let f_panes = in_normal && active_col == FocusCol::Panes;
-    let f_peek = in_normal && active_col == FocusCol::Peek;
-    let (fc, bc) = (T::CYAN, T::BORDER);
-    FrameColors {
-        left: if f_sessions { fc } else { bc },
-        panes: if f_panes { fc } else { bc },
-        peek: if f_peek { fc } else { bc },
-        f_sessions,
-        f_panes,
-        f_peek,
+pub(super) fn close_slot_span(show: bool, delete_hovered: bool, bg: Color) -> Span<'static> {
+    if delete_hovered {
+        T::span_styled(CLOSE_SLOT, Some(T::RED), Some(bg), true)
+    } else if show {
+        T::span_styled(CLOSE_SLOT, Some(T::OV1), Some(bg), false)
+    } else {
+        T::span_styled(CLOSE_SLOT_BLANK, None, Some(bg), false)
     }
 }
 
@@ -280,7 +264,7 @@ fn highest_status<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str
         .map_or("", |(_, state)| state)
 }
 
-pub fn session_highest_status(entry: &StatusEntry) -> &'static str {
+pub(super) fn session_highest_status(entry: &StatusEntry) -> &'static str {
     highest_status(
         entry
             .status_counts
@@ -292,7 +276,7 @@ pub fn session_highest_status(entry: &StatusEntry) -> &'static str {
 
 /// Priority rank (`6..=0`) for selecting a session's default inspected/previewed pane:
 /// `blocked (6) > error (5) > unseen done (4) > working (3) > seen done (2) > active (1) > first (0)`.
-pub fn inspector_pane_rank(
+pub(super) fn inspector_pane_rank(
     osc: Option<&StatusEntry>,
     pane: Option<&StatusEntry>,
     is_active: bool,
@@ -316,14 +300,14 @@ pub fn inspector_pane_rank(
 }
 
 /// Shared primary OSC 7501 lookup index used by Hub frame rendering and compact floats.
-pub struct PrimaryOscIndex<'a> {
-    pub entries: Vec<&'a StatusEntry>,
-    pub by_hc: HashMap<&'a str, &'a StatusEntry>,
-    pub unseen_sessions: HashSet<&'a str>,
+pub(super) struct PrimaryOscIndex<'a> {
+    pub(super) entries: Vec<&'a StatusEntry>,
+    pub(super) by_hc: HashMap<&'a str, &'a StatusEntry>,
+    pub(super) unseen_sessions: HashSet<&'a str>,
 }
 
 impl<'a> PrimaryOscIndex<'a> {
-    pub fn build(all_entries: &'a [StatusEntry]) -> Self {
+    pub(super) fn build(all_entries: &'a [StatusEntry]) -> Self {
         let entries = primary_osc_entries(all_entries);
         let by_hc = entries
             .iter()
@@ -345,7 +329,7 @@ impl<'a> PrimaryOscIndex<'a> {
 
 /// Canonical program icon resolver across Hub Panes tiles, Peek inspector, and compact floats.
 /// Prefers explicit `app` (`osc.app` -> `pane.app`), then path-safe title matching (`pane.title` -> `osc.title`).
-pub fn resolve_pane_program_icon(
+pub(super) fn resolve_pane_program_icon(
     pane: Option<&StatusEntry>,
     osc: Option<&StatusEntry>,
 ) -> (&'static str, Color) {
@@ -366,25 +350,37 @@ pub fn resolve_pane_program_icon(
     (T::ICON_PROG_TERM, T::OV1)
 }
 
-pub fn counts_from_primary(entries: &[&StatusEntry]) -> T::StatusCounts {
-    let mut counts = T::StatusCounts::default();
-    for entry in entries {
-        match entry.state.as_str() {
-            "error" => counts.errors += 1,
-            "blocked" => counts.blocked += 1,
-            "working" => counts.working += 1,
-            "done" => counts.done += 1,
-            _ => {}
-        }
+/// Render a Rex program capsule span, switching to the badged corner-dot slot when unseen.
+pub(super) fn program_capsule_span(
+    icon: &str,
+    color: Color,
+    bg: Color,
+    unseen: bool,
+) -> Span<'static> {
+    if unseen {
+        T::span_styled(
+            format!("{}  ", crate::icons::badged_rex_capsule_char(icon)),
+            Some(bg),
+            Some(bg),
+            false,
+        )
+    } else {
+        T::span_styled(
+            format!("{icon}{}", T::icon_gap(icon)),
+            Some(color),
+            Some(bg),
+            false,
+        )
     }
-    counts
 }
 
-pub fn entry_machine(entry: &StatusEntry) -> &str {
+pub(super) fn session_machine(session: &str) -> &str {
+    split_session_display(session).0.unwrap_or(MACHINE_LOCAL)
+}
+
+pub(super) fn entry_machine(entry: &StatusEntry) -> &str {
     if !entry.session.is_empty() {
-        return split_session_display(&entry.session)
-            .0
-            .unwrap_or(MACHINE_LOCAL);
+        return session_machine(&entry.session);
     }
     if !entry.hc_id.is_empty() {
         return addr_machine(&entry.hc_id).unwrap_or(MACHINE_LOCAL);
@@ -392,7 +388,25 @@ pub fn entry_machine(entry: &StatusEntry) -> &str {
     MACHINE_LOCAL
 }
 
-pub fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
+pub(super) fn tucked_session_set(snapshot: &StatusSnapshot) -> HashSet<&str> {
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| e.section == "session" && e.is_tucked_hidden())
+        .map(|e| e.session.as_str())
+        .collect()
+}
+
+pub(super) fn offline_machine_set(snapshot: &StatusSnapshot) -> HashSet<&str> {
+    snapshot
+        .machines
+        .iter()
+        .filter(|(_, st)| st != "connected")
+        .map(|(m, _)| m.as_str())
+        .collect()
+}
+
+pub(super) fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
     let mut by_machine: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in primary_osc_entries(&snapshot.entries) {
         by_machine
@@ -449,116 +463,6 @@ pub fn build_machine_items(snapshot: &StatusSnapshot) -> Vec<MachineItem> {
         });
     }
     out
-}
-
-pub fn tucked_hidden_count(snapshot: &StatusSnapshot, machine: &str) -> usize {
-    snapshot
-        .entries
-        .iter()
-        .filter(|e| e.section == "session" && entry_machine(e) == machine && e.is_tucked_hidden())
-        .count()
-}
-
-pub fn tucked_hidden_total(snapshot: &StatusSnapshot) -> usize {
-    let offline: HashSet<&str> = snapshot
-        .machines
-        .iter()
-        .filter(|(_, st)| st != "connected")
-        .map(|(m, _)| m.as_str())
-        .collect();
-    snapshot
-        .entries
-        .iter()
-        .filter(|e| {
-            e.section == "session" && e.is_tucked_hidden() && !offline.contains(entry_machine(e))
-        })
-        .count()
-}
-
-pub fn build_left_rows(snapshot: &StatusSnapshot, machine: &str) -> Vec<LeftRow> {
-    snapshot
-        .entries
-        .iter()
-        .filter(|e| {
-            e.section == "session"
-                && entry_machine(e) == machine
-                && (snapshot.show_hidden || !e.is_tucked_hidden())
-        })
-        .enumerate()
-        .map(|(i, e)| LeftRow {
-            key: e.key.clone(),
-            entry: e.clone(),
-            digit: (i < 9).then_some(i + 1),
-        })
-        .collect()
-}
-
-pub fn sub_agents_for<'a>(
-    entry: &StatusEntry,
-    snapshot: &'a StatusSnapshot,
-) -> Vec<&'a StatusEntry> {
-    if entry.section != "osc" || entry.hc_id.is_empty() {
-        return Vec::new();
-    }
-    let subs: Vec<&StatusEntry> = snapshot
-        .entries
-        .iter()
-        .filter(|e| e.section == "osc" && e.hc_id == entry.hc_id && e.key != entry.key)
-        .collect();
-    if subs.len() == 1
-        && entry.record_id.is_empty()
-        && !subs[0].record_id.contains('/')
-        && subs[0].state == entry.state
-        && subs[0].kind == entry.kind
-        && subs[0].progress == entry.progress
-        && subs[0].title == entry.title
-        && subs[0].msg == entry.msg
-    {
-        return Vec::new();
-    }
-    subs
-}
-
-pub type PaneIndex<'a> = HashMap<&'a str, &'a StatusEntry>;
-
-/// Session rows borrow their whole split tree (or synthesize a flat tab when
-/// live panes arrived before a layout snapshot).
-pub fn tabs_and_panes_for_row<'a>(
-    row: &'a LeftRow,
-    snapshot: &'a StatusSnapshot,
-) -> (Cow<'a, [TabInfo]>, PaneIndex<'a>) {
-    let session = &row.entry.session;
-    let panes = snapshot
-        .session_panes
-        .get(session)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let tabs = snapshot
-        .session_tabs
-        .get(session)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let index: PaneIndex = panes
-        .iter()
-        .filter(|p| !p.hc_id.is_empty())
-        .map(|p| (p.hc_id.as_str(), p))
-        .collect();
-
-    if !tabs.is_empty() || index.is_empty() {
-        return (Cow::Borrowed(tabs), index);
-    }
-    let mut seen = HashSet::new();
-    let ids: Vec<String> = panes
-        .iter()
-        .filter(|p| !p.hc_id.is_empty() && seen.insert(&p.hc_id))
-        .map(|p| p.hc_id.clone())
-        .collect();
-    let tab = TabInfo {
-        active_hc_id: ids[0].clone(),
-        panes: ids,
-        splits: None,
-    };
-    (Cow::Owned(vec![tab]), index)
 }
 
 const NEW_SESSION: ActionBtn = ActionBtn {
@@ -638,43 +542,8 @@ const TOGGLE_HIDDEN_ON: ActionBtn = ActionBtn {
     color: T::CYAN,
     primary: true,
 };
-const PALETTE_PEEK: ActionBtn = ActionBtn {
-    key: "ctrl+o",
-    icon: T::ICON_TERM,
-    label: "peek",
-    color: T::CYAN,
-    primary: false,
-};
-const PALETTE_HOST: ActionBtn = ActionBtn {
-    key: "tab",
-    icon: T::ICON_REMOTE,
-    label: "host",
-    color: T::CYAN,
-    primary: false,
-};
-const PALETTE_NEW: ActionBtn = ActionBtn {
-    key: "alt+n",
-    icon: T::ICON_PLUS,
-    label: "new",
-    color: T::GREEN,
-    primary: false,
-};
-const PALETTE_HIDDEN_OFF: ActionBtn = ActionBtn {
-    key: "alt+h",
-    icon: T::ICON_GHOST,
-    label: "hidden",
-    color: T::OV1,
-    primary: false,
-};
-const PALETTE_HIDDEN_ON: ActionBtn = ActionBtn {
-    key: "alt+h",
-    icon: T::ICON_GHOST,
-    label: "hidden",
-    color: T::CYAN,
-    primary: true,
-};
 
-pub fn actions_for(
+pub(super) fn actions_for(
     row: Option<&LeftRow>,
     focus_col: FocusCol,
     snapshot: &StatusSnapshot,
@@ -706,7 +575,10 @@ pub fn actions_for(
     }
 }
 
-pub fn right_actions_for(focus_col: FocusCol, snapshot: &StatusSnapshot) -> &'static [ActionBtn] {
+pub(super) fn right_actions_for(
+    focus_col: FocusCol,
+    snapshot: &StatusSnapshot,
+) -> &'static [ActionBtn] {
     if focus_col == FocusCol::Left {
         if snapshot.show_hidden {
             &[TOGGLE_HIDDEN_ON]
@@ -718,35 +590,8 @@ pub fn right_actions_for(focus_col: FocusCol, snapshot: &StatusSnapshot) -> &'st
     }
 }
 
-pub fn search_left_actions(is_create_unlocked: bool, has_hc_id: bool) -> &'static [ActionBtn] {
-    if is_create_unlocked {
-        &[PALETTE_HOST, PALETTE_NEW]
-    } else if has_hc_id {
-        &[PALETTE_PEEK, PALETTE_NEW]
-    } else {
-        &[PALETTE_NEW]
-    }
-}
-
-pub fn search_right_actions(show_hidden: bool) -> &'static [ActionBtn] {
-    if show_hidden {
-        &[PALETTE_HIDDEN_ON]
-    } else {
-        &[PALETTE_HIDDEN_OFF]
-    }
-}
-
-pub fn activity_actions(has_hc_id: bool) -> &'static [ActionBtn] {
-    if has_hc_id { &[PALETTE_PEEK] } else { &[] }
-}
-
-pub fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
-    let tucked: HashSet<&str> = snapshot
-        .entries
-        .iter()
-        .filter(|e| e.section == "session" && e.is_tucked_hidden())
-        .map(|e| e.session.as_str())
-        .collect();
+pub(super) fn has_animated_entries(snapshot: &StatusSnapshot) -> bool {
+    let tucked = tucked_session_set(snapshot);
     snapshot.machines.iter().any(|(_, st)| st == "connecting")
         || snapshot.entries.iter().any(|e| {
             (e.section == "osc"

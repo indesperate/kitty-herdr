@@ -134,7 +134,7 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
 
 /// Chrome-style fixed standard tab width (24 cols ≈ Chrome's 240px desktop tab at ~10px/cell).
 /// When the strip is crowded, all tabs shrink uniformly together.
-pub(super) const CHROME_TAB_WIDTH: usize = 24;
+const CHROME_TAB_WIDTH: usize = 24;
 
 fn allocate_chrome_tab_widths(count: usize, usable: usize, active: usize) -> Vec<usize> {
     if count == 0 {
@@ -221,7 +221,7 @@ fn center_strip(
 
     if n > 0 && room > 0 {
         // Keep the active tab on screen even when there are more tabs than terminal columns.
-        let min_width = n.to_string().len().max(1);
+        let min_width = n.to_string().len();
         let count = n.min((room / min_width).max(1));
         let active = state.tabs.iter().position(|t| t.active).unwrap_or(0);
         let first = active.saturating_sub(count / 2).min(n - count);
@@ -502,26 +502,35 @@ mod tests {
 
         let t1 = tab_text(1);
         assert!(t1.contains(T::program_icon("claude").0.trim()));
-        assert!(!t1.contains(T::spinner_char(6)));
+        assert!(!t1.contains(T::spinner_glyph(6).trim()));
         assert!(t1.contains(" 2 "));
-        assert!(t1.contains(T::donut_char(50)));
-        assert!(t1.contains(T::VG_SPLIT_3L));
+        assert!(t1.contains(T::state_glyph_with_progress("working", Some(50), 6).0.trim()));
+        assert!(t1.contains(crate::vg_atlas::split_map_vg_char(
+            crate::protocol::SplitKind::L3,
+            Some(0),
+        )));
 
         let t2 = tab_text(2);
         assert!(t2.contains(T::program_icon("codex").0.trim()));
-        assert!(t2.contains(T::sonar_char("blocked", 6)));
-        assert!(t2.contains(T::VG_SPLIT_2H));
+        assert!(t2.contains(T::sonar_glyph("blocked", 6).trim()));
+        assert!(t2.contains(crate::vg_atlas::split_map_vg_char(
+            crate::protocol::SplitKind::H2,
+            Some(0),
+        )));
 
         let t3 = tab_text(3);
-        assert!(t3.contains(T::sonar_char("error", 6)));
+        assert!(t3.contains(T::sonar_glyph("error", 6).trim()));
         assert!(t3.contains(T::ICON_ZOOM.trim()));
-        assert!(!t3.contains(T::VG_SPLIT_4G));
+        assert!(!t3.contains(crate::vg_atlas::split_map_vg_char(
+            crate::protocol::SplitKind::G4,
+            Some(0),
+        )));
 
         let t4 = tab_text(4);
-        assert!(!t4.chars().any(T::is_split_map_char));
+        assert!(!t4.chars().any(crate::vg_atlas::is_split_map_char));
 
         let t5 = tab_text(5);
-        assert!(t5.contains(T::spinner_char(6)));
+        assert!(t5.contains(T::spinner_glyph(6).trim()));
 
         // Switching active_group_id updates the split icon to highlight the focused pane,
         // and extended topologies like 3h / 4l render their own focus-aware glyphs.
@@ -582,11 +591,11 @@ mod tests {
         };
         let h3_s0 = render_tab_text(&focus_state, 1);
         let l4_s2 = render_tab_text(&focus_state, 2);
-        assert!(h3_s0.contains(T::split_map_vg_char(crate::protocol::SplitKind::H3, Some(0))));
-        assert!(l4_s2.contains(T::split_map_vg_char(crate::protocol::SplitKind::L4, Some(2))));
+        assert!(h3_s0.contains(crate::vg_atlas::split_map_vg_char(crate::protocol::SplitKind::H3, Some(0))));
+        assert!(l4_s2.contains(crate::vg_atlas::split_map_vg_char(crate::protocol::SplitKind::L4, Some(2))));
         focus_state.tabs[0].active_group_id = Some(3);
         let h3_s2 = render_tab_text(&focus_state, 1);
-        assert!(h3_s2.contains(T::split_map_vg_char(crate::protocol::SplitKind::H3, Some(2))));
+        assert!(h3_s2.contains(crate::vg_atlas::split_map_vg_char(crate::protocol::SplitKind::H3, Some(2))));
         assert_ne!(h3_s0, h3_s2);
     }
 
@@ -733,7 +742,10 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
             .unwrap();
-        assert_eq!(buf2[(tab1.x0, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+        assert_eq!(
+            buf2[(tab1.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL_CYAN.to_string()
+        );
         let row1_str: String = (0..cols).map(|x| buf2[(x, 1)].symbol()).collect();
         assert!(row1_str.contains("中 文 title"));
 
@@ -788,7 +800,10 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 2)
             .unwrap();
-        assert_eq!(buf_done[(t2.x0, 0)].symbol(), T::VG_TAB_TL_GREEN.to_string());
+        assert_eq!(
+            buf_done[(t2.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL_GREEN.to_string()
+        );
         done_st.tabs[1].status.clear();
         let hits_idle = render_bar(
             &mut Buffer::empty(area2),
@@ -902,7 +917,10 @@ mod tests {
         assert_eq!(x1_1, x2_0, "tab 1 and tab 2 must sit flush (0-col gap)");
         assert_eq!(x2_1, x3_0, "tab 2 and tab 3 must sit flush (0-col gap)");
         // Active tab 1 is elevated (Row 0 cyan top cap); idle tabs 2 & 3 have open air on Row 0.
-        assert_eq!(buf[(x1_0, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+        assert_eq!(
+            buf[(x1_0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL_CYAN.to_string()
+        );
         assert_eq!(buf[(x2_0, 0)].symbol(), " ");
         assert_eq!(buf[(x3_0, 0)].symbol(), " ");
         // Hairline divider appears on tab 3 (idle after idle tab 2), NOT on tab 2 (idle after active tab 1).
@@ -931,7 +949,10 @@ mod tests {
             0,
             &stacks,
         );
-        assert_eq!(buf_hov[(x2_0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(
+            buf_hov[(x2_0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL.to_string()
+        );
         assert_eq!(buf_hov[(x3_0, 1)].symbol(), " ");
 
         // Chrome Seamless `+` button: transparent at idle (open air on Row 0), lifting on hover with invariant 3c width.
@@ -959,7 +980,7 @@ mod tests {
         assert_eq!(plus_hit_hov, plus_hit);
         assert_eq!(
             buf_plus_hov[(plus_hit.x0, 0)].symbol(),
-            T::VG_TAB_TL.to_string()
+            crate::vg_atlas::VG_TAB_TL.to_string()
         );
 
         for id in [1i64, 2] {
@@ -1156,7 +1177,10 @@ mod tests {
             .collect();
         assert!(t1.contains(&s1), "tab 1 missing 5-cell 3-pane Rex stack: {t1:?}");
         assert!(
-            t1.contains(T::VG_SPLIT_3L),
+            t1.contains(crate::vg_atlas::split_map_vg_char(
+                crate::protocol::SplitKind::L3,
+                Some(0),
+            )),
             "tab 1 must keep right-side split-layout map: {t1:?}"
         );
 
@@ -1178,7 +1202,10 @@ mod tests {
             .map(|o| char::from_u32(VG_STACK_2P_BASE + o).unwrap())
             .collect();
         assert!(t2.contains(&s2), "tab 2 duplicate fish panes should stack: {t2:?}");
-        assert!(t2.contains(T::VG_SPLIT_2H));
+        assert!(t2.contains(crate::vg_atlas::split_map_vg_char(
+            crate::protocol::SplitKind::H2,
+            Some(0),
+        )));
 
         // Single-pane tab gets a 2-cell solo Rex capsule (slot 1 in 1p bucket, after claude slot 0).
         let t3 = tab_text(&buf, &hits, 3);
@@ -1273,7 +1300,7 @@ mod tests {
         let hits_unseen = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
         let line: String = (0..area.width).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(
-            !line.contains(T::VG_UNSEEN_DOT),
+            !line.contains(T::ICON_UNSEEN.trim()),
             "Top Bar must never emit trailing standalone unseen dot: {line:?}"
         );
         let tab_text = |b: &Buffer, hs: &[BarHit], id: i64| -> String {

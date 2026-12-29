@@ -2,34 +2,31 @@ use crate::daemon::store::{
     listing_machine_states, listing_terms_by_addr, osc_state_urgency, term_cwd, term_seen_ms,
     term_session_name,
 };
-use crate::icons::SHELL_WRAPPERS;
+use crate::icons::{SHELL_WRAPPERS, is_shell_program};
 use crate::protocol::{
     SplitNode, StatusEntry, StatusSnapshot, TabInfo, addr_machine, hidden_osc_is_attention,
-    is_attention_state, path_basename,
+    is_attention_state, path_basename, primary_osc_entries,
 };
 use crate::session::{display_session, split_session_display};
 use serde::Deserialize;
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 const OSC_STATE_ORDER: [&str; 5] = ["blocked", "error", "done", "working", "idle"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct OpenWinInfo {
-    pub window_id: i64,
+pub(super) struct OpenWinInfo {
+    window_id: i64,
     #[serde(default)]
-    pub tab_title: String,
+    tab_title: String,
     #[serde(default)]
-    pub window_title: String,
+    window_title: String,
     #[serde(default)]
-    pub session: String,
+    session: String,
 }
 
-fn osc_urgency(state: &str) -> i32 {
-    i32::from(osc_state_urgency(state))
-}
-
-fn osc_bucket(urg: i32) -> i32 {
+fn osc_bucket(urg: u8) -> u8 {
     if urg >= 3 {
         0
     } else if urg == 1 {
@@ -39,7 +36,7 @@ fn osc_bucket(urg: i32) -> i32 {
     }
 }
 
-fn session_sort_key(session: &str) -> (i32, String, String) {
+fn session_sort_key(session: &str) -> (u8, String, String) {
     if session.is_empty() {
         return (2, String::new(), String::new());
     }
@@ -50,19 +47,22 @@ fn session_sort_key(session: &str) -> (i32, String, String) {
     }
 }
 
+fn argv_parts(arr: &[Value]) -> Vec<String> {
+    arr.iter()
+        .map(|x| {
+            x.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| x.to_string())
+        })
+        .collect()
+}
+
 fn format_cmd(term: &Value) -> String {
     if let Some(fg) = term.get("foreground").and_then(Value::as_object) {
         if let Some(arr) = fg.get("argv").and_then(Value::as_array)
             && !arr.is_empty()
         {
-            let mut parts: Vec<String> = arr
-                .iter()
-                .map(|x| {
-                    x.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| x.to_string())
-                })
-                .collect();
+            let mut parts = argv_parts(arr);
             parts[0] = path_basename(&parts[0]).to_owned();
             return parts.join(" ");
         }
@@ -75,14 +75,7 @@ fn format_cmd(term: &Value) -> String {
     if let Some(arr) = term.get("argv").and_then(Value::as_array)
         && !arr.is_empty()
     {
-        let mut parts: Vec<String> = arr
-            .iter()
-            .map(|x| {
-                x.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| x.to_string())
-            })
-            .collect();
+        let mut parts = argv_parts(arr);
         if parts.len() >= 3
             && SHELL_WRAPPERS.contains(&path_basename(&parts[0]))
             && matches!(parts[1].as_str(), "-c" | "-lc")
@@ -159,10 +152,10 @@ struct OscGroupCtx<'a> {
 fn build_osc_group(
     records: &[(String, &serde_json::Map<String, Value>)],
     ctx: OscGroupCtx<'_>,
-) -> (i32, i32, Vec<StatusEntry>) {
+) -> (u8, u8, Vec<StatusEntry>) {
     let urg = records
         .iter()
-        .map(|(_, r)| osc_urgency(r.get("state").and_then(Value::as_str).unwrap_or("idle")))
+        .map(|(_, r)| osc_state_urgency(r.get("state").and_then(Value::as_str).unwrap_or("idle")))
         .max()
         .unwrap_or(0);
     let bucket_ord = osc_bucket(urg);
@@ -226,13 +219,13 @@ fn build_osc_group(
     entries.sort_by(|a, b| {
         (!a.record_id.is_empty())
             .cmp(&(!b.record_id.is_empty()))
-            .then_with(|| osc_urgency(&b.state).cmp(&osc_urgency(&a.state)))
+            .then_with(|| osc_state_urgency(&b.state).cmp(&osc_state_urgency(&a.state)))
             .then_with(|| a.record_id.cmp(&b.record_id))
     });
 
     if entries.len() > 1 && entries[0].record_id.is_empty() {
-        let best_urg = osc_urgency(&entries[1].state);
-        if best_urg > osc_urgency(&entries[0].state) {
+        let best_urg = osc_state_urgency(&entries[1].state);
+        if best_urg > osc_state_urgency(&entries[0].state) {
             let best_state = entries[1].state.clone();
             let best_kind = if best_state == "blocked" {
                 entries[1].kind.clone()
@@ -296,7 +289,7 @@ fn rewrite_split_node(node: &Value, id_to_hc: &HashMap<i64, String>) -> Option<S
     }
 }
 
-pub fn tab_info_from_snap(
+pub(super) fn tab_info_from_snap(
     tab_snap: &Value,
     live_hc_ids: Option<&HashSet<String>>,
 ) -> Option<TabInfo> {
@@ -381,25 +374,27 @@ pub fn tab_info_from_snap(
     })
 }
 
-pub struct SnapshotInputs<'a> {
-    pub open_sessions: &'a HashSet<String>,
-    pub win_by_hc_id: &'a HashMap<String, OpenWinInfo>,
-    pub hc_listing: Option<&'a Value>,
-    pub session_tabs: HashMap<String, Vec<TabInfo>>,
-    pub error: String,
-    pub status_since_by_addr: Option<&'a HashMap<String, u64>>,
-    pub seen_watermarks: Option<&'a HashMap<String, u64>>,
-    pub hidden_sessions: &'a HashSet<String>,
-    pub show_hidden: bool,
+pub(super) struct SnapshotInputs<'a> {
+    pub(super) open_sessions: &'a HashSet<String>,
+    pub(super) win_by_hc_id: &'a HashMap<String, OpenWinInfo>,
+    pub(super) session_tabs: HashMap<String, Vec<TabInfo>>,
+    pub(super) error: String,
+    pub(super) status_since_by_addr: Option<&'a HashMap<String, u64>>,
+    pub(super) seen_watermarks: Option<&'a HashMap<String, u64>>,
+    pub(super) hidden_sessions: &'a HashSet<String>,
+    pub(super) show_hidden: bool,
 }
 
-pub fn build_status_snapshot(inputs: SnapshotInputs<'_>) -> StatusSnapshot {
-    let terms_by_addr = listing_terms_by_addr(inputs.hc_listing);
-    let machine_states = listing_machine_states(inputs.hc_listing);
+pub(super) fn build_status_snapshot(
+    inputs: SnapshotInputs<'_>,
+    hc_listing: Option<&Value>,
+) -> StatusSnapshot {
+    let terms_by_addr = listing_terms_by_addr(hc_listing);
+    let machine_states = listing_machine_states(hc_listing);
     build_status_snapshot_preindexed(inputs, &terms_by_addr, &machine_states)
 }
 
-pub fn build_status_snapshot_preindexed(
+pub(super) fn build_status_snapshot_preindexed(
     inputs: SnapshotInputs<'_>,
     terms_by_addr: &HashMap<String, &Value>,
     machine_states: &HashMap<String, String>,
@@ -407,7 +402,6 @@ pub fn build_status_snapshot_preindexed(
     let SnapshotInputs {
         open_sessions,
         win_by_hc_id,
-        hc_listing: _,
         session_tabs,
         error,
         status_since_by_addr,
@@ -416,8 +410,8 @@ pub fn build_status_snapshot_preindexed(
         show_hidden,
     } = inputs;
 
-    type SessionSortKey = (i32, String, String);
-    type InboxGroup = (i32, i32, SessionSortKey, i32, String, Vec<StatusEntry>);
+    type SessionSortKey = (u8, String, String);
+    type InboxGroup = (u8, Reverse<u8>, SessionSortKey, u8, String, Vec<StatusEntry>);
 
     let mut session_osc: HashMap<String, HashMap<&'static str, usize>> = HashMap::new();
     let mut inbox_groups: Vec<InboxGroup> = Vec::new();
@@ -487,7 +481,7 @@ pub fn build_status_snapshot_preindexed(
             if !session.is_empty() && hidden_sessions.contains(&session) {
                 grp.retain(|e| hidden_osc_is_attention(&e.state, e.unseen));
                 if let Some(first) = grp.first() {
-                    urg = osc_urgency(&first.state);
+                    urg = osc_state_urgency(&first.state);
                     b_ord = osc_bucket(urg);
                 }
             }
@@ -497,9 +491,9 @@ pub fn build_status_snapshot_preindexed(
                     .unwrap_or_else(|| addr.clone());
                 inbox_groups.push((
                     b_ord,
-                    -urg,
+                    Reverse(urg),
                     session_sort_key(&session),
-                    if open_wid.is_some() { 0 } else { 1 },
+                    u8::from(open_wid.is_none()),
                     sort_id,
                     grp,
                 ));
@@ -519,10 +513,7 @@ pub fn build_status_snapshot_preindexed(
             let osc_app = primary_osc.as_ref().map(|p| p.app.as_str()).unwrap_or("");
             let app = if !osc_app.is_empty() {
                 osc_app.to_owned()
-            } else if primary_osc.is_some()
-                && !cmd.is_empty()
-                && !crate::icons::is_shell_program(&cmd)
-            {
+            } else if primary_osc.is_some() && !cmd.is_empty() && !is_shell_program(&cmd) {
                 cmd.clone()
             } else {
                 String::new()
@@ -601,7 +592,7 @@ pub fn build_status_snapshot_preindexed(
     let mut all_session_names: HashSet<String> = open_sessions.clone();
     all_session_names.extend(sess_live_counts.keys().cloned());
 
-    type SessionRank = (i32, i32, i32, i32, isize, String);
+    type SessionRank = (u8, u8, u8, u8, Reverse<usize>, String);
     let mut ranked_sessions: Vec<(SessionRank, StatusEntry)> = Vec::new();
     for sname in all_session_names {
         let osc = session_osc.get(&sname);
@@ -610,35 +601,24 @@ pub fn build_status_snapshot_preindexed(
         let is_open = open_sessions.contains(&sname);
         let is_hidden = hidden_sessions.contains(&sname);
         let is_tucked = is_hidden && !is_open;
-        let total_live = sess_live_counts.get(&sname).copied().unwrap_or(0) as isize;
-        let blocked = get_osc("blocked");
-        let errors = get_osc("error");
-        let done = get_osc("done");
-        let working = get_osc("working");
-        let idle = get_osc("idle");
-
-        let counts_by_state = [
-            ("blocked", blocked),
-            ("error", errors),
-            ("done", done),
-            ("working", working),
-            ("idle", idle),
-        ];
-        let status_counts: Vec<(String, usize)> = counts_by_state
+        let total_live = sess_live_counts.get(&sname).copied().unwrap_or(0);
+        let status_counts: Vec<(String, usize)> = OSC_STATE_ORDER
             .into_iter()
-            .filter(|(_, c)| *c > 0)
-            .map(|(st, c)| (st.to_owned(), c))
+            .filter_map(|st| {
+                let c = get_osc(st);
+                (c > 0).then(|| (st.to_owned(), c))
+            })
             .collect();
-        let has_urgent = blocked > 0 || errors > 0;
+        let has_urgent = get_osc("blocked") > 0 || get_osc("error") > 0;
         let (machine_key, _) = split_session_display(&sname);
 
         ranked_sessions.push((
             (
-                if is_tucked { 1 } else { 0 },
-                if has_urgent { 0 } else { 1 },
-                if is_open { 0 } else { 1 },
-                if machine_key.is_none() { 0 } else { 1 },
-                -total_live,
+                u8::from(is_tucked),
+                u8::from(!has_urgent),
+                u8::from(!is_open),
+                u8::from(machine_key.is_some()),
+                Reverse(total_live),
                 sname.clone(),
             ),
             StatusEntry {
@@ -661,9 +641,9 @@ pub fn build_status_snapshot_preindexed(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     machines.sort_by(|a, b| {
-        let ao = if a.1 == "connected" { 0 } else { 1 };
-        let bo = if b.1 == "connected" { 0 } else { 1 };
-        ao.cmp(&bo).then_with(|| a.0.cmp(&b.0))
+        (a.1 != "connected")
+            .cmp(&(b.1 != "connected"))
+            .then_with(|| a.0.cmp(&b.0))
     });
 
     StatusSnapshot {
@@ -677,13 +657,13 @@ pub fn build_status_snapshot_preindexed(
     }
 }
 
-pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
+pub(super) fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
     let mut errors = 0usize;
     let mut blocked = 0usize;
     let mut working = 0usize;
     let mut done = 0usize;
 
-    for e in crate::protocol::primary_osc_entries(&snapshot.entries) {
+    for e in primary_osc_entries(&snapshot.entries) {
         match e.state.as_str() {
             "error" => errors += 1,
             "blocked" => blocked += 1,
@@ -697,8 +677,8 @@ pub fn snapshot_counts(snapshot: &StatusSnapshot) -> [usize; 4] {
 
 /// Extract per-pane `[app, osc_title, cwd]` hints keyed by `hc_id` so Boss Top Bar
 /// never has to parse `snapshot_json` or scan `/proc`.
-pub fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String; 3]> {
-    let primary_osc = crate::protocol::primary_osc_entries(&snapshot.entries);
+pub(super) fn snapshot_pane_meta(snapshot: &StatusSnapshot) -> HashMap<String, [String; 3]> {
+    let primary_osc = primary_osc_entries(&snapshot.entries);
     let osc_hcs: HashSet<&str> = primary_osc
         .iter()
         .map(|e| e.hc_id.as_str())
@@ -831,17 +811,19 @@ mod tests {
         let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
         let empty_wins = HashMap::new();
         let empty_hidden = HashSet::new();
-        let snap = build_status_snapshot(SnapshotInputs {
-            open_sessions: &open,
-            win_by_hc_id: &empty_wins,
-            hc_listing: Some(&listing),
-            session_tabs: HashMap::new(),
-            error: String::new(),
-            status_since_by_addr: None,
-            seen_watermarks: None,
-            hidden_sessions: &empty_hidden,
-            show_hidden: false,
-        });
+        let snap = build_status_snapshot(
+            SnapshotInputs {
+                open_sessions: &open,
+                win_by_hc_id: &empty_wins,
+                session_tabs: HashMap::new(),
+                error: String::new(),
+                status_since_by_addr: None,
+                seen_watermarks: None,
+                hidden_sessions: &empty_hidden,
+                show_hidden: false,
+            },
+            Some(&listing),
+        );
 
         // t_unseen (unseen done) counts toward Bar done badge; t_seen_done does not.
         assert_eq!(snapshot_counts(&snap), [0, 1, 1, 1]);
@@ -924,17 +906,19 @@ mod tests {
         let empty_open = HashSet::new();
         let empty_wins = HashMap::new();
         let hidden: HashSet<String> = ["daemon".to_owned()].into_iter().collect();
-        let snap = build_status_snapshot(SnapshotInputs {
-            open_sessions: &empty_open,
-            win_by_hc_id: &empty_wins,
-            hc_listing: Some(&listing),
-            session_tabs: HashMap::new(),
-            error: String::new(),
-            status_since_by_addr: None,
-            seen_watermarks: None,
-            hidden_sessions: &hidden,
-            show_hidden: true,
-        });
+        let snap = build_status_snapshot(
+            SnapshotInputs {
+                open_sessions: &empty_open,
+                win_by_hc_id: &empty_wins,
+                session_tabs: HashMap::new(),
+                error: String::new(),
+                status_since_by_addr: None,
+                seen_watermarks: None,
+                hidden_sessions: &hidden,
+                show_hidden: true,
+            },
+            Some(&listing),
+        );
         assert!(snap.show_hidden);
         // Only t_unseen_err (1 error) and t_blocked (1 blocked) count; working & seen error omitted!
         assert_eq!(snapshot_counts(&snap), [1, 1, 0, 0]);
@@ -1011,17 +995,19 @@ mod tests {
         let open: HashSet<String> = ["dev".to_owned()].into_iter().collect();
         let empty_wins = HashMap::new();
         let empty_hidden = HashSet::new();
-        let snap = build_status_snapshot(SnapshotInputs {
-            open_sessions: &open,
-            win_by_hc_id: &empty_wins,
-            hc_listing: Some(&listing),
-            session_tabs: HashMap::new(),
-            error: String::new(),
-            status_since_by_addr: None,
-            seen_watermarks: None,
-            hidden_sessions: &empty_hidden,
-            show_hidden: false,
-        });
+        let snap = build_status_snapshot(
+            SnapshotInputs {
+                open_sessions: &open,
+                win_by_hc_id: &empty_wins,
+                session_tabs: HashMap::new(),
+                error: String::new(),
+                status_since_by_addr: None,
+                seen_watermarks: None,
+                hidden_sessions: &empty_hidden,
+                show_hidden: false,
+            },
+            Some(&listing),
+        );
         let meta = snapshot_pane_meta(&snap);
         assert_eq!(
             meta.get("t1"),

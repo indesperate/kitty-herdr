@@ -18,6 +18,8 @@ HUB_VIEW_SESSIONS = "sessions"
 HUB_VIEW_SEARCH = "search"
 
 _DEFAULT_HISTORY_LINES = 2000
+FLOAT_BORDER_DONE = 0x3E5045
+FLOAT_BORDER_ERROR = 0x5A3B4B
 
 USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
@@ -201,7 +203,7 @@ def iter_tm_windows(tm: Any) -> Iterator[Any]:
         yield from tab
 
 
-def encode_hub_dcs(msg: dict[str, Any]) -> bytes:
+def _encode_dcs(msg: dict[str, Any]) -> bytes:
     body = (
         "@kitty-cmd" + json.dumps(msg, separators=(",", ":"), ensure_ascii=True)
     ).encode("ascii")
@@ -272,36 +274,36 @@ def encode_hub_snapshot_dcs(
 
 
 def encode_hub_hidden_dcs() -> bytes:
-    return encode_hub_dcs({"herdr": "hidden"})
+    return _encode_dcs({"herdr": "hidden"})
 
 
 def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
     payload: dict[str, Any] = {"herdr": "reply", "id": req_id}
     if error is not None:
         payload["error"] = error
-    return encode_hub_dcs(payload)
+    return _encode_dcs(payload)
 
 
 def encode_hub_preview_dcs(window_id: int, lines: list[str]) -> bytes:
-    return encode_hub_dcs(
+    return _encode_dcs(
         {"herdr": "preview", "window_id": int(window_id), "lines": lines}
     )
 
 
 def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
-    return encode_hub_dcs({"herdr": "bar", **payload})
+    return _encode_dcs({"herdr": "bar", **payload})
 
 
 def encode_toast_dcs(payload: dict[str, Any]) -> bytes:
-    return encode_hub_dcs({"herdr": "toast", **payload})
+    return _encode_dcs({"herdr": "toast", **payload})
 
 
 def encode_transfer_dcs(payload: dict[str, Any]) -> bytes:
-    return encode_hub_dcs({"herdr": "transfer", **payload})
+    return _encode_dcs({"herdr": "transfer", **payload})
 
 
 def encode_remote_file_dcs(payload: dict[str, Any]) -> bytes:
-    return encode_hub_dcs({"herdr": "remote_file", **payload})
+    return _encode_dcs({"herdr": "remote_file", **payload})
 
 
 def _history_lines() -> int:

@@ -1,12 +1,12 @@
 use super::{
     FrameView,
-    card::draw_rounded_card_clipped,
+    card::{CardSlice, draw_rounded_card_clipped},
     chrome::scroll_indicator_spans,
     format_elapsed,
     palette::{layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
-use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
+use crate::hub::model::{Hit, HitMap, program_capsule_span, resolve_pane_program_icon};
 use crate::hub::search::HighlightStyle;
 use crate::session::split_session_display;
 use crate::theme as T;
@@ -16,9 +16,22 @@ use ratatui::{
     style::Color,
     text::Span,
 };
-use std::ops::Range;
 
 const ACTIVITY_PLACEHOLDER: &str = "filter activity…";
+
+fn counts_from_items(items: &[ActivityItem]) -> T::StatusCounts {
+    let mut counts = T::StatusCounts::default();
+    for item in items {
+        match item.entry.state.as_str() {
+            "error" => counts.errors += 1,
+            "blocked" => counts.blocked += 1,
+            "working" => counts.working += 1,
+            "done" => counts.done += 1,
+            _ => {}
+        }
+    }
+    counts
+}
 
 enum ActivityLine<'a> {
     SectionHeader(ActivityGroupKind),
@@ -49,14 +62,9 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
     T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_activity_row(
     buf: &mut Buffer,
-    x_outer: u16,
-    width_outer: u16,
-    card_h: usize,
-    sub_rows: Range<usize>,
-    screen_y: u16,
+    slice: CardSlice,
     item: &ActivityItem,
     is_sel: bool,
     query: &str,
@@ -65,7 +73,7 @@ fn draw_activity_row(
     let ctrl = view.ctrl;
     let e = &item.entry;
     let st = e.state.as_str();
-    let cw = width_outer.saturating_sub(2) as usize;
+    let cw = slice.width_outer.saturating_sub(2) as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
     // Right side ("right status"): status/progress glyph (+ `%`) + elapsed time.
@@ -101,21 +109,7 @@ fn draw_activity_row(
     // Left side: cyan focus rail + full-color Rex program capsule (with corner dot if unseen)
     // + clean body + `· session`.
     let (pi, pc) = resolve_pane_program_icon(None, Some(e));
-    let capsule_span = if e.is_unseen_attention() {
-        T::span_styled(
-            format!("{}  ", crate::icons::badged_rex_capsule_char(pi)),
-            Some(bg),
-            Some(bg),
-            false,
-        )
-    } else {
-        T::span_styled(
-            format!("{pi}{}", T::icon_gap(pi)),
-            Some(pc),
-            Some(bg),
-            false,
-        )
-    };
+    let capsule_span = program_capsule_span(pi, pc, bg, e.is_unseen_attention());
     let mut left = vec![
         if is_sel {
             T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
@@ -168,13 +162,11 @@ fn draw_activity_row(
     // unless the user's filter query specifically targets the app name.
     let q_trim = query.trim();
     let has_brand_capsule = pi != T::ICON_PROG_TERM;
-    let query_targets_app = !q_trim.is_empty()
-        && app_label
-            .to_ascii_lowercase()
-            .contains(&q_trim.to_ascii_lowercase())
-        && !body_raw
-            .to_ascii_lowercase()
-            .contains(&q_trim.to_ascii_lowercase());
+    let query_targets_app = !q_trim.is_empty() && {
+        let q_lower = q_trim.to_ascii_lowercase();
+        app_label.to_ascii_lowercase().contains(&q_lower)
+            && !body_raw.to_ascii_lowercase().contains(&q_lower)
+    };
     let show_app_prefix = body_raw.is_empty() || !has_brand_capsule || query_targets_app;
 
     if show_app_prefix {
@@ -208,37 +200,22 @@ fn draw_activity_row(
         left.extend(sess_spans);
     }
 
-    draw_rounded_card_clipped(
-        buf,
-        x_outer,
-        width_outer,
-        card_h,
-        sub_rows,
-        screen_y,
-        left,
-        right,
-        bg,
-    );
+    draw_rounded_card_clipped(buf, slice, left, right, bg);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_activity_line(
     buf: &mut Buffer,
-    x_outer: u16,
-    width_outer: u16,
-    card_h: usize,
+    slice: CardSlice,
     line: &ActivityLine<'_>,
-    sub_rows: Range<usize>,
-    screen_y: u16,
     activity: &ActivityState,
     view: &FrameView<'_>,
 ) {
     match line {
         ActivityLine::SectionHeader(kind) => {
-            if sub_rows.contains(&0) {
+            if slice.contains_sub_row(0) {
                 draw_section_header(
                     buf,
-                    Rect::new(x_outer, screen_y, width_outer, 1),
+                    Rect::new(slice.x_outer, slice.screen_y, slice.width_outer, 1),
                     *kind,
                     view.ctrl.anim_frame,
                 );
@@ -247,11 +224,7 @@ fn draw_activity_line(
         ActivityLine::Item { abs_idx, item } => {
             draw_activity_row(
                 buf,
-                x_outer,
-                width_outer,
-                card_h,
-                sub_rows,
-                screen_y,
+                slice,
                 item,
                 *abs_idx == activity.sel_idx,
                 activity.input.value(),
@@ -293,10 +266,6 @@ pub(super) fn render_activity_pane(
     let list_h = body.height.saturating_sub(input_h) as usize;
     let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
-    let line_height = |l: &ActivityLine<'_>| match l {
-        ActivityLine::SectionHeader(_) => 1,
-        ActivityLine::Item { .. } => card_h,
-    };
     let vp = layout_palette_strip(
         &lines,
         list_h,
@@ -304,7 +273,6 @@ pub(super) fn render_activity_pane(
         activity.scroll,
         activity.reveal_selection,
         sel_line_idx,
-        line_height,
         |l| matches!(l, ActivityLine::SectionHeader(_)),
     );
     hit_map.palette_max_scroll = vp.max_scroll;
@@ -320,8 +288,7 @@ pub(super) fn render_activity_pane(
             true,
         ),
     ];
-    let refs: Vec<&_> = activity.items.iter().map(|it| &it.entry).collect();
-    let counts = counts_from_primary(&refs);
+    let counts = counts_from_items(&activity.items);
     let mut right_hdr = counts.spans(ctrl.anim_frame, None);
     if right_hdr.is_empty() {
         right_hdr.push(T::span_styled(
@@ -399,23 +366,12 @@ pub(super) fn render_activity_pane(
                 );
             }
         } else {
-            let v_start = vp.scroll;
-            let v_end = vp.scroll + list_h;
-
-            for (line, span) in lines.iter().zip(vp.spans.iter()) {
-                if span.row_end <= v_start || span.row_start >= v_end {
-                    continue;
-                }
-                let vis_top = span.row_start.max(v_start);
-                let vis_bot = span.row_end.min(v_end);
-                let sub_rows = (vis_top - span.row_start)..(vis_bot - span.row_start);
-                let screen_y = list_y + (vis_top - v_start) as u16;
-                draw_activity_line(
-                    buf, body.x, body.width, card_h, line, sub_rows, screen_y, activity, view,
-                );
+            let list_area = Rect::new(body.x, list_y, body.width, list_h as u16);
+            for (line, slice) in vp.visible_slices(&lines, list_area, card_h) {
+                draw_activity_line(buf, slice, line, activity, view);
                 if let ActivityLine::Item { item, .. } = line {
                     hit_map.palette_rows.push(Hit {
-                        rect: Rect::new(body.x, screen_y, body.width, (vis_bot - vis_top) as u16),
+                        rect: slice.hit_rect(),
                         target: item.key.clone(),
                     });
                 }

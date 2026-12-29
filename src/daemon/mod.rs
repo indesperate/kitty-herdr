@@ -13,8 +13,8 @@ use crate::daemon::events::{EventAction, EventTracker};
 use crate::daemon::ops::{build_hub_snapshot, execute_op};
 use crate::daemon::snapshot::{OpenWinInfo, snapshot_counts, snapshot_pane_meta};
 use crate::daemon::store::{
-    CAS_RETRIES, DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC,
-    apply_batch, parse_sessions_doc, qualify_all_snapshots,
+    DetachedSnapsCache, FlushBatch, LABEL_HERDR_SEEN, MirrorSync, SESSIONS_DOC, apply_batch,
+    parse_sessions_doc, qualify_all_snapshots,
 };
 use crate::daemon::terminal::{TerminalRun, session_label_params};
 use crate::daemon::transfer_common::SSH_TRANSFER_TIMEOUT;
@@ -36,7 +36,7 @@ use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::{sleep, timeout};
 
 const BOSS_WAKE_FRAME: &[u8] = b"\x1bP@kitty-cmd{\"w\":1}\x1b\\";
-pub(super) const STARTUP_REMOTE_DOC_TIMEOUT: Duration = Duration::from_millis(250);
+const CAS_RETRIES: usize = 4;
 const SNAPSHOT_PUSH_COOLDOWN: Duration = Duration::from_millis(40);
 
 /// Missing, null, and empty machine names all designate the local core.
@@ -47,96 +47,94 @@ fn deserialize_machine<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct BossRequest {
+struct BossRequest {
     #[serde(default)]
-    pub(super) id: Option<u64>,
-    pub(super) op: String,
+    id: Option<u64>,
+    op: String,
     #[serde(default)]
-    pub(super) timeout_ms: Option<u64>,
+    timeout_ms: Option<u64>,
     #[serde(default)]
-    pub(super) terminal: String,
+    terminal: String,
     #[serde(default)]
-    pub(super) terminals: Vec<String>,
+    terminals: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_machine")]
-    pub(super) machine: Option<String>,
+    machine: Option<String>,
     #[serde(default)]
-    pub(super) name: String,
+    name: String,
     #[serde(default)]
-    pub(super) session: String,
+    session: String,
     #[serde(default)]
-    pub(super) old_name: String,
+    old_name: String,
     #[serde(default)]
-    pub(super) new_name: String,
+    new_name: String,
     #[serde(default)]
-    pub(super) cwd: Option<String>,
+    cwd: Option<String>,
     #[serde(default)]
-    pub(super) argv: Vec<String>,
+    argv: Vec<String>,
     #[serde(default)]
-    pub(super) fallback_argv: Vec<String>,
+    fallback_argv: Vec<String>,
     #[serde(default)]
-    pub(super) cols: Option<u16>,
+    cols: Option<u16>,
     #[serde(default)]
-    pub(super) rows: Option<u16>,
+    rows: Option<u16>,
     #[serde(default)]
-    pub(super) keep: Option<bool>,
+    keep: Option<bool>,
     #[serde(default)]
-    pub(super) rm: Option<bool>,
+    dropped_panes: HashMap<String, Vec<String>>,
     #[serde(default)]
-    pub(super) dropped_panes: HashMap<String, Vec<String>>,
+    dropped_sessions: Vec<String>,
     #[serde(default)]
-    pub(super) dropped_sessions: Vec<String>,
+    snapshot: Value,
     #[serde(default)]
-    pub(super) snapshot: Value,
+    touch: bool,
     #[serde(default)]
-    pub(super) touch: bool,
+    open_sessions: Vec<String>,
     #[serde(default)]
-    pub(super) open_sessions: Vec<String>,
+    win_by_hc_id: HashMap<String, OpenWinInfo>,
     #[serde(default)]
-    pub(super) win_by_hc_id: HashMap<String, OpenWinInfo>,
+    open_snaps: HashMap<String, Value>,
     #[serde(default)]
-    pub(super) open_snaps: HashMap<String, Value>,
+    hub_visible: bool,
     #[serde(default)]
-    pub(super) hub_visible: bool,
+    has_bars: bool,
     #[serde(default)]
-    pub(super) has_bars: bool,
+    force_push: bool,
     #[serde(default)]
-    pub(super) force_push: bool,
+    shown: bool,
     #[serde(default)]
-    pub(super) shown: bool,
+    view: Option<String>,
     #[serde(default)]
-    pub(super) view: Option<String>,
+    target_wid: Option<i64>,
     #[serde(default)]
-    pub(super) target_wid: Option<i64>,
+    addr: String,
     #[serde(default)]
-    pub(super) addr: String,
+    paths: Vec<String>,
     #[serde(default)]
-    pub(super) paths: Vec<String>,
+    unlink_after: bool,
     #[serde(default)]
-    pub(super) unlink_after: bool,
+    stage_only: bool,
     #[serde(default)]
-    pub(super) stage_only: bool,
+    pending: bool,
     #[serde(default)]
-    pub(super) pending: bool,
+    target_id: Option<u64>,
     #[serde(default)]
-    pub(super) target_id: Option<u64>,
+    hidden: bool,
     #[serde(default)]
-    pub(super) hidden: bool,
+    show_hidden: bool,
     #[serde(default)]
-    pub(super) show_hidden: bool,
+    path: String,
     #[serde(default)]
-    pub(super) path: String,
+    dest: String,
     #[serde(default)]
-    pub(super) dest: String,
+    open_temp: bool,
     #[serde(default)]
-    pub(super) open_temp: bool,
+    expected_kind: Option<String>,
     #[serde(default)]
-    pub(super) expected_kind: Option<String>,
-    #[serde(default)]
-    pub(super) expected_size: Option<u64>,
+    expected_size: Option<u64>,
 }
 
 impl BossRequest {
-    pub(super) fn timeout(&self) -> Duration {
+    fn timeout(&self) -> Duration {
         self.timeout_ms
             .map(Duration::from_millis)
             .unwrap_or_else(|| {
@@ -176,20 +174,35 @@ struct SnapshotPushState {
     push_task: Option<JoinHandle<()>>,
 }
 
-pub(super) struct Shared {
-    pub(super) transport: TransportHandle,
-    pub(super) events: RefCell<EventTracker>,
-    pub(super) mirror: RefCell<MirrorSync>,
-    pub(super) detached_cache: RefCell<DetachedSnapsCache>,
+struct Shared {
+    transport: TransportHandle,
+    events: RefCell<EventTracker>,
+    mirror: RefCell<MirrorSync>,
+    detached_cache: RefCell<DetachedSnapsCache>,
     kitty_state: RefCell<KittyWindowState>,
     snap_push: RefCell<SnapshotPushState>,
-    pub(super) show_hidden: Cell<bool>,
+    show_hidden: Cell<bool>,
     out_tx: mpsc::UnboundedSender<Value>,
     in_flight: RefCell<HashMap<u64, JoinHandle<()>>>,
     flush_tasks: RefCell<HashMap<Option<String>, JoinHandle<()>>>,
 }
 
 impl Shared {
+    fn new(transport: TransportHandle, out_tx: mpsc::UnboundedSender<Value>) -> Rc<Self> {
+        Rc::new(Self {
+            transport,
+            events: RefCell::new(EventTracker::default()),
+            mirror: RefCell::new(MirrorSync::default()),
+            detached_cache: RefCell::new(DetachedSnapsCache::default()),
+            kitty_state: RefCell::new(KittyWindowState::default()),
+            snap_push: RefCell::new(SnapshotPushState::default()),
+            show_hidden: Cell::new(false),
+            out_tx,
+            in_flight: RefCell::new(HashMap::new()),
+            flush_tasks: RefCell::new(HashMap::new()),
+        })
+    }
+
     fn send_reply(&self, boss_id: u64, res: Result<Value, RpcError>) {
         let msg = match res {
             Ok(result) => json!({"id": boss_id, "ok": true, "result": result}),
@@ -198,7 +211,7 @@ impl Shared {
         let _ = self.out_tx.send(msg);
     }
 
-    pub(super) fn send_event(&self, msg: Value) {
+    fn send_event(&self, msg: Value) {
         let _ = self.out_tx.send(msg);
     }
 
@@ -208,13 +221,13 @@ impl Shared {
             .send(json!({"event": "log", "message": msg.into()}));
     }
 
-    pub(super) async fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.transport
             .call(method, params, DEFAULT_CALL_TIMEOUT)
             .await
     }
 
-    pub(super) async fn run_terminal(
+    async fn run_terminal(
         &self,
         run: TerminalRun<'_>,
         timeout: Duration,
@@ -227,11 +240,7 @@ impl Shared {
         Ok(created)
     }
 
-    pub(super) async fn set_terminal_session(
-        &self,
-        addr: &str,
-        name: &str,
-    ) -> Result<Value, RpcError> {
+    async fn set_terminal_session(&self, addr: &str, name: &str) -> Result<Value, RpcError> {
         let result = self
             .rpc("terminal.label", session_label_params(addr, name))
             .await?;
@@ -241,7 +250,7 @@ impl Shared {
         Ok(result)
     }
 
-    pub(super) async fn cas_update_sessions_doc<T, F>(
+    async fn cas_update_sessions_doc<T, F>(
         &self,
         machine: Option<&str>,
         allow_busy_cache: bool,
@@ -315,15 +324,11 @@ impl Shared {
                     );
                     return Ok(outcome);
                 }
-                Err(err)
-                    if err.class == "rpc"
-                        && err.kind == "conflict"
-                        && attempt + 1 < CAS_RETRIES =>
-                {
+                Err(err) if err.rpc_kind() == Some("conflict") && attempt + 1 < CAS_RETRIES => {
                     self.mirror.borrow_mut().invalidate(machine);
                     continue;
                 }
-                Err(err) if err.class == "rpc" && err.kind == "conflict" => {
+                Err(err) if err.rpc_kind() == Some("conflict") => {
                     self.mirror.borrow_mut().invalidate(machine);
                     return Err(RpcError::runtime(format!(
                         "Failed to update {SESSIONS_DOC:?} (on={}) after {CAS_RETRIES} retries",
@@ -340,7 +345,7 @@ impl Shared {
     }
 }
 
-pub(super) fn extract_machines(val: &Value) -> Vec<Value> {
+fn extract_machines(val: &Value) -> Vec<Value> {
     val.get("machines")
         .and_then(Value::as_array)
         .or_else(|| val.as_array())
@@ -348,7 +353,7 @@ pub(super) fn extract_machines(val: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-pub(super) fn notify_ui_dirty(shared: &Rc<Shared>, bar: bool) {
+fn notify_ui_dirty(shared: &Rc<Shared>, bar: bool) {
     let (initialized, wants_push) = {
         let ks = shared.kitty_state.borrow();
         (ks.initialized, ks.hub_visible || (bar && ks.has_bars))
@@ -501,7 +506,7 @@ fn apply_machines(shared: &Rc<Shared>, machines: Vec<Value>) {
     }
 }
 
-pub(super) async fn refresh_machines_now(shared: &Rc<Shared>) {
+async fn refresh_machines_now(shared: &Rc<Shared>) {
     if let Ok(val) = shared.rpc("machine.list", json!({})).await {
         apply_machines(shared, extract_machines(&val));
     }
@@ -540,28 +545,20 @@ async fn flush_one_batch(shared: &Shared, machine: Option<&str>, batch: FlushBat
         })
         .await
     {
-        Ok(changed_keys) => {
-            for w in batch.waiters {
-                w.resolve_ok(&changed_keys);
-            }
-        }
+        Ok(changed_keys) => batch.resolve_ok(&changed_keys),
         Err(err) => {
-            if batch.waiters.is_empty() {
+            if !batch.resolve_err(&err) {
                 shared.send_log(format!(
                     "herdr mirror flush ({}) failed: {}",
                     machine.unwrap_or("local"),
                     err.display_message()
                 ));
-            } else {
-                for w in batch.waiters {
-                    w.resolve_err(&err);
-                }
             }
         }
     }
 }
 
-pub(super) fn enqueue_snapshot_change(
+fn enqueue_snapshot_change(
     shared: &Rc<Shared>,
     machine: Option<&str>,
     name: &str,
@@ -626,8 +623,7 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
             return;
         }
         "mark_seen" => {
-            let bumped = shared.events.borrow_mut().mark_seen(&req.addr);
-            if let Some(ms) = bumped {
+            if let Some(ms) = shared.events.borrow_mut().mark_seen(&req.addr) {
                 shared.transport.call_fire_and_forget(
                     "terminal.label",
                     json!({
@@ -636,9 +632,6 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
                     }),
                 );
                 notify_ui_dirty(shared, true);
-            }
-            if let Some(boss_id) = req.id {
-                shared.send_reply(boss_id, Ok(json!(bumped)));
             }
             return;
         }
@@ -670,47 +663,39 @@ fn dispatch_line(shared: &Rc<Shared>, line: &str) {
         return;
     };
 
-    if req.op == "event_state" {
-        let mut ev = shared.events.borrow_mut();
-        let seeded = ev.is_seeded();
-        let session = ev.session_for_addr(&req.addr).map(str::to_owned);
-        let lost_or_restarted = ev.is_lost_or_restarted(&req.addr, Instant::now());
-        let cwd = ev.terminal_cwd(&req.addr);
-        shared.send_reply(
+    match req.op.as_str() {
+        "event_state" => {
+            let ev = shared.events.borrow();
+            let seeded = ev.is_seeded();
+            let session = ev.session_for_addr(&req.addr).map(str::to_owned);
+            let cwd = ev.terminal_cwd(&req.addr);
+            shared.send_reply(
+                boss_id,
+                Ok(json!({
+                    "seeded": seeded,
+                    "session": session,
+                    "cwd": cwd,
+                })),
+            );
+        }
+        "next_attention" => {
+            let exclude = (!req.addr.is_empty()).then_some(req.addr.as_str());
+            let val = shared
+                .events
+                .borrow()
+                .pick_next_attention(exclude)
+                .and_then(|t| serde_json::to_value(t).ok())
+                .unwrap_or(Value::Null);
+            shared.send_reply(boss_id, Ok(val));
+        }
+        _ => spawn_reply(
+            shared,
             boss_id,
-            Ok(json!({
-                "seeded": seeded,
-                "session": session,
-                "lost_or_restarted": lost_or_restarted,
-                "cwd": cwd,
-            })),
-        );
-        return;
+            req.timeout(),
+            req.op.clone(),
+            execute_op(Rc::clone(shared), req),
+        ),
     }
-
-    if req.op == "next_attention" {
-        let exclude = if req.addr.is_empty() {
-            None
-        } else {
-            Some(req.addr.as_str())
-        };
-        let val = shared
-            .events
-            .borrow()
-            .pick_next_attention(exclude)
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or(Value::Null);
-        shared.send_reply(boss_id, Ok(val));
-        return;
-    }
-
-    spawn_reply(
-        shared,
-        boss_id,
-        req.timeout(),
-        req.op.clone(),
-        execute_op(Rc::clone(shared), req),
-    );
 }
 
 fn spawn_reply(
@@ -867,7 +852,7 @@ async fn run_stdout_writer<W: AsyncWrite + Unpin>(
     }
 }
 
-pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Result<()> {
+pub(crate) fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -887,18 +872,7 @@ pub fn run(socket_path: Option<PathBuf>, notify_sock: Option<PathBuf>) -> io::Re
         ));
 
         let (transport, ev_rx) = spawn_transport(socket_path, true);
-        let shared = Rc::new(Shared {
-            transport,
-            events: RefCell::new(EventTracker::default()),
-            mirror: RefCell::new(MirrorSync::default()),
-            detached_cache: RefCell::new(DetachedSnapsCache::default()),
-            kitty_state: RefCell::new(KittyWindowState::default()),
-            snap_push: RefCell::new(SnapshotPushState::default()),
-            show_hidden: Cell::new(false),
-            out_tx,
-            in_flight: RefCell::new(HashMap::new()),
-            flush_tasks: RefCell::new(HashMap::new()),
-        });
+        let shared = Shared::new(transport, out_tx);
 
         let ev_handle = tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
 
@@ -1280,18 +1254,7 @@ mod tests {
 
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
-            let shared = Rc::new(Shared {
-                transport,
-                events: RefCell::new(EventTracker::default()),
-                mirror: RefCell::new(MirrorSync::default()),
-                detached_cache: RefCell::new(DetachedSnapsCache::default()),
-                kitty_state: RefCell::new(KittyWindowState::default()),
-                snap_push: RefCell::new(SnapshotPushState::default()),
-                show_hidden: Cell::new(false),
-                out_tx,
-                in_flight: RefCell::new(HashMap::new()),
-                flush_tasks: RefCell::new(HashMap::new()),
-            });
+            let shared = Shared::new(transport, out_tx);
             let ev_handle =
                 tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
 
@@ -1310,8 +1273,6 @@ mod tests {
             assert_eq!(na_reply["ok"], true);
             assert_eq!(na_reply["result"]["addr"], "t1");
             assert_eq!(na_reply["result"]["session"], "dev");
-            assert_eq!(na_reply["result"]["state"], "blocked");
-            assert_eq!(na_reply["result"]["unseen_count"], 1);
 
             dispatch_line(&shared, r#"{"id":101,"op":"next_attention","addr":"t1"}"#);
             let na_excl = next_matching(&mut out_rx, |v| v["id"] == 101).await;
@@ -1323,7 +1284,6 @@ mod tests {
             let ev_reply = next_matching(&mut out_rx, |v| v["id"] == 1).await;
             assert_eq!(ev_reply["result"]["seeded"], true);
             assert_eq!(ev_reply["result"]["session"], "dev");
-            assert_eq!(ev_reply["result"]["lost_or_restarted"], false);
             assert_eq!(ev_reply["result"]["cwd"], "/tmp/work");
 
             // RAM lookups & planning ops perform 0 terminal.list RPCs!
@@ -1357,13 +1317,12 @@ mod tests {
             let dirty = next_matching(&mut out_rx, |v| v["event"] == "ui_dirty" && v["bar"] == true).await;
             assert_eq!(dirty["bar"], true);
 
-            // After mark_seen, unseen_count drops to 0; active fallback still jumps to
+            // After mark_seen, active fallback still jumps to
             // still-blocked t1 from another pane, while excluding t1 returns null.
             dispatch_line(&shared, r#"{"id":102,"op":"next_attention"}"#);
             let na_after = next_matching(&mut out_rx, |v| v["id"] == 102).await;
             assert_eq!(na_after["result"]["addr"], "t1");
-            assert_eq!(na_after["result"]["state"], "blocked");
-            assert_eq!(na_after["result"]["unseen_count"], 0);
+            assert_eq!(na_after["result"]["session"], "dev");
 
             dispatch_line(&shared, r#"{"id":103,"op":"next_attention","addr":"t1"}"#);
             let na_after_excl = next_matching(&mut out_rx, |v| v["id"] == 103).await;
@@ -1574,18 +1533,7 @@ mod tests {
 
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (transport, ev_rx) = spawn_transport(Some(sock_path.clone()), false);
-            let shared = Rc::new(Shared {
-                transport,
-                events: RefCell::new(EventTracker::default()),
-                mirror: RefCell::new(MirrorSync::default()),
-                detached_cache: RefCell::new(DetachedSnapsCache::default()),
-                kitty_state: RefCell::new(KittyWindowState::default()),
-                snap_push: RefCell::new(SnapshotPushState::default()),
-                show_hidden: Cell::new(false),
-                out_tx,
-                in_flight: RefCell::new(HashMap::new()),
-                flush_tasks: RefCell::new(HashMap::new()),
-            });
+            let shared = Shared::new(transport, out_tx);
             let ev_handle =
                 tokio::task::spawn_local(run_event_processor(Rc::clone(&shared), ev_rx));
 

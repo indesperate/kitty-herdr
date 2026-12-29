@@ -512,8 +512,6 @@ fn attention_events_and_pick_next_attention_priority_and_exclude() {
         Some(AttentionTarget {
             addr: "vps/t_err".to_owned(),
             session: "vps:dev".to_owned(),
-            state: "error".to_owned(),
-            unseen_count: 2,
         })
     );
     // Excluding vps/t_err falls through to t_done_new.
@@ -522,8 +520,6 @@ fn attention_events_and_pick_next_attention_priority_and_exclude() {
         Some(AttentionTarget {
             addr: "t_done_new".to_owned(),
             session: "local".to_owned(),
-            state: "done".to_owned(),
-            unseen_count: 2,
         })
     );
 
@@ -610,8 +606,6 @@ fn attention_events_and_pick_next_attention_priority_and_exclude() {
         Some(AttentionTarget {
             addr: "t_blk_0".to_owned(),
             session: "local".to_owned(),
-            state: "blocked".to_owned(),
-            unseen_count: 1,
         })
     );
 
@@ -723,12 +717,10 @@ fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
         Some(AttentionTarget {
             addr: "t1".to_owned(),
             session: "dev".to_owned(),
-            state: "done".to_owned(),
-            unseen_count: 1,
         })
     );
 
-    // 2. After marking seen, active fallback still lets another pane jump to t1 (`unseen_count: 0`),
+    // 2. After marking seen, active fallback still lets another pane jump to t1,
     //    while focusing t1 (`exclude_addr: Some("t1")`) returns None.
     assert_eq!(tr.mark_seen_at("t1", 5000), Some(5000));
     assert_eq!(tr.unseen_attention_count(), 0);
@@ -737,8 +729,6 @@ fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
         Some(AttentionTarget {
             addr: "t1".to_owned(),
             session: "dev".to_owned(),
-            state: "done".to_owned(),
-            unseen_count: 0,
         })
     );
     assert_eq!(tr.pick_next_attention(Some("t1")), None);
@@ -817,8 +807,6 @@ fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
         Some(AttentionTarget {
             addr: "t1".to_owned(),
             session: "dev".to_owned(),
-            state: "done".to_owned(),
-            unseen_count: 1,
         })
     );
     assert_eq!(tr.pick_next_attention(Some("t1")), None);
@@ -929,10 +917,13 @@ fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
         .and_then(Value::as_object)
         .expect("retained error record");
     assert_eq!(recs.len(), 1);
-    assert!(recs.contains_key("build"));
+    assert_eq!(recs["build"]["state"], "error");
     assert_eq!(
-        tr.pick_next_attention(None).map(|t| t.state),
-        Some("error".to_owned())
+        tr.pick_next_attention(None),
+        Some(AttentionTarget {
+            addr: "t1".to_owned(),
+            session: "dev".to_owned(),
+        })
     );
 
     // New `working` status supersedes a retained unseen `error` cleanly.
@@ -953,7 +944,7 @@ fn keyed_records_and_same_state_re_reports_trigger_attention_and_jump() {
 
 #[test]
 fn remote_pane_mark_seen_and_rerun_survives_lagging_remote_clock() {
-    use crate::daemon::snapshot::build_status_snapshot;
+    use crate::daemon::snapshot::{SnapshotInputs, build_status_snapshot};
 
     let mut tr = EventTracker::default();
     let now = Instant::now();
@@ -1083,17 +1074,19 @@ fn remote_pane_mark_seen_and_rerun_survives_lagging_remote_clock() {
     let empty_open = HashSet::new();
     let empty_wins = HashMap::new();
     let empty_hidden = HashSet::new();
-    let snap = build_status_snapshot(crate::daemon::snapshot::SnapshotInputs {
-        open_sessions: &empty_open,
-        win_by_hc_id: &empty_wins,
-        hc_listing: Some(&listing),
-        session_tabs: HashMap::new(),
-        error: String::new(),
-        status_since_by_addr: Some(tr.status_since_map()),
-        seen_watermarks: Some(tr.seen_watermarks()),
-        hidden_sessions: &empty_hidden,
-        show_hidden: false,
-    });
+    let snap = build_status_snapshot(
+        SnapshotInputs {
+            open_sessions: &empty_open,
+            win_by_hc_id: &empty_wins,
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: Some(tr.status_since_map()),
+            seen_watermarks: Some(tr.seen_watermarks()),
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        },
+        Some(&listing),
+    );
     let entry = snap
         .entries
         .iter()
@@ -1185,17 +1178,19 @@ fn remote_pane_with_poisoned_future_seen_watermark_recovers_on_rerun_and_resync(
     let empty_open = HashSet::new();
     let empty_wins = HashMap::new();
     let empty_hidden = HashSet::new();
-    let snap = build_status_snapshot(SnapshotInputs {
-        open_sessions: &empty_open,
-        win_by_hc_id: &empty_wins,
-        hc_listing: Some(&listing),
-        session_tabs: HashMap::new(),
-        error: String::new(),
-        status_since_by_addr: Some(tr.status_since_map()),
-        seen_watermarks: Some(tr.seen_watermarks()),
-        hidden_sessions: &empty_hidden,
-        show_hidden: false,
-    });
+    let snap = build_status_snapshot(
+        SnapshotInputs {
+            open_sessions: &empty_open,
+            win_by_hc_id: &empty_wins,
+            session_tabs: HashMap::new(),
+            error: String::new(),
+            status_since_by_addr: Some(tr.status_since_map()),
+            seen_watermarks: Some(tr.seen_watermarks()),
+            hidden_sessions: &empty_hidden,
+            show_hidden: false,
+        },
+        Some(&listing),
+    );
     let entry = snap
         .entries
         .iter()

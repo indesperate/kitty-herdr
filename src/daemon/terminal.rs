@@ -2,18 +2,17 @@ use crate::session::LABEL_KITTY_SESSION;
 use serde_json::{Value, json};
 
 /// Parameters shared by the framed daemon and the one-shot launch-pane connection.
-pub struct TerminalRun<'a> {
-    pub machine: Option<&'a str>,
-    pub session: &'a str,
-    pub cwd: Option<&'a str>,
-    pub argv: &'a [String],
-    pub size: Option<(u16, u16)>,
-    pub keep: bool,
-    pub rm: bool,
+pub(crate) struct TerminalRun<'a> {
+    pub(crate) machine: Option<&'a str>,
+    pub(crate) session: &'a str,
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) argv: &'a [String],
+    pub(crate) size: Option<(u16, u16)>,
+    pub(crate) keep: bool,
 }
 
 impl<'a> TerminalRun<'a> {
-    pub fn shell(machine: Option<&'a str>, session: &'a str, cwd: Option<&'a str>) -> Self {
+    pub(crate) fn shell(machine: Option<&'a str>, session: &'a str, cwd: Option<&'a str>) -> Self {
         Self {
             machine,
             session,
@@ -21,11 +20,10 @@ impl<'a> TerminalRun<'a> {
             argv: &[],
             size: None,
             keep: true,
-            rm: true,
         }
     }
 
-    pub fn params(&self) -> Value {
+    pub(crate) fn params(&self) -> Value {
         let labels = if self.session.is_empty() {
             json!({})
         } else {
@@ -38,7 +36,7 @@ impl<'a> TerminalRun<'a> {
         json!({
             "no_parent": true,
             "keep": self.keep,
-            "rm": self.rm,
+            "rm": true,
             "on": self.machine,
             "argv": self.argv,
             "line": null,
@@ -50,7 +48,7 @@ impl<'a> TerminalRun<'a> {
     }
 }
 
-pub fn session_label_params(terminal: &str, name: &str) -> Value {
+pub(super) fn session_label_params(terminal: &str, name: &str) -> Value {
     json!({"terminal": terminal, "labels": { LABEL_KITTY_SESSION: name }})
 }
 
@@ -72,7 +70,6 @@ mod tests {
         let cmd = TerminalRun {
             argv: &["make".into()],
             keep: false,
-            rm: false,
             size: Some((80, 0)),
             ..TerminalRun::shell(Some("vps"), "", None)
         };
@@ -82,6 +79,6 @@ mod tests {
         assert_eq!(params["on"], "vps");
         assert_eq!(params["argv"], json!(["make"]));
         assert_eq!(params["keep"], false);
-        assert_eq!(params["rm"], false);
+        assert_eq!(params["rm"], true);
     }
 }

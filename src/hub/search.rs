@@ -1,6 +1,6 @@
 use crate::hub::model::{
     MACHINE_LOCAL, MachineItem, PrimaryOscIndex, entry_machine, inspector_pane_rank,
-    session_highest_status,
+    offline_machine_set, session_highest_status,
 };
 use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws};
 use crate::session::{display_session, split_session_display, validate_session_name};
@@ -15,24 +15,24 @@ use std::collections::{HashMap, HashSet};
 const MAX_SEARCH_RESULTS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateSpec {
-    pub machine: Option<String>,
-    pub name: String,
-    pub explicit_host: bool,
+pub(super) struct CreateSpec {
+    pub(super) machine: Option<String>,
+    pub(super) name: String,
+    pub(super) explicit_host: bool,
 }
 
 impl CreateSpec {
-    pub fn full_session(&self) -> String {
+    pub(super) fn full_session(&self) -> String {
         display_session(self.machine.as_deref(), &self.name)
     }
 
-    pub fn machine_key(&self) -> &str {
+    pub(super) fn machine_key(&self) -> &str {
         self.machine.as_deref().unwrap_or(MACHINE_LOCAL)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchTarget {
+pub(super) enum SearchTarget {
     Session {
         session: String,
     },
@@ -48,12 +48,12 @@ pub enum SearchTarget {
 }
 
 #[derive(Debug, Clone)]
-pub struct SearchItem {
-    pub key: String,
-    pub target: SearchTarget,
-    pub session_entry: StatusEntry,
-    pub preview_pane: Option<StatusEntry>,
-    pub pulsing: bool,
+pub(super) struct SearchItem {
+    pub(super) key: String,
+    pub(super) target: SearchTarget,
+    pub(super) session_entry: StatusEntry,
+    pub(super) preview_pane: Option<StatusEntry>,
+    pub(super) pulsing: bool,
     score: i64,
 }
 
@@ -66,7 +66,7 @@ impl SearchItem {
         }
     }
 
-    pub fn machine_key(&self) -> &str {
+    pub(super) fn machine_key(&self) -> &str {
         match &self.target {
             SearchTarget::Session { .. } | SearchTarget::Pane { .. } => {
                 entry_machine(&self.session_entry)
@@ -76,12 +76,12 @@ impl SearchItem {
         }
     }
 
-    pub fn is_create(&self) -> bool {
+    pub(super) fn is_create(&self) -> bool {
         matches!(self.target, SearchTarget::Create(_))
     }
 
     #[cfg(test)]
-    pub fn is_deep_pane(&self) -> bool {
+    fn is_deep_pane(&self) -> bool {
         matches!(self.target, SearchTarget::Pane { .. })
     }
 }
@@ -121,24 +121,7 @@ fn parse_create_spec(
                 .iter()
                 .find(|m| m.key == target_machine && m.state == "connected")
                 .or_else(|| machines.iter().find(|m| m.state == "connected"));
-            let mach = online
-                .and_then(|m| (!m.key.is_empty()).then(|| m.key.clone()))
-                .or_else(|| {
-                    (!target_machine.is_empty()
-                        && !snapshot
-                            .machines
-                            .iter()
-                            .any(|(n, st)| n == target_machine && st != "connected"))
-                    .then(|| target_machine.to_owned())
-                });
-            if let Some(ref m) = mach
-                && snapshot
-                    .machines
-                    .iter()
-                    .any(|(n, st)| n == m && st != "connected")
-            {
-                return None;
-            }
+            let mach = online.and_then(|m| (!m.key.is_empty()).then(|| m.key.clone()));
             (mach, trimmed, false)
         };
 
@@ -178,15 +161,9 @@ impl Default for MatcherScratch {
 }
 
 #[derive(Default)]
-pub struct SearchEngine {
+pub(super) struct SearchEngine {
     scratch: MatcherScratch,
     cached_pattern: Option<(String, Pattern, bool)>,
-}
-
-impl std::fmt::Debug for SearchEngine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SearchEngine").finish_non_exhaustive()
-    }
 }
 
 fn urgency_bonus(state: &str, unseen: bool) -> i64 {
@@ -235,7 +212,7 @@ fn ordered_session_panes<'a>(
 }
 
 /// Pick the default Peek pane for a Session row using the same priority as `resolve_inspected_pane`.
-pub fn default_session_pane<'a>(
+pub(super) fn default_session_pane<'a>(
     session: &str,
     snapshot: &'a StatusSnapshot,
     osc_by_hc: &HashMap<&str, &'a StatusEntry>,
@@ -333,12 +310,7 @@ impl SearchEngine {
         let atoms = &pattern.atoms;
         let scratch = &mut self.scratch;
 
-        let offline_machines: HashSet<&str> = snapshot
-            .machines
-            .iter()
-            .filter(|(_, st)| st != "connected")
-            .map(|(m, _)| m.as_str())
-            .collect();
+        let offline_machines = offline_machine_set(snapshot);
         let osc_index = PrimaryOscIndex::build(&snapshot.entries);
 
         let mut items: Vec<SearchItem> = Vec::new();
@@ -403,11 +375,7 @@ impl SearchEngine {
                     let eff_app = effective_pane_app(p);
                     let osc = osc_index.by_hc.get(p.hc_id.as_str()).copied();
                     let msg = osc.map_or(p.msg.as_str(), |o| o.msg.as_str());
-                    let short_cwd = if p.cwd.is_empty() {
-                        String::new()
-                    } else {
-                        T::short_cwd(&p.cwd, 64, is_remote)
-                    };
+                    let short_cwd = T::short_cwd(&p.cwd, 64, is_remote);
                     scratch.negative_atom_hits_text(neg_atom, &eff_app, false)
                         || scratch.negative_atom_hits_text(neg_atom, &p.title, false)
                         || scratch.negative_atom_hits_text(neg_atom, msg, false)
@@ -439,11 +407,7 @@ impl SearchEngine {
                 let eff_app = effective_pane_app(pane);
                 let osc_title = osc.map_or("", |o| o.title.as_str());
                 let msg = osc.map_or(pane.msg.as_str(), |o| o.msg.as_str());
-                let short_cwd = if pane.cwd.is_empty() {
-                    String::new()
-                } else {
-                    T::short_cwd(&pane.cwd, 64, is_remote)
-                };
+                let short_cwd = T::short_cwd(&pane.cwd, 64, is_remote);
                 let pane_fields = [
                     (24, short_name, false),
                     (20, host_slug.as_str(), false),
@@ -489,7 +453,7 @@ impl SearchEngine {
         items
     }
 
-    pub fn has_positive_atoms(&mut self, raw_query: &str) -> bool {
+    pub(super) fn has_positive_atoms(&mut self, raw_query: &str) -> bool {
         if raw_query.trim().is_empty() {
             return false;
         }
@@ -499,7 +463,7 @@ impl SearchEngine {
             .is_some_and(|(_, _, has_positive)| *has_positive)
     }
 
-    pub fn eval_query_on_fields(
+    pub(super) fn eval_query_on_fields(
         &mut self,
         raw_query: &str,
         fields: &[(i64, &str, bool)],
@@ -519,7 +483,7 @@ impl SearchEngine {
     /// optional inline `SearchTarget::Create` row when `raw_query` names a non-existent session.
     /// Connected machines with zero visible sessions emit a `SearchTarget::NewOnMachine` row so
     /// every online host stays visible and actionable with at least one entry.
-    pub fn search_grouped(
+    pub(super) fn search_grouped(
         &mut self,
         raw_query: &str,
         target_machine: &str,
@@ -534,7 +498,6 @@ impl SearchEngine {
             .collect();
 
         let mut grouped = raw_items;
-        let query_empty = raw_query.trim().is_empty();
         let mut present_machines: HashSet<String> = grouped
             .iter()
             .map(|it| it.machine_key().to_owned())
@@ -543,11 +506,10 @@ impl SearchEngine {
             if present_machines.contains(m.key.as_str()) {
                 continue;
             }
-            let include = query_empty
-                || self
-                    .eval_query_on_fields(raw_query, &[(16, m.label.as_str(), false)])
-                    .is_some();
-            if include {
+            if self
+                .eval_query_on_fields(raw_query, &[(16, m.label.as_str(), false)])
+                .is_some()
+            {
                 present_machines.insert(m.key.clone());
                 grouped.push(SearchItem {
                     key: format!("new:{}", m.key),
@@ -596,16 +558,25 @@ impl SearchEngine {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct HighlightStyle {
-    pub normal_fg: Color,
-    pub match_fg: Color,
-    pub bg: Option<Color>,
-    pub base_bold: bool,
+pub(super) struct HighlightStyle {
+    pub(super) normal_fg: Color,
+    pub(super) match_fg: Color,
+    pub(super) bg: Option<Color>,
+    pub(super) base_bold: bool,
+}
+
+fn plain_highlight_spans(text: &str, style: HighlightStyle) -> Vec<Span<'static>> {
+    vec![T::span_styled(
+        text.to_owned(),
+        Some(style.normal_fg),
+        style.bg,
+        style.base_bold,
+    )]
 }
 
 impl SearchEngine {
     /// Build styled spans for `text`, highlighting characters matched by positive atoms in `raw_query`.
-    pub fn highlight_spans(
+    pub(super) fn highlight_spans(
         &mut self,
         raw_query: &str,
         text: &str,
@@ -616,22 +587,12 @@ impl SearchEngine {
             return Vec::new();
         }
         if raw_query.trim().is_empty() {
-            return vec![T::span_styled(
-                text.to_owned(),
-                Some(style.normal_fg),
-                style.bg,
-                style.base_bold,
-            )];
+            return plain_highlight_spans(text, style);
         }
         self.ensure_pattern(raw_query);
         let (_, pattern, has_positive) = self.cached_pattern.as_ref().expect("cached pattern");
         if !*has_positive {
-            return vec![T::span_styled(
-                text.to_owned(),
-                Some(style.normal_fg),
-                style.bg,
-                style.base_bold,
-            )];
+            return plain_highlight_spans(text, style);
         }
         let scratch = &mut self.scratch;
         scratch.idx_buf.clear();
@@ -652,7 +613,7 @@ impl SearchEngine {
     /// Highlight `sess` displayed without an inline `host:` prefix (under a machine header or in
     /// compact Activity rows) so single-slug queries spanning `host:session` (e.g. `"vapi"` on
     /// `vps:api`) still highlight `api`.
-    pub fn highlight_session_under_host(
+    pub(super) fn highlight_session_under_host(
         &mut self,
         raw_query: &str,
         host_txt: &str,
@@ -663,22 +624,12 @@ impl SearchEngine {
             return Vec::new();
         }
         if raw_query.trim().is_empty() {
-            return vec![T::span_styled(
-                sess.to_owned(),
-                Some(sess_style.normal_fg),
-                sess_style.bg,
-                sess_style.base_bold,
-            )];
+            return plain_highlight_spans(sess, sess_style);
         }
         self.ensure_pattern(raw_query);
         let (_, pattern, has_positive) = self.cached_pattern.as_ref().expect("cached pattern");
         if !*has_positive {
-            return vec![T::span_styled(
-                sess.to_owned(),
-                Some(sess_style.normal_fg),
-                sess_style.bg,
-                sess_style.base_bold,
-            )];
+            return plain_highlight_spans(sess, sess_style);
         }
         let scratch = &mut self.scratch;
         scratch.matcher.config = Config::DEFAULT;
@@ -734,18 +685,27 @@ fn spans_from_hit_indices(text: &str, hits: &[u32], style: HighlightStyle) -> Ve
         return Vec::new();
     }
     if hits.is_empty() {
-        return vec![T::span_styled(
-            text.to_owned(),
-            Some(style.normal_fg),
-            style.bg,
-            style.base_bold,
-        )];
+        return plain_highlight_spans(text, style);
     }
 
     let mut spans = Vec::new();
     let mut cur_run = String::new();
     let mut cur_matched: Option<bool> = None;
     let mut hit_cursor = 0usize;
+    let flush = |spans: &mut Vec<Span<'static>>, run: String, matched: bool| {
+        if !run.is_empty() {
+            spans.push(T::span_styled(
+                run,
+                Some(if matched {
+                    style.match_fg
+                } else {
+                    style.normal_fg
+                }),
+                style.bg,
+                if matched { true } else { style.base_bold },
+            ));
+        }
+    };
 
     for (c_idx, ch) in text.chars().enumerate() {
         while hit_cursor < hits.len() && (hits[hit_cursor] as usize) < c_idx {
@@ -755,37 +715,15 @@ fn spans_from_hit_indices(text: &str, hits: &[u32], style: HighlightStyle) -> Ve
         if cur_matched == Some(is_hit) {
             cur_run.push(ch);
         } else {
-            if let Some(prev_hit) = cur_matched
-                && !cur_run.is_empty()
-            {
-                spans.push(T::span_styled(
-                    std::mem::take(&mut cur_run),
-                    Some(if prev_hit {
-                        style.match_fg
-                    } else {
-                        style.normal_fg
-                    }),
-                    style.bg,
-                    if prev_hit { true } else { style.base_bold },
-                ));
+            if let Some(prev_hit) = cur_matched {
+                flush(&mut spans, std::mem::take(&mut cur_run), prev_hit);
             }
             cur_run.push(ch);
             cur_matched = Some(is_hit);
         }
     }
-    if let Some(prev_hit) = cur_matched
-        && !cur_run.is_empty()
-    {
-        spans.push(T::span_styled(
-            cur_run,
-            Some(if prev_hit {
-                style.match_fg
-            } else {
-                style.normal_fg
-            }),
-            style.bg,
-            if prev_hit { true } else { style.base_bold },
-        ));
+    if let Some(prev_hit) = cur_matched {
+        flush(&mut spans, cur_run, prev_hit);
     }
     spans
 }

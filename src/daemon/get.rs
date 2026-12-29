@@ -2,7 +2,7 @@ use crate::daemon::Shared;
 use crate::daemon::transfer_common::{
     CHUNK_SIZE, MAX_UPLOAD_BYTES, MachineTarget, PUT_FILE_TIMEOUT, ProgressEmitter, ProgressInit,
     TempDirGuard, TempFileGuard, build_ssh_command, parse_ssh_target, random_part_id,
-    resolve_machine_target_by_name, shell_single_quote, validate_basename,
+    resolve_machine_target_by_name, shell_single_quote, stderr_or_fallback, validate_basename,
 };
 use crate::daemon::transport::RpcError;
 use crate::path_util::{candidate_dir_name, candidate_name, resolve_local_dest};
@@ -74,13 +74,12 @@ fi
 exec cat -- "$p"
 "#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct RemoteStat {
     kind: String,
     size: u64,
 }
 
-#[derive(Debug, Clone)]
 pub(super) struct GetFileParams<'a> {
     pub(super) req_id: u64,
     pub(super) machine: &'a str,
@@ -160,34 +159,39 @@ async fn probe_remote_ssh(
         .map_err(|_| "ssh stat timed out".to_owned())?
         .map_err(|e| format!("failed to launch ssh: {e}"))?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
+        return Err(stderr_or_fallback(&output.stderr, || {
             format!("ssh stat failed (exit {:?})", output.status.code())
-        } else {
-            err
-        });
+        }));
     }
     parse_stat_output(&String::from_utf8_lossy(&output.stdout))
 }
 
-async fn probe_remote_hc(
+async fn exec_remote_hc(
     shared: &Shared,
     machine_name: &str,
+    script: &str,
     remote_path: &str,
-) -> Result<RemoteStat, RpcError> {
+    exec_timeout: Duration,
+    call_timeout: Duration,
+    fail_label: &str,
+) -> Result<(Vec<u8>, bool), RpcError> {
     let reply = shared
         .transport
         .call(
             "machine.exec",
             json!({
                 "on": machine_name,
-                "argv": ["/bin/sh", "-c", REMOTE_STAT_SCRIPT, "_", remote_path],
-                "timeout": STAT_TIMEOUT.as_secs_f64(),
+                "argv": ["/bin/sh", "-c", script, "_", remote_path],
+                "timeout": exec_timeout.as_secs_f64(),
             }),
-            STAT_TIMEOUT + Duration::from_secs(2),
+            call_timeout,
         )
         .await?;
     let code = reply.get("code").and_then(Value::as_i64);
+    let truncated = reply
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let stdout_b64 = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
     let stderr_b64 = reply.get("stderr").and_then(Value::as_str).unwrap_or("");
     if code != Some(0) {
@@ -197,12 +201,30 @@ async fn probe_remote_hc(
             .and_then(|b| String::from_utf8(b).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("remote stat failed (exit {code:?})"));
+            .unwrap_or_else(|| format!("{fail_label} (exit {code:?})"));
         return Err(RpcError::rpc("io", err, ""));
     }
     let stdout_bytes = B64
         .decode(stdout_b64)
         .map_err(|e| RpcError::rpc("invalid", format!("invalid base64 from exec: {e}"), ""))?;
+    Ok((stdout_bytes, truncated))
+}
+
+async fn probe_remote_hc(
+    shared: &Shared,
+    machine_name: &str,
+    remote_path: &str,
+) -> Result<RemoteStat, RpcError> {
+    let (stdout_bytes, _) = exec_remote_hc(
+        shared,
+        machine_name,
+        REMOTE_STAT_SCRIPT,
+        remote_path,
+        STAT_TIMEOUT,
+        STAT_TIMEOUT + Duration::from_secs(2),
+        "remote stat failed",
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_stat_output(&stdout).map_err(|e| RpcError::rpc("invalid", e, ""))
 }
@@ -222,11 +244,11 @@ async fn probe_remote_with_target(
     }
 }
 
-pub(super) async fn stat_remote(
+async fn resolve_remote_target(
     shared: &Rc<Shared>,
     machine_name: &str,
     raw_path: &str,
-) -> Result<Value, RpcError> {
+) -> Result<(String, MachineTarget), RpcError> {
     let mname = machine_name.trim();
     if mname.is_empty() {
         return Err(RpcError::value("missing machine name"));
@@ -235,6 +257,15 @@ pub(super) async fn stat_remote(
     let target = resolve_machine_target_by_name(shared, mname)
         .await
         .ok_or_else(|| RpcError::rpc("not_found", format!("unknown machine {mname:?}"), ""))?;
+    Ok((remote_path, target))
+}
+
+pub(super) async fn stat_remote(
+    shared: &Rc<Shared>,
+    machine_name: &str,
+    raw_path: &str,
+) -> Result<Value, RpcError> {
+    let (remote_path, target) = resolve_remote_target(shared, machine_name, raw_path).await?;
     let stat = probe_remote_with_target(shared, &target, &remote_path).await?;
     let is_ssh = target.is_ssh();
     let (can_download, refusal) = evaluate_download_policy(&stat, is_ssh);
@@ -296,10 +327,7 @@ fn publish_local_dir(stage_dir: &Path, desired_dest: &Path) -> Result<PathBuf, S
         }
         match fs::rename(stage_dir, &cand) {
             Ok(()) => return Ok(cand),
-            Err(e) if cand.symlink_metadata().is_ok() => {
-                let _ = e;
-                continue;
-            }
+            Err(_) if cand.symlink_metadata().is_ok() => continue,
             Err(e) => return Err(format!("failed to finalize {}: {e}", cand.display())),
         }
     }
@@ -397,16 +425,12 @@ async fn download_ssh_file(
     let ssh_output = ssh_res.map_err(|e| format!("ssh wait failed: {e}"))?;
 
     if let Some(err) = read_err {
-        let stderr = String::from_utf8_lossy(&ssh_output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() { err } else { stderr });
+        return Err(stderr_or_fallback(&ssh_output.stderr, || err));
     }
     if !ssh_output.status.success() {
-        let stderr = String::from_utf8_lossy(&ssh_output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
+        return Err(stderr_or_fallback(&ssh_output.stderr, || {
             format!("ssh download failed (exit {:?})", ssh_output.status.code())
-        } else {
-            stderr
-        });
+        }));
     }
 
     // `ssh` + remote `cat` exit non-zero on any connection drop or read error; exit 0 means
@@ -496,38 +520,25 @@ async fn download_ssh_dir(
     let tar_output = tar_res.map_err(|e| format!("tar wait failed: {e}"))?;
 
     if let Some(err) = stream_err {
-        let ssh_err = String::from_utf8_lossy(&ssh_output.stderr).trim().to_owned();
-        let tar_err = String::from_utf8_lossy(&tar_output.stderr).trim().to_owned();
-        let detail = if !ssh_err.is_empty() {
-            ssh_err
-        } else if !tar_err.is_empty() {
-            tar_err
-        } else {
-            err
-        };
-        return Err(detail);
+        return Err(stderr_or_fallback(&ssh_output.stderr, || {
+            stderr_or_fallback(&tar_output.stderr, || err)
+        }));
     }
     if !ssh_output.status.success() {
-        let stderr = String::from_utf8_lossy(&ssh_output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
+        return Err(stderr_or_fallback(&ssh_output.stderr, || {
             format!(
                 "ssh folder download failed (exit {:?})",
                 ssh_output.status.code()
             )
-        } else {
-            stderr
-        });
+        }));
     }
     if !tar_output.status.success() {
-        let stderr = String::from_utf8_lossy(&tar_output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
+        return Err(stderr_or_fallback(&tar_output.stderr, || {
             format!(
                 "local tar extract failed (exit {:?})",
                 tar_output.status.code()
             )
-        } else {
-            stderr
-        });
+        }));
     }
 
     let final_dir = publish_local_dir(&stage_dir, local_dest)?;
@@ -541,46 +552,17 @@ async fn download_hc_file(
     remote_path: &str,
     local_dest: &Path,
 ) -> Result<(PathBuf, u64), RpcError> {
-    let reply = shared
-        .transport
-        .call(
-            "machine.exec",
-            json!({
-                "on": machine_name,
-                "argv": ["/bin/sh", "-c", REMOTE_HC_CAT_SCRIPT, "_", remote_path],
-                "timeout": PUT_FILE_TIMEOUT.as_secs_f64(),
-            }),
-            PUT_FILE_TIMEOUT + Duration::from_secs(5),
-        )
-        .await?;
-    let code = reply.get("code").and_then(Value::as_i64);
-    let truncated = reply
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let stdout_b64 = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let stderr_b64 = reply.get("stderr").and_then(Value::as_str).unwrap_or("");
-    if code != Some(0) {
-        let err = B64
-            .decode(stderr_b64)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("remote download failed (exit {code:?})"));
-        return Err(RpcError::rpc("io", err, ""));
-    }
-    if truncated {
-        return Err(RpcError::rpc(
-            "limit",
-            "file exceeds 8 MiB limit on non-SSH machine",
-            "requires an SSH machine",
-        ));
-    }
-    let bytes = B64
-        .decode(stdout_b64)
-        .map_err(|e| RpcError::rpc("invalid", format!("invalid base64 from exec: {e}"), ""))?;
-    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+    let (bytes, truncated) = exec_remote_hc(
+        shared,
+        machine_name,
+        REMOTE_HC_CAT_SCRIPT,
+        remote_path,
+        PUT_FILE_TIMEOUT,
+        PUT_FILE_TIMEOUT + Duration::from_secs(5),
+        "remote download failed",
+    )
+    .await?;
+    if truncated || bytes.len() as u64 > MAX_UPLOAD_BYTES {
         return Err(RpcError::rpc(
             "limit",
             "file exceeds 8 MiB limit on non-SSH machine",
@@ -607,16 +589,9 @@ pub(super) async fn get_file(
     shared: &Rc<Shared>,
     params: GetFileParams<'_>,
 ) -> Result<Value, RpcError> {
-    let mname = params.machine.trim();
-    if mname.is_empty() {
-        return Err(RpcError::value("missing machine name"));
-    }
-    let remote_path = validate_remote_path(params.remote_path).map_err(RpcError::value)?;
+    let (remote_path, target) =
+        resolve_remote_target(shared, params.machine, params.remote_path).await?;
     let base_name = remote_basename(&remote_path).map_err(RpcError::value)?;
-
-    let target = resolve_machine_target_by_name(shared, mname)
-        .await
-        .ok_or_else(|| RpcError::rpc("not_found", format!("unknown machine {mname:?}"), ""))?;
     let is_ssh = target.is_ssh();
     let route = if is_ssh { "ssh" } else { "hc" };
 
@@ -662,7 +637,6 @@ pub(super) async fn get_file(
             req_id: params.req_id,
             route,
             dest: dest_display,
-            ephemeral: params.open_temp,
             bytes_total: stat.size,
             files_total: 1,
             label,
@@ -697,9 +671,7 @@ pub(super) async fn get_file(
     Ok(json!({
         "path": final_path.to_string_lossy(),
         "temp_dir": temp_dir_str,
-        "kind": stat.kind,
         "bytes": bytes,
-        "route": route,
     }))
 }
 

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 from .common import (
     RECOVERABLE_ERRORS,
     SessionKey,
-    SessionSnapshot,
     log_kitty_error,
 )
 from .transport import DaemonTransport
@@ -14,27 +13,29 @@ from .transport import DaemonTransport
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from .common import SessionSnapshot
+
 __all__ = [
     "HcEventSubscriber",
     "HerdrClient",
 ]
 
-_EVENT_STATE_TIMEOUT = 2.0
+_FAST_CALL_TIMEOUT = 2.0
+_STAT_TIMEOUT = 12.0
+_TRANSFER_TIMEOUT = 3600.0
 
 
-class TerminalRunOptions(TypedDict, total=False):
+class _TerminalRunOptions(TypedDict, total=False):
     machine: str | None
     name: str
-    session: str
     argv: list[str] | None
     fallback_argv: list[str] | None
     cwd: str | None
     size: tuple[int, int] | None
     keep: bool
-    rm: bool
 
 
-def _terminal_run_payload(options: TerminalRunOptions) -> dict[str, Any]:
+def _terminal_run_payload(options: _TerminalRunOptions) -> dict[str, Any]:
     # Omit unset options so both launch paths use the daemon's defaults.
     payload = {k: v for k, v in options.items() if k != "size" and v is not None}
     if (size := options.get("size")) is not None:
@@ -49,8 +50,6 @@ def _snapshot_payload(
 
 
 class HerdrClient:
-    REMOTE_CWD_TIMEOUT = 2.0
-
     def __init__(self, transport: DaemonTransport | None = None) -> None:
         self.transport = transport or DaemonTransport()
 
@@ -69,7 +68,7 @@ class HerdrClient:
             on_error=on_error,
         )
 
-    def terminal_run(self, **options: Unpack[TerminalRunOptions]) -> dict[str, Any]:
+    def terminal_run(self, **options: Unpack[_TerminalRunOptions]) -> dict[str, Any]:
         res = self.transport.request_sync(
             "terminal_run", _terminal_run_payload(options)
         )
@@ -80,15 +79,13 @@ class HerdrClient:
         *,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
-        **options: Unpack[TerminalRunOptions],
+        **options: Unpack[_TerminalRunOptions],
     ) -> int:
         return self.transport.request_async(
             "terminal_run",
             _terminal_run_payload(options),
             on_reply=on_reply,
             on_error=on_error,
-            timeout=timeout,
         )
 
     def plan_recovery_async(
@@ -183,13 +180,11 @@ class HerdrClient:
         snapshot: SessionSnapshot,
         *,
         touch: bool = False,
-        timeout: float | None = None,
     ) -> bool:
         return bool(
             self.transport.request_sync(
                 "store_save_snapshot",
                 _snapshot_payload(key, snapshot, touch),
-                timeout=timeout,
             )
         )
 
@@ -279,23 +274,17 @@ class HerdrClient:
             },
         )
 
-    def lookup_machine(
-        self, name: str, *, timeout: float | None = None
-    ) -> dict[str, Any] | None:
-        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+    def lookup_machine(self, name: str) -> dict[str, Any] | None:
         res = self.transport.request_sync(
-            "lookup_machine", {"name": name}, timeout=eff_timeout
+            "lookup_machine", {"name": name}, timeout=_FAST_CALL_TIMEOUT
         )
         return res if isinstance(res, dict) else None
 
-    def terminal_info(
-        self, addr: str, *, session: str = "", timeout: float | None = None
-    ) -> dict[str, Any] | None:
-        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+    def terminal_info(self, addr: str, *, session: str = "") -> dict[str, Any] | None:
         res = self.transport.request_sync(
             "terminal_info",
             {"addr": addr, "session": session},
-            timeout=eff_timeout,
+            timeout=_FAST_CALL_TIMEOUT,
         )
         return res if isinstance(res, dict) else None
 
@@ -306,24 +295,19 @@ class HerdrClient:
         session: str = "",
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
     ) -> int:
         return self.transport.request_async(
             "terminal_info",
             {"addr": addr, "session": session},
             on_reply=on_reply,
             on_error=on_error,
-            timeout=timeout,
         )
 
-    def is_stream_loss(
-        self, machine: str | None, addr: str, *, timeout: float | None = None
-    ) -> bool:
-        eff_timeout = self.REMOTE_CWD_TIMEOUT if timeout is None else timeout
+    def is_stream_loss(self, machine: str | None, addr: str) -> bool:
         res = self.transport.request_sync(
             "is_stream_loss",
             {"machine": machine, "addr": addr},
-            timeout=eff_timeout,
+            timeout=_FAST_CALL_TIMEOUT,
         )
         return bool(res)
 
@@ -333,7 +317,7 @@ class HerdrClient:
         res = self.transport.request_sync(
             "pick_new_session_key",
             {"machine": machine, "open_sessions": open_sessions or []},
-            timeout=_EVENT_STATE_TIMEOUT,
+            timeout=_FAST_CALL_TIMEOUT,
         )
         return res if isinstance(res, dict) else {}
 
@@ -384,13 +368,13 @@ class HerdrClient:
         res = self.transport.request_sync(
             "next_attention",
             {"addr": exclude_addr},
-            timeout=_EVENT_STATE_TIMEOUT,
+            timeout=_FAST_CALL_TIMEOUT,
         )
         return res if isinstance(res, dict) else None
 
     def event_state(self, addr: str) -> dict[str, Any]:
         res = self.transport.request_sync(
-            "event_state", {"addr": addr}, timeout=_EVENT_STATE_TIMEOUT
+            "event_state", {"addr": addr}, timeout=_FAST_CALL_TIMEOUT
         )
         return res if isinstance(res, dict) else {}
 
@@ -408,9 +392,7 @@ class HerdrClient:
         stage_only: bool = False,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
     ) -> int:
-        eff_timeout = 3600.0 if timeout is None else timeout
         payload: dict[str, Any] = {
             "addr": addr,
             "paths": list(paths),
@@ -424,7 +406,7 @@ class HerdrClient:
             payload,
             on_reply=on_reply,
             on_error=on_error,
-            timeout=eff_timeout,
+            timeout=_TRANSFER_TIMEOUT,
         )
 
     def stat_remote_async(
@@ -434,14 +416,13 @@ class HerdrClient:
         *,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float = 12.0,
     ) -> int:
         return self.transport.request_async(
             "stat_remote",
             {"machine": machine, "path": path},
             on_reply=on_reply,
             on_error=on_error,
-            timeout=timeout,
+            timeout=_STAT_TIMEOUT,
         )
 
     def get_file_async(
@@ -455,9 +436,7 @@ class HerdrClient:
         expected_size: int | None = None,
         on_reply: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
-        timeout: float | None = None,
     ) -> int:
-        eff_timeout = 3600.0 if timeout is None else timeout
         payload: dict[str, Any] = {
             "machine": machine,
             "path": path,
@@ -473,7 +452,7 @@ class HerdrClient:
             payload,
             on_reply=on_reply,
             on_error=on_error,
-            timeout=eff_timeout,
+            timeout=_TRANSFER_TIMEOUT,
         )
 
     def set_pending_recovery(self, pending: bool) -> None:

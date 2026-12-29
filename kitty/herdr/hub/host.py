@@ -4,14 +4,12 @@ import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from ..common import (
-    SessionKey,
-    parse_session_spec,
-)
+from ..common import parse_session_spec
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from ..common import SessionKey
     from ..rpc import HerdrClient
     from ..windows import WindowRegistry
     from .manager import HubWindowManager

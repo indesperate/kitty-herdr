@@ -12,7 +12,7 @@ pub(super) struct PendingChanges {
 }
 
 impl PendingChanges {
-    pub fn start(
+    pub(super) fn start(
         &mut self,
         snapshot: &mut StatusSnapshot,
         id: u64,
@@ -28,7 +28,7 @@ impl PendingChanges {
         apply_patch(snapshot, action)
     }
 
-    pub fn rebase(&mut self, snapshot: &mut StatusSnapshot) {
+    pub(super) fn rebase(&mut self, snapshot: &mut StatusSnapshot) {
         if self.patches.is_empty() {
             return;
         }
@@ -38,7 +38,7 @@ impl PendingChanges {
         }
     }
 
-    pub fn finish(
+    pub(super) fn finish(
         &mut self,
         snapshot: &mut StatusSnapshot,
         id: u64,

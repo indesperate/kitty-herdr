@@ -19,9 +19,20 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-DEFAULT_CALL_TIMEOUT = 8.0
-DEFAULT_FALLBACK_POLL_INTERVAL = 0.05
+_DEFAULT_CALL_TIMEOUT = 8.0
+_DEFAULT_FALLBACK_POLL_INTERVAL = 0.05
 _NOTIFY_ACCEPT_TIMEOUT = 5.0
+
+
+def _cleanup_notify_listener(
+    srv: socket.socket, notify_path: str, notify_dir: str
+) -> None:
+    with suppress(OSError):
+        srv.close()
+    with suppress(OSError):
+        os.unlink(notify_path)
+    with suppress(OSError):
+        os.rmdir(notify_dir)
 
 
 def _decode_daemon_error(raw: Any) -> Exception:
@@ -101,7 +112,7 @@ class DaemonTransport:
         self._remove_timer: Callable[[int], None] | None = None
         self._deadline_timer: int | None = None
         self._deadline_target = float("inf")
-        self._fallback_poll_interval: float = DEFAULT_FALLBACK_POLL_INTERVAL
+        self._fallback_poll_interval: float = _DEFAULT_FALLBACK_POLL_INTERVAL
         self._fallback_timer: int | None = None
 
         self._proc: subprocess.Popen[bytes] | None = None
@@ -149,7 +160,7 @@ class DaemonTransport:
                 if msg_bytes == b"peer_death":
                     self._handle_wake_peer_death()
                     return False
-                self.drain()
+                self._drain()
                 return None
             if peer_id in self._stale_peer_ids:
                 if msg_bytes == b"peer_death":
@@ -188,7 +199,7 @@ class DaemonTransport:
     def _on_deadline_timer(self, _tid: int | None = None) -> None:
         self._deadline_timer = None
         self._deadline_target = float("inf")
-        self.drain()
+        self._drain()
 
     def _sync_deadline_timer(self) -> None:
         if self._closed or self._add_timer is None:
@@ -258,7 +269,7 @@ class DaemonTransport:
         self._fallback_timer = None
         if self._closed:
             return
-        self.drain()
+        self._drain()
         self._sync_fallback_timer()
 
     def subscribe(self, on_event: Callable[[dict[str, Any]], Any]) -> None:
@@ -320,12 +331,7 @@ class DaemonTransport:
             srv.listen(1)
             srv.settimeout(_NOTIFY_ACCEPT_TIMEOUT)
         except OSError:
-            with suppress(OSError):
-                srv.close()
-            with suppress(OSError):
-                os.unlink(notify_path)
-            with suppress(OSError):
-                os.rmdir(notify_dir)
+            _cleanup_notify_listener(srv, notify_path, notify_dir)
             raise
         return srv, notify_path, notify_dir
 
@@ -383,12 +389,7 @@ class DaemonTransport:
             )
         except OSError:
             if notify_srv is not None:
-                with suppress(OSError):
-                    os.unlink(notify_path)
-                with suppress(OSError):
-                    os.rmdir(notify_dir)
-                with suppress(OSError):
-                    notify_srv.close()
+                _cleanup_notify_listener(notify_srv, notify_path, notify_dir)
             raise
 
         if notify_srv is not None:
@@ -401,12 +402,7 @@ class DaemonTransport:
                 )
                 self._peer_wakeup_disabled = True
             finally:
-                with suppress(OSError):
-                    os.unlink(notify_path)
-                with suppress(OSError):
-                    os.rmdir(notify_dir)
-                with suppress(OSError):
-                    notify_srv.close()
+                _cleanup_notify_listener(notify_srv, notify_path, notify_dir)
 
             if conn is not None:
                 conn.setblocking(False)
@@ -516,7 +512,7 @@ class DaemonTransport:
         on_error: Callable[[Exception], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        eff = DEFAULT_CALL_TIMEOUT if timeout is None else timeout
+        eff = _DEFAULT_CALL_TIMEOUT if timeout is None else timeout
         req_id = self._send_request(op, payload, eff)
         self._pending[req_id] = _PendingOp(
             req_id=req_id,
@@ -534,7 +530,7 @@ class DaemonTransport:
         *,
         timeout: float | None = None,
     ) -> Any:
-        eff = DEFAULT_CALL_TIMEOUT if timeout is None else timeout
+        eff = _DEFAULT_CALL_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + eff
         prev_sync, prev_res = self._sync_req_id, self._sync_result
         req_id = self._send_request(op, payload, eff)
@@ -567,17 +563,15 @@ class DaemonTransport:
             raise value
         return value
 
-    def drain(self) -> None:
+    def _drain(self) -> None:
         self._check_thread()
         if self._closed:
             return
-        if self._proc is None or self._proc.poll() is not None:
-            if self._proc is not None:
-                self._drain_rx()
-                if self._proc is not None:
-                    self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
-        else:
+        if self._proc is not None:
+            exited = self._proc.poll() is not None
             self._drain_rx()
+            if exited and self._proc is not None:
+                self._drop_proc(ConnectionError("kitty-herdr daemon exited"))
         self._expire_pending(time.monotonic())
         self._dispatch()
         self._sync_deadline_timer()

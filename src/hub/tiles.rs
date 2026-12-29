@@ -1,33 +1,35 @@
 use crate::hub::model::{
-    CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, Hit, PaneIndex,
-    resolve_pane_program_icon,
+    DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, Hit, close_slot_span, program_capsule_span,
+    resolve_pane_program_icon, session_machine,
 };
 use crate::protocol::{SplitNode, StatusEntry, TabInfo};
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, text::Span};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+pub(super) type PaneIndex<'a> = HashMap<&'a str, &'a StatusEntry>;
 
 pub(super) const MIN_TILE_W: u16 = 8;
 
 #[derive(Debug, Clone)]
-pub struct Tile {
-    pub key: String,
-    pub entry: StatusEntry,
-    pub session: String,
-    pub digit: Option<usize>,
-    pub rect: Rect,
-    pub layout_rect: Rect,
-    pub is_active: bool,
+pub(super) struct Tile {
+    pub(super) key: String,
+    pub(super) entry: StatusEntry,
+    pub(super) session: String,
+    pub(super) digit: Option<usize>,
+    pub(super) rect: Rect,
+    pub(super) layout_rect: Rect,
+    pub(super) is_active: bool,
 }
 
 impl Tile {
-    pub fn is_visible(&self) -> bool {
+    pub(super) fn is_visible(&self) -> bool {
         self.rect.width > 0 && self.rect.height > 0
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dir {
+pub(super) enum Dir {
     Left,
     Right,
     Up,
@@ -318,37 +320,15 @@ fn draw_tile(
             Vec::new()
         };
         if include_close_slot {
-            tail.push(if delete_hovered {
-                T::span_styled(CLOSE_SLOT, Some(T::RED), Some(bg), true)
-            } else if show_close {
-                T::span_styled(CLOSE_SLOT, Some(T::OV1), Some(bg), false)
-            } else {
-                T::span_styled(CLOSE_SLOT_BLANK, None, Some(bg), false)
-            });
+            tail.push(close_slot_span(show_close, delete_hovered, bg));
         }
 
-        if unseen {
-            left.push(T::span_styled(
-                format!("{}  ", crate::icons::badged_rex_capsule_char(icon)),
-                Some(bg),
-                Some(bg),
-                false,
-            ));
-        } else {
-            left.push(T::span_styled(
-                format!("{icon}{}", T::icon_gap(icon)),
-                Some(icon_col),
-                Some(bg),
-                false,
-            ));
-        }
+        left.push(program_capsule_span(icon, icon_col, bg, unseen));
         let tail_w = T::spans_width(&tail);
         let reserve = if tail.is_empty() { 1 } else { tail_w + 1 };
         let title_budget = tw.saturating_sub(T::spans_width(&left) + reserve);
         let is_remote = crate::protocol::addr_machine(&tile.entry.hc_id).is_some()
-            || crate::session::split_session_display(&tile.session)
-                .0
-                .is_some();
+            || !session_machine(&tile.session).is_empty();
         let raw_title = format_pane_tile_label(&tile.entry, is_remote, title_budget);
         let title = T::truncate(&raw_title, title_budget);
         if !title.is_empty() {
@@ -379,28 +359,28 @@ fn draw_tile(
     })
 }
 
-pub struct TileRenderParams<'a> {
-    pub tabs: &'a [TabInfo],
-    pub panes_by_hc: &'a PaneIndex<'a>,
-    pub session: &'a str,
-    pub detail_focus: bool,
-    pub reveal_focus: bool,
-    pub focus_idx: usize,
-    pub scroll_y: u16,
-    pub hover_key: &'a str,
-    pub hover_delete_key: Option<&'a str>,
-    pub highlight_hc_id: &'a str,
-    pub frame: usize,
+pub(super) struct TileRenderParams<'a> {
+    pub(super) tabs: &'a [TabInfo],
+    pub(super) panes_by_hc: &'a PaneIndex<'a>,
+    pub(super) session: &'a str,
+    pub(super) detail_focus: bool,
+    pub(super) reveal_focus: bool,
+    pub(super) focus_idx: usize,
+    pub(super) scroll_y: u16,
+    pub(super) hover_key: &'a str,
+    pub(super) hover_delete_key: Option<&'a str>,
+    pub(super) highlight_hc_id: &'a str,
+    pub(super) frame: usize,
 }
 
 #[derive(Default)]
-pub struct PlannedPanes {
-    pub tiles: Vec<Tile>,
-    pub separators: Vec<u16>,
-    pub scroll_y: u16,
-    pub snap_ys: Vec<u16>,
-    pub has_above: bool,
-    pub has_below: bool,
+pub(super) struct PlannedPanes {
+    pub(super) tiles: Vec<Tile>,
+    separators: Vec<u16>,
+    pub(super) scroll_y: u16,
+    pub(super) snap_ys: Vec<u16>,
+    pub(super) has_above: bool,
+    pub(super) has_below: bool,
 }
 
 struct PlannedTab {
@@ -492,7 +472,7 @@ fn choose_scroll(
 }
 
 /// Plan the entire strip, including off-screen panes, in shortcut order.
-pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPanes {
+pub(super) fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPanes {
     if area.height == 0 || area.width < MIN_TILE_W {
         return PlannedPanes::default();
     }
@@ -575,7 +555,7 @@ pub fn plan_tabs_tiles(area: Rect, params: &TileRenderParams<'_>) -> PlannedPane
 }
 
 /// Renders a pre-planned `PlannedPanes` layout into `buf` and returns interactive delete hitboxes.
-pub fn draw_planned_tiles(
+pub(super) fn draw_planned_tiles(
     buf: &mut Buffer,
     area: Rect,
     plan: &PlannedPanes,
@@ -610,7 +590,7 @@ fn interval_gap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     }
 }
 
-pub fn spatial_move(tiles: &[Tile], cur_idx: usize, dir: Dir, nav_x: f64) -> Option<usize> {
+pub(super) fn spatial_move(tiles: &[Tile], cur_idx: usize, dir: Dir, nav_x: f64) -> Option<usize> {
     let cur = tiles.get(cur_idx)?;
     let cur_r = cur.layout_rect;
     let (cx0, cy0, cx1, cy1) = (
@@ -853,7 +833,7 @@ mod tests {
             assert_eq!(plan0.tiles[i].digit, Some(i + 1));
             assert_eq!(
                 buf0[(plan0.tiles[i].rect.x, plan0.tiles[i].rect.y)].symbol(),
-                T::VG_CAP_TL.to_string()
+                crate::vg_atlas::VG_CAP_TL.to_string()
             );
         }
         for (i, tile) in plan0.tiles.iter().enumerate().skip(4) {

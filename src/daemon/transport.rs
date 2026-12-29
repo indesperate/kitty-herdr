@@ -16,30 +16,30 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, sleep_until, timeout};
 use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
 
-pub const PROTOCOL_GENERATION: u64 = 1;
-pub const FRAME_HEADER_SIZE: usize = 9;
-pub const MAX_FRAME_PAYLOAD: usize = 16 << 20;
-pub const KIND_DATA: u8 = 0;
-pub const KIND_CREDIT: u8 = 1;
-pub const KIND_CLOSE: u8 = 2;
-pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(8);
-pub const BACKOFF_INITIAL: Duration = Duration::from_millis(250);
-pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
+pub(crate) const PROTOCOL_GENERATION: u64 = 1;
+const FRAME_HEADER_SIZE: usize = 9;
+const MAX_FRAME_PAYLOAD: usize = 16 << 20;
+pub(super) const KIND_DATA: u8 = 0;
+const KIND_CREDIT: u8 = 1;
+const KIND_CLOSE: u8 = 2;
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+const BACKOFF_INITIAL: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const AUTO_START_COOLDOWN: Duration = Duration::from_secs(2);
 const HELLO_MAX_LINE: usize = 1 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RpcError {
-    pub class: &'static str,
-    pub kind: String,
-    pub message: String,
-    pub hint: String,
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RpcError {
+    class: &'static str,
+    kind: String,
+    message: String,
+    hint: String,
 }
 
 impl RpcError {
-    pub fn rpc(
+    pub(super) fn rpc(
         kind: impl Into<String>,
         message: impl Into<String>,
         hint: impl Into<String>,
@@ -52,7 +52,7 @@ impl RpcError {
         }
     }
 
-    pub fn connection(message: impl Into<String>) -> Self {
+    pub(super) fn connection(message: impl Into<String>) -> Self {
         Self {
             class: "connection",
             kind: String::new(),
@@ -61,7 +61,7 @@ impl RpcError {
         }
     }
 
-    pub fn timeout(message: impl Into<String>) -> Self {
+    pub(super) fn timeout(message: impl Into<String>) -> Self {
         Self {
             class: "timeout",
             kind: String::new(),
@@ -70,7 +70,7 @@ impl RpcError {
         }
     }
 
-    pub fn value(message: impl Into<String>) -> Self {
+    pub(super) fn value(message: impl Into<String>) -> Self {
         Self {
             class: "value",
             kind: String::new(),
@@ -79,7 +79,7 @@ impl RpcError {
         }
     }
 
-    pub fn runtime(message: impl Into<String>) -> Self {
+    pub(super) fn runtime(message: impl Into<String>) -> Self {
         Self {
             class: "runtime",
             kind: String::new(),
@@ -88,7 +88,15 @@ impl RpcError {
         }
     }
 
-    pub fn display_message(&self) -> String {
+    pub(super) fn is_rpc(&self) -> bool {
+        self.class == "rpc"
+    }
+
+    pub(super) fn rpc_kind(&self) -> Option<&str> {
+        self.is_rpc().then_some(self.kind.as_str())
+    }
+
+    pub(crate) fn display_message(&self) -> String {
         if self.hint.is_empty() {
             self.message.clone()
         } else {
@@ -97,7 +105,7 @@ impl RpcError {
     }
 }
 
-pub fn parse_rpc_error(err: &Value) -> RpcError {
+pub(crate) fn parse_rpc_error(err: &Value) -> RpcError {
     if let Some(obj) = err.as_object() {
         let data = obj.get("data").and_then(Value::as_object);
         let kind = data
@@ -122,14 +130,13 @@ pub fn parse_rpc_error(err: &Value) -> RpcError {
 }
 
 #[derive(Debug, Clone)]
-pub struct Frame {
-    pub channel: u32,
-    pub kind: u8,
-    pub payload: Bytes,
+pub(super) struct Frame {
+    pub(super) channel: u32,
+    pub(super) kind: u8,
+    pub(super) payload: Bytes,
 }
 
-#[derive(Default)]
-pub struct FrameCodec;
+pub(super) struct FrameCodec;
 
 impl Decoder for FrameCodec {
     type Item = Frame;
@@ -192,7 +199,7 @@ fn is_bad_session_char(c: char) -> bool {
         || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-pub fn resolve_socket_path() -> Result<PathBuf, String> {
+pub(crate) fn resolve_socket_path() -> Result<PathBuf, String> {
     let raw_session = env::var("HC_SESSION").unwrap_or_default();
     let session = raw_session.trim();
     let session = if session.is_empty() {
@@ -244,7 +251,7 @@ pub fn resolve_socket_path() -> Result<PathBuf, String> {
         .join(format!("{session}.sock")))
 }
 
-pub fn find_hc_binary() -> Option<PathBuf> {
+pub(crate) fn find_hc_binary() -> Option<PathBuf> {
     for name in ["hc", "herdr-core"] {
         if let Ok(found) = which::which(name) {
             return Some(found);
@@ -259,7 +266,7 @@ pub fn find_hc_binary() -> Option<PathBuf> {
     None
 }
 
-pub fn is_read_only_method(method: &str) -> bool {
+fn is_read_only_method(method: &str) -> bool {
     matches!(
         method,
         "terminal.list" | "terminal.get" | "doc.get" | "machine.list"
@@ -267,7 +274,7 @@ pub fn is_read_only_method(method: &str) -> bool {
 }
 
 #[derive(Debug)]
-pub enum TransportEvent {
+pub(super) enum TransportEvent {
     Connected { hello: Value, is_reconnect: bool },
     Event { msg: Value, is_reconnect: bool },
     Log(String),
@@ -279,13 +286,12 @@ struct PendingRpc {
     reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
 }
 
-#[derive(Clone)]
-pub struct TransportHandle {
+pub(super) struct TransportHandle {
     cmd_tx: mpsc::UnboundedSender<PendingRpc>,
 }
 
 impl TransportHandle {
-    pub async fn rpc_once(
+    async fn rpc_once(
         &self,
         method: &str,
         params: Value,
@@ -306,7 +312,7 @@ impl TransportHandle {
         }
     }
 
-    pub async fn call(
+    pub(super) async fn call(
         &self,
         method: &str,
         params: Value,
@@ -324,7 +330,7 @@ impl TransportHandle {
         }
     }
 
-    pub fn call_fire_and_forget(&self, method: &str, params: Value) {
+    pub(super) fn call_fire_and_forget(&self, method: &str, params: Value) {
         let _ = self.cmd_tx.send(PendingRpc {
             method: method.to_owned(),
             params,
@@ -333,7 +339,7 @@ impl TransportHandle {
     }
 }
 
-pub fn spawn_transport(
+pub(super) fn spawn_transport(
     socket_path_override: Option<PathBuf>,
     auto_start_enabled: bool,
 ) -> (TransportHandle, mpsc::UnboundedReceiver<TransportEvent>) {
@@ -367,82 +373,88 @@ async fn run_transport_actor(
             daemon_proc = None;
         }
 
-        let path = match &socket_path_override {
-            Some(p) => p.clone(),
-            None => match resolve_socket_path() {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = ev_tx.send(TransportEvent::Log(msg));
-                    if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
+        let retry_delay = match resolve_or_connect(
+            &socket_path_override,
+            auto_start_enabled,
+            &mut daemon_proc,
+            &mut last_start_at,
+            &ev_tx,
+        )
+        .await
+        {
+            Some(stream) => match perform_hello(stream).await {
+                Ok((framed, hello)) => {
+                    backoff = BACKOFF_INITIAL;
+                    let _ = ev_tx.send(TransportEvent::Connected {
+                        hello,
+                        is_reconnect: subscribed_once,
+                    });
+                    let keep_running = run_framed_session(
+                        framed,
+                        &mut cmd_rx,
+                        &mut queued,
+                        &ev_tx,
+                        &mut subscribed_once,
+                    )
+                    .await;
+                    if !keep_running {
                         break;
                     }
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                    continue;
+                    backoff
+                }
+                Err(err) => {
+                    let _ = ev_tx.send(TransportEvent::Log(format!(
+                        "herdr-core handshake failed: {}",
+                        err.display_message()
+                    )));
+                    fail_queued(&mut queued, &err);
+                    BACKOFF_MAX
                 }
             },
+            None => backoff,
         };
 
-        let stream = match timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(&path)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                if auto_start_enabled
-                    && matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    )
-                {
-                    maybe_auto_start(&mut daemon_proc, &mut last_start_at, &ev_tx);
-                }
-                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(BACKOFF_MAX);
-                continue;
-            }
-            Err(_) => {
-                if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(BACKOFF_MAX);
-                continue;
-            }
-        };
-
-        let (framed, hello) = match perform_hello(stream).await {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = ev_tx.send(TransportEvent::Log(format!(
-                    "herdr-core handshake failed: {}",
-                    err.display_message()
-                )));
-                fail_queued(&mut queued, &err);
-                if !sleep_or_queue(BACKOFF_MAX, &mut cmd_rx, &mut queued).await {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        backoff = BACKOFF_INITIAL;
-        let _ = ev_tx.send(TransportEvent::Connected {
-            hello,
-            is_reconnect: subscribed_once,
-        });
-        let keep_running = run_framed_session(
-            framed,
-            &mut cmd_rx,
-            &mut queued,
-            &ev_tx,
-            &mut subscribed_once,
-        )
-        .await;
-        if !keep_running {
+        if !sleep_or_queue(retry_delay, &mut cmd_rx, &mut queued).await {
             break;
         }
-        if !sleep_or_queue(backoff, &mut cmd_rx, &mut queued).await {
-            break;
+        if retry_delay == backoff {
+            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+async fn resolve_or_connect(
+    socket_path_override: &Option<PathBuf>,
+    auto_start_enabled: bool,
+    daemon_proc: &mut Option<Child>,
+    last_start_at: &mut Option<Instant>,
+    ev_tx: &mpsc::UnboundedSender<TransportEvent>,
+) -> Option<UnixStream> {
+    let path = match socket_path_override {
+        Some(p) => p.clone(),
+        None => match resolve_socket_path() {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = ev_tx.send(TransportEvent::Log(msg));
+                return None;
+            }
+        },
+    };
+
+    match timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(&path)).await {
+        Ok(Ok(s)) => Some(s),
+        Ok(Err(err)) => {
+            if auto_start_enabled
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                )
+            {
+                maybe_auto_start(daemon_proc, last_start_at, ev_tx);
+            }
+            None
+        }
+        Err(_) => None,
     }
 }
 

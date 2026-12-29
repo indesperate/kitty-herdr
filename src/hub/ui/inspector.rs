@@ -1,13 +1,36 @@
 use super::{FrameView, chrome::scroll_indicator_spans, format_elapsed};
 use crate::hub::model::{
-    HitMap, LeftRow, Mode, inspector_pane_rank, resolve_pane_program_icon, sub_agents_for,
+    HitMap, LeftRow, Mode, inspector_pane_rank, resolve_pane_program_icon,
 };
 use crate::hub::state::HubController;
 use crate::hub::tiles::Tile;
-use crate::protocol::{StatusEntry, collapse_ws};
+use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws};
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
+
+fn sub_agents_for<'a>(entry: &StatusEntry, snapshot: &'a StatusSnapshot) -> Vec<&'a StatusEntry> {
+    if entry.section != "osc" || entry.hc_id.is_empty() {
+        return Vec::new();
+    }
+    let subs: Vec<&StatusEntry> = snapshot
+        .entries
+        .iter()
+        .filter(|e| e.section == "osc" && e.hc_id == entry.hc_id && e.key != entry.key)
+        .collect();
+    if subs.len() == 1
+        && entry.record_id.is_empty()
+        && !subs[0].record_id.contains('/')
+        && subs[0].state == entry.state
+        && subs[0].kind == entry.kind
+        && subs[0].progress == entry.progress
+        && subs[0].title == entry.title
+        && subs[0].msg == entry.msg
+    {
+        return Vec::new();
+    }
+    subs
+}
 
 fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
     let joined = collapse_ws(text);
@@ -48,13 +71,13 @@ fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
 }
 
 pub(super) struct InspectedPane<'a> {
-    pub hc_id: &'a str,
-    pub osc: Option<&'a StatusEntry>,
-    pub pane: Option<&'a StatusEntry>,
+    pub(super) hc_id: &'a str,
+    pub(super) osc: Option<&'a StatusEntry>,
+    pub(super) pane: Option<&'a StatusEntry>,
 }
 
 impl InspectedPane<'_> {
-    pub fn window_id(&self) -> Option<i64> {
+    pub(super) fn window_id(&self) -> Option<i64> {
         self.pane
             .and_then(|p| p.window_id)
             .or_else(|| self.osc.and_then(|e| e.window_id))
@@ -126,7 +149,7 @@ fn resolve_inspector_prog(
     None
 }
 
-pub(super) fn build_inspector_header(
+fn build_inspector_header(
     width: usize,
     hc_id: &str,
     is_open: bool,
@@ -236,7 +259,8 @@ fn push_peek_tail(
     let requested_scroll = ctx.peek_scroll;
     let content_w = ctx.content_w;
     let card_bg = style.card_bg;
-    if let Some(lines) = preview_lines
+    if let Some(wid) = ctx.inspected_wid
+        && let Some(lines) = preview_lines
         && !lines.is_empty()
     {
         // Metadata can fill a short inspector. Keep a scrollable live row
@@ -260,15 +284,9 @@ fn push_peek_tail(
         let end = lines.len() - scroll;
         let start = end.saturating_sub(rows);
         let ctrl = ctx.view.ctrl;
-        for (offset, raw) in lines[start..end].iter().enumerate() {
+        for line_idx in start..end {
             let mut segs = style.prefix();
-            segs.extend(ctrl.render_preview_line(
-                ctx.inspected_wid,
-                start + offset,
-                raw,
-                content_w,
-                card_bg,
-            ));
+            segs.extend(ctrl.render_preview_line(wid, line_idx, content_w, card_bg));
             out.push(segs);
         }
         for _ in (end - start)..rows {
@@ -805,4 +823,29 @@ pub(super) fn render_inspector(
         draw_inspector_block(buf, layout, iv);
     }
     meta.peek_scroll
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_inspector_header_keeps_hc_id_visible() {
+        let hdr_narrow: String = build_inspector_header(
+            18,
+            "t1",
+            true,
+            false,
+            Some((T::program_icon("btop"), "btop")),
+            "/srv/repo",
+            true,
+        )
+        .into_iter()
+        .map(|s| s.content.into_owned())
+        .collect();
+        assert!(
+            hdr_narrow.contains("t1"),
+            "narrow header lost hc_id: {hdr_narrow:?}"
+        );
+    }
 }

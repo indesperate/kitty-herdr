@@ -1,9 +1,9 @@
 use crate::daemon::store::{
-    LABEL_HERDR_SEEN, parse_seen_label, qualify_address, term_cwd, term_effective_state,
-    term_effective_status, term_is_live_with_pid, term_is_lost, term_label_session,
+    LABEL_HERDR_SEEN, machine_states_from_slice, osc_state_urgency, parse_seen_label,
+    qualify_address, term_cwd, term_effective_state, term_effective_status, term_is_live_with_pid,
+    term_is_lost, term_label_session,
 };
-pub use crate::protocol::now_epoch_ms;
-use crate::protocol::{addr_machine, collapse_ws, is_attention_state};
+use crate::protocol::{addr_machine, collapse_ws, is_attention_state, now_epoch_ms};
 use crate::session::{LABEL_KITTY_SESSION, display_session};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const RECENT_RESTART_TTL: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct StatusSig {
     state: String,
     kind: String,
@@ -129,15 +129,6 @@ fn retain_outcome_records(term: &mut serde_json::Map<String, Value>) -> bool {
     keep_root || keep_any_rec
 }
 
-fn attention_priority(state: &str) -> u8 {
-    match state {
-        "blocked" => 3,
-        "error" => 2,
-        "done" => 1,
-        _ => 0,
-    }
-}
-
 fn is_bar_status_event(etype: &str) -> bool {
     matches!(
         etype,
@@ -152,29 +143,27 @@ fn is_bar_status_event(etype: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename = "attention")]
-pub struct AttentionEvent {
-    pub addr: String,
-    pub state: String,
-    pub kind: String,
-    pub app: String,
-    pub session: String,
-    pub title: String,
-    pub msg: String,
-    pub unseen_count: usize,
+pub(super) struct AttentionEvent {
+    addr: String,
+    state: String,
+    kind: String,
+    app: String,
+    session: String,
+    title: String,
+    msg: String,
+    unseen_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AttentionTarget {
-    pub addr: String,
-    pub session: String,
-    pub state: String,
-    pub unseen_count: usize,
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct AttentionTarget {
+    addr: String,
+    session: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum EventAction {
+pub(super) enum EventAction {
     Attention(AttentionEvent),
     Restarted(String),
     Resync,
@@ -195,7 +184,7 @@ pub enum EventAction {
 }
 
 #[derive(Default)]
-pub struct EventTracker {
+pub(super) struct EventTracker {
     terminals: HashMap<String, Value>,
     seq: u64,
     seeded: bool,
@@ -211,42 +200,42 @@ pub struct EventTracker {
     retained_on_reset: HashSet<String>,
     lost_at: HashMap<String, Instant>,
     recently_restarted: HashMap<String, Instant>,
-    pub pending_recovery: bool,
+    pub(super) pending_recovery: bool,
 }
 
 impl EventTracker {
-    pub fn is_seeded(&self) -> bool {
+    pub(super) fn is_seeded(&self) -> bool {
         self.seeded
     }
 
-    pub fn machines_loaded(&self) -> bool {
+    pub(super) fn machines_loaded(&self) -> bool {
         self.machines_loaded
     }
 
     #[cfg(test)]
-    pub fn seq(&self) -> u64 {
+    fn seq(&self) -> u64 {
         self.seq
     }
 
-    pub fn terminal(&self, addr: &str) -> Option<&Value> {
+    pub(super) fn terminal(&self, addr: &str) -> Option<&Value> {
         self.terminals.get(addr)
     }
 
-    pub fn machine(&self, name: &str) -> Option<&Value> {
+    pub(super) fn machine(&self, name: &str) -> Option<&Value> {
         self.machines
             .iter()
             .find(|m| m.get("name").and_then(Value::as_str) == Some(name))
     }
 
-    pub fn seen_watermarks(&self) -> &HashMap<String, u64> {
+    pub(super) fn seen_watermarks(&self) -> &HashMap<String, u64> {
         &self.seen_watermarks
     }
 
-    pub fn status_since_map(&self) -> &HashMap<String, u64> {
+    pub(super) fn status_since_map(&self) -> &HashMap<String, u64> {
         &self.status_since_ms
     }
 
-    pub fn set_hello(&mut self, hello: &Value) {
+    pub(super) fn set_hello(&mut self, hello: &Value) {
         let core = hello.get("core").and_then(Value::as_object);
         self.hello_core_id = core
             .and_then(|c| c.get("id"))
@@ -263,7 +252,7 @@ impl EventTracker {
     }
 
     /// Replace the cached machine list. Returns `true` if the list changed.
-    pub fn set_machines(&mut self, machines: Vec<Value>) -> bool {
+    pub(super) fn set_machines(&mut self, machines: Vec<Value>) -> bool {
         self.machines_loaded = true;
         if self.machines == machines {
             false
@@ -273,11 +262,11 @@ impl EventTracker {
         }
     }
 
-    pub fn session_for_addr(&self, addr: &str) -> Option<&str> {
+    pub(super) fn session_for_addr(&self, addr: &str) -> Option<&str> {
         self.session_by_addr.get(addr).map(String::as_str)
     }
 
-    pub fn terminal_cwd(&self, addr: &str) -> Option<String> {
+    pub(super) fn terminal_cwd(&self, addr: &str) -> Option<String> {
         let term = self.terminals.get(addr)?;
         let cwd = term_cwd(term);
         if cwd.is_empty() { None } else { Some(cwd) }
@@ -333,16 +322,15 @@ impl EventTracker {
         }
     }
 
-    pub fn unseen_attention_count(&self) -> usize {
+    fn unseen_attention_count(&self) -> usize {
         self.terminals
             .iter()
             .filter(|(addr, term)| self.unseen_attention_state(addr, term).is_some())
             .count()
     }
 
-    pub fn pick_next_attention(&self, exclude_addr: Option<&str>) -> Option<AttentionTarget> {
+    pub(super) fn pick_next_attention(&self, exclude_addr: Option<&str>) -> Option<AttentionTarget> {
         let exclude = exclude_addr.filter(|s| !s.is_empty());
-        let mut total_unseen = 0usize;
         let mut best_unseen: Option<(&str, &str, u64)> = None;
         let mut best_active: Option<(&str, &str, u64)> = None;
 
@@ -350,9 +338,9 @@ impl EventTracker {
             match cur {
                 None => true,
                 Some((b_addr, b_state, b_since)) => {
-                    (Reverse(attention_priority(cand.1)), Reverse(cand.2), cand.0)
+                    (Reverse(osc_state_urgency(cand.1)), Reverse(cand.2), cand.0)
                         < (
-                            Reverse(attention_priority(b_state)),
+                            Reverse(osc_state_urgency(b_state)),
                             Reverse(b_since),
                             b_addr,
                         )
@@ -361,17 +349,14 @@ impl EventTracker {
         };
 
         for (addr, term) in &self.terminals {
+            if exclude == Some(addr.as_str()) {
+                continue;
+            }
             let Some((state, since_ms)) = self.active_attention_state(addr, term) else {
                 continue;
             };
             let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
             let is_unseen = since_ms > wm;
-            if is_unseen {
-                total_unseen += 1;
-            }
-            if exclude == Some(addr.as_str()) {
-                continue;
-            }
             let cand = (addr.as_str(), state, since_ms);
             if is_unseen {
                 if rank_better(cand, best_unseen) {
@@ -382,16 +367,14 @@ impl EventTracker {
             }
         }
 
-        let (addr, state, _) = best_unseen.or(best_active)?;
+        let (addr, _, _) = best_unseen.or(best_active)?;
         Some(AttentionTarget {
             addr: addr.to_owned(),
             session: self.resolved_session(addr),
-            state: state.to_owned(),
-            unseen_count: total_unseen,
         })
     }
 
-    pub fn is_lost_or_restarted(&mut self, addr: &str, now: Instant) -> bool {
+    fn is_lost_or_restarted(&mut self, addr: &str, now: Instant) -> bool {
         if self.lost_at.contains_key(addr) {
             return true;
         }
@@ -406,7 +389,7 @@ impl EventTracker {
 
     /// Answer whether closing `addr` represents a stream loss from RAM without hitting RPCs.
     /// Returns `None` only when the local cache has not been seeded yet.
-    pub fn is_stream_loss(
+    pub(super) fn is_stream_loss(
         &mut self,
         machine: Option<&str>,
         addr: &str,
@@ -438,7 +421,7 @@ impl EventTracker {
     /// - `<prefix>/<id>` where `prefix` matches `hello_core_id` or `hello_core_name` -> `<id>`
     /// - `<prefix>/<id>` matching a machine by `name == prefix || id == prefix` -> `<machine_name>/<id>`
     /// - `<prefix>/<id>` matching a unique machine by `host == prefix` -> `<machine_name>/<id>`
-    pub fn normalize_parent(&self, raw_parent: &str) -> String {
+    fn normalize_parent(&self, raw_parent: &str) -> String {
         let Some((prefix, id)) = raw_parent.split_once('/') else {
             return raw_parent.to_owned();
         };
@@ -485,9 +468,23 @@ impl EventTracker {
         raw_parent.to_owned()
     }
 
+    pub(super) fn normalize_term_parent(&self, obj: &mut serde_json::Map<String, Value>) {
+        if let Some(raw_parent) = obj
+            .get("parent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            let norm = self.normalize_parent(&raw_parent);
+            if norm != raw_parent {
+                obj.insert("parent".to_owned(), Value::String(norm));
+            }
+        }
+    }
+
     /// Borrow live terminal records (cloning only rare child records whose `parent` needs
     /// normalization) and machine states directly from RAM without building a full JSON listing.
-    pub fn snapshot_terms_and_machines(
+    pub(super) fn snapshot_terms_and_machines(
         &self,
     ) -> (
         HashMap<String, std::borrow::Cow<'_, Value>>,
@@ -516,26 +513,11 @@ impl EventTracker {
             terms.insert(addr.clone(), entry);
         }
 
-        let mut machine_states = HashMap::with_capacity(self.machines.len());
-        for m in &self.machines {
-            if let Some(name) = m
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|n| !n.is_empty())
-            {
-                let state = m
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                machine_states.insert(name.to_owned(), state);
-            }
-        }
-        (terms, machine_states)
+        (terms, machine_states_from_slice(&self.machines))
     }
 
     /// Build a `terminal.list`-compatible JSON object straight from RAM with normalized `parent`s.
-    pub fn live_listing(&self) -> Value {
+    pub(super) fn live_listing(&self) -> Value {
         let mut terminals = Vec::with_capacity(self.terminals.len());
         for (addr, term) in &self.terminals {
             let mut rec = term.clone();
@@ -547,17 +529,7 @@ impl EventTracker {
                 {
                     obj.insert("address".to_owned(), Value::String(addr.clone()));
                 }
-                if let Some(raw_parent) = obj
-                    .get("parent")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                {
-                    let norm = self.normalize_parent(&raw_parent);
-                    if norm != raw_parent {
-                        obj.insert("parent".to_owned(), Value::String(norm));
-                    }
-                }
+                self.normalize_term_parent(obj);
                 if let Some(&since_ms) = self.status_since_ms.get(addr)
                     && since_ms > 0
                 {
@@ -572,7 +544,7 @@ impl EventTracker {
         })
     }
 
-    pub fn mark_seen(&mut self, addr: &str) -> Option<u64> {
+    pub(super) fn mark_seen(&mut self, addr: &str) -> Option<u64> {
         self.mark_seen_at(addr, now_epoch_ms())
     }
 
@@ -591,7 +563,7 @@ impl EventTracker {
         true
     }
 
-    pub fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
+    fn mark_seen_at(&mut self, addr: &str, now_ms: u64) -> Option<u64> {
         let wm = self.seen_watermarks.get(addr).copied().unwrap_or(0);
         let state = self
             .terminals
@@ -669,7 +641,7 @@ impl EventTracker {
 
     /// Eagerly reflect a freshly created terminal in the in-RAM mirror before the
     /// asynchronous `created` event arrives from herdr-core.
-    pub fn apply_local_created(&mut self, term: &Value) {
+    pub(super) fn apply_local_created(&mut self, term: &Value) {
         if !self.seeded {
             return;
         }
@@ -691,14 +663,14 @@ impl EventTracker {
 
     /// Eagerly prune a killed/removed terminal from the in-RAM mirror so immediate
     /// Hub snapshots never flash stale deleted panes.
-    pub fn apply_local_removed(&mut self, addr: &str) {
+    pub(super) fn apply_local_removed(&mut self, addr: &str) {
         if !addr.is_empty() {
             self.forget_addr(addr, true);
         }
     }
 
     /// Eagerly update a terminal's `kitty_session` label in RAM on session rename.
-    pub fn apply_local_session_label(&mut self, addr: &str, session: &str) {
+    pub(super) fn apply_local_session_label(&mut self, addr: &str, session: &str) {
         if addr.is_empty() || session.is_empty() {
             return;
         }
@@ -953,7 +925,7 @@ impl EventTracker {
         }
     }
 
-    pub fn handle_message(
+    pub(super) fn handle_message(
         &mut self,
         msg: &Value,
         is_reconnect: bool,
@@ -1182,7 +1154,7 @@ impl EventTracker {
         self.check_attention(addr, out);
     }
 
-    pub fn handle_message_at(
+    fn handle_message_at(
         &mut self,
         msg: &Value,
         is_reconnect: bool,

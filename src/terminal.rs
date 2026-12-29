@@ -615,7 +615,7 @@ impl Perform for InputPerformer {
 
 /// Manages raw TTY lifecycle, Kitty mouse/keyboard/OSC modes, signals, and Ratatui terminal.
 pub struct TuiHost {
-    pub terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<CrosstermBackend<Stdout>>,
     geom: ScreenGeom,
     input: VtInput,
     winch_rx: UnixStream,
@@ -639,7 +639,7 @@ impl TuiHost {
             // Disambiguate escape codes (1) + report alternate keys (4).
             out.write_all(b"\x1b[>5u")?;
         }
-        out.write_all(crate::theme::vg_ui_glyph_registrations_for_aspect(aspect).as_bytes())?;
+        out.write_all(crate::vg_atlas::vg_ui_glyph_registrations_for_aspect(aspect).as_bytes())?;
         out.flush()?;
 
         let backend = CrosstermBackend::new(out);
@@ -673,10 +673,7 @@ impl TuiHost {
     }
 
     pub fn emit_action<T: Serialize>(&mut self, payload: &T) -> io::Result<()> {
-        let osc = encode_hub_osc(payload);
-        let mut out = io::stdout().lock();
-        out.write_all(osc.as_bytes())?;
-        out.flush()
+        write_stdout(encode_hub_osc(payload).as_bytes())
     }
 
     pub fn cell_aspect_ratio(&self) -> f64 {
@@ -700,9 +697,7 @@ impl TuiHost {
         }
         self.pointer_pushed = hand;
         let seq = if hand { POINTER_PUSH_HAND } else { POINTER_POP };
-        let mut out = io::stdout().lock();
-        out.write_all(seq.as_bytes())?;
-        out.flush()
+        write_stdout(seq.as_bytes())
     }
 
     /// Update the terminal window's default background via OSC 11 so Kitty's native
@@ -716,9 +711,7 @@ impl TuiHost {
         }
         self.default_bg = Some((r, g, b));
         let seq = format!("\x1b]11;#{r:02x}{g:02x}{b:02x}\x1b\\");
-        let mut out = io::stdout().lock();
-        out.write_all(seq.as_bytes())?;
-        out.flush()
+        write_stdout(seq.as_bytes())
     }
 
     pub fn draw_frame<F>(&mut self, f: F) -> io::Result<()>
@@ -828,7 +821,7 @@ impl TuiHost {
 impl Drop for TuiHost {
     fn drop(&mut self) {
         let mut w = io::stdout().lock();
-        let _ = w.write_all(crate::theme::GLYPH_PROTOCOL_CLEAR.as_bytes());
+        let _ = w.write_all(crate::vg_atlas::GLYPH_PROTOCOL_CLEAR.as_bytes());
         if self.default_bg.is_some() {
             let _ = w.write_all(b"\x1b]111\x1b\\");
         }
@@ -843,6 +836,12 @@ impl Drop for TuiHost {
         let _ = w.flush();
         let _ = terminal::disable_raw_mode();
     }
+}
+
+fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()
 }
 
 fn drain_nonblocking(stream: &mut UnixStream) {

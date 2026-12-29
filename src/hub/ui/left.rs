@@ -1,16 +1,17 @@
 use super::{
     FrameView,
     card::{
-        StatusBadgeSpec, build_status_badge, card_layout, card_surface_bg, clamp_scroll,
+        StatusBadgeSpec, build_status_badge, card_surface_bg, current_session_pill,
         draw_rounded_card, push_session_attach_icon,
     },
-    chrome::scroll_indicator_spans,
+    chrome::{build_hidden_header_right, scroll_indicator_spans},
 };
 use crate::hub::model::{
-    CLOSE_SLOT, CLOSE_SLOT_BLANK, DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit,
-    HitMap, LeftRow, session_highest_status, tucked_hidden_count,
+    DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit, HitMap, LeftRow, close_slot_span,
+    entry_machine, session_highest_status,
 };
 use crate::hub::search::default_session_pane;
+use crate::protocol::StatusSnapshot;
 use crate::session::split_session_display;
 use crate::theme as T;
 use ratatui::{
@@ -19,6 +20,38 @@ use ratatui::{
     style::Color,
     text::Span,
 };
+
+fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
+    if total <= cap || cap == 0 {
+        return 0;
+    }
+    let max_s = total - cap;
+    let mut s = scroll.min(max_s);
+    if let Some(sel) = sel {
+        if sel < s {
+            s = sel;
+        } else if sel >= s + cap {
+            s = sel + 1 - cap;
+        }
+    }
+    s.min(max_s)
+}
+
+fn card_layout(cap: usize, allow_caps: bool) -> (usize, usize) {
+    if allow_caps && cap >= 3 {
+        (3, cap / 3)
+    } else {
+        (1, cap.max(1))
+    }
+}
+
+fn tucked_hidden_count(snapshot: &StatusSnapshot, machine: &str) -> usize {
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| e.section == "session" && entry_machine(e) == machine && e.is_tucked_hidden())
+        .count()
+}
 
 fn trim_trailing_space_span(spans: &mut Vec<Span<'static>>) {
     let Some(last) = spans.last_mut() else {
@@ -61,13 +94,7 @@ fn append_card_close_slot(
     } else {
         trim_trailing_space_span(badge);
     }
-    badge.push(if delete_hovered {
-        T::span_styled(CLOSE_SLOT, Some(T::RED), Some(bg), true)
-    } else if show {
-        T::span_styled(CLOSE_SLOT, Some(T::OV1), Some(bg), false)
-    } else {
-        T::span_styled(CLOSE_SLOT_BLANK, None, Some(bg), false)
-    });
+    badge.push(close_slot_span(show, delete_hovered, bg));
     true
 }
 
@@ -151,17 +178,7 @@ fn draw_session_row(
 
     let inner_w = cw.max(4);
     if is_current {
-        let mut cur_pill = vec![T::span_styled(" ", None, Some(bg), false)];
-        cur_pill.extend(T::badge_pill_spans(
-            "current",
-            T::CYAN,
-            T::blend(T::CYAN, 0.22),
-            Some(bg),
-            false,
-        ));
-        if badge.is_empty() {
-            cur_pill.push(T::span_styled(" ", None, Some(bg), false));
-        }
+        let mut cur_pill = current_session_pill(bg, badge.is_empty());
         let cur_w = T::spans_width(&cur_pill);
         if inner_w >= T::spans_width(&prefix) + T::spans_width(&badge) + cur_w + 5 {
             cur_pill.extend(badge);
@@ -214,44 +231,14 @@ pub(super) fn render_left_pane(
     )];
     let scroll_hint =
         scroll_indicator_spans(scroll > 0, scroll + visible < ctrl.rows.len(), focused);
-    let mut right_spans = Vec::new();
-    let mut ghost_w = 0usize;
-    if tucked_hidden > 0 || show_hidden {
-        let (col, bold) = if show_hidden {
-            (T::CYAN, true)
-        } else {
-            (T::OV0, false)
-        };
-        let ghost = vec![T::span_styled(
-            format!(
-                "{}{}{}",
-                T::ICON_GHOST,
-                T::icon_gap(T::ICON_GHOST),
-                tucked_hidden
-            ),
-            Some(col),
-            None,
-            bold,
-        )];
-        ghost_w = T::spans_width(&ghost);
-        right_spans.extend(ghost);
-    }
-    if !scroll_hint.is_empty() {
-        if !right_spans.is_empty() {
-            right_spans.push(Span::raw(" "));
-        }
-        right_spans.extend(scroll_hint);
-    }
-    if ghost_w > 0
-        && area.height >= 2
-        && let Some(rx) = T::frame_header_right_x(
-            area,
-            T::spans_width(&left_spans),
-            T::spans_width(&right_spans),
-        )
-    {
-        hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
-    }
+    let right_spans = build_hidden_header_right(
+        area,
+        T::spans_width(&left_spans),
+        tucked_hidden,
+        show_hidden,
+        scroll_hint,
+        hit_map,
+    );
 
     T::draw_glass_frame(buf, area, view.colors.left, left_spans, right_spans, None);
 

@@ -4,6 +4,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from .common import (
+    FLOAT_BORDER_DONE,
+    FLOAT_BORDER_ERROR,
     cancel_kitty_timer,
     encode_hub_hidden_dcs,
     encode_toast_dcs,
@@ -21,9 +23,9 @@ _TOAST_URGENT_DURATION_SECONDS = 10.0
 _TOAST_DONE_DURATION_SECONDS = 6.0
 _TOAST_HOVER_RESUME_MIN_SECONDS = 2.0
 _TOAST_BORDER_DEFAULT = 0x45475A
-_TOAST_BORDER_DONE = 0x3E5045
+_TOAST_BORDER_DONE = FLOAT_BORDER_DONE
 _TOAST_BORDER_BLOCKED = 0x5A5243
-_TOAST_BORDER_ERROR = 0x5A3B4B
+_TOAST_BORDER_ERROR = FLOAT_BORDER_ERROR
 _TOAST_BORDER_HOVER = 0x547B7D
 
 
@@ -97,6 +99,28 @@ class ToastController:
                 return tm
         return self._windows.find_last_session_tm() or boss.active_tab_manager
 
+    def _notify_visible_toasts_hidden(
+        self, *, except_os_wid: int | None = None
+    ) -> None:
+        for wid in list(self._ready_wids):
+            win = self._windows.boss.window_id_map.get(wid)
+            if (
+                win is not None
+                and (
+                    except_os_wid is None
+                    or getattr(win, "os_window_id", None) != except_os_wid
+                )
+                and self._hub.is_float_visible(win)
+            ):
+                self._write_to_toast(wid, encode_hub_hidden_dcs())
+
+    def _reset_active_state(self) -> None:
+        self._cancel_hide_timer()
+        self._pending_payload_by_os_wid.clear()
+        self._active_addr = None
+        self._active_os_wid = None
+        self._active_state = ""
+
     def on_attention(self, msg: dict[str, Any]) -> None:
         if self._is_shutting_down():
             return
@@ -119,21 +143,14 @@ class ToastController:
         except (TypeError, ValueError):
             unseen_count = 1
         payload = {
-            **msg,
+            **{k: v for k, v in msg.items() if k not in ("event", "unseen_count")},
             "extra_count": max(0, unseen_count - 1),
             "duration_ms": int(duration * 1000),
         }
 
         os_wid = int(tm.os_window_id)
         if self._active_os_wid is not None and self._active_os_wid != os_wid:
-            for wid in list(self._ready_wids):
-                win = self._windows.boss.window_id_map.get(wid)
-                if (
-                    win is not None
-                    and getattr(win, "os_window_id", None) != os_wid
-                    and self._hub.is_float_visible(win)
-                ):
-                    self._write_to_toast(wid, encode_hub_hidden_dcs())
+            self._notify_visible_toasts_hidden(except_os_wid=os_wid)
         toast_win = self._hub.show_toast_in_tm(tm)
         if toast_win is None:
             return
@@ -143,8 +160,7 @@ class ToastController:
         self._active_state = state
         self._pending_payload_by_os_wid.clear()
 
-        if toast_win is not None:
-            self._hub.set_toast_border_color(toast_win, _border_color_for_state(state))
+        self._hub.set_float_border_color(toast_win, _border_color_for_state(state))
 
         if (
             (toast_wid := int(toast_win.id)) not in self._ready_wids
@@ -165,7 +181,7 @@ class ToastController:
             if pending is not None and self._active_os_wid == os_wid:
                 state = str(pending.get("state") or "")
                 self._active_state = state
-                self._hub.set_toast_border_color(
+                self._hub.set_float_border_color(
                     toast_win, _border_color_for_state(state)
                 )
                 if self._write_to_toast(toast_wid, encode_toast_dcs(pending)):
@@ -180,9 +196,9 @@ class ToastController:
                 return
             if bool(payload.get("hovered")):
                 self._cancel_hide_timer()
-                self._hub.set_toast_border_color(toast_win, _TOAST_BORDER_HOVER)
+                self._hub.set_float_border_color(toast_win, _TOAST_BORDER_HOVER)
             else:
-                self._hub.set_toast_border_color(
+                self._hub.set_float_border_color(
                     toast_win, _border_color_for_state(self._active_state)
                 )
                 try:
@@ -216,24 +232,13 @@ class ToastController:
             self.hide_all()
 
     def hide_all(self) -> None:
-        self._cancel_hide_timer()
-        self._pending_payload_by_os_wid.clear()
-        self._active_addr = None
-        self._active_os_wid = None
-        self._active_state = ""
-        for wid in list(self._ready_wids):
-            win = self._windows.boss.window_id_map.get(wid)
-            if win is not None and self._hub.is_float_visible(win):
-                self._write_to_toast(wid, encode_hub_hidden_dcs())
+        self._reset_active_state()
+        self._notify_visible_toasts_hidden()
         self._hub.hide_all_toasts()
 
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_wids.discard(wid)
 
     def shutdown(self) -> None:
-        self._cancel_hide_timer()
-        self._pending_payload_by_os_wid.clear()
-        self._active_addr = None
-        self._active_os_wid = None
-        self._active_state = ""
+        self._reset_active_state()
         self._ready_wids.clear()

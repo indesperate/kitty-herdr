@@ -72,6 +72,30 @@ pub(super) fn render_text_input_field(
     cursor
 }
 
+fn begin_modal(
+    buf: &mut Buffer,
+    area: Rect,
+    min_w: u16,
+    max_w: u16,
+    max_h: u16,
+    hit_map: &mut HitMap,
+) -> Rect {
+    hit_map.buttons.clear();
+    hit_map.delete_hits.clear();
+    dim_buffer(buf, area);
+    let mw = area
+        .width
+        .saturating_sub(6)
+        .clamp(min_w, max_w)
+        .min(area.width.saturating_sub(2).max(16));
+    let mh = max_h.min(area.height);
+    let mx = area.x + area.width.saturating_sub(mw) / 2;
+    let my = area.y + area.height.saturating_sub(mh) / 2;
+    let modal = Rect::new(mx, my, mw, mh);
+    hit_map.modal_rect = Some(modal);
+    modal
+}
+
 pub(super) fn render_prompt_modal(
     buf: &mut Buffer,
     area: Rect,
@@ -79,9 +103,8 @@ pub(super) fn render_prompt_modal(
     pr: &PromptState,
     hit_map: &mut HitMap,
 ) -> Option<(u16, u16)> {
-    hit_map.buttons.clear();
-    hit_map.delete_hits.clear();
-    dim_buffer(buf, area);
+    let modal = begin_modal(buf, area, 32, 56, 7, hit_map);
+    let mw = modal.width;
 
     let (vi, vc) = T::host_visual(pr.machine.is_none(), false);
     let host_lbl = pr.machine.as_deref().unwrap_or("local");
@@ -105,16 +128,6 @@ pub(super) fn render_prompt_modal(
     };
 
     let ring = if pr.error.is_empty() { accent } else { T::RED };
-    let mw = area
-        .width
-        .saturating_sub(6)
-        .clamp(32, 56)
-        .min(area.width.saturating_sub(2).max(16));
-    let mh: u16 = 7.min(area.height);
-    let mx = area.x + area.width.saturating_sub(mw) / 2;
-    let my = area.y + area.height.saturating_sub(mh) / 2;
-    let modal = Rect::new(mx, my, mw, mh);
-    hit_map.modal_rect = Some(modal);
 
     let mut header = vec![
         T::span_styled(icon, Some(accent), None, true),
@@ -245,20 +258,8 @@ pub(super) fn render_confirm_modal(
     cf: &ConfirmState,
     hit_map: &mut HitMap,
 ) {
-    hit_map.buttons.clear();
-    hit_map.delete_hits.clear();
-    dim_buffer(buf, area);
-
-    let mw = area
-        .width
-        .saturating_sub(6)
-        .clamp(30, 50)
-        .min(area.width.saturating_sub(2).max(16));
-    let mh: u16 = 6.min(area.height);
-    let mx = area.x + area.width.saturating_sub(mw) / 2;
-    let my = area.y + area.height.saturating_sub(mh) / 2;
-    let modal = Rect::new(mx, my, mw, mh);
-    hit_map.modal_rect = Some(modal);
+    let modal = begin_modal(buf, area, 30, 50, 6, hit_map);
+    let mw = modal.width;
 
     let header = vec![
         T::span_styled(T::ICON_WARN, Some(T::RED), None, true),

@@ -49,24 +49,14 @@ def _clear_done_program_status(win: Any) -> bool:
 class HerdrEngine:
     """Composition root and Kitty watcher hook dispatcher for herdr."""
 
-    def __init__(
-        self,
-        boss: Any,
-        *,
-        transport: DaemonTransport | None = None,
-        client: HerdrClient | None = None,
-        subscriber: HcEventSubscriber | None = None,
-        hub: HubWindowManager | None = None,
-    ) -> None:
+    def __init__(self, boss: Any) -> None:
         self._started = False
         self._shutting_down = False
 
         self.boss = boss
-        self.transport = transport or (
-            client.transport if client is not None else DaemonTransport(boss=boss)
-        )
-        self.client = client or HerdrClient(self.transport)
-        self.hub = hub or HubWindowManager(boss, on_hidden=self._notify_hub_hidden)
+        self.transport = DaemonTransport(boss=boss)
+        self.client = HerdrClient(self.transport)
+        self.hub = HubWindowManager(boss, on_hidden=self._notify_hub_hidden)
         self.windows = WindowRegistry(
             boss,
             self.hub,
@@ -141,7 +131,7 @@ class HerdrEngine:
             jump_to_attention=self.jump_to_attention,
             is_shutting_down=lambda: self._shutting_down,
         )
-        self.subscriber = subscriber or HcEventSubscriber(
+        self.subscriber = HcEventSubscriber(
             self.client,
             on_attention=self._toast.on_attention,
             on_restarted=self._recovery.on_terminal_restarted,
@@ -188,14 +178,13 @@ class HerdrEngine:
     def toggle_hub(
         self,
         *,
-        toggle: bool = False,
         view: str | None = None,
         source_window_id: int | None = None,
     ) -> None:
         self._remote_file.close_all_prompts()
         self._toast.hide_all()
         self._hub_bridge.toggle_hub(
-            toggle=toggle, view=view, source_window_id=source_window_id
+            view=view, source_window_id=source_window_id
         )
 
     def jump_to_attention(
@@ -312,17 +301,12 @@ class HerdrEngine:
             ),
         ]
 
-    def _sync_visible_float_opacities(self, tm: Any = None) -> None:
-        sync_fn = getattr(self.hub, "sync_visible_floats_bg_opacity", None)
-        if callable(sync_fn):
-            sync_fn(tm)
-
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         if self.hub.is_launching_internal is True:
             return
         focused = bool(data.get("focused"))
         if focused:
-            self._sync_visible_float_opacities(self.windows.window_tm(window))
+            self.hub.sync_visible_floats_bg_opacity(self.windows.window_tm(window))
         if self.hub.is_remote_file_window(window):
             self._remote_file.on_remote_file_focus_change(window, focused)
             return
@@ -377,7 +361,7 @@ class HerdrEngine:
         tm = data.get("tab_manager") or self.windows.window_tm(window)
         if tm is not None:
             self.hub.ensure_bar_in_tm(tm)
-            self._sync_visible_float_opacities(tm)
+            self.hub.sync_visible_floats_bg_opacity(tm)
             self._bar_bridge.schedule_push(tm)
         if self.windows.tm_session_key(tm) is not None:
             self._hub_bridge.schedule_sync_kitty_state()
@@ -401,14 +385,19 @@ class HerdrEngine:
                 self.windows.note_last_session_os_window(int(window.os_window_id))
                 self._mark_pane_seen(hc_id)
             return
-        is_hub = self.hub.is_hub_window(window)
-        is_bar = self.hub.is_bar_window(window)
-        is_toast = self.hub.is_toast_window(window)
-        is_transfer = self.hub.is_transfer_window(window)
-        is_remote_file = self.hub.is_remote_file_window(window)
-        if key != USER_VAR_HC_ACTION or not (
-            is_hub or is_bar or is_toast or is_transfer or is_remote_file
-        ):
+        if key != USER_VAR_HC_ACTION:
+            return
+        if self.hub.is_bar_window(window):
+            kind, handler = "bar", self._bar_bridge.handle_osc
+        elif self.hub.is_toast_window(window):
+            kind, handler = "toast", self._toast.handle_osc
+        elif self.hub.is_remote_file_window(window):
+            kind, handler = "remote_file", self._remote_file.handle_remote_file_osc
+        elif self.hub.is_transfer_window(window):
+            kind, handler = "transfer", self._transfers.handle_transfer_osc
+        elif self.hub.is_hub_window(window):
+            kind, handler = "hub", self._hub_bridge.handle_hub_osc
+        else:
             return
         with suppress(AttributeError):
             window.user_vars.pop(USER_VAR_HC_ACTION, None)
@@ -418,31 +407,9 @@ class HerdrEngine:
         try:
             payload = decode_hub_osc_value(raw)
         except (TypeError, ValueError) as exc:
-            kind = (
-                "bar"
-                if is_bar
-                else (
-                    "toast"
-                    if is_toast
-                    else (
-                        "transfer"
-                        if is_transfer
-                        else ("remote_file" if is_remote_file else "hub")
-                    )
-                )
-            )
             log_kitty_error(f"herdr invalid {kind} OSC payload: {exc}")
             return
-        if is_bar:
-            self._bar_bridge.handle_osc(window, payload)
-        elif is_toast:
-            self._toast.handle_osc(window, payload)
-        elif is_remote_file:
-            self._remote_file.handle_remote_file_osc(window, payload)
-        elif is_transfer:
-            self._transfers.handle_transfer_osc(window, payload)
-        else:
-            self._hub_bridge.handle_hub_osc(window, payload)
+        handler(window, payload)
 
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
         if self.hub.is_bar_window(window):
@@ -461,15 +428,14 @@ class HerdrEngine:
             self.hub.on_peek_closed(window)
             return
         wid = int(window.id)
-        self._transfers.on_target_window_closed(wid)
-        self._remote_file.on_target_window_closed(wid)
-        win_key, hc_id = self.windows.ensure_bound(window)
-        self.windows.forget_window(wid)
-
         if self.hub.is_hub_window(window):
             self.hub_host.clear_pin(int(window.os_window_id))
             self._hub_bridge.discard_ready_wid(wid)
             return
+        self._transfers.on_target_window_closed(wid)
+        self._remote_file.on_target_window_closed(wid)
+        win_key, hc_id = self.windows.ensure_bound(window)
+        self.windows.forget_window(wid)
 
         self.hub_host.on_window_closed(int(window.os_window_id), wid)
 
@@ -548,9 +514,9 @@ class HerdrEngine:
         for idx, (tm, key) in enumerate(to_save):
             with suppress(*RECOVERABLE_ERRORS):
                 self._recovery.save_snapshot_sync(tm, key, updated_ms=base_ms + idx)
-        self.shutdown()
+        self._shutdown()
 
-    def shutdown(self) -> None:
+    def _shutdown(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True

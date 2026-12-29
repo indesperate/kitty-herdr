@@ -53,6 +53,11 @@ class SessionManager:
         if self._on_bar_dirty is not None:
             self._on_bar_dirty(tm)
 
+    def _kill_terminal_best_effort(self, addr: str) -> None:
+        if addr:
+            with suppress(*RECOVERABLE_ERRORS):
+                self._client.terminal_kill_async(addr, on_error=lambda _exc: None)
+
     # --- Startup restore ---
 
     def claim_startup_attach(self, window_id: int) -> list[str] | None:
@@ -356,7 +361,7 @@ class SessionManager:
                         key,
                         hc_id,
                         cwd=cwd,
-                        title=title,
+                        title=None,
                         default_title=default_t,
                         initial_title=initial_t,
                     )
@@ -406,10 +411,7 @@ class SessionManager:
                     keep_focus=True,
                 )
             except Exception:
-                with suppress(*RECOVERABLE_ERRORS):
-                    self._client.terminal_kill_async(
-                        created_addr, on_error=lambda _exc: None
-                    )
+                self._kill_terminal_best_effort(created_addr)
                 raise
             if new_win is not None:
                 if tm is not hub_tm:
@@ -470,12 +472,7 @@ class SessionManager:
             created = raw if isinstance(raw, dict) else {}
             cur_tm = self._windows.boss.os_window_map.get(tm_os_wid)
             if cur_tm is None or self._windows.is_detaching(cur_tm):
-                addr = str(created.get("address") or "")
-                if addr:
-                    with suppress(*RECOVERABLE_ERRORS):
-                        self._client.terminal_kill_async(
-                            addr, on_error=lambda _exc: None
-                        )
+                self._kill_terminal_best_effort(str(created.get("address") or ""))
                 on_done(None)
                 return
             cur_src = self._windows.anchor_window_in_tm(cur_tm, src_wid)

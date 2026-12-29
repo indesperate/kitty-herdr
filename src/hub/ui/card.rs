@@ -1,4 +1,3 @@
-use super::chrome::summary_icon_span;
 use crate::theme as T;
 use ratatui::{
     buffer::Buffer,
@@ -6,29 +5,53 @@ use ratatui::{
     style::{Color, Style},
     text::Span,
 };
+use std::ops::Range;
 
-pub(super) fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
-    if total <= cap || cap == 0 {
-        return 0;
-    }
-    let max_s = total - cap;
-    let mut s = scroll.min(max_s);
-    if let Some(sel) = sel {
-        if sel < s {
-            s = sel;
-        } else if sel >= s + cap {
-            s = sel + 1 - cap;
-        }
-    }
-    s.min(max_s)
+#[derive(Clone, Copy)]
+pub(super) struct CardSlice {
+    pub(super) x_outer: u16,
+    pub(super) width_outer: u16,
+    pub(super) card_h: usize,
+    pub(super) sub_start: usize,
+    pub(super) sub_end: usize,
+    pub(super) screen_y: u16,
 }
 
-pub(super) fn card_layout(cap: usize, allow_caps: bool) -> (usize, usize) {
-    if allow_caps && cap >= 3 {
-        (3, cap / 3)
-    } else {
-        (1, cap.max(1))
+impl CardSlice {
+    pub(super) fn sub_rows(self) -> Range<usize> {
+        self.sub_start..self.sub_end
     }
+
+    pub(super) fn contains_sub_row(self, row: usize) -> bool {
+        self.sub_rows().contains(&row)
+    }
+
+    pub(super) fn hit_rect(self) -> Rect {
+        Rect::new(
+            self.x_outer,
+            self.screen_y,
+            self.width_outer,
+            (self.sub_end - self.sub_start) as u16,
+        )
+    }
+
+    pub(super) fn screen_y_for_sub_row(self, row: usize) -> Option<u16> {
+        self.contains_sub_row(row)
+            .then(|| self.screen_y + (row - self.sub_start) as u16)
+    }
+}
+
+fn summary_icon_span(
+    status: &str,
+    progress: Option<i64>,
+    bg: Color,
+    frame: usize,
+) -> Option<Span<'static>> {
+    T::is_program_status(status).then(|| {
+        let (g, col) = T::state_glyph_with_progress(status, progress, frame);
+        let bold = matches!(status, "error" | "blocked");
+        T::span_styled(format!(" {g}"), Some(col), Some(bg), bold)
+    })
 }
 
 pub(super) fn card_surface_bg(
@@ -49,12 +72,12 @@ pub(super) fn card_surface_bg(
 
 #[derive(Clone, Copy)]
 pub(super) struct StatusBadgeSpec<'a> {
-    pub raw_st: &'a str,
-    pub progress: Option<i64>,
-    pub is_tucked: bool,
-    pub show_unseen: bool,
-    pub bg: Color,
-    pub anim_frame: usize,
+    pub(super) raw_st: &'a str,
+    pub(super) progress: Option<i64>,
+    pub(super) is_tucked: bool,
+    pub(super) show_unseen: bool,
+    pub(super) bg: Color,
+    pub(super) anim_frame: usize,
 }
 
 pub(super) fn build_status_badge(spec: StatusBadgeSpec<'_>) -> Vec<Span<'static>> {
@@ -79,6 +102,21 @@ pub(super) fn build_status_badge(spec: StatusBadgeSpec<'_>) -> Vec<Span<'static>
     badge
 }
 
+pub(super) fn current_session_pill(bg: Color, trailing_space: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![T::span_styled(" ", None, Some(bg), false)];
+    spans.extend(T::badge_pill_spans(
+        "current",
+        T::CYAN,
+        T::blend(T::CYAN, 0.22),
+        Some(bg),
+        false,
+    ));
+    if trailing_space {
+        spans.push(T::span_styled(" ", None, Some(bg), false));
+    }
+    spans
+}
+
 pub(super) fn push_session_attach_icon(
     spans: &mut Vec<Span<'static>>,
     is_open: bool,
@@ -99,29 +137,25 @@ pub(super) fn push_session_attach_icon(
     ));
 }
 
-/// Draw a 1-row or 3-row rounded Hub card, rendering only the sub-row slice `sub_rows`
-/// (`0..card_h`) starting at `screen_y_start`.
+/// Draw a 1-row or 3-row rounded Hub card, rendering only the sub-row slice in `slice`
+/// (`0..card_h`) starting at `slice.screen_y`.
 ///
 /// Each sub-row of a 3-row rounded card is self-contained (`0` = top cap, `1` = content + badge,
 /// `2` = bottom cap), allowing compact floats to clip cards cleanly at viewport edges without
 /// leaving dead empty space.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_rounded_card_clipped(
     buf: &mut Buffer,
-    x_outer: u16,
-    width_outer: u16,
-    card_h: usize,
-    sub_rows: std::ops::Range<usize>,
-    screen_y_start: u16,
+    slice: CardSlice,
     mut content: Vec<Span<'static>>,
     badge: Vec<Span<'static>>,
     bg: Color,
 ) {
-    if sub_rows.is_empty() || width_outer == 0 || card_h == 0 {
+    let sub_rows = slice.sub_rows();
+    if sub_rows.is_empty() || slice.width_outer == 0 || slice.card_h == 0 {
         return;
     }
-    let width = width_outer.saturating_sub(2);
-    let mid_sub = card_h / 2;
+    let width = slice.width_outer.saturating_sub(2);
+    let mid_sub = slice.card_h / 2;
     if sub_rows.contains(&mid_sub) && !badge.is_empty() {
         let inner_w = usize::from(width).max(4);
         let badge_w = T::spans_width(&badge);
@@ -133,7 +167,7 @@ pub(super) fn draw_rounded_card_clipped(
     }
 
     for (idx, sub) in sub_rows.enumerate() {
-        let y = screen_y_start + idx as u16;
+        let y = slice.screen_y + idx as u16;
         if y >= buf.area.bottom() {
             break;
         }
@@ -141,17 +175,17 @@ pub(super) fn draw_rounded_card_clipped(
             if sub == mid_sub {
                 T::render_spans(
                     buf,
-                    x_outer,
+                    slice.x_outer,
                     y,
-                    width_outer,
+                    slice.width_outer,
                     std::mem::take(&mut content),
                     Some(bg),
                 );
             }
             continue;
         }
-        let x = x_outer + 1;
-        if card_h == 3 && sub == 0 {
+        let x = slice.x_outer + 1;
+        if slice.card_h == 3 && sub == 0 {
             T::render_spans(
                 buf,
                 x,
@@ -160,7 +194,7 @@ pub(super) fn draw_rounded_card_clipped(
                 vec![T::card_cap_top(width as usize, bg)],
                 None,
             );
-        } else if card_h == 3 && sub == 2 {
+        } else if slice.card_h == 3 && sub == 2 {
             T::render_spans(
                 buf,
                 x,
@@ -185,11 +219,14 @@ pub(super) fn draw_rounded_card(
     let card_h = area.height as usize;
     draw_rounded_card_clipped(
         buf,
-        area.x,
-        area.width,
-        card_h,
-        0..card_h,
-        area.y,
+        CardSlice {
+            x_outer: area.x,
+            width_outer: area.width,
+            card_h,
+            sub_start: 0,
+            sub_end: card_h,
+            screen_y: area.y,
+        },
         content,
         badge,
         bg,

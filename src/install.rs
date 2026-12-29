@@ -13,14 +13,14 @@ mod embedded {
 
 const BIN_PATH_REL: &str = "herdr/_bin_path";
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct InstallReport {
-    pub written: Vec<String>,
-    pub unchanged: usize,
-    pub pruned: Vec<String>,
+#[derive(Debug, Default)]
+struct InstallReport {
+    written: Vec<String>,
+    unchanged: usize,
+    pruned: Vec<String>,
 }
 
-pub fn run(kitty_dir: Option<PathBuf>, no_config: bool, dry_run: bool) -> io::Result<()> {
+pub(crate) fn run(kitty_dir: Option<PathBuf>, no_config: bool, dry_run: bool) -> io::Result<()> {
     let target = resolve_kitty_dir(kitty_dir)?;
     let bin_path = env::current_exe()
         .ok()
@@ -47,7 +47,7 @@ pub fn run(kitty_dir: Option<PathBuf>, no_config: bool, dry_run: bool) -> io::Re
     Ok(())
 }
 
-pub fn resolve_kitty_dir(override_dir: Option<PathBuf>) -> io::Result<PathBuf> {
+fn resolve_kitty_dir(override_dir: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(dir) = override_dir {
         return Ok(dir);
     }
@@ -61,7 +61,7 @@ pub fn resolve_kitty_dir(override_dir: Option<PathBuf>) -> io::Result<PathBuf> {
         })
 }
 
-pub fn install_to(
+fn install_to(
     kitty_dir: &Path,
     bin_path: Option<&Path>,
     install_config: bool,
@@ -134,10 +134,7 @@ fn sync_file(
 ) -> io::Result<()> {
     let dest = kitty_dir.join(rel);
     let dest_is_symlink = is_symlink(&dest)?;
-    let same = !dest_is_symlink
-        && fs::read(&dest)
-            .map(|existing| existing == desired)
-            .unwrap_or(false);
+    let same = !dest_is_symlink && fs::read(&dest).is_ok_and(|existing| existing == desired);
     if same {
         report.unchanged += 1;
         return Ok(());

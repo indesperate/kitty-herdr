@@ -25,7 +25,7 @@ pub fn normalize_hub_view(raw: &str) -> &'static str {
 }
 
 /// Encode an outgoing action payload as Kitty OSC 1337 `SetUserVar=hc_act=<b64>\x07`.
-pub fn encode_hub_osc<T: Serialize>(payload: &T) -> String {
+pub(crate) fn encode_hub_osc<T: Serialize>(payload: &T) -> String {
     let raw = serde_json::to_vec(payload).unwrap_or_default();
     let prefix = "\x1b]1337;SetUserVar=";
     let b64_len = raw.len().div_ceil(3) * 4;
@@ -115,7 +115,7 @@ pub enum HubAction {
     },
     Create {
         session: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         open: bool,
     },
     Rename {
@@ -213,30 +213,6 @@ pub enum SplitKind {
     H4,
     V4,
     Multi,
-}
-
-#[cfg(test)]
-impl SplitKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::H2 => "2h",
-            Self::V2 => "2v",
-            Self::L3 => "3l",
-            Self::R3 => "3r",
-            Self::T3 => "3t",
-            Self::B3 => "3b",
-            Self::H3 => "3h",
-            Self::V3 => "3v",
-            Self::G4 => "4g",
-            Self::L4 => "4l",
-            Self::R4 => "4r",
-            Self::T4 => "4t",
-            Self::B4 => "4b",
-            Self::H4 => "4h",
-            Self::V4 => "4v",
-            Self::Multi => "multi",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,12 +338,6 @@ impl BarTab {
             _ => (SplitKind::Multi, None),
         };
         Some(SplitMap { kind, focus })
-    }
-
-    /// Classify this tab's non-float split topology name (`""` for single pane).
-    #[cfg(test)]
-    pub fn split_kind(&self) -> &'static str {
-        self.split_map().map_or("", |m| m.kind.as_str())
     }
 }
 
@@ -579,11 +549,10 @@ pub struct StatusEntry {
     pub cwd: String,
     pub window_id: Option<i64>,
     pub hc_id: String,
-    #[serde(default, deserialize_with = "null_to_default")]
     pub status_counts: Vec<(String, usize)>,
     pub status_since_ms: u64,
     pub unseen: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub hidden: bool,
 }
 
@@ -641,7 +610,7 @@ pub struct StatusSnapshot {
     pub error: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub current_session: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub show_hidden: bool,
 }
 
@@ -840,7 +809,13 @@ mod tests {
                 assert_eq!(bar.session, "vps:dev");
                 assert_eq!(bar.tabs.len(), 1);
                 assert_eq!(bar.tabs[0].tab_id, 3);
-                assert_eq!(bar.tabs[0].split_kind(), "3l");
+                assert_eq!(
+                    bar.tabs[0].split_map(),
+                    Some(SplitMap {
+                        kind: SplitKind::L3,
+                        focus: None
+                    })
+                );
                 assert_eq!(bar.tabs[0].progress, Some(42));
                 assert!(bar.hub_open);
             }
@@ -950,9 +925,9 @@ mod tests {
     fn bar_tab_split_kind_classifies_all_topologies_and_fallbacks() {
         let parse = |raw: &str| -> BarTab { serde_json::from_str(raw).unwrap() };
 
-        // Single pane & empty -> "".
-        assert_eq!(parse(r#"{"group_ids":[1]}"#).split_kind(), "");
-        assert_eq!(parse(r#"{"group_ids":[]}"#).split_kind(), "");
+        // Single pane & empty -> None.
+        assert_eq!(parse(r#"{"group_ids":[1]}"#).split_map(), None);
+        assert_eq!(parse(r#"{"group_ids":[]}"#).split_map(), None);
 
         // 2h / 2v + focus tracking.
         assert_eq!(
