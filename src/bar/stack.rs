@@ -102,13 +102,19 @@ impl StackGlyphs {
         &self.chars[..usize::from(self.len)]
     }
 
-    pub(super) fn to_padded_string(self) -> String {
-        let mut out = String::with_capacity(usize::from(self.len) * 4 + 1);
+    pub(super) fn to_string_with_gap(self, with_gap: bool) -> String {
+        let mut out = String::with_capacity(usize::from(self.len) * 4 + usize::from(with_gap));
         for &c in self.as_slice() {
             out.push(c);
         }
-        out.push(' ');
+        if with_gap {
+            out.push(' ');
+        }
         out
+    }
+
+    pub(super) fn to_padded_string(self) -> String {
+        self.to_string_with_gap(true)
     }
 }
 

@@ -223,8 +223,9 @@ pub(super) fn render_left_pane(
     let tucked_hidden = tucked_hidden_count(&ctrl.snapshot, &ctrl.active_machine);
     let show_hidden = ctrl.snapshot.show_hidden;
 
+    let sess_icon = T::session_rex_icon(ctrl.active_machine != crate::hub::model::MACHINE_LOCAL);
     let left_spans = vec![T::span_styled(
-        T::ICON_SESSIONS,
+        sess_icon,
         Some(if focused { T::CYAN } else { T::SUB1 }),
         None,
         focused,

@@ -182,8 +182,8 @@ def test_bar(bin_path: str) -> None:
         assert "\U001000a1".encode("utf-8") in rendered, (
             f"expected focused tab CYAN top bar VG_TAB_TOP_CYAN: {rendered!r}"
         )
-        assert b"\x1b]11;#11111b\x1b\\" in raw, (
-            f"expected Crust #11111b Top Bar OSC 11 default background: {raw!r}"
+        assert b"\x1b]11;#181825\x1b\\" in raw, (
+            f"expected Mantle #181825 Top Bar OSC 11 default background: {raw!r}"
         )
         assert "\U001000a3".encode("utf-8") not in (raw + rendered), (
             f"unexpected retired bottom rule U+1000A3 in bar output: {rendered!r}"
@@ -263,15 +263,18 @@ def test_bar(bin_path: str) -> None:
         )
         vg_split_3l = "\U0010004A".encode()
         vg_donut_50 = "\U00100030".encode()
-        # Solo 1-pane tabs render via 2-cell dynamic Rex capsules:
-        # slot 0 (100100..101) = nvim, slot 1 (100102..103) = unseen term+dot,
-        # slot 2 (100104..105) = seen term, slot 3 (100106..107) = fish.
-        vg_solo_nvim = "\U00100100\U00100101".encode()
-        vg_solo_fish = "\U00100106\U00100107".encode()
+        # Solo 1-pane tabs and Session/Activity controls render via 2-cell dynamic Rex capsules:
+        # slot 0 (100100..101) = local session (initial empty frame),
+        # slot 1 (100102..103) = quiet activity (initial empty frame),
+        # slot 2 (100104..105) = nvim, slot 3 (100106..107) = unseen term+dot,
+        # slot 4 (100108..109) = seen term, slot 5 (10010a..10b) = remote session,
+        # slot 6 (10010c..10d) = blocked activity+dot, slot 7 (10010e..10f) = fish.
+        vg_solo_nvim = "\U00100104\U00100105".encode()
+        vg_solo_fish = "\U0010010e\U0010010f".encode()
         full_bar = read_until_bytes(fd, vg_solo_fish, timeout=1.5)
         bar_frames = rendered + full_bar
         assert b"#74c0ff" in rendered and b"#2578e6" in rendered, (
-            f"expected Rex Signature Blue corner dot APC for unseen tab 8: {rendered!r}"
+            f"expected Rex Signature Blue corner dot APC for unseen tab 8 / activity: {rendered!r}"
         )
         assert vg_split_3l in bar_frames, (
             f"expected 3l split-layout map in bar output: {full_bar!r}"
@@ -285,7 +288,7 @@ def test_bar(bin_path: str) -> None:
         assert vg_solo_fish in full_bar, (
             f"expected Fish 2-cell solo Rex capsule in bar output: {full_bar!r}"
         )
-        assert b"\x1b_25a1;r;cp=100106;fmt=vg;reply=0;vb=0,0,714,1450;fit=stretch;" in full_bar, (
+        assert b"\x1b_25a1;r;cp=10010e;fmt=vg;reply=0;vb=0,0,714,1450;fit=stretch;" in full_bar, (
             f"expected dynamic 2-cell solo Rex capsule APC registration for fish: {full_bar!r}"
         )
 

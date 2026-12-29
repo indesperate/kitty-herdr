@@ -21,7 +21,7 @@ const VG_ICON_LAST_CP: u32 = 0x10009B;
 const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
 const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
 const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
-pub(crate) const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F0;
+pub(crate) const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F7;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {
@@ -53,7 +53,7 @@ pub(crate) const FALLBACK_TERM_CAPSULE: RexCapsuleSpec = RexCapsuleSpec {
     mark: "stroke=2.25/round/round,#1e2433:M8.8 8 L13.8 12 L8.8 16|fill=nonzero,#475569:M15.8 14.3 H21.0 A1.15 1.15 0 0 1 22.15 15.45 V15.65 A1.15 1.15 0 0 1 21.0 16.8 H15.8 A1.15 1.15 0 0 1 14.65 15.65 V15.45 A1.15 1.15 0 0 1 15.8 14.3 Z",
 };
 
-/// Resolve the 5:4 Rex capsule spec for any program icon codepoint (falling back to Frost `>_`).
+/// Resolve the 5:4 Rex capsule spec for any program or system icon codepoint (falling back to Frost `>_`).
 pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
     if let Some(spec) = cp
         .checked_sub(VG_PROG_FIRST_CP)
@@ -111,13 +111,13 @@ pub(crate) fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
     out
 }
 
-/// Dynamic Hub badged Rex capsule pool (`U+100100..=U+100130`, 49 deterministic slots:
+/// Dynamic Hub badged Rex capsule pool (`U+100100..=U+100137`, 56 deterministic slots:
 /// slot 0 = fallback `ICON_PROG_TERM`, 1..=41 = core Rex capsules, 42..=47 = extended capsules,
-/// 48 = `ICON_PROG_SLEEP`).
+/// 48 = `ICON_PROG_SLEEP`, 49..=55 = Session/Activity system Rex capsules).
 /// Safe alongside Top Bar's `U+100100..=U+1003FB` stack pool because Hub and Bar are separate Kitty windows.
 pub(crate) const HUB_BADGED_REX_BASE: u32 = 0x100100;
 
-/// Map any Rex program icon codepoint to its deterministic `0..49` badged-capsule slot index.
+/// Map any Rex capsule codepoint to its deterministic `0..56` badged-capsule slot index.
 pub(crate) fn rex_capsule_slot_index(cp: u32) -> usize {
     if let Some(idx) = cp
         .checked_sub(VG_PROG_FIRST_CP)
@@ -131,13 +131,16 @@ pub(crate) fn rex_capsule_slot_index(cp: u32) -> usize {
     {
         return 1 + REX_CAPSULE_SPECS.len() + idx as usize;
     }
-    if cp == VG_PROG_EXT2_LAST_CP {
-        return 1 + REX_CAPSULE_SPECS.len() + REX_CAPSULE_EXT_SPECS.len();
+    if let Some(idx) = cp
+        .checked_sub(VG_PROG_EXT2_FIRST_CP + 1)
+        .filter(|&i| (i as usize + 1) < REX_CAPSULE_EXT2_SPECS.len())
+    {
+        return 1 + REX_CAPSULE_SPECS.len() + REX_CAPSULE_EXT_SPECS.len() + idx as usize;
     }
     0
 }
 
-/// Deterministic dynamic Glyph Protocol codepoint (`U+100100..=U+100130`) for a Hub Rex capsule
+/// Deterministic dynamic Glyph Protocol codepoint (`U+100100..=U+100137`) for a Hub Rex capsule
 /// wearing the Rex Signature Blue top-right corner cutout dot (`clip=N,evenodd`).
 pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
     let cp = icon
@@ -147,8 +150,8 @@ pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
     char::from_u32(HUB_BADGED_REX_BASE + rex_capsule_slot_index(cp) as u32).unwrap_or(' ')
 }
 
-/// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`,
-/// `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F0`).
+/// Whether `cp` has an explicit Rex capsule icon (`U+100073..=U+10009B`,
+/// `U+1000E8..=U+1000ED`, or `U+1000EF..=U+1000F7`).
 pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
     matches!(
         cp,
@@ -160,7 +163,9 @@ pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
 
 // 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
 
+#[cfg(test)]
 pub const ICON_SESSIONS: &str = "\u{10005e} ";
+#[cfg(test)]
 pub const ICON_INBOX: &str = "\u{10005f} ";
 pub const ICON_BELL: &str = "\u{100060} ";
 pub(crate) const ICON_LOCAL: &str = "\u{100061} ";
@@ -179,6 +184,7 @@ pub const ICON_TRASH: &str = "\u{10006d} ";
 pub const ICON_SPLIT_R: &str = "\u{10006e} ";
 pub const ICON_SPLIT_D: &str = "\u{10006f} ";
 pub const ICON_CLOSE: &str = "\u{100070} ";
+#[cfg(test)]
 pub const ICON_HUB: &str = "\u{100071} ";
 pub const ICON_ZOOM: &str = "\u{100072} ";
 
@@ -233,9 +239,38 @@ const ICON_PROG_SYNC: &str = "\u{1000eb} ";
 const ICON_PROG_JUPYTER: &str = "\u{1000ec} ";
 const ICON_PROG_DISK: &str = "\u{1000ed} ";
 
-// 2 additional full-color Rex 5:4 capsules (U+1000EF..=U+1000F0): generic Frost Terminal & sleep.
+// 2 additional full-color Rex 5:4 program capsules (U+1000EF..=U+1000F0): generic Frost Terminal & sleep.
 pub const ICON_PROG_TERM: &str = "\u{1000ef} ";
 const ICON_PROG_SLEEP: &str = "\u{1000f0} ";
+
+// 7 full-color Rex 5:4 Session & Activity system capsules (U+1000F1..=U+1000F7).
+pub const ICON_REX_SESSION_LOCAL: &str = "\u{1000f1} ";
+const ICON_REX_SESSION_REMOTE: &str = "\u{1000f2} ";
+const ICON_REX_ACTIVITY_QUIET: &str = "\u{1000f3} ";
+const ICON_REX_ACTIVITY_WORKING: &str = "\u{1000f4} ";
+const ICON_REX_ACTIVITY_BLOCKED: &str = "\u{1000f5} ";
+const ICON_REX_ACTIVITY_ERROR: &str = "\u{1000f6} ";
+const ICON_REX_ACTIVITY_DONE: &str = "\u{1000f7} ";
+
+/// Resolve the Rex 5:4 Session capsule (`ICON_REX_SESSION_REMOTE` vs `ICON_REX_SESSION_LOCAL`).
+pub fn session_rex_icon(is_remote: bool) -> &'static str {
+    if is_remote {
+        ICON_REX_SESSION_REMOTE
+    } else {
+        ICON_REX_SESSION_LOCAL
+    }
+}
+
+/// Resolve the Rex 5:4 Activity capsule for the highest-priority state (or quiet).
+pub fn activity_rex_icon(top_state: Option<&str>) -> &'static str {
+    match top_state {
+        Some("error") => ICON_REX_ACTIVITY_ERROR,
+        Some("blocked") => ICON_REX_ACTIVITY_BLOCKED,
+        Some("working") => ICON_REX_ACTIVITY_WORKING,
+        Some("done") => ICON_REX_ACTIVITY_DONE,
+        _ => ICON_REX_ACTIVITY_QUIET,
+    }
+}
 
 const ICON_VB: &str = "0,0,100,145";
 
@@ -671,8 +706,9 @@ const REX_CAPSULE_EXT_SPECS: &[RexCapsuleSpec] = &[
     },
 ];
 
-/// 2 additional unified Rex 5:4 (`30×24`) program capsules (`U+1000EF..=U+1000F0`):
-/// frosted silver-pearl generic terminal fallback (`ICON_PROG_TERM`) and `sleep` (`ICON_PROG_SLEEP`).
+/// 9 additional unified Rex 5:4 (`30×24`) capsules (`U+1000EF..=U+1000F7`):
+/// frosted silver-pearl generic terminal fallback (`ICON_PROG_TERM`), `sleep` (`ICON_PROG_SLEEP`),
+/// and the 7 Session/Activity system capsules (`ICON_REX_SESSION_*`, `ICON_REX_ACTIVITY_*`).
 const REX_CAPSULE_EXT2_SPECS: &[RexCapsuleSpec] = &[
     // 0x1000EF ICON_PROG_TERM — Frosted Silver-Pearl + Crisp Ink >_
     FALLBACK_TERM_CAPSULE,
@@ -683,6 +719,62 @@ const REX_CAPSULE_EXT2_SPECS: &[RexCapsuleSpec] = &[
         bot: "#313c9e",
         light: false,
         mark: "stroke=2.3/round/round,#ffffff:M8.2 9.4 H15.4 L8.2 17.4 H15.4|stroke=1.85/round/round,#c7d2fe:M17.3 6.2 H21.9 L17.3 10.9 H21.9",
+    },
+    // 0x1000F1 ICON_REX_SESSION_LOCAL — Teal-Cyan Satin + Crisp White Layered Workspace Panes
+    RexCapsuleSpec {
+        cp: 0x1000F1,
+        top: "#4fd4c7",
+        bot: "#1b8e8c",
+        light: false,
+        mark: "stroke=1.6/round/round,#ffffff85:M13.5 5.5 H20.5 A2.3 2.3 0 0 1 22.8 7.8 V12.6 A2.3 2.3 0 0 1 20.5 14.9 H13.5 A2.3 2.3 0 0 1 11.2 12.6 V7.8 A2.3 2.3 0 0 1 13.5 5.5 Z|fill=nonzero,#ffffff38:M9.5 8.8 H17.1 A2.3 2.3 0 0 1 19.4 11.1 V16.3 A2.3 2.3 0 0 1 17.1 18.6 H9.5 A2.3 2.3 0 0 1 7.2 16.3 V11.1 A2.3 2.3 0 0 1 9.5 8.8 Z|stroke=1.8/round/round,#ffffff:M9.5 8.8 H17.1 A2.3 2.3 0 0 1 19.4 11.1 V16.3 A2.3 2.3 0 0 1 17.1 18.6 H9.5 A2.3 2.3 0 0 1 7.2 16.3 V11.1 A2.3 2.3 0 0 1 9.5 8.8 Z|stroke=1.6/round/round,#ffffff:M7.8 12.1 H18.8",
+    },
+    // 0x1000F2 ICON_REX_SESSION_REMOTE — Mauve-Violet Satin + Crisp White Server-Node Glyph
+    RexCapsuleSpec {
+        cp: 0x1000F2,
+        top: "#c08bf8",
+        bot: "#7a45d6",
+        light: false,
+        mark: "fill=nonzero,#ffffff2e:M9.2 5.8 H20.8 A1.8 1.8 0 0 1 22.6 7.6 V9.2 A1.8 1.8 0 0 1 20.8 11.0 H9.2 A1.8 1.8 0 0 1 7.4 9.2 V7.6 A1.8 1.8 0 0 1 9.2 5.8 Z|stroke=1.7/round/round,#ffffff:M9.2 5.8 H20.8 A1.8 1.8 0 0 1 22.6 7.6 V9.2 A1.8 1.8 0 0 1 20.8 11.0 H9.2 A1.8 1.8 0 0 1 7.4 9.2 V7.6 A1.8 1.8 0 0 1 9.2 5.8 Z|stroke=1.7/round/round,#ffffff:M9.2 13.0 H20.8 A1.8 1.8 0 0 1 22.6 14.8 V16.4 A1.8 1.8 0 0 1 20.8 18.2 H9.2 A1.8 1.8 0 0 1 7.4 16.4 V14.8 A1.8 1.8 0 0 1 9.2 13.0 Z|fill=nonzero,#ffffff:M9.55 8.4 A1.05 1.05 0 1 0 11.65 8.4 A1.05 1.05 0 1 0 9.55 8.4 Z|fill=nonzero,#ffffff:M9.55 15.6 A1.05 1.05 0 1 0 11.65 15.6 A1.05 1.05 0 1 0 9.55 15.6 Z|stroke=1.5/round/round,#ffffff85:M14.2 8.4 H19.6 M14.2 15.6 H19.6",
+    },
+    // 0x1000F3 ICON_REX_ACTIVITY_QUIET — Graphite-Slate Satin + Calm Pulse Waveform
+    RexCapsuleSpec {
+        cp: 0x1000F3,
+        top: "#3f445c",
+        bot: "#25283a",
+        light: false,
+        mark: "stroke=1.9/round/round,#bac2de:M7.5 12 H10.7 L12.5 8 L15.3 16 L17.3 12 H22.5",
+    },
+    // 0x1000F4 ICON_REX_ACTIVITY_WORKING — Cobalt-Blue Satin + Crisp White Live Pulse Waveform
+    RexCapsuleSpec {
+        cp: 0x1000F4,
+        top: "#64a0fb",
+        bot: "#2b64d8",
+        light: false,
+        mark: "stroke=2.1/round/round,#ffffff:M6.8 12.2 H10.2 L12.3 7.4 L15.5 16.6 L17.7 12.2 H23.2",
+    },
+    // 0x1000F5 ICON_REX_ACTIVITY_BLOCKED — Amber-Gold Satin + High-Contrast Dark Warning Triangle
+    RexCapsuleSpec {
+        cp: 0x1000F5,
+        top: "#f6c768",
+        bot: "#d48a1c",
+        light: false,
+        mark: "stroke=1.95/round/round,#2b1e08:M15 6.2 L21.8 17.5 H8.2 Z|stroke=1.9/round/round,#2b1e08:M15 10.2 V13.3|fill=nonzero,#2b1e08:M14 15.3 A1 1 0 1 0 16 15.3 A1 1 0 1 0 14 15.3 Z",
+    },
+    // 0x1000F6 ICON_REX_ACTIVITY_ERROR — Ruby-Red Satin + Crisp White Alert Circle
+    RexCapsuleSpec {
+        cp: 0x1000F6,
+        top: "#f47195",
+        bot: "#c42c57",
+        light: false,
+        mark: "stroke=1.85/round/round,#ffffff:M8.7 12 A6.3 6.3 0 1 0 21.3 12 A6.3 6.3 0 1 0 8.7 12 Z|stroke=2.1/round/round,#ffffff:M15 8.7 V12.4|fill=nonzero,#ffffff:M13.85 15.1 A1.15 1.15 0 1 0 16.15 15.1 A1.15 1.15 0 1 0 13.85 15.1 Z",
+    },
+    // 0x1000F7 ICON_REX_ACTIVITY_DONE — Emerald-Green Satin + Crisp White Circled Check
+    RexCapsuleSpec {
+        cp: 0x1000F7,
+        top: "#5bd98d",
+        bot: "#22964e",
+        light: false,
+        mark: "stroke=1.5/round/round,#ffffff85:M8.7 12 A6.3 6.3 0 1 0 21.3 12 A6.3 6.3 0 1 0 8.7 12 Z|stroke=2.15/round/round,#ffffff:M11.6 12.3 L14 14.7 L18.7 9.7",
     },
 ];
 
@@ -1357,7 +1449,7 @@ mod tests {
         assert_eq!(VG_UI_ICON_SPECS.len(), 21);
         assert_eq!(REX_CAPSULE_SPECS.len(), 41);
         assert_eq!(REX_CAPSULE_EXT_SPECS.len(), 6);
-        assert_eq!(REX_CAPSULE_EXT2_SPECS.len(), 2);
+        assert_eq!(REX_CAPSULE_EXT2_SPECS.len(), 9);
         for (i, &(cp, payload)) in VG_UI_ICON_SPECS.iter().enumerate() {
             let expected = VG_ICON_FIRST_CP + i as u32;
             assert_eq!(cp, expected, "non-contiguous UI icon cp at index {i}");
@@ -1368,6 +1460,7 @@ mod tests {
                 "invalid payload char in U+{cp:X}"
             );
         }
+        let mut seen_slots = std::collections::HashSet::new();
         for (base, table, last) in [
             (VG_PROG_FIRST_CP, REX_CAPSULE_SPECS, VG_ICON_LAST_CP),
             (VG_PROG_EXT_FIRST_CP, REX_CAPSULE_EXT_SPECS, VG_PROG_EXT_LAST_CP),
@@ -1379,6 +1472,8 @@ mod tests {
                 assert!(is_vg_icon_cp(char::from_u32(spec.cp).unwrap()));
                 assert!(is_rex_capsule_cp(spec.cp));
                 assert_eq!(rex_capsule_spec(spec.cp).cp, spec.cp);
+                let slot = rex_capsule_slot_index(spec.cp);
+                assert!(slot < 64 && seen_slots.insert(slot), "duplicate or out-of-range badged slot {slot} for U+{:X}", spec.cp);
                 assert!(!spec.mark.is_empty());
                 assert!(
                     spec.mark
@@ -1390,6 +1485,14 @@ mod tests {
             }
             assert_eq!(table.last().unwrap().cp, last);
         }
+        assert_eq!(seen_slots.len(), 56);
+        assert_eq!(session_rex_icon(false), ICON_REX_SESSION_LOCAL);
+        assert_eq!(session_rex_icon(true), ICON_REX_SESSION_REMOTE);
+        assert_eq!(activity_rex_icon(None), ICON_REX_ACTIVITY_QUIET);
+        assert_eq!(activity_rex_icon(Some("working")), ICON_REX_ACTIVITY_WORKING);
+        assert_eq!(activity_rex_icon(Some("blocked")), ICON_REX_ACTIVITY_BLOCKED);
+        assert_eq!(activity_rex_icon(Some("error")), ICON_REX_ACTIVITY_ERROR);
+        assert_eq!(activity_rex_icon(Some("done")), ICON_REX_ACTIVITY_DONE);
         assert_eq!(rex_capsule_spec(0x100069).cp, FALLBACK_TERM_CAPSULE.cp);
         assert_eq!(rex_capsule_spec(0x1000EF).cp, FALLBACK_TERM_CAPSULE.cp);
     }

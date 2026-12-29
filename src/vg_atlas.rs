@@ -7,8 +7,8 @@
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
 // - U+1000EE (1 slot): Chrome Seamless 1px vertical hairline tab divider (`VG_TAB_DIV`).
-// - U+1000EF..=U+1000F0 (2 slots): Frost Terminal fallback (`ICON_PROG_TERM`) & `sleep` (`ICON_PROG_SLEEP`) Rex 5:4 capsules.
-// - U+1000F1..=U+1000FF (15 slots): reserved for future static UI glyphs.
+// - U+1000EF..=U+1000F7 (9 slots): Frost Terminal fallback (`ICON_PROG_TERM`), `sleep` (`ICON_PROG_SLEEP`), and 7 Session/Activity Rex 5:4 capsules.
+// - U+1000F8..=U+1000FF (8 slots): reserved for future static UI glyphs.
 // - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):

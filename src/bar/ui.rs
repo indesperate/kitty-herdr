@@ -1,12 +1,41 @@
 use super::{
     BarHit, BarHover, HitKind,
-    stack::IconStackCache,
+    stack::{IconStackCache, StackKey, icon_str_cp},
     tab::{TabPill, TabRenderCtx, resolve_tab_icon_stack_key, resolve_tab_solo_icon_key},
 };
-use crate::protocol::BarState;
+use crate::protocol::{BarState, HUB_VIEW_ACTIVITY};
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, text::Span};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
+
+fn resolve_session_capsule_key(state: &BarState) -> Option<StackKey> {
+    let is_remote = split_session_display(&state.session).0.is_some();
+    StackKey::from_cps(&[icon_str_cp(T::session_rex_icon(is_remote))], false)
+}
+
+fn activity_top_state(state: &BarState) -> (T::StatusCounts, Option<&'static str>) {
+    let counts = T::StatusCounts {
+        errors: state.errors,
+        blocked: state.blocked,
+        working: state.working,
+        done: state.done,
+    };
+    let top_state = counts.nonzero().next().map(|(st, _)| st);
+    (counts, top_state)
+}
+
+fn activity_has_unseen_dot(state: &BarState) -> bool {
+    let activity_open = state.hub_open && state.hub_view == HUB_VIEW_ACTIVITY;
+    !activity_open && (state.errors > 0 || state.blocked > 0 || state.done > 0)
+}
+
+fn resolve_activity_capsule_key(state: &BarState) -> Option<StackKey> {
+    let (_, top_state) = activity_top_state(state);
+    StackKey::from_cps(
+        &[icon_str_cp(T::activity_rex_icon(top_state))],
+        activity_has_unseen_dot(state),
+    )
+}
 
 pub(super) fn prepare_bar_icon_stacks(state: &BarState, icon_stacks: &mut IconStackCache) {
     icon_stacks.begin_frame();
@@ -18,6 +47,12 @@ pub(super) fn prepare_bar_icon_stacks(state: &BarState, icon_stacks: &mut IconSt
             icon_stacks.resolve(key);
         }
     }
+    if let Some(key) = resolve_session_capsule_key(state) {
+        icon_stacks.resolve(key);
+    }
+    if let Some(key) = resolve_activity_capsule_key(state) {
+        icon_stacks.resolve(key);
+    }
 }
 
 pub(super) fn is_animated(state: &BarState) -> bool {
@@ -27,109 +62,174 @@ pub(super) fn is_animated(state: &BarState) -> bool {
         || state.tabs.iter().any(|t| T::is_pulsing_state(&t.status))
 }
 
-fn build_session_pill(state: &BarState, max_w: usize, hovered: bool) -> Vec<Span<'static>> {
+fn render_solo_rex_capsule(
+    icon: &'static str,
+    unseen: bool,
+    with_gap: bool,
+    bg: Option<Color>,
+    icon_stacks: &IconStackCache,
+) -> Span<'static> {
+    if let Some(glyphs) =
+        StackKey::from_cps(&[icon_str_cp(icon)], unseen).and_then(|key| icon_stacks.get(key))
+    {
+        return T::span_styled(glyphs.to_string_with_gap(with_gap), Some(T::OV0), bg, false);
+    }
+    let text = if with_gap {
+        format!("{icon}{}", T::icon_gap(icon))
+    } else {
+        icon.to_owned()
+    };
+    T::span_styled(text, Some(T::TEXT), bg, false)
+}
+
+fn build_session_pill(
+    state: &BarState,
+    max_w: usize,
+    hovered: bool,
+    icon_stacks: &IconStackCache,
+) -> Vec<Span<'static>> {
     let (machine, short) = split_session_display(&state.session);
+    let is_remote = machine.is_some();
     let host = machine.filter(|_| max_w >= 11);
-    let (icon, default_fg, cap, body) = if host.is_some() {
-        let (remote_icon, remote_col) = T::host_visual(false, false);
-        (
-            remote_icon,
-            remote_col,
-            T::blend(remote_col, 0.30),
-            T::blend(remote_col, 0.14),
-        )
+    let session_open = state.hub_open && state.hub_view != HUB_VIEW_ACTIVITY;
+    // Chrome Seamless: transparent on Mantle `BAR_BG` at rest, lifting into a single-tone
+    // attached tab on hover or when Sessions Hub / Session Switcher is open (CYAN top rail).
+    let bg = if session_open {
+        Some(if hovered {
+            T::bar_active_hover_bg()
+        } else {
+            T::TERM_BG
+        })
+    } else if hovered {
+        Some(T::bar_hover_bg())
     } else {
-        (T::ICON_HUB, T::SUB1, T::SURFACE0, T::TILE_BG)
+        None
     };
-    let (fg, cap, body) = if hovered {
-        (T::CYAN, T::blend(T::CYAN, 0.34), T::blend(T::CYAN, 0.16))
-    } else if state.hub_open {
-        (T::CYAN, T::blend(T::CYAN, 0.26), T::blend(T::CYAN, 0.12))
+    let left_cap = match bg {
+        Some(c) if session_open => T::pill_left_rail(c),
+        Some(c) => T::pill_left(c),
+        None => Span::raw(" "),
+    };
+    let right_cap = match bg {
+        Some(c) => T::pill_right(c),
+        None => Span::raw(" "),
+    };
+    let label_fg = if session_open || hovered {
+        T::TEXT
     } else {
-        (default_fg, cap, body)
+        T::SUB1
     };
+
     let mut spans = vec![
-        T::pill_left(cap),
-        T::span_styled(
-            format!("{icon}{}", T::icon_gap(icon)),
-            Some(fg),
-            Some(cap),
-            true,
-        ),
+        left_cap,
+        render_solo_rex_capsule(T::session_rex_icon(is_remote), false, true, bg, icon_stacks),
     ];
     if let Some(host) = host {
-        let budget = max_w.saturating_sub(T::spans_width(&spans) + 5);
+        let host_budget = max_w.saturating_sub(T::spans_width(&spans) + 5);
         spans.push(T::span_styled(
-            format!("{} ", T::truncate(host, budget)),
-            Some(fg),
-            Some(cap),
+            T::truncate(host, host_budget),
+            Some(T::MAUVE),
+            bg,
             true,
         ));
+        spans.push(T::span_styled("·", Some(T::OV0), bg, false));
     }
     let label = if state.session.is_empty() {
         "hub"
     } else {
         short
     };
-    let budget = max_w.saturating_sub(T::spans_width(&spans) + 2);
+    let budget = max_w.saturating_sub(T::spans_width(&spans) + 1);
     spans.push(T::span_styled(
-        format!(" {}", T::truncate(label, budget)),
-        Some(T::TEXT),
-        Some(body),
+        T::truncate(label, budget),
+        Some(label_fg),
+        bg,
         true,
     ));
-    spans.push(T::pill_right(body));
+    spans.push(right_cap);
     spans
 }
 
-fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<'static>> {
-    let counts = T::StatusCounts {
-        errors: state.errors,
-        blocked: state.blocked,
-        working: state.working,
-        done: state.done,
-    };
-    let Some((top_state, _)) = counts.nonzero().next() else {
-        let bg = if hovered {
-            T::blend(T::CYAN, 0.22)
+fn build_alerts_pill(
+    state: &BarState,
+    max_w: usize,
+    hovered: bool,
+    frame: usize,
+    icon_stacks: &IconStackCache,
+) -> Vec<Span<'static>> {
+    let (counts, top_state) = activity_top_state(state);
+    let activity_open = state.hub_open && state.hub_view == HUB_VIEW_ACTIVITY;
+    let urgent = top_state.is_some_and(|st| T::status_accent(st).is_some());
+    let unseen = activity_has_unseen_dot(state);
+    // Chrome Seamless: transparent on Mantle `BAR_BG` when quiet/working/done, lifting into
+    // a single-tone breathing alert surface on urgent error/blocked or on hover/open (CYAN rail).
+    let bg = if activity_open {
+        Some(if hovered {
+            T::bar_active_hover_bg()
         } else {
-            T::TILE_BG
-        };
-        return vec![
-            T::pill_left(bg),
-            T::span_styled(
-                T::ICON_INBOX,
-                Some(if hovered { T::CYAN } else { T::OV0 }),
-                Some(bg),
-                hovered,
-            ),
-            T::pill_right(bg),
-        ];
-    };
-    let accent = T::state_color(top_state);
-    let (cap_bg, body_bg) = if hovered {
-        (T::blend(T::CYAN, 0.32), T::blend(T::CYAN, 0.16))
-    } else if let Some(w) = T::pulse_state(top_state, frame) {
-        (
-            T::blend(accent, 0.24 + 0.14 * w),
-            T::blend(accent, 0.10 + 0.10 * w),
-        )
+            T::TERM_BG
+        })
+    } else if hovered {
+        Some(T::bar_hover_bg())
     } else {
-        (T::blend(accent, 0.28), T::blend(accent, 0.14))
+        top_state
+            .filter(|_| urgent)
+            .map(|st| T::bar_surface_bg(st, frame, false, false, false))
     };
+    let left_cap = match bg {
+        Some(c) if activity_open => T::pill_left_rail(c),
+        Some(c) => T::pill_left(c),
+        None => Span::raw(" "),
+    };
+    let right_cap = match bg {
+        Some(c) => T::pill_right(c),
+        None => Span::raw(" "),
+    };
+    let icon = T::activity_rex_icon(top_state);
+
+    if top_state.is_none() {
+        // Quiet state: show `[Rex quiet capsule] quiet` (10c), degrading cleanly to `[capsule]` (4c) when tight.
+        let full = vec![
+            left_cap.clone(),
+            render_solo_rex_capsule(icon, false, true, bg, icon_stacks),
+            T::span_styled(
+                "quiet",
+                Some(if hovered || activity_open {
+                    T::GREEN
+                } else {
+                    T::OV0
+                }),
+                bg,
+                hovered || activity_open,
+            ),
+            right_cap.clone(),
+        ];
+        if T::spans_width(&full) <= max_w {
+            return full;
+        }
+        let compact = vec![
+            left_cap,
+            render_solo_rex_capsule(icon, false, false, bg, icon_stacks),
+            right_cap,
+        ];
+        return if T::spans_width(&compact) <= max_w {
+            compact
+        } else {
+            Vec::new()
+        };
+    }
+
     let mut segs = vec![
-        T::pill_left(cap_bg),
-        T::span_styled(
-            format!("{}{}", T::ICON_INBOX, T::icon_gap(T::ICON_INBOX)),
-            Some(if hovered { T::CYAN } else { accent }),
-            Some(cap_bg),
-            true,
-        ),
-        T::span_styled(" ", None, Some(body_bg), false),
+        left_cap,
+        render_solo_rex_capsule(icon, unseen, true, bg, icon_stacks),
     ];
-    segs.extend(counts.spans(frame, Some(body_bg)));
-    segs.push(T::pill_right(body_bg));
-    segs
+    segs.extend(counts.spans(frame, bg));
+    segs.push(right_cap);
+    if T::spans_width(&segs) <= max_w {
+        segs
+    } else {
+        Vec::new()
+    }
 }
 
 /// Chrome-style fixed standard tab width (24 cols ≈ Chrome's 240px desktop tab at ~10px/cell).
@@ -257,7 +357,13 @@ fn center_strip(
         }
         let hovered = hover.kind == Some(HitKind::NewTab);
         let plus_spans = if hovered {
-            T::badge_pill_spans("+", T::GREEN, T::blend(T::GREEN, 0.22), None, true)
+            T::badge_pill_spans(
+                "+",
+                T::GREEN,
+                T::mix_rgb(T::BAR_BG, T::GREEN, 0.16),
+                None,
+                true,
+            )
         } else {
             // Chrome Seamless: transparent `+` at idle (open air on Row 0), lifting on hover.
             vec![T::span_full(" + ", Some(T::OV1), None, false, None)]
@@ -288,6 +394,7 @@ fn layout_bar(
         state,
         (cols / 3).clamp(10, 34),
         hover.kind == Some(HitKind::Session),
+        icon_stacks,
     );
     let session_w = T::spans_width(&session);
     line.pad_to(1);
@@ -298,12 +405,14 @@ fn layout_bar(
 
     // Right-side controls yield to the session and a minimum tab strip.
     let right_budget = cols.saturating_sub(line.col + 1 + 10);
-    let mut alerts = build_alerts_pill(state, hover.kind == Some(HitKind::Alerts), frame);
-    let mut alerts_w = T::spans_width(&alerts);
-    if alerts_w > right_budget {
-        alerts.clear();
-        alerts_w = 0;
-    }
+    let alerts = build_alerts_pill(
+        state,
+        right_budget,
+        hover.kind == Some(HitKind::Alerts),
+        frame,
+        icon_stacks,
+    );
+    let alerts_w = T::spans_width(&alerts);
     let right_start = cols - 1 - alerts_w;
     let end = right_start - if alerts_w > 0 { 2 } else { 0 };
     let center = center_strip(state, end - line.col, hover, dragging, frame, icon_stacks);
@@ -373,6 +482,7 @@ mod tests {
             working: 1,
             done: 2,
             hub_open: false,
+            hub_view: String::new(),
         }
     }
 
@@ -485,6 +595,7 @@ mod tests {
             working: 2,
             done: 0,
             hub_open: false,
+            hub_view: String::new(),
         };
         assert!(is_animated(&state));
         let area = Rect::new(0, 0, 140, 1);
@@ -1184,7 +1295,7 @@ mod tests {
             "tab 1 must keep right-side split-layout map: {t1:?}"
         );
 
-        // Active tab stack sits on active cyan glass tint (with true alpha=0 clip=N,evenodd cutouts).
+        // Active tab stack fuses seamlessly into Mocha Base (`TERM_BG`) with true alpha=0 cutouts.
         let h1 = hits
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
@@ -1194,7 +1305,7 @@ mod tests {
                 buf[(x, 1)].symbol() == char::from_u32(VG_STACK_3P_BASE).unwrap().to_string()
             })
             .unwrap();
-        assert_eq!(buf[(stack_x, 1)].bg, T::blend(T::CYAN, 0.14));
+        assert_eq!(buf[(stack_x, 1)].bg, T::TERM_BG);
 
         // Duplicate fish panes still get their own 4-cell stack + 2h split map.
         let t2 = tab_text(&buf, &hits, 2);
@@ -1348,5 +1459,113 @@ mod tests {
         assert_ne!(g3, g3_clear);
         assert!(tab_text(&buf_clear, &hits_clear, 2).contains(&g2_clear));
         assert!(tab_text(&buf_clear, &hits_clear, 3).contains(&g3_clear));
+    }
+
+    #[test]
+    fn chrome_seamless_session_and_activity_use_rex_capsules_and_unified_chrome() {
+        let mut state = BarState {
+            session: "vps:dev".into(),
+            tabs: vec![BarTab {
+                tab_id: 1,
+                app: "claude".into(),
+                title: "Fix push".into(),
+                active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut stacks = IconStackCache::new(0.50);
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let area = Rect::new(0, 0, 120, 2);
+
+        // 1. Idle remote session & quiet activity sit transparently on BAR_BG (open air on Row 0)
+        //    and render their Rex 5:4 capsules + `vps·dev` / `quiet`.
+        let mut buf = Buffer::empty(area);
+        let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
+        let sh = hits.iter().find(|h| h.kind == HitKind::Session).unwrap();
+        let ah = hits.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+        assert_eq!(buf[(sh.x0, 0)].symbol(), " ");
+        assert_eq!(buf[(ah.x0, 0)].symbol(), " ");
+        let s_txt: String = (sh.x0..sh.x1).map(|x| buf[(x, 1)].symbol()).collect();
+        let a_txt: String = (ah.x0..ah.x1).map(|x| buf[(x, 1)].symbol()).collect();
+        let sess_g = stacks
+            .get(resolve_session_capsule_key(&state).unwrap())
+            .unwrap()
+            .to_padded_string();
+        let quiet_g = stacks
+            .get(resolve_activity_capsule_key(&state).unwrap())
+            .unwrap()
+            .to_padded_string();
+        assert!(s_txt.contains(&sess_g) && s_txt.contains("vps·dev"), "{s_txt:?}");
+        assert!(a_txt.contains(&quiet_g) && a_txt.contains("quiet"), "{a_txt:?}");
+        assert!(!s_txt.contains(T::ICON_HUB.trim()) && !a_txt.contains(T::ICON_INBOX.trim()));
+
+        // 2. Hovering Session lifts into a single-tone Chrome Seamless tab with invariant width (no 2-tone split).
+        let mut buf_shov = Buffer::empty(area);
+        let hits_shov = render_bar(
+            &mut buf_shov,
+            area,
+            &state,
+            BarHover {
+                kind: Some(HitKind::Session),
+                tab_id: 0,
+            },
+            None,
+            0,
+            &stacks,
+        );
+        assert_eq!(hits_shov, hits);
+        assert_eq!(
+            buf_shov[(sh.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL.to_string()
+        );
+        for x in sh.x0..sh.x1 {
+            assert_eq!(buf_shov[(x, 1)].bg, T::bar_hover_bg());
+        }
+
+        // 3. Opening Sessions/Search highlights Left Session with CYAN top rail + TERM_BG;
+        //    opening Activity highlights Right Activity with CYAN top rail + TERM_BG (and leaves Session flat).
+        state.hub_open = true;
+        state.hub_view = "search".into();
+        let mut buf_sopen = Buffer::empty(area);
+        let _ = render_bar(&mut buf_sopen, area, &state, BarHover::default(), None, 0, &stacks);
+        assert_eq!(
+            buf_sopen[(sh.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL_CYAN.to_string()
+        );
+        assert_eq!(buf_sopen[(sh.x0 + 1, 1)].bg, T::TERM_BG);
+        assert_eq!(buf_sopen[(ah.x0, 0)].symbol(), " ");
+
+        state.hub_view = HUB_VIEW_ACTIVITY.into();
+        state.blocked = 1;
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let mut buf_aopen = Buffer::empty(area);
+        let hits_aopen =
+            render_bar(&mut buf_aopen, area, &state, BarHover::default(), None, 0, &stacks);
+        let ah_open = hits_aopen.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+        assert_eq!(buf_aopen[(sh.x0, 0)].symbol(), " ");
+        assert_eq!(
+            buf_aopen[(ah_open.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL_CYAN.to_string()
+        );
+        for x in ah_open.x0..ah_open.x1 {
+            assert_eq!(buf_aopen[(x, 1)].bg, T::TERM_BG);
+        }
+
+        // 4. Urgent blocked alert when closed lifts Right Activity with a single uniform breathing surface.
+        state.hub_open = false;
+        state.hub_view.clear();
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let mut buf_urg = Buffer::empty(area);
+        let hits_urg = render_bar(&mut buf_urg, area, &state, BarHover::default(), None, 6, &stacks);
+        let ah_urg = hits_urg.iter().find(|h| h.kind == HitKind::Alerts).unwrap();
+        assert_eq!(
+            buf_urg[(ah_urg.x0, 0)].symbol(),
+            crate::vg_atlas::VG_TAB_TL.to_string()
+        );
+        let expected_bg = T::bar_surface_bg("blocked", 6, false, false, false);
+        for x in ah_urg.x0..ah_urg.x1 {
+            assert_eq!(buf_urg[(x, 1)].bg, expected_bg);
+        }
     }
 }

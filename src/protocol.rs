@@ -429,6 +429,7 @@ pub struct BarState {
     pub working: usize,
     pub done: usize,
     pub hub_open: bool,
+    pub hub_view: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

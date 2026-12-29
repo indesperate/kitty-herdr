@@ -150,19 +150,14 @@ impl TabPill {
         };
         let focused_rail = tab.active || dragging;
         let done_accent = !focused_rail && tab.status == "done";
-        let has_status_tint = T::status_accent(&tab.status).is_some();
-        // Chrome Seamless: idle inactive tabs sit transparently on the bar surface separated by
-        // crisp vertical hairline dividers; active, dragged, hovered, done, and alert tabs lift
-        // into elevated attached rounded tabs.
+        let has_status_tint = T::is_pulsing_state(&tab.status);
+        // Chrome Seamless: idle inactive tabs sit transparently on Mantle `BAR_BG` (#181825)
+        // separated by crisp 1px vertical hairline dividers; active non-alert tabs fuse directly
+        // into Mocha Base `TERM_BG` (#1e1e2e), while hovered, done, working, and alert tabs lift
+        // cleanly above `BAR_BG`.
         let elevated = focused_rail || tab_hovered || done_accent || has_status_tint;
         let body_bg = elevated.then(|| {
-            if dragging || (tab.active && tab_hovered && !has_status_tint) {
-                T::blend(T::CYAN, 0.22)
-            } else if tab.active && !has_status_tint {
-                T::blend(T::CYAN, 0.14)
-            } else {
-                T::surface_bg(&tab.status, frame, tab.active, true, tab_hovered)
-            }
+            T::bar_surface_bg(&tab.status, frame, tab.active, dragging, tab_hovered)
         });
         let digit_fg = if focused_rail {
             T::CYAN

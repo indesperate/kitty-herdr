@@ -278,17 +278,19 @@ pub(super) fn render_activity_pane(
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;
 
-    // Top glass border: `ICON_INBOX activity` left; compact status counts or `✓ quiet` right.
+    // Top glass border: adaptive Rex Activity capsule + `activity` left; compact status counts or `✓ quiet` right.
+    let counts = counts_from_items(&activity.items);
+    let top_state = counts.nonzero().next().map(|(st, _)| st);
+    let act_icon = T::activity_rex_icon(top_state);
     let left_hdr = vec![
-        T::span_styled(T::ICON_INBOX, Some(T::CYAN), None, true),
+        T::span_styled(act_icon, Some(T::CYAN), None, false),
         T::span_styled(
-            format!("{}activity", T::icon_gap(T::ICON_INBOX)),
+            format!("{}activity", T::icon_gap(act_icon)),
             Some(T::CYAN),
             None,
             true,
         ),
     ];
-    let counts = counts_from_items(&activity.items);
     let mut right_hdr = counts.spans(ctrl.anim_frame, None);
     if right_hdr.is_empty() {
         right_hdr.push(T::span_styled(

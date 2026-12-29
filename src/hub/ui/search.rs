@@ -551,11 +551,16 @@ pub(super) fn render_search_pane(
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;
 
-    // Top glass border: `ICON_SESSIONS sessions` on left, clickable `👻 K` + scroll arrows on right.
+    // Top glass border: Rex Session capsule + `sessions` on left, clickable `👻 K` + scroll arrows on right.
+    let sess_icon = T::session_rex_icon(
+        split_session_display(&ctrl.snapshot.current_session)
+            .0
+            .is_some(),
+    );
     let left_hdr = vec![
-        T::span_styled(T::ICON_SESSIONS, Some(T::CYAN), None, true),
+        T::span_styled(sess_icon, Some(T::CYAN), None, false),
         T::span_styled(
-            format!("{}sessions", T::icon_gap(T::ICON_SESSIONS)),
+            format!("{}sessions", T::icon_gap(sess_icon)),
             Some(T::CYAN),
             None,
             true,

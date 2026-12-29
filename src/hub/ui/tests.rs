@@ -1379,10 +1379,10 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
     let top_row = buf_text(&buf, Rect::new(0, 0, area.width, 1));
     assert!(
         top_row.contains("sessions")
-            && top_row.contains(T::ICON_SESSIONS.trim())
+            && top_row.contains(T::ICON_REX_SESSION_LOCAL.trim())
             && !top_row.contains(T::ICON_SEARCH.trim())
             && !top_row.contains("1/2"),
-        "sessions top border should use ICON_SESSIONS and omit idx/total counter:\n{top_row}"
+        "sessions top border should use ICON_REX_SESSION_LOCAL and omit idx/total counter:\n{top_row}"
     );
     let input_row = buf_text(&buf, Rect::new(1, 2, area.width - 2, 1));
     assert!(

@@ -314,6 +314,11 @@ class BarBridge:
         errors, blocked, working, done = self._global_counts
         hub_win = self._hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
+        hub_view = ""
+        if hub_open:
+            raw_view = self._hub.view_for_os_window(int(tm.os_window_id))
+            if isinstance(raw_view, str):
+                hub_view = raw_view
         return {
             "session": key.display if key is not None else "",
             "tabs": tabs,
@@ -322,6 +327,7 @@ class BarBridge:
             "working": working,
             "done": done,
             "hub_open": hub_open,
+            "hub_view": hub_view,
         }
 
     def push_for_tm(self, tm: Any) -> None:

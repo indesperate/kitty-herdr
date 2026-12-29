@@ -373,7 +373,7 @@ impl BarController {
 
 pub(crate) fn run() -> io::Result<()> {
     let mut host = TuiHost::enter(false)?;
-    host.set_default_bg(crate::theme::BASE)?;
+    host.set_default_bg(crate::theme::BAR_BG)?;
     let mut ctrl = BarController::new();
     let mut frame: usize = 0;
     let mut next_anim: Option<Instant> = None;

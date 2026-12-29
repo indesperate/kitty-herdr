@@ -442,7 +442,7 @@ class HubWindowManager:
                 "--type=os-window-dock",
                 f"--dock-spec={_BAR_DOCK_SPEC}",
                 "--keep-focus",
-                "--color=background=#11111b",
+                "--color=background=#181825",
                 "--spacing=padding-h=0",
                 "--spacing=padding-v=0",
                 "--spacing=margin=0",

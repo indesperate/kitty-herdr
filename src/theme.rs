@@ -23,6 +23,8 @@ pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
+pub const TERM_BG: Color = Color::Rgb(0x1e, 0x1e, 0x2e);
+pub const BAR_BG: Color = TILE_BG;
 pub const BORDER: Color = SURFACE2;
 pub const DIVIDER: Color = SURFACE1;
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
@@ -34,11 +36,13 @@ pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
 pub const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 pub use crate::icons::{
-    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_HUB, ICON_INBOX,
-    ICON_PLUS, ICON_PROG_TERM, ICON_REMOTE, ICON_SESSIONS, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB,
-    ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM, first_command_token, is_shell_program,
-    is_title_dir_path, is_wrapper_cmd_for, program_icon, program_icon_match_title,
+    ICON_BELL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_ERR, ICON_FOLDER, ICON_PLUS, ICON_PROG_TERM,
+    ICON_REMOTE, ICON_SPLIT_D, ICON_SPLIT_R, ICON_TAB, ICON_TERM, ICON_TRASH, ICON_WARN, ICON_ZOOM,
+    activity_rex_icon, first_command_token, is_shell_program, is_title_dir_path, is_wrapper_cmd_for,
+    program_icon, program_icon_match_title, session_rex_icon,
 };
+#[cfg(test)]
+pub use crate::icons::{ICON_HUB, ICON_INBOX, ICON_REX_SESSION_LOCAL, ICON_SESSIONS};
 use crate::icons::{ICON_CMD, ICON_LOCAL, ICON_OFFLINE};
 
 pub use crate::vg_atlas::{
@@ -1032,6 +1036,62 @@ pub fn surface_bg(
         return mix_rgb(TILE_BG, blend(BLUE, 0.14), w * 0.45);
     }
     TILE_BG
+}
+
+/// Subtle Mocha lift for hovered Chrome Seamless Top Bar controls & tabs above Mantle `BAR_BG`.
+pub fn bar_hover_bg() -> Color {
+    mix_rgb(BAR_BG, SURFACE0, 0.36)
+}
+
+/// Subtle cyan-tinted lift for hovered or dragged active Top Bar tabs over Base `TERM_BG`.
+pub fn bar_active_hover_bg() -> Color {
+    mix_rgb(TERM_BG, CYAN, 0.08)
+}
+
+/// Calm green-lifted surface for inactive `done` Top Bar tabs above Mantle `BAR_BG`.
+pub fn bar_done_bg() -> Color {
+    mix_rgb(BAR_BG, GREEN, 0.05)
+}
+
+/// Unified Chrome Seamless Top Bar elevated surface over Mantle `BAR_BG` (`#181825`):
+/// active non-alert tabs fuse directly into Mocha Base `TERM_BG` (`#1e1e2e`), while hover,
+/// `done`, `working`, and urgent alert states lift cleanly above `BAR_BG`.
+pub fn bar_surface_bg(
+    state: &str,
+    frame: usize,
+    active: bool,
+    dragging: bool,
+    hovered: bool,
+) -> Color {
+    if let Some(col) = status_accent(state) {
+        let w = pulse_state(state, frame).unwrap_or(0.0);
+        let alpha = if active || dragging {
+            0.18 + 0.09 * w
+        } else if hovered {
+            0.14 + 0.08 * w
+        } else {
+            0.07 + 0.08 * w
+        };
+        return mix_rgb(BAR_BG, col, alpha);
+    }
+    if active || dragging {
+        return if dragging || hovered {
+            bar_active_hover_bg()
+        } else {
+            TERM_BG
+        };
+    }
+    if hovered {
+        return bar_hover_bg();
+    }
+    if state == "working" {
+        let w = pulse_state("working", frame).unwrap_or(0.0);
+        return mix_rgb(BAR_BG, BLUE, 0.04 + 0.07 * w);
+    }
+    if state == "done" {
+        return bar_done_bg();
+    }
+    BAR_BG
 }
 
 /// Exclusive flush col-0 cursor rail color and bold flag for Hub cards & tiles (Sessions, Activity, Panes).

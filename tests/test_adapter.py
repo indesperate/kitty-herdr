@@ -819,7 +819,7 @@ class PreviewTests(unittest.TestCase):
 
             bar_win = hub.ensure_bar_in_tm(tm)
             self.assertIsNotNone(bar_win)
-            self.assertIn("--color=background=#11111b", launched_args[4])
+            self.assertIn("--color=background=#181825", launched_args[4])
 
             for ui_win in (toast_win, hub_win, transfer_win, rf_win):
                 self.assertTrue(getattr(ui_win, "is_kitty_popup", False))
@@ -1109,6 +1109,13 @@ class BarSplitAndToastTests(unittest.TestCase):
             [t.get("cwd", "") for t in payload["tabs"]],
             ["", "/srv/remote/repo", "/home/u/local"],
         )
+        self.assertEqual(payload["hub_view"], "")
+        hub.find_float_in_tm.return_value = SimpleNamespace(id=99)
+        hub.is_float_visible.return_value = True
+        hub.view_for_os_window.return_value = "activity"
+        open_payload = bridge.build_payload_for_tm(tm)
+        self.assertTrue(open_payload["hub_open"])
+        self.assertEqual(open_payload["hub_view"], "activity")
 
     def test_bar_payload_prefers_local_cached_cwd_and_remote_hc_cwd(self) -> None:
         from herdr.bar.bridge import BarBridge
