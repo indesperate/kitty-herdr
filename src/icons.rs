@@ -306,7 +306,7 @@ const REX_CAPSULE_SPECS: &[RexCapsuleSpec] = &[
         top: "#7c6ef7",
         bot: "#4f3fd1",
         light: false,
-        mark: "stroke=2.3/round/round,#ffffff:M13.2 7.2 V14.7 C13.2 16.5 12 17.7 10.1 17.7 C9 17.7 8.1 17.2 7.8 16.4|fill=nonzero,#ffffff:M11.95 4.9 A1.25 1.25 0 1 0 14.45 4.9 A1.25 1.25 0 1 0 11.95 4.9 Z|stroke=2.3/round/round,#e0e7ff:M21 7.2 V14.7 C21 16.5 19.8 17.7 17.9 17.7 C16.8 17.7 15.9 17.2 15.6 16.4|fill=nonzero,#e0e7ff:M19.75 4.9 A1.25 1.25 0 1 0 22.25 4.9 A1.25 1.25 0 1 0 19.75 4.9 Z",
+        mark: "stroke=2.3/round/round,#ffffff:M13.75 7.95 V15.45 C13.75 17.25 12.55 18.45 10.65 18.45 C9.55 18.45 8.65 17.95 8.35 17.15|fill=nonzero,#ffffff:M12.5 5.65 A1.25 1.25 0 1 0 15 5.65 A1.25 1.25 0 1 0 12.5 5.65 Z|stroke=2.3/round/round,#e0e7ff:M21.55 7.95 V15.45 C21.55 17.25 20.35 18.45 18.45 18.45 C17.35 18.45 16.45 17.95 16.15 17.15|fill=nonzero,#e0e7ff:M20.3 5.65 A1.25 1.25 0 1 0 22.8 5.65 A1.25 1.25 0 1 0 20.3 5.65 Z",
     },
     // 0x100080 ICON_PROG_YAZI — Golden Amber + Crisp White Minimal Duck
     RexCapsuleSpec {
@@ -450,7 +450,7 @@ const REX_CAPSULE_SPECS: &[RexCapsuleSpec] = &[
         top: "#2663eb",
         bot: "#183e9e",
         light: false,
-        mark: "fill=nonzero,#ffffff,m 0.14 0 0 0.14 5.8 4.4:M110.4 55.1c.8-5.9-3.6-10.5-6.4-12.7-3.1 3.6-3.6 13.2 1.3 17.2-2.8 2.4-8.5 4.7-14.5 4.7H18.6c-.6 6.2.5 11.9 3 16.8l.8 1.5c.5.9 1.1 1.7 1.7 2.6 3 .2 5.7.3 8.2.2 4.9-.1 8.9-.7 12-1.7 6 6.8 15.4 10.8 27.2 10.8 25 0 46.2-11.1 55.5-35.9 6.7.7 13.1-1 16-6.7-4.5-2.7-10.5-1.8-13.9-.1z|fill=nonzero,#bfdbfe,m 0.14 0 0 0.14 5.8 4.4:M28.4 52.7h9.8v9.8h-9.8zm11.2 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zM39.6 41.5h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm0-11.3h9.8v9.8h-9.8z",
+        mark: "fill=nonzero,#ffffff,m 0.14 0 0 0.14 3.7 3.27:M110.4 55.1c.8-5.9-3.6-10.5-6.4-12.7-3.1 3.6-3.6 13.2 1.3 17.2-2.8 2.4-8.5 4.7-14.5 4.7H18.6c-.6 6.2.5 11.9 3 16.8l.8 1.5c.5.9 1.1 1.7 1.7 2.6 3 .2 5.7.3 8.2.2 4.9-.1 8.9-.7 12-1.7 6 6.8 15.4 10.8 27.2 10.8 25 0 46.2-11.1 55.5-35.9 6.7.7 13.1-1 16-6.7-4.5-2.7-10.5-1.8-13.9-.1z|fill=nonzero,#bfdbfe,m 0.14 0 0 0.14 3.7 3.27:M28.4 52.7h9.8v9.8h-9.8zm11.2 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zM39.6 41.5h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm11.3 0h9.8v9.8h-9.8zm0-11.3h9.8v9.8h-9.8z",
     },
     // 0x100092 ICON_PROG_PYTHON — Cobalt Blue + Crisp White & Gold Snakes
     RexCapsuleSpec {
@@ -506,7 +506,7 @@ const REX_CAPSULE_SPECS: &[RexCapsuleSpec] = &[
         top: "#2c8ebb",
         bot: "#16658c",
         light: false,
-        mark: "stroke=1.8/round/round,#ffffff:M8.8 11.6 A5.6 5.6 0 1 0 20 11.6 A5.6 5.6 0 1 0 8.8 11.6 Z|stroke=1.6/round/round,#bae6fd:M10.4 8 C13.2 9.4 16.4 9.4 19 8.4 M9.4 12 C12.4 10.8 15.8 12.2 19.6 12.6 M11 15.8 C13.8 14.2 16.4 14.4 18.6 15.4|stroke=1.8/round/round,#ffffff:M18.6 15.2 C20.4 16.8 21.8 16.4 23 15.4",
+        mark: "stroke=1.8/round/round,#ffffff:M7.9 12 A5.6 5.6 0 1 0 19.1 12 A5.6 5.6 0 1 0 7.9 12 Z|stroke=1.6/round/round,#bae6fd:M9.5 8.4 C12.3 9.8 15.5 9.8 18.1 8.8 M8.5 12.4 C11.5 11.2 14.9 12.6 18.7 13 M10.1 16.2 C12.9 14.6 15.5 14.8 17.7 15.8|stroke=1.8/round/round,#ffffff:M17.7 15.6 C19.5 17.2 20.9 16.8 22.1 15.8",
     },
     // 0x100099 ICON_PROG_CMAKE — Deep Slate Blue + Crisp 3-Color CMake Triangle
     RexCapsuleSpec {
@@ -582,7 +582,7 @@ const REX_CAPSULE_EXT_SPECS: &[RexCapsuleSpec] = &[
         top: "#293852",
         bot: "#151e30",
         light: false,
-        mark: "fill=nonzero,#bae6fd:M14.3 12.7 L20.1 12.7 A5.8 5.8 0 1 1 14.3 6.9 Z|fill=nonzero,#fbbf24:M15.7 11.3 L15.7 5.6 A5.7 5.7 0 0 1 21.4 11.3 Z|fill=nonzero,#1b263b:M12.2 12.7 A2.1 2.1 0 1 0 16.4 12.7 A2.1 2.1 0 1 0 12.2 12.7 Z",
+        mark: "fill=nonzero,#bae6fd:M14.2 12.8 L20.9 12.8 A6.7 6.7 0 1 1 14.2 6.1 Z|fill=nonzero,#fbbf24:M15.8 11.2 L15.8 4.6 A6.6 6.6 0 0 1 22.4 11.2 Z|fill=nonzero,#1b263b:M11.75 12.8 A2.45 2.45 0 1 0 16.65 12.8 A2.45 2.45 0 1 0 11.75 12.8 Z",
     },
 ];
 
