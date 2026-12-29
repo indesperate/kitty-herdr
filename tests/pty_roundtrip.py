@@ -181,8 +181,11 @@ def test_bar(bin_path: str) -> None:
         assert "\U001000a1".encode("utf-8") in rendered, (
             f"expected focused tab CYAN top bar VG_TAB_TOP_CYAN: {rendered!r}"
         )
-        assert "\U001000a3".encode("utf-8") in (raw + rendered), (
-            f"expected bottom hairline divider VG_TAB_RULE: {rendered!r}"
+        assert b"\x1b]11;#11111b\x1b\\" in raw, (
+            f"expected Crust #11111b Top Bar OSC 11 default background: {raw!r}"
+        )
+        assert "\U001000a3".encode("utf-8") not in (raw + rendered), (
+            f"unexpected retired bottom rule U+1000A3 in bar output: {rendered!r}"
         )
 
         # Left-click session pill -> toggle_hub sessions; right-click -> search; alerts pill -> activity.

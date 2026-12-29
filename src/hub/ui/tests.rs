@@ -1845,6 +1845,11 @@ fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
     assert_eq!(buf[(h_gpu.x, 0)].symbol(), " ");
     assert_eq!(buf[(h_vps.x, 1)].symbol(), " ");
     assert_eq!(buf[(h_gpu.x, 1)].symbol(), T::VG_TAB_DIV.to_string());
+    // Host bar margins stay clean spaces (no retired bottom rule U+1000A3).
+    assert_eq!(buf[(0, 1)].symbol(), " ");
+    assert_eq!(buf[(h_gpu.right(), 1)].symbol(), " ");
+    let host_row1 = buf_text(&buf, Rect::new(0, 1, area.width, 1));
+    assert!(!host_row1.contains('\u{1000A3}'));
 
     // Hovering `vps` lifts it into an elevated rounded tab and hides `gpu`'s leading divider.
     ctrl.hover.host = Some("vps".into());

@@ -199,7 +199,7 @@ impl TabPill {
             Some(bg) if focused_rail => T::pill_left_rail(bg),
             Some(bg) if done_accent => T::pill_left_done(bg),
             Some(bg) => T::pill_left(bg),
-            None => T::span_full(" ", Some(T::OV0), None, false, ul),
+            None => T::span_full(" ", None, None, false, ul),
         };
 
         let ((icon, icon_fg), title) =
@@ -338,7 +338,7 @@ impl TabPill {
         };
         let right_cap = match self.bg {
             Some(bg) => T::pill_right(bg),
-            None => T::span_full(" ", Some(T::OV0), None, false, self.underline),
+            None => T::span_full(" ", None, None, false, self.underline),
         };
         let digit = |text| {
             T::span_full(
@@ -350,13 +350,7 @@ impl TabPill {
             )
         };
         let pad_span = |n: usize| {
-            T::span_full(
-                " ".repeat(n),
-                Some(T::OV0),
-                self.bg,
-                false,
-                self.underline,
-            )
+            T::span_full(" ".repeat(n), None, self.bg, false, self.underline)
         };
         if width < prefix {
             let txt = T::truncate(&self.index, width);

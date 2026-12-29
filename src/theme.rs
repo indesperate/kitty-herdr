@@ -433,8 +433,8 @@ pub fn render_spans(
     buf.set_line(x, y, &Line::from(clipped), max_w as u16);
 }
 
-/// Expand logical pills into two attached rows with accent caps and a bottom
-/// rule. Short docks and compact Hub host bars use the original single row.
+/// Expand logical pills into two attached rows with rounded accent top caps.
+/// Short docks and compact Hub host bars use the original single row.
 pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span<'static>>) {
     let Rect {
         x,
@@ -520,18 +520,9 @@ pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span
             row1_segs.push(span);
         } else {
             row0_segs.push(Span::raw(" ".repeat(w)));
-            if span.style.fg.is_none() && text.chars().all(|c| c == ' ') {
-                row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(w), SURFACE0));
-            } else {
-                row1_segs.push(span);
-            }
+            row1_segs.push(span);
         }
         col += w;
-    }
-
-    if col < cols {
-        let rem = cols - col;
-        row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(rem), SURFACE0));
     }
 
     render_spans(buf, x, y, width, row0_segs, None);
@@ -1536,15 +1527,15 @@ mod tests {
             assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
         }
 
-        // Verify all 238 registrations (U+100000..=U+1000ED) conform to fmt=vg APC framing.
+        // Verify all registered static UI glyphs (U+100000..=VG_LAST_REGISTERED_CP minus retired slots)
+        // conform to fmt=vg APC framing.
+        let expected_cps: Vec<u32> = (0x100000u32..=VG_LAST_REGISTERED_CP)
+            .filter(|cp| !VG_RETIRED_CPS.contains(cp))
+            .collect();
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
-        assert_eq!(
-            messages.len(),
-            (VG_LAST_REGISTERED_CP - 0x100000 + 1) as usize
-        );
-        for (idx, msg) in messages.iter().enumerate() {
-            let expected_cp = 0x100000u32 + idx as u32;
+        assert_eq!(messages.len(), expected_cps.len());
+        for (expected_cp, msg) in expected_cps.into_iter().zip(messages.iter()) {
             let body = msg
                 .strip_prefix("\x1b_25a1;r;")
                 .expect("APC prefix must start with 25a1;r;");

@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn two_row_attached_tabs_render_caps_cyan_accent_rule_and_invariant_hits() {
+    fn two_row_attached_tabs_render_caps_cyan_accent_and_invariant_hits() {
         let mut st = sample_bar_state();
         st.tabs[0].title = "中文title".into();
         let cols = 120u16;
@@ -726,7 +726,8 @@ mod tests {
         let mut buf2 = Buffer::empty(area2);
         let hits2 = render_bar(&mut buf2, area2, &st, BarHover::default(), Some(1), 6, &stacks);
         assert_eq!(hits2, hits1);
-        assert_eq!(buf2[(0, 1)].symbol(), T::VG_TAB_RULE.to_string());
+        assert_eq!(buf2[(0, 1)].symbol(), " ");
+        assert_eq!(buf2[(0, 1)].bg, ratatui::style::Color::Reset);
 
         let tab1 = hits2
             .iter()
@@ -908,12 +909,14 @@ mod tests {
         assert_eq!(buf[(x2_0, 1)].symbol(), " ");
         assert_eq!(buf[(x3_0, 1)].symbol(), T::VG_TAB_DIV.to_string());
         assert_eq!(buf[(x3_0, 1)].fg, T::SURFACE1);
-        // Idle tab padding must never turn into VG_TAB_RULE dashes inside the tab.
-        let idle3_txt: String = (x3_0..x3_1).map(|x| buf[(x, 1)].symbol()).collect();
+        // Row 1 idle padding and bar margins stay clean transparent spaces (no retired U+1000A3 bottom rule).
+        let row1_txt: String = (0..cols).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(
-            !idle3_txt.contains(T::VG_TAB_RULE),
-            "idle tab padding must stay clean without VG_TAB_RULE: {idle3_txt:?}"
+            !row1_txt.contains('\u{1000A3}'),
+            "bar row 1 must stay clean without retired bottom rule U+1000A3: {row1_txt:?}"
         );
+        assert_eq!(buf[(0, 1)].symbol(), " ");
+        assert_eq!(buf[(x3_0, 1)].bg, ratatui::style::Color::Reset);
         // Hovering tab 2 lifts it into an elevated rounded tab and hides tab 3's leading divider.
         let mut buf_hov = Buffer::empty(area);
         let _ = render_bar(

@@ -730,6 +730,7 @@ class PreviewTests(unittest.TestCase):
                 os_window_id=7,
                 destroyed=False,
                 user_vars=uv,
+                effective_border=None,
                 tabref=lambda: tab,
             )
 
@@ -852,6 +853,10 @@ class PreviewTests(unittest.TestCase):
             for card_args in (launched_args[0], launched_args[2], launched_args[3]):
                 self.assertIn("--color=background=#181825", card_args)
                 self.assertIn("--spacing=margin=0", card_args)
+
+            bar_win = hub.ensure_bar_in_tm(tm)
+            self.assertIsNotNone(bar_win)
+            self.assertIn("--color=background=#11111b", launched_args[4])
 
             for ui_win in (toast_win, hub_win, transfer_win, rf_win):
                 self.assertTrue(getattr(ui_win, "is_kitty_popup", False))

@@ -2,7 +2,7 @@
 // - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
 // - U+100073..=U+10009B (41 slots) & U+1000E8..=U+1000ED (6 slots): full-color Rex 5:4 capsule program icons (src/icons.rs).
-// - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
+// - U+10009C..=U+1000A7 (12 slots; U+1000A3 retired): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
@@ -91,9 +91,10 @@ pub const VG_DETACHED: char = '\u{10005D}';
 pub const ICON_ATTACHED: &str = "\u{10005C} ";
 pub const ICON_DETACHED: &str = "\u{10005D} ";
 
-// 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row tab top caps & bottom hairline rule (U+10009C..=U+1000A7, 1-cell stretch).
+// 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row tab top caps (U+10009C..=U+1000A7, 1-cell stretch).
 // `VG_BTN_L_RAIL` and `VG_BTN_L_DONE` serve both as 1-row pill left caps (with CYAN/GREEN rails)
 // and as logical sentinels rewritten by `theme::render_attached_tab_bar` into 2-row `VG_TAB_*_CYAN`/`GREEN` caps.
+// Note: U+1000A3 (formerly `VG_TAB_RULE`) is retired to preserve stable codepoints for U+1000A4..=U+1000F0.
 pub const VG_BTN_L_RAIL: char = '\u{10009C}';
 pub const VG_TAB_TL: char = '\u{10009D}';
 pub const VG_TAB_TOP: char = '\u{10009E}';
@@ -101,7 +102,8 @@ pub const VG_TAB_TR: char = '\u{10009F}';
 pub const VG_TAB_TL_CYAN: char = '\u{1000A0}';
 pub const VG_TAB_TOP_CYAN: char = '\u{1000A1}';
 pub const VG_TAB_TR_CYAN: char = '\u{1000A2}';
-pub const VG_TAB_RULE: char = '\u{1000A3}';
+#[cfg(test)]
+pub const VG_RETIRED_CPS: &[u32] = &[0x1000A3];
 pub const VG_TAB_TL_GREEN: char = '\u{1000A4}';
 pub const VG_TAB_TOP_GREEN: char = '\u{1000A5}';
 pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
@@ -667,7 +669,7 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
     crate::icons::append_vg_icon_registrations(&mut out, cell_aspect);
 
     // 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row browser-style tab top caps
-    //     & bottom hairline rule (U+10009C..=U+1000A7).
+    //     (U+10009C..=U+1000A7; U+1000A3 retired).
     // 1-row rail spans y=72..328 (64% height) cleanly inside VG_BTN_L's rounded corner curve;
     // in 2-row attached tab mode, `render_attached_tab_bar` matches this sentinel to draw `VG_TAB_*_CYAN`.
     push_vg(
@@ -721,14 +723,6 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         STRETCH_VB,
         "stretch",
         "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=2,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|fill=nonzero,lin(0 240 0 384 / 0 #94e2d53a / 1 #94e2d500):M0 240 H100 V384 H0 Z|fill=nonzero,#94e2d5:M0 240 H100 V274 H0 Z",
-    );
-    // 1px bottom hairline divider for open Top Bar gaps on Row 1 (y=382..400).
-    push_vg(
-        &mut out,
-        VG_TAB_RULE as u32,
-        STRETCH_VB,
-        "stretch",
-        "fill=nonzero,fg:M0 382 H100 V400 H0 Z",
     );
     // Inactive `done` tab top caps carry a clipped (clip=2) ~2px calm GREEN top accent bar + soft downward wash (zero-width, 0px slide).
     push_vg(

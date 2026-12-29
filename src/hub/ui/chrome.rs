@@ -57,11 +57,11 @@ fn build_host_pill(
             None,
             false,
         ),
-        None => T::span_styled(" ", Some(T::OV0), None, false),
+        None => Span::raw(" "),
     };
     let right_cap = match bg {
         Some(rbg) => T::pill_right(rbg),
-        None => T::span_styled(" ", Some(T::OV0), None, false),
+        None => Span::raw(" "),
     };
     let mut segs = vec![
         left_cap,
@@ -71,7 +71,7 @@ fn build_host_pill(
             cap_bg,
             false,
         ),
-        T::span_styled(" ", Some(T::OV0), bg, false),
+        T::span_styled(" ", None, bg, false),
         T::span_styled(T::truncate(&m.label, 16), Some(label_fg), bg, is_sel),
     ];
     if m.state == "connecting" {
