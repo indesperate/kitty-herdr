@@ -69,7 +69,7 @@ pub(super) fn build_status_badge(spec: StatusBadgeSpec<'_>) -> Vec<Span<'static>
     if spec.show_unseen {
         badge.push(T::span_styled(
             format!(" {}", T::ICON_UNSEEN),
-            Some(T::pulse_color(spec.raw_st, spec.anim_frame)),
+            Some(T::BLUE),
             Some(spec.bg),
             true,
         ));

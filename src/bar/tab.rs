@@ -41,13 +41,18 @@ fn resolve_tab_icon_parts(
     (prog_icon, title_prog.is_some())
 }
 
+/// Whether an inactive tab displays the Rex Signature Blue corner dot on its front capsule.
+pub(super) fn tab_has_unseen_dot(tab: &BarTab) -> bool {
+    !tab.active && (tab.needs_attention || tab.status == "done")
+}
+
 /// Resolve the solo 1-pane Rex capsule key for a tab's active program icon.
 pub(super) fn resolve_tab_solo_icon_key(tab: &BarTab) -> Option<StackKey> {
     let raw_title = crate::protocol::collapse_ws(&tab.title);
     let raw_app = crate::protocol::collapse_ws(&tab.app);
     let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
     let ((icon, _), _) = resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
-    StackKey::from_cps(&[icon_str_cp(icon)])
+    StackKey::from_cps(&[icon_str_cp(icon)], tab_has_unseen_dot(tab))
 }
 
 /// Resolve the ordered 2- or 3-icon stack key for multi-pane tabs (`None` for single-pane tabs).
@@ -62,7 +67,7 @@ pub(super) fn resolve_tab_icon_stack_key(tab: &BarTab) -> Option<StackKey> {
         let (icon, _) = resolve_pane_icon(&pane.app, &pane.title);
         *slot = icon_str_cp(icon);
     }
-    StackKey::from_cps(&cps[..count])
+    StackKey::from_cps(&cps[..count], tab_has_unseen_dot(tab))
 }
 
 fn resolve_tab_icon_and_title(
@@ -192,7 +197,8 @@ impl TabPill {
 
         let ((icon, icon_fg), title) =
             resolve_tab_icon_and_title(tab, index, is_remote, max_title_w);
-        let program = StackKey::from_cps(&[icon_str_cp(icon)])
+        let unseen = tab_has_unseen_dot(tab);
+        let program = StackKey::from_cps(&[icon_str_cp(icon)], unseen)
             .and_then(|key| icon_stacks.get(key))
             .map_or_else(
                 || {
@@ -254,9 +260,6 @@ impl TabPill {
                 T::OV1
             };
             badges.push((Cow::Owned(T::split_map_glyph(split_map)), split_col));
-        }
-        if tab.needs_attention && !tab.active && tab.status != "done" {
-            badges.push((Cow::Borrowed(T::ICON_UNSEEN), T::YELLOW));
         }
 
         let badges = badges

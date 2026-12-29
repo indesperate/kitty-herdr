@@ -30,6 +30,8 @@ pub fn run(initial_view: &str) -> io::Result<()> {
 
     loop {
         if dirty && !ctrl.hiding {
+            let apc = ctrl.prepare_badged_icons(host.cell_aspect_ratio());
+            host.write_raw(&apc)?;
             host.draw_frame(|f| {
                 let area = f.area();
                 let mut layout = render_into(f.buffer_mut(), area, &ctrl);

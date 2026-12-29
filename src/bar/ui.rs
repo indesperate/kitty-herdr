@@ -1167,4 +1167,100 @@ mod tests {
             "tight tab should fall back to 2-cell solo Rex capsule: {tight_txt:?}"
         );
     }
+
+    #[test]
+    fn top_bar_unseen_dot_badges_inactive_attention_and_done_without_shifting() {
+        let mut state = BarState {
+            session: "dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    app: "claude".into(),
+                    title: "claude".into(),
+                    active: true,
+                    needs_attention: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    app: "codex".into(),
+                    title: "Allow pnpm".into(),
+                    active: false,
+                    status: "blocked".into(),
+                    needs_attention: true,
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 3,
+                    app: "cargo".into(),
+                    title: "cargo".into(),
+                    active: false,
+                    status: "done".into(),
+                    needs_attention: false,
+                    ..Default::default()
+                },
+            ],
+            blocked: 1,
+            done: 1,
+            ..Default::default()
+        };
+        let mut stacks = IconStackCache::new(0.50);
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let apc = stacks.take_pending_apc();
+        assert!(apc.contains("#74c0ff") && apc.contains("#2578e6"));
+
+        let area = Rect::new(0, 0, 120, 2);
+        let mut buf = Buffer::empty(area);
+        let hits_unseen = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
+        let line: String = (0..area.width).map(|x| buf[(x, 1)].symbol()).collect();
+        assert!(
+            !line.contains(T::VG_UNSEEN_DOT),
+            "Top Bar must never emit trailing standalone unseen dot: {line:?}"
+        );
+        let tab_text = |b: &Buffer, hs: &[BarHit], id: i64| -> String {
+            let h = hs
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            (h.x0..h.x1).map(|x| b[(x, 1)].symbol()).collect()
+        };
+
+        let key_t1 = resolve_tab_solo_icon_key(&state.tabs[0]).unwrap();
+        let key_t2 = resolve_tab_solo_icon_key(&state.tabs[1]).unwrap();
+        let key_t3 = resolve_tab_solo_icon_key(&state.tabs[2]).unwrap();
+        let g1 = stacks.get(key_t1).unwrap().to_padded_string();
+        let g2 = stacks.get(key_t2).unwrap().to_padded_string();
+        let g3 = stacks.get(key_t3).unwrap().to_padded_string();
+        assert!(tab_text(&buf, &hits_unseen, 1).contains(&g1));
+        assert!(tab_text(&buf, &hits_unseen, 2).contains(&g2));
+        assert!(tab_text(&buf, &hits_unseen, 3).contains(&g3));
+
+        // Clearing attention on tab 2 and done on tab 3 switches to unbadged capsules with zero shift.
+        state.tabs[1].needs_attention = false;
+        state.tabs[2].status.clear();
+        prepare_bar_icon_stacks(&state, &mut stacks);
+        let mut buf_clear = Buffer::empty(area);
+        let hits_clear = render_bar(
+            &mut buf_clear,
+            area,
+            &state,
+            BarHover::default(),
+            None,
+            0,
+            &stacks,
+        );
+        assert_eq!(hits_unseen, hits_clear);
+        let g2_clear = stacks
+            .get(resolve_tab_solo_icon_key(&state.tabs[1]).unwrap())
+            .unwrap()
+            .to_padded_string();
+        let g3_clear = stacks
+            .get(resolve_tab_solo_icon_key(&state.tabs[2]).unwrap())
+            .unwrap()
+            .to_padded_string();
+        assert_ne!(g2, g2_clear);
+        assert_ne!(g3, g3_clear);
+        assert!(tab_text(&buf_clear, &hits_clear, 2).contains(&g2_clear));
+        assert!(tab_text(&buf_clear, &hits_clear, 3).contains(&g3_clear));
+    }
 }

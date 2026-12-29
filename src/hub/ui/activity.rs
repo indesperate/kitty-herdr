@@ -68,7 +68,8 @@ fn draw_activity_row(
     let cw = width_outer.saturating_sub(2) as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
-    // Right side ("right status"): status/progress glyph (+ `%`) + unseen eye + elapsed time.
+    // Right side ("right status"): status/progress glyph (+ `%`) + elapsed time.
+    // Unseen attention renders as the Rex Signature Blue corner cutout dot on the left capsule.
     let (g, gc) = T::state_glyph_with_progress(st, e.progress, ctrl.anim_frame);
     let mut right: Vec<Span<'static>> = vec![T::span_styled(
         format!(" {g}{}", T::icon_gap(&g)),
@@ -86,14 +87,6 @@ fn draw_activity_row(
             false,
         ));
     }
-    if e.is_unseen_attention() {
-        right.push(T::span_styled(
-            format!(" {}", T::ICON_UNSEEN),
-            Some(T::pulse_color(st, ctrl.anim_frame)),
-            Some(bg),
-            true,
-        ));
-    }
     if let Some(dur) = format_elapsed(e.status_since_ms, view.now_ms) {
         right.push(T::span_styled(
             format!(" {dur}"),
@@ -105,8 +98,24 @@ fn draw_activity_row(
     right.push(T::span_styled(" ", None, Some(bg), false));
     let right_w = T::spans_width(&right);
 
-    // Left side: cyan focus rail + full-color Rex program capsule + clean body + `· session`.
+    // Left side: cyan focus rail + full-color Rex program capsule (with corner dot if unseen)
+    // + clean body + `· session`.
     let (pi, pc) = resolve_pane_program_icon(None, Some(e));
+    let capsule_span = if e.is_unseen_attention() {
+        T::span_styled(
+            format!("{}  ", crate::icons::badged_rex_capsule_char(pi)),
+            Some(bg),
+            Some(bg),
+            false,
+        )
+    } else {
+        T::span_styled(
+            format!("{pi}{}", T::icon_gap(pi)),
+            Some(pc),
+            Some(bg),
+            false,
+        )
+    };
     let mut left = vec![
         if is_sel {
             T::span_styled(T::VG_GUTTER_BAR.to_string(), Some(T::CYAN), Some(bg), true)
@@ -114,12 +123,7 @@ fn draw_activity_row(
             T::span_styled(" ", None, Some(bg), false)
         },
         T::span_styled(" ", None, Some(bg), false),
-        T::span_styled(
-            format!("{pi}{}", T::icon_gap(pi)),
-            Some(pc),
-            Some(bg),
-            false,
-        ),
+        capsule_span,
     ];
 
     let hl = |normal_fg: Color, base_bold: bool| HighlightStyle {

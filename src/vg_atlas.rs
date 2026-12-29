@@ -106,12 +106,12 @@ pub const VG_TAB_TR_GREEN: char = '\u{1000A6}';
 pub const VG_BTN_L_DONE: char = '\u{1000A7}';
 
 // 14. Hidden / Daemon session Ghost icon (U+1000A8), Search magnifying glass (U+1000A9),
-//     and Unseen attention Eye icon (U+1000AA).
+//     and Rex Signature Blue glossy Unseen dot (U+1000AA).
 pub const VG_GHOST: char = '\u{1000A8}';
 pub const ICON_GHOST: &str = "\u{1000A8} ";
 pub const VG_SEARCH: char = '\u{1000A9}';
 pub const ICON_SEARCH: &str = "\u{1000A9} ";
-pub const VG_EYE: char = '\u{1000AA}';
+pub const VG_UNSEEN_DOT: char = '\u{1000AA}';
 pub const ICON_UNSEEN: &str = "\u{1000AA} ";
 
 // 15. Slim Inset Capsule Progress Bar rounded endcaps (18 slots: 0/8..=8/8 left in
@@ -774,13 +774,14 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M3 11a8 8 0 1 0 16 0a8 8 0 1 0-16 0|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M21 21l-4.3-4.3",
     );
 
-    // 16. Unseen attention Eye icon (U+1000AA, Lucide 24x24 mapped to vb=0,0,100,145).
+    // 16. Rex Signature Blue glossy Unseen dot (U+1000AA, centered in vb=0,0,100,145):
+    //     matches the corner cutout dot on Rex capsules (`#74c0ff → #2578e6` + soft blue aura + sheen).
     push_vg(
         &mut out,
-        VG_EYE as u32,
+        VG_UNSEEN_DOT as u32,
         ICON_VB,
         "contain",
-        "stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M2.062 12.348a1 1 0 0 1 0-.696a10.75 10.75 0 0 1 19.876 0a1 1 0 0 1 0 .696a10.75 10.75 0 0 1-19.876 0z|stroke=2/round/round,fg,m 4 0 0 4 2 24.5:M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+        "fill=nonzero,#5aa9ff38:M16 72.5 A34 34 0 1 0 84 72.5 A34 34 0 1 0 16 72.5 Z|fill=nonzero,lin(50 49.5 50 95.5 / 0 #74c0ff / 1 #2578e6):M27 72.5 A23 23 0 1 0 73 72.5 A23 23 0 1 0 27 72.5 Z|fill=nonzero,lin(50 49.5 50 72.5 / 0 #ffffff80 / 1 #ffffff00):M27 72.5 A23 23 0 1 0 73 72.5 A23 23 0 1 0 27 72.5 Z",
     );
 
     // 17. Slim Inset Capsule Progress Bar rounded endcaps (U+1000AB..=U+1000BC, 18 slots, 1-cell stretch).

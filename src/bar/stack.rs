@@ -1,5 +1,6 @@
 use crate::icons::{
-    ICON_TERM, append_rex_mark_layers, blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
+    ICON_TERM, REX_DOT_CUT_R, REX_DOT_CX, append_rex_mark_layers, append_rex_unseen_dot_layers,
+    blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
 };
 use crate::vg_atlas::svg_rrect;
 use std::collections::HashMap;
@@ -36,15 +37,17 @@ const HALO_RADIUS_FRAC: f64 = 0.28;
 /// `[-1450, slice_w + 1450]` coordinate limit while keeping off-screen corners invisible.
 const SLICE_CLAMP_PAD: f64 = 1000.0;
 
-/// Ordered 1-, 2-, or 3-icon Rex capsule key (`icons[0]` is front/active pane; `icons[1..len]` cascade right).
+/// Ordered 1-, 2-, or 3-icon Rex capsule key (`icons[0]` is front/active pane; `icons[1..len]` cascade right),
+/// with optional Rex Signature Blue top-right corner cutout dot on the front capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct StackKey {
     icons: [u32; MAX_STACK_ICONS],
     len: u8,
+    unseen: bool,
 }
 
 impl StackKey {
-    pub fn from_cps(cps: &[u32]) -> Option<Self> {
+    pub fn from_cps(cps: &[u32], unseen: bool) -> Option<Self> {
         let len = cps.len().min(MAX_STACK_ICONS);
         if len == 0 {
             return None;
@@ -57,6 +60,7 @@ impl StackKey {
         Some(Self {
             icons,
             len: len as u8,
+            unseen,
         })
     }
 
@@ -419,6 +423,18 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
                 );
             }
         }
+        if key.unseen {
+            let h = layout.base_h;
+            let w = layout.base_w;
+            let scale = h / 24.0;
+            let x0 = (layout.cxs[0] - slice_x0) - w * 0.5;
+            let y0 = cy - h * 0.5;
+            let dot_x = x0 + REX_DOT_CX * scale;
+            let cut_r = REX_DOT_CUT_R * scale;
+            if dot_x + cut_r > 0.0 && dot_x - cut_r < slice_wf {
+                append_rex_unseen_dot_layers(out, &mut has_layer, scale, x0, y0);
+            }
+        }
         if !has_layer {
             out.push_str("fill=nonzero,#00000000:M0 0 H1 V1 H0 Z");
         }
@@ -441,7 +457,7 @@ mod tests {
 
         // 1-pane solo capsules (2 cells each) for every icon.
         for &cp in &cps {
-            let key = StackKey::from_cps(&[cp]).unwrap();
+            let key = StackKey::from_cps(&[cp], false).unwrap();
             assert_eq!(key.cells(), 2);
             let glyphs = cache.resolve(key);
             let slice = glyphs.as_slice();
@@ -460,7 +476,7 @@ mod tests {
             while two.len() < 2 {
                 two.push(term_cp);
             }
-            let key = StackKey::from_cps(&two).unwrap();
+            let key = StackKey::from_cps(&two, false).unwrap();
             assert_eq!(key.cells(), 4);
             let glyphs = cache.resolve(key);
             assert_eq!(glyphs.as_slice().len(), 4);
@@ -473,7 +489,7 @@ mod tests {
             while triple.len() < 3 {
                 triple.push(term_cp);
             }
-            let key = StackKey::from_cps(&triple).unwrap();
+            let key = StackKey::from_cps(&triple, false).unwrap();
             assert_eq!(key.cells(), 5);
             let glyphs = cache.resolve(key);
             assert_eq!(glyphs.as_slice().len(), 5);
@@ -520,7 +536,7 @@ mod tests {
     #[test]
     fn bash_capsule_uses_neutral_rex_rim_without_green_border() {
         let mut cache = IconStackCache::new(0.50);
-        let bash_key = StackKey::from_cps(&[0x10007B]).unwrap();
+        let bash_key = StackKey::from_cps(&[0x10007B], false).unwrap();
         let _ = cache.resolve(bash_key);
         let apc = cache.take_pending_apc();
         assert!(apc.contains("#363b47"));
@@ -532,11 +548,42 @@ mod tests {
     }
 
     #[test]
+    fn unseen_dot_renders_rex_blue_corner_badge_across_1p_2p_3p_stacks() {
+        let mut cache = IconStackCache::new(0.50);
+        let k1_plain = StackKey::from_cps(&[0x100074], false).unwrap();
+        let k1_dot = StackKey::from_cps(&[0x100074], true).unwrap();
+        let k2_dot = StackKey::from_cps(&[0x100075, 0x100095], true).unwrap();
+        let k3_dot = StackKey::from_cps(&[0x100074, 0x100078, 0x10007A], true).unwrap();
+
+        let g1_plain = cache.resolve(k1_plain);
+        let apc_plain = cache.take_pending_apc();
+        assert!(!apc_plain.contains("#74c0ff"));
+
+        let g1_dot = cache.resolve(k1_dot);
+        let g2_dot = cache.resolve(k2_dot);
+        let g3_dot = cache.resolve(k3_dot);
+        assert_ne!(g1_plain, g1_dot);
+        assert_eq!(g2_dot.as_slice().len(), 4);
+        assert_eq!(g3_dot.as_slice().len(), 5);
+
+        let apc_dot = cache.take_pending_apc();
+        assert!(apc_dot.contains("fill=nonzero,fg,m "));
+        assert!(apc_dot.contains("#74c0ff"));
+        assert!(apc_dot.contains("#2578e6"));
+        assert!(apc_dot.contains("#ffffff80"));
+        // 2p front capsule corner dot straddles slices 1 & 2, so both slices receive the dot layers.
+        let msgs: Vec<&str> = apc_dot.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert_eq!(msgs.len(), 2 + 4 + 5);
+        assert!(msgs[1].contains("#74c0ff"), "1p slice 1 must carry dot");
+        assert!(msgs[3].contains("#74c0ff") && msgs[4].contains("#74c0ff"), "2p dot must stitch across slices 1 & 2");
+    }
+
+    #[test]
     fn lru_cache_partitions_buckets_and_resets_on_aspect_change() {
         let mut cache = IconStackCache::new(0.50);
-        let k1 = StackKey::from_cps(&[0x100074]).unwrap();
-        let k2 = StackKey::from_cps(&[0x100074, 0x100078]).unwrap();
-        let k3 = StackKey::from_cps(&[0x100074, 0x100078, 0x10007A]).unwrap();
+        let k1 = StackKey::from_cps(&[0x100074], false).unwrap();
+        let k2 = StackKey::from_cps(&[0x100074, 0x100078], false).unwrap();
+        let k3 = StackKey::from_cps(&[0x100074, 0x100078, 0x10007A], false).unwrap();
 
         cache.begin_frame();
         let g1 = cache.resolve(k1);

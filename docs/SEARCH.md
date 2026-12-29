@@ -33,7 +33,7 @@ Identical `66×26` single-column glass frame using Hub's 3-row rounded glass-rim
 - **Top border**: `ICON_INBOX activity` on the left; compact global status counts (or `✓ quiet` in green) on the right.
 - **Input card**: 3-row rounded `SURFACE0` filter card (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_CHECK`, unseen first).
-- **Hub rounded activity cards**: Left-aligned animated status glyph (`state_glyph_with_progress`) + full-color `ICON_PROG_*` icon + `PEACH` app + concise message/title + session name (`session` only; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned `%` + unseen eye icon (`ICON_UNSEEN`) + elapsed time.
+- **Hub rounded activity cards**: Left-aligned cyan focus rail + full-color `ICON_PROG_*` Rex capsule (wearing the **Rex Signature Blue corner cutout dot** when unseen) + concise message/title + `· session` (omitting redundant app name when a recognizable capsule + message exist; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned status/progress glyph (+ `%`) + elapsed time.
 - **Empty state**: Centered unboxed `✓ All quiet` text on the transparent glass backdrop (or `No activity matching "…"` when filtered).
 - **Bottom action bar**: Fixed 1-row bar displaying only `[ctrl+o peek]` when an item is selected.
 

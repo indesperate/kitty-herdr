@@ -121,13 +121,27 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         ..Default::default()
     };
 
-    // 1. Sessions Hub renders primary 3m + sub-agent 12s + bold green unseen dot in Peek.
+    // 1. Sessions Hub renders primary 3m + sub-agent 12s, Rex blue corner dot on the unseen
+    //    claude pane tile, and bold blue Rex glossy unseen dot in Peek.
     let mut ctrl = HubController::new(HUB_VIEW_SESSIONS);
     ctrl.apply_snapshot(SnapshotMessage {
         snapshot: snapshot.clone(),
         shown: true,
         view: Some(HUB_VIEW_SESSIONS.into()),
     });
+    let pane_apc = ctrl.prepare_badged_icons(0.50);
+    assert!(
+        pane_apc.contains("#74c0ff") && pane_apc.contains("#2578e6"),
+        "expected Rex blue badged capsule APC for unseen claude pane"
+    );
+    assert!(
+        ctrl.prepare_badged_icons(0.50).is_empty(),
+        "second prepare_badged_icons at same aspect must hit cache"
+    );
+    assert!(
+        !ctrl.prepare_badged_icons(0.42).is_empty(),
+        "aspect change must re-register unseen badged capsules"
+    );
     let area = Rect::new(0, 0, 140, 26);
     let mut buf = Buffer::empty(area);
     let layout = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
@@ -138,31 +152,53 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         "expected 12s sub-agent elapsed in:\n{text}"
     );
 
-    let eye_sym = T::VG_EYE.to_string();
-    let mut found_green_unseen_eye = false;
-    for y in 1..area.height - 2 {
-        for x in layout.hit_map.left.right() + 1..area.width - 1 {
+    let badged_claude = crate::icons::badged_rex_capsule_char(T::program_icon("claude").0).to_string();
+    let mut found_badged_pane_capsule = false;
+    for y in layout.hit_map.panes.y..layout.hit_map.panes.bottom() {
+        for x in layout.hit_map.panes.x..layout.hit_map.panes.right() {
             let cell = &buf[(x, y)];
-            if cell.symbol() == eye_sym
-                && cell.fg == T::GREEN
+            if cell.symbol() == badged_claude && cell.fg == cell.bg {
+                found_badged_pane_capsule = true;
+            }
+            assert_ne!(
+                cell.symbol(),
+                T::VG_UNSEEN_DOT.to_string(),
+                "Hub Panes tile should use corner dot on capsule, not trailing standalone dot"
+            );
+        }
+    }
+    assert!(
+        found_badged_pane_capsule,
+        "expected badged Rex capsule with fg==bg cutout in Hub Panes:\n{text}"
+    );
+
+    let dot_sym = T::VG_UNSEEN_DOT.to_string();
+    let mut found_blue_unseen_dot = false;
+    for y in layout.hit_map.peek.y..layout.hit_map.peek.bottom() {
+        for x in layout.hit_map.peek.x..layout.hit_map.peek.right() {
+            let cell = &buf[(x, y)];
+            if cell.symbol() == dot_sym
+                && cell.fg == T::BLUE
                 && cell.modifier.contains(Modifier::BOLD)
             {
-                found_green_unseen_eye = true;
+                found_blue_unseen_dot = true;
             }
         }
     }
     assert!(
-        found_green_unseen_eye,
-        "expected bold green unseen eye icon in detail pane:\n{text}"
+        found_blue_unseen_dot,
+        "expected bold blue Rex unseen dot in Peek inspector:\n{text}"
     );
 
-    // 2. Activity float renders 1h (error) and 3m (done) elapsed + unseen eye icons.
+    // 2. Activity float renders 1h (error) and 3m (done) elapsed + Rex blue corner dot on capsules.
     let mut act = HubController::new(HUB_VIEW_ACTIVITY);
     act.apply_snapshot(SnapshotMessage {
         snapshot,
         shown: true,
         view: Some(HUB_VIEW_ACTIVITY.into()),
     });
+    let act_apc = act.prepare_badged_icons(0.50);
+    assert!(act_apc.contains("#74c0ff") && act_apc.contains("#2578e6"));
     let act_area = Rect::new(0, 0, 66, 26);
     let mut act_buf = Buffer::empty(act_area);
     let _ = render_frame_at(&mut act_buf, act_area, &act, now_ms, Instant::now());
@@ -175,9 +211,14 @@ fn renders_elapsed_and_unseen_indicators_in_peek_and_activity() {
         act_text.contains("3m"),
         "expected 3m in activity:\n{act_text}"
     );
+    let badged_codex = crate::icons::badged_rex_capsule_char(T::program_icon("codex").0);
     assert!(
-        act_text.contains(T::VG_EYE),
-        "expected unseen eye icon in activity:\n{act_text}"
+        act_text.contains(badged_codex) && act_text.contains(&badged_claude),
+        "expected badged Rex capsules on unseen activity rows:\n{act_text}"
+    );
+    assert!(
+        !act_text.contains(T::VG_UNSEEN_DOT),
+        "activity rows should use corner dot on capsule, not trailing standalone dot:\n{act_text}"
     );
 
     // Narrow viewport degrades gracefully without panicking.
@@ -1532,10 +1573,10 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         text.contains("Working"),
         "missing Working section header:\n{text}"
     );
+    let badged_cargo = crate::icons::badged_rex_capsule_char(T::program_icon("cargo").0);
     assert!(
-        text.contains(T::program_icon("cargo").0.trim())
-            && text.contains(T::program_icon("claude").0.trim()),
-        "activity rows must render full-color program icons:\n{text}"
+        text.contains(badged_cargo) && text.contains(T::program_icon("claude").0.trim()),
+        "activity rows must render badged Rex capsule for unseen cargo and static capsule for seen claude:\n{text}"
     );
     assert!(
         !text.contains("current")
@@ -1550,13 +1591,19 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
         Rect::new(act_card.x, act_card.y + 1, act_card.width, 1),
     );
     let cargo_idx = row0_txt
-        .find(T::program_icon("cargo").0.trim())
-        .expect("cargo Rex capsule on row 0");
+        .find(badged_cargo)
+        .expect("badged cargo Rex capsule on unseen row 0");
     let msg_idx = row0_txt.find("2 tests failed").expect("message on row 0");
-    let eye_idx = row0_txt.find(T::ICON_UNSEEN.trim()).expect("unseen eye on row 0");
+    let err_glyph = T::state_glyph_with_progress("error", None, 0).0;
+    let err_idx = row0_txt
+        .find(err_glyph.trim())
+        .expect("right error glyph on row 0");
     assert!(
-        cargo_idx < msg_idx && msg_idx < eye_idx && !row0_txt.contains("cargo"),
-        "activity row should lead with Rex capsule, omit redundant app name, and group status on the right:\n{row0_txt}"
+        cargo_idx < msg_idx
+            && msg_idx < err_idx
+            && !row0_txt.contains("cargo")
+            && !row0_txt.contains(T::VG_UNSEEN_DOT),
+        "activity row should lead with badged Rex capsule, omit redundant app name and trailing dot, and keep right status:\n{row0_txt}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
     assert!(

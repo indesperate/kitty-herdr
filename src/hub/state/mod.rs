@@ -12,7 +12,7 @@ use crate::hub::ansi::{
 use crate::hub::model::{
     ConfirmState, DeleteTarget, FocusCol, FrameLayout, HitMap, Hover, LeftRow, MACHINE_LOCAL,
     MachineItem, Mode, PromptKind, PromptState, SearchState, actions_for, build_left_rows,
-    build_machine_items, has_animated_entries, right_actions_for,
+    build_machine_items, has_animated_entries, resolve_pane_program_icon, right_actions_for,
 };
 use crate::hub::pending::{PendingChanges, resulting_session};
 use crate::hub::search::SearchEngine;
@@ -51,6 +51,14 @@ impl ToastState {
     }
 }
 
+/// Tracks which of the 48 deterministic badged Rex capsule slots (`U+100100..=U+10012F`) have
+/// been registered in this Hub window at the current `cell_aspect`.
+#[derive(Default)]
+struct HubBadgedIconCache {
+    vb_w: u32,
+    registered_mask: u64,
+}
+
 pub struct HubController {
     pub snapshot: StatusSnapshot,
     pub machines: Vec<MachineItem>,
@@ -84,6 +92,7 @@ pub struct HubController {
     next_req_id: u64,
     pending: PendingChanges,
     outgoing: Vec<HubOutgoing>,
+    badged_icons: HubBadgedIconCache,
 }
 
 impl HubController {
@@ -126,7 +135,52 @@ impl HubController {
             next_req_id: 0,
             pending: PendingChanges::default(),
             outgoing: Vec::new(),
+            badged_icons: HubBadgedIconCache::default(),
         }
+    }
+
+    /// Register any not-yet-uploaded badged Rex capsules (`U+100100..=U+10012F`) needed by unseen
+    /// items in the current Hub/Activity snapshot for `cell_aspect`, returning APC bytes to emit
+    /// before drawing the frame.
+    pub fn prepare_badged_icons(&mut self, cell_aspect: f64) -> String {
+        let next_vb_w = crate::icons::rex_static_vb_w(cell_aspect);
+        if next_vb_w != self.badged_icons.vb_w {
+            self.badged_icons.vb_w = next_vb_w;
+            self.badged_icons.registered_mask = 0;
+        }
+        let mut apc = String::new();
+        let mut register = |icon: &str| {
+            let cp = icon
+                .chars()
+                .next()
+                .map_or(crate::icons::FALLBACK_TERM_CAPSULE.cp, |c| c as u32);
+            let idx = crate::icons::rex_capsule_slot_index(cp);
+            let bit = 1u64 << idx;
+            if (self.badged_icons.registered_mask & bit) == 0 {
+                self.badged_icons.registered_mask |= bit;
+                crate::icons::append_badged_rex_capsule_apc(
+                    &mut apc,
+                    crate::icons::HUB_BADGED_REX_BASE + idx as u32,
+                    crate::icons::rex_capsule_spec(cp),
+                    cell_aspect,
+                );
+            }
+        };
+        if let Mode::Activity(activity) = &self.mode {
+            for item in &activity.items {
+                if item.entry.is_unseen_attention() {
+                    let (pi, _) = resolve_pane_program_icon(None, Some(&item.entry));
+                    register(pi);
+                }
+            }
+        }
+        for pane in self.snapshot.session_panes.values().flatten() {
+            if pane.is_unseen_attention() {
+                let (pi, _) = resolve_pane_program_icon(Some(pane), None);
+                register(pi);
+            }
+        }
+        apc
     }
 
     pub fn take_actions(&mut self) -> Vec<HubOutgoing> {

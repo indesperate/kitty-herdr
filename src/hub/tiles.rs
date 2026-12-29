@@ -284,6 +284,7 @@ fn draw_tile(
             false,
         );
         let (icon, icon_col) = resolve_pane_program_icon(Some(&tile.entry), None);
+        let unseen = tile.entry.is_unseen_attention();
         let show_badge = is_alert
             && if include_close_slot {
                 tw >= DELETE_RESERVE_W
@@ -294,16 +295,12 @@ fn draw_tile(
             let (glyph, gcol) =
                 T::state_glyph_with_progress(&tile.entry.state, tile.entry.progress, frame);
             let show_word = tw >= if include_close_slot { 30 } else { 26 };
-            let unseen_eye = tile.entry.is_unseen_attention();
-            let show_compact_eye = !show_word && unseen_eye && tw >= 22;
             let badge_txt = if show_word {
                 let word = match tile.entry.progress {
                     Some(p) if tile.entry.state == "working" => format!("{p}%"),
                     _ => tile.entry.state.clone(),
                 };
-                format!(" {}", T::icon_text(&glyph, &format!("{word} ")))
-            } else if show_compact_eye {
-                format!(" {glyph} ")
+                format!(" {}", T::icon_text(&glyph, &word))
             } else {
                 format!(" {glyph}")
             };
@@ -313,14 +310,6 @@ fn draw_tile(
                 Some(bg),
                 tile.entry.state != "working",
             )];
-            if (show_word && unseen_eye) || show_compact_eye {
-                v.push(T::span_styled(
-                    T::ICON_UNSEEN,
-                    Some(T::pulse_color(&tile.entry.state, frame)),
-                    Some(bg),
-                    true,
-                ));
-            }
             if !include_close_slot {
                 v.push(T::span_styled(" ", None, Some(bg), false));
             }
@@ -338,12 +327,21 @@ fn draw_tile(
             });
         }
 
-        left.push(T::span_styled(
-            format!("{icon}{}", T::icon_gap(icon)),
-            Some(icon_col),
-            Some(bg),
-            false,
-        ));
+        if unseen {
+            left.push(T::span_styled(
+                format!("{}  ", crate::icons::badged_rex_capsule_char(icon)),
+                Some(bg),
+                Some(bg),
+                false,
+            ));
+        } else {
+            left.push(T::span_styled(
+                format!("{icon}{}", T::icon_gap(icon)),
+                Some(icon_col),
+                Some(bg),
+                false,
+            ));
+        }
         let tail_w = T::spans_width(&tail);
         let reserve = if tail.is_empty() { 1 } else { tail_w + 1 };
         let title_budget = tw.saturating_sub(T::spans_width(&left) + reserve);

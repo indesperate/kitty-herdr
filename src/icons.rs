@@ -79,6 +79,44 @@ pub(crate) fn is_static_rex_prog_cp(c: char) -> bool {
     )
 }
 
+/// Canonical `30×24` Rex top-right corner cutout unseen dot geometry (Rex Signature Blue).
+pub(crate) const REX_DOT_CX: f64 = 25.9;
+pub(crate) const REX_DOT_CUT_R: f64 = 5.7;
+const REX_DOT_CUT_PATH: &str = "M20.2 4.1 A5.7 5.7 0 1 0 31.6 4.1 A5.7 5.7 0 1 0 20.2 4.1 Z";
+const REX_DOT_FILL_PATH: &str = "M21.8 4.1 A4.1 4.1 0 1 0 30 4.1 A4.1 4.1 0 1 0 21.8 4.1 Z";
+
+/// Dynamic Hub badged Rex capsule pool (`U+100100..=U+10012F`, 48 deterministic slots:
+/// slot 0 = fallback `ICON_TERM`, 1..=41 = core Rex capsules, 42..=47 = extended capsules).
+/// Safe alongside Top Bar's `U+100100..=U+1003FB` stack pool because Hub and Bar are separate Kitty windows.
+pub(crate) const HUB_BADGED_REX_BASE: u32 = 0x100100;
+
+/// Map any Rex program icon codepoint to its deterministic `0..48` badged-capsule slot index.
+pub(crate) fn rex_capsule_slot_index(cp: u32) -> usize {
+    if let Some(idx) = cp
+        .checked_sub(VG_PROG_FIRST_CP)
+        .filter(|&i| (i as usize) < REX_CAPSULE_SPECS.len())
+    {
+        return 1 + idx as usize;
+    }
+    if let Some(idx) = cp
+        .checked_sub(VG_PROG_EXT_FIRST_CP)
+        .filter(|&i| (i as usize) < REX_CAPSULE_EXT_SPECS.len())
+    {
+        return 1 + REX_CAPSULE_SPECS.len() + idx as usize;
+    }
+    0
+}
+
+/// Deterministic dynamic Glyph Protocol codepoint (`U+100100..=U+10012F`) for a Hub Rex capsule
+/// wearing the Rex Signature Blue top-right corner cutout dot (`fg = card_bg`).
+pub(crate) fn badged_rex_capsule_char(icon: &str) -> char {
+    let cp = icon
+        .chars()
+        .next()
+        .map_or(FALLBACK_TERM_CAPSULE.cp, |c| c as u32);
+    char::from_u32(HUB_BADGED_REX_BASE + rex_capsule_slot_index(cp) as u32).unwrap_or(' ')
+}
+
 /// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`,
 /// `U+1000E8..=U+1000ED`) or `ICON_TERM`.
 pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
@@ -727,6 +765,31 @@ pub(crate) fn append_rex_mark_layers(
     }
 }
 
+/// Append the Rex Signature Blue top-right corner cutout unseen dot layers (`fg = bg` cutout halo
+/// + glossy `#74c0ff → #2578e6` dot + subtle top specular sheen) mapped from canonical `30×24` space.
+pub(crate) fn append_rex_unseen_dot_layers(
+    out: &mut String,
+    has_layer: &mut bool,
+    scale: f64,
+    tx: f64,
+    ty: f64,
+) {
+    let mut scale_s = String::new();
+    let mut tx_s = String::new();
+    let mut ty_s = String::new();
+    fmt_vg_num(&mut scale_s, scale);
+    fmt_vg_num(&mut tx_s, tx);
+    fmt_vg_num(&mut ty_s, ty);
+    if *has_layer {
+        out.push('|');
+    }
+    *has_layer = true;
+    let _ = write!(
+        out,
+        "fill=nonzero,fg,m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_CUT_PATH}|fill=nonzero,lin(25.9 0 25.9 8.2 / 0 #74c0ff / 1 #2578e6),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}|fill=nonzero,lin(25.9 0 25.9 4.1 / 0 #ffffff80 / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}"
+    );
+}
+
 const REX_STATIC_VB_H: u32 = 1450;
 
 /// ViewBox width for static 2-cell Rex 5:4 program capsules at `cell_aspect` (`cell_w / cell_h`),
@@ -741,37 +804,112 @@ pub(crate) fn rex_static_vb_w(cell_aspect: f64) -> u32 {
     ((f64::from(REX_STATIC_VB_H) * 2.0 * clamped * 0.985).floor() as u32).max(1)
 }
 
-fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec], cell_aspect: f64) {
-    let vb_w = rex_static_vb_w(cell_aspect);
-    let vb_wf = f64::from(vb_w);
-    let vb_hf = f64::from(REX_STATIC_VB_H);
-    // Match Top Bar's solo 2-cell Rex capsule geometry (`AR = 1.25`, `H_FRAC = 0.90`, `FILL = 0.96`).
-    let base_h = (vb_hf * 0.90).min((vb_wf * 0.96) / 1.25);
-    let base_w = base_h * 1.25;
-    let scale = base_h / 24.0;
-    let tx = (vb_wf - base_w) * 0.5;
-    let ty = (vb_hf - base_h) * 0.5;
-    let mut scale_s = String::new();
-    let mut tx_s = String::new();
-    let mut ty_s = String::new();
-    fmt_vg_num(&mut scale_s, scale);
-    fmt_vg_num(&mut tx_s, tx);
-    fmt_vg_num(&mut ty_s, ty);
+struct RexStaticLayout {
+    vb_w: u32,
+    scale: f64,
+    tx: f64,
+    ty: f64,
+    scale_s: String,
+    tx_s: String,
+    ty_s: String,
+    body_rect: String,
+    rim_rect: String,
+}
 
-    let body_rect = svg_rrect(1.2, 1.2, 27.6, 21.6, 6.0);
-    let rim_rect = svg_rrect(1.75, 1.75, 26.5, 20.5, 5.45);
-    for spec in specs {
+impl RexStaticLayout {
+    fn for_aspect(cell_aspect: f64) -> Self {
+        let vb_w = rex_static_vb_w(cell_aspect);
+        let vb_wf = f64::from(vb_w);
+        let vb_hf = f64::from(REX_STATIC_VB_H);
+        // Match Top Bar's solo 2-cell Rex capsule geometry (`AR = 1.25`, `H_FRAC = 0.90`, `FILL = 0.96`).
+        let base_h = (vb_hf * 0.90).min((vb_wf * 0.96) / 1.25);
+        let base_w = base_h * 1.25;
+        let scale = base_h / 24.0;
+        let tx = (vb_wf - base_w) * 0.5;
+        let ty = (vb_hf - base_h) * 0.5;
+        let mut scale_s = String::new();
+        let mut tx_s = String::new();
+        let mut ty_s = String::new();
+        fmt_vg_num(&mut scale_s, scale);
+        fmt_vg_num(&mut tx_s, tx);
+        fmt_vg_num(&mut ty_s, ty);
+        Self {
+            vb_w,
+            scale,
+            tx,
+            ty,
+            scale_s,
+            tx_s,
+            ty_s,
+            body_rect: svg_rrect(1.2, 1.2, 27.6, 21.6, 6.0),
+            rim_rect: svg_rrect(1.75, 1.75, 26.5, 20.5, 5.45),
+        }
+    }
+
+    fn append_capsule(
+        &self,
+        out: &mut String,
+        dest_cp: u32,
+        spec: &RexCapsuleSpec,
+        with_unseen_dot: bool,
+    ) {
         let bevel = if spec.light { "#ffffff90" } else { "#ffffff36" };
         let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
         let _ = write!(
             out,
-            "\x1b_25a1;r;cp={:x};fmt=vg;reply=0;vb=0,0,{vb_w},{REX_STATIC_VB_H};fit=contain;fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{body_rect}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{body_rect}|stroke=0.9/round/round,{rim},m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{rim_rect}",
-            spec.cp, spec.top, spec.bot,
+            "\x1b_25a1;r;cp={dest_cp:x};fmt=vg;reply=0;vb=0,0,{},{REX_STATIC_VB_H};fit=contain;fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {} 0 0 {} {} {}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {} 0 0 {} {} {}:{}|stroke=0.9/round/round,{rim},m {} 0 0 {} {} {}:{}",
+            self.vb_w,
+            spec.top,
+            spec.bot,
+            self.scale_s,
+            self.scale_s,
+            self.tx_s,
+            self.ty_s,
+            self.body_rect,
+            self.scale_s,
+            self.scale_s,
+            self.tx_s,
+            self.ty_s,
+            self.body_rect,
+            self.scale_s,
+            self.scale_s,
+            self.tx_s,
+            self.ty_s,
+            self.rim_rect,
         );
         let mut has_layer = true;
-        append_rex_mark_layers(out, &mut has_layer, spec.mark, scale, tx, ty, None);
+        append_rex_mark_layers(
+            out,
+            &mut has_layer,
+            spec.mark,
+            self.scale,
+            self.tx,
+            self.ty,
+            None,
+        );
+        if with_unseen_dot {
+            append_rex_unseen_dot_layers(out, &mut has_layer, self.scale, self.tx, self.ty);
+        }
         out.push_str("\x1b\\");
     }
+}
+
+fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec], cell_aspect: f64) {
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    for spec in specs {
+        layout.append_capsule(out, spec.cp, spec, false);
+    }
+}
+
+/// Append a 2-cell Hub Rex capsule registration wearing the Rex Signature Blue corner cutout dot.
+pub(crate) fn append_badged_rex_capsule_apc(
+    out: &mut String,
+    dest_cp: u32,
+    spec: &RexCapsuleSpec,
+    cell_aspect: f64,
+) {
+    let layout = RexStaticLayout::for_aspect(cell_aspect);
+    layout.append_capsule(out, dest_cp, spec, true);
 }
 
 /// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for the core 62 UI &
