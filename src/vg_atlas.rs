@@ -6,7 +6,8 @@
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
-// - U+1000EE..=U+1000FF (18 slots): reserved for future static UI glyphs.
+// - U+1000EE (1 slot): Chrome Seamless 1px vertical hairline tab divider (`VG_TAB_DIV`).
+// - U+1000EF..=U+1000FF (17 slots): reserved for future static UI glyphs.
 // - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
@@ -190,8 +191,11 @@ const SPLIT_EXTRA_SLOTS: [(SplitKind, usize); 43] = [
 pub const VG_SPLIT_EXTRA_LAST_CP: u32 =
     VG_SPLIT_EXTRA_FIRST_CP + SPLIT_EXTRA_SLOTS.len() as u32 - 1;
 
+// 17. Chrome Seamless 1px vertical hairline tab divider (U+1000EE, 1-cell stretch).
+pub const VG_TAB_DIV: char = '\u{1000EE}';
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_PROG_EXT_LAST_CP;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_TAB_DIV as u32;
 
 /// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
 pub fn is_split_map_char(c: char) -> bool {
@@ -849,6 +853,16 @@ pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
 
     // 19. 6 extended full-color Rex 5:4 capsule program icons (U+1000E8..=U+1000ED, defined in src/icons.rs).
     crate::icons::append_vg_ext_icon_registrations(&mut out, cell_aspect);
+
+    // 20. Chrome Seamless 1px vertical hairline tab divider (U+1000EE, left-aligned in shoulder cell
+    //     so it sits dead-center between adjacent idle tabs' `×` and next tab digit).
+    push_vg(
+        &mut out,
+        VG_TAB_DIV as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M4 88 C4 83.6 7.1 80 11 80 C14.9 80 18 83.6 18 88 V312 C18 316.4 14.9 320 11 320 C7.1 320 4 316.4 4 312 Z",
+    );
 
     out
 }

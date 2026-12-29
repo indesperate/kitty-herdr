@@ -520,7 +520,7 @@ pub fn render_attached_tab_bar(buf: &mut Buffer, area: Rect, line_segs: Vec<Span
             row1_segs.push(span);
         } else {
             row0_segs.push(Span::raw(" ".repeat(w)));
-            if text.chars().all(|c| c == ' ') {
+            if span.style.fg.is_none() && text.chars().all(|c| c == ' ') {
                 row1_segs.push(span_fg(VG_TAB_RULE.to_string().repeat(w), SURFACE0));
             } else {
                 row1_segs.push(span);

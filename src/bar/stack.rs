@@ -1,6 +1,7 @@
 use crate::icons::{
-    ICON_TERM, REX_DOT_CUT_R, REX_DOT_CX, append_rex_mark_layers, append_rex_unseen_dot_layers,
-    blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
+    ICON_TERM, REX_DOT_CUT_R, REX_DOT_CX, REX_DOT_CY, REX_DOT_R, append_rex_mark_layers,
+    append_rex_unseen_dot_fill_layers, blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
+    svg_circle,
 };
 use crate::vg_atlas::svg_rrect;
 use std::collections::HashMap;
@@ -331,6 +332,8 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
         );
         let mut has_layer = false;
         // Paint back-to-front so index 0 (active pane) always leads on the left at full 100% scale.
+        // Overlap halos and the corner unseen dot notch use true alpha=0 `clip=N,evenodd` cutouts
+        // so capsules composite cleanly onto transparent (Chrome Seamless) or tinted tab surfaces.
         for i in (0..count).rev() {
             let depth_scale = if count > 1 { DEPTH_SCALES[i] } else { 1.0 };
             let dim = if count > 1 { DEPTH_DIMS[i] } else { 0.0 };
@@ -348,27 +351,9 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
             let bh = 21.6 * scale;
             let rad = 6.0 * scale;
 
-            let has_behind = i + 1 < count;
-            let halo = if has_behind { h * HALO_PAD_FRAC } else { 0.0 };
-            if bx + bw + halo <= 0.0 || bx - halo >= slice_wf {
-                continue;
-            }
-
-            if has_behind {
-                if has_layer {
-                    out.push('|');
-                }
-                has_layer = true;
-                let halo_rect = clamped_rrect(
-                    bx - halo,
-                    by - halo,
-                    bw + halo * 2.0,
-                    bh + halo * 2.0,
-                    h * HALO_RADIUS_FRAC,
-                    slice_wf,
-                );
-                let _ = write!(out, "fill=nonzero,fg:{halo_rect}");
-            }
+            let mut cap_buf = String::with_capacity(512);
+            let mut has_cap_layer = false;
+            let mut cap_layers = 0usize;
 
             let spec = rex_capsule_spec(icons[i]);
             if bx + bw > 0.0 && bx < slice_wf {
@@ -389,12 +374,9 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
                 let body_rect = clamped_rrect(bx, by, bw, bh, rad, slice_wf);
                 let by1 = by + bh;
                 let bevel_y1 = by + bh * 0.45;
-                if has_layer {
-                    out.push('|');
-                }
-                has_layer = true;
+                has_cap_layer = true;
                 let _ = write!(
-                    out,
+                    cap_buf,
                     "fill=nonzero,lin(0 {by:.1} 0 {by1:.1} / 0 {top} / 1 {bot}):{body_rect}|fill=nonzero,lin(0 {by:.1} 0 {bevel_y1:.1} / 0 {bevel} / 1 #ffffff00):{body_rect}"
                 );
                 let rim_inset = 0.55 * scale;
@@ -407,20 +389,68 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
                     (rad - 0.45 * scale).max(0.0),
                     slice_wf,
                 );
-                let _ = write!(out, "|stroke={rim_w:.1}/round/round,{rim}:{rim_rect}");
+                let _ = write!(
+                    cap_buf,
+                    "|stroke={rim_w:.1}/round/round,{rim}:{rim_rect}"
+                );
+                cap_layers += 3;
             }
 
             // Centered mark inside canonical 30×24 space stays within ±0.38*w of local_cx.
             if local_cx + w * 0.42 > 0.0 && local_cx - w * 0.42 < slice_wf {
-                append_rex_mark_layers(
-                    out,
-                    &mut has_layer,
+                cap_layers += append_rex_mark_layers(
+                    &mut cap_buf,
+                    &mut has_cap_layer,
                     spec.mark,
                     scale,
                     x0,
                     y0,
                     (dim > 0.0).then_some((DEPTH_DARK_RGB, dim)),
                 );
+            }
+
+            if cap_layers == 0 {
+                continue;
+            }
+
+            // Punch true alpha=0 cutout from behind-capsules (using the immediately-in-front
+            // capsule's halo) or from the front capsule (using the unseen corner dot notch).
+            let cutout = if i > 0 {
+                let front_scale = if count > 1 { DEPTH_SCALES[i - 1] } else { 1.0 };
+                let fh = layout.base_h * front_scale;
+                let fw = layout.base_w * front_scale;
+                let fsc = fh / 24.0;
+                let fx0 = (layout.cxs[i - 1] - slice_x0) - fw * 0.5;
+                let fy0 = cy - fh * 0.5;
+                let halo = fh * HALO_PAD_FRAC;
+                let hx = fx0 + 1.2 * fsc - halo;
+                let hy = fy0 + 1.2 * fsc - halo;
+                let hw = 27.6 * fsc + halo * 2.0;
+                let hh = 21.6 * fsc + halo * 2.0;
+                (hx + hw > 0.0 && hx < slice_wf).then(|| {
+                    clamped_rrect(hx, hy, hw, hh, fh * HALO_RADIUS_FRAC, slice_wf)
+                })
+            } else if key.unseen {
+                let dot_x = x0 + REX_DOT_CX * scale;
+                let dot_y = y0 + REX_DOT_CY * scale;
+                let cut_r = REX_DOT_CUT_R * scale;
+                (dot_x + cut_r > 0.0 && dot_x - cut_r < slice_wf)
+                    .then(|| svg_circle(dot_x, dot_y, cut_r))
+            } else {
+                None
+            };
+
+            if has_layer {
+                out.push('|');
+            }
+            has_layer = true;
+            if let Some(cut_path) = cutout {
+                let _ = write!(
+                    out,
+                    "clip={cap_layers},evenodd:M0 0 H{slice_w} V{VG_STACK_VB_H} H0 Z {cut_path}|{cap_buf}"
+                );
+            } else {
+                out.push_str(&cap_buf);
             }
         }
         if key.unseen {
@@ -430,9 +460,9 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
             let x0 = (layout.cxs[0] - slice_x0) - w * 0.5;
             let y0 = cy - h * 0.5;
             let dot_x = x0 + REX_DOT_CX * scale;
-            let cut_r = REX_DOT_CUT_R * scale;
-            if dot_x + cut_r > 0.0 && dot_x - cut_r < slice_wf {
-                append_rex_unseen_dot_layers(out, &mut has_layer, scale, x0, y0);
+            let dot_r = REX_DOT_R * scale;
+            if dot_x + dot_r > 0.0 && dot_x - dot_r < slice_wf {
+                append_rex_unseen_dot_fill_layers(out, &mut has_layer, scale, x0, y0);
             }
         }
         if !has_layer {
@@ -524,11 +554,13 @@ mod tests {
             for layer in payload.split('|') {
                 let (hdr, path) = layer.split_once(':').unwrap();
                 assert!(
-                    hdr.starts_with("fill=") || hdr.starts_with("stroke="),
+                    hdr.starts_with("fill=")
+                        || hdr.starts_with("stroke=")
+                        || hdr.starts_with("clip="),
                     "unexpected layer hdr: {hdr}"
                 );
                 assert!(path.starts_with('M') || path.starts_with('m'));
-                assert!(!hdr.contains(",fg,m "), "unpinned ICON_TERM fg in {hdr}");
+                assert!(!hdr.contains(",fg"), "composite stack must not depend on fg: {hdr}");
             }
         }
     }
@@ -567,7 +599,8 @@ mod tests {
         assert_eq!(g3_dot.as_slice().len(), 5);
 
         let apc_dot = cache.take_pending_apc();
-        assert!(apc_dot.contains("fill=nonzero,fg,m "));
+        assert!(apc_dot.contains("evenodd:"));
+        assert!(!apc_dot.contains(",fg"));
         assert!(apc_dot.contains("#74c0ff"));
         assert!(apc_dot.contains("#2578e6"));
         assert!(apc_dot.contains("#ffffff80"));
@@ -594,7 +627,7 @@ mod tests {
         assert_eq!(g3.as_slice()[0] as u32, VG_STACK_3P_BASE);
         assert_eq!(g3.as_slice().len(), 5);
         let apc = cache.take_pending_apc();
-        assert!(apc.contains("fill=nonzero,fg:"));
+        assert!(apc.contains("evenodd:"));
 
         // Cache hit emits zero APC bytes.
         assert_eq!(cache.resolve(k2), g2);

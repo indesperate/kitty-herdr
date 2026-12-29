@@ -115,12 +115,14 @@ fn resolve_tab_icon_and_title(
 }
 
 /// Resolve titles, glyphs and split topology once per tab, before dividing up
-/// the strip. Fitting only removes optional spans and shortens the title.
+/// the strip. Fitting pads/truncates to the exact Chrome-style fixed tab width
+/// with right-pinned split-layout map and close button.
 pub(super) struct TabPill {
     pub id: i64,
+    elevated: bool,
     index: String,
     digit_fg: Color,
-    bg: Color,
+    bg: Option<Color>,
     underline: Option<Color>,
     cap: Span<'static>,
     program_stack: Option<Span<'static>>,
@@ -164,13 +166,19 @@ impl TabPill {
         let focused_rail = tab.active || dragging;
         let done_accent = !focused_rail && tab.status == "done";
         let has_status_tint = T::status_accent(&tab.status).is_some();
-        let body_bg = if dragging || (tab.active && tab_hovered && !has_status_tint) {
-            T::blend(T::CYAN, 0.22)
-        } else if tab.active && !has_status_tint {
-            T::blend(T::CYAN, 0.14)
-        } else {
-            T::surface_bg(&tab.status, frame, tab.active, true, tab_hovered)
-        };
+        // Chrome Seamless: idle inactive tabs sit transparently on the bar surface separated by
+        // crisp vertical hairline dividers; active, dragged, hovered, done, and alert tabs lift
+        // into elevated attached rounded tabs.
+        let elevated = focused_rail || tab_hovered || done_accent || has_status_tint;
+        let body_bg = elevated.then(|| {
+            if dragging || (tab.active && tab_hovered && !has_status_tint) {
+                T::blend(T::CYAN, 0.22)
+            } else if tab.active && !has_status_tint {
+                T::blend(T::CYAN, 0.14)
+            } else {
+                T::surface_bg(&tab.status, frame, tab.active, true, tab_hovered)
+            }
+        });
         let digit_fg = if focused_rail {
             T::CYAN
         } else if done_accent {
@@ -187,12 +195,11 @@ impl TabPill {
         } else {
             (T::SUB0, false)
         };
-        let left_cap = if focused_rail {
-            T::pill_left_rail(body_bg)
-        } else if done_accent {
-            T::pill_left_done(body_bg)
-        } else {
-            T::pill_left(body_bg)
+        let left_cap = match body_bg {
+            Some(bg) if focused_rail => T::pill_left_rail(bg),
+            Some(bg) if done_accent => T::pill_left_done(bg),
+            Some(bg) => T::pill_left(bg),
+            None => T::span_full(" ", Some(T::OV0), None, false, ul),
         };
 
         let ((icon, icon_fg), title) =
@@ -205,7 +212,7 @@ impl TabPill {
                     T::span_full(
                         format!("{icon}{}", T::icon_gap(icon)),
                         Some(icon_fg),
-                        Some(body_bg),
+                        body_bg,
                         false,
                         ul,
                     )
@@ -213,27 +220,27 @@ impl TabPill {
                 |glyphs| {
                     T::span_full(
                         glyphs.to_padded_string(),
-                        Some(body_bg),
-                        Some(body_bg),
+                        Some(T::OV0),
+                        body_bg,
                         false,
                         ul,
                     )
                 },
             );
-        // Composite 4-cell (2-pane) or 5-cell (3-pane) Rex capsule stack uses cell `fg = body_bg`
-        // for seamless halo cutouts between overlapping capsules.
+        // Composite 4-cell (2-pane) or 5-cell (3-pane) Rex capsule stack uses true alpha=0
+        // `clip=N,evenodd` cutouts so it renders cleanly on both transparent and tinted tabs.
         let program_stack = resolve_tab_icon_stack_key(tab)
             .and_then(|key| icon_stacks.get(key))
             .map(|glyphs| {
                 T::span_full(
                     glyphs.to_padded_string(),
-                    Some(body_bg),
-                    Some(body_bg),
+                    Some(T::OV0),
+                    body_bg,
                     false,
                     ul,
                 )
             });
-        let title = T::span_full(title, Some(title_fg), Some(body_bg), title_bold, ul);
+        let title = T::span_full(title, Some(title_fg), body_bg, title_bold, ul);
         // Done uses the green cap and digit, never a glyph that shifts the tabs.
         let status = T::is_pulsing_state(&tab.status).then(|| {
             let (glyph, color) = T::state_glyph_with_progress(&tab.status, tab.progress, frame);
@@ -242,7 +249,7 @@ impl TabPill {
             } else {
                 glyph
             };
-            T::span_full(text, Some(color), Some(body_bg), title_bold, ul)
+            T::span_full(text, Some(color), body_bg, title_bold, ul)
         });
 
         let mut badges = Vec::new();
@@ -264,7 +271,7 @@ impl TabPill {
 
         let badges = badges
             .into_iter()
-            .map(|(icon, fg)| T::span_full(icon, Some(fg), Some(body_bg), false, ul))
+            .map(|(icon, fg)| T::span_full(icon, Some(fg), body_bg, false, ul))
             .collect();
 
         let close_fg = if close_hovered {
@@ -279,12 +286,13 @@ impl TabPill {
         let close = T::span_full(
             if dragging { " " } else { "×" },
             Some(close_fg),
-            Some(body_bg),
+            body_bg,
             close_hovered,
             ul,
         );
         Self {
             id: tab.tab_id,
+            elevated,
             index: index.to_string(),
             digit_fg,
             bg: body_bg,
@@ -299,51 +307,80 @@ impl TabPill {
         }
     }
 
+    pub fn is_elevated(&self) -> bool {
+        self.elevated
+    }
+
     fn prefix_width(&self) -> usize {
         self.index.len() + 2 // left cap, digit(s), space
     }
 
-    pub fn ideal_width(&self, closable: bool) -> usize {
-        let program_w = self
-            .program_stack
-            .as_ref()
-            .map_or_else(
-                || T::display_width(&self.program.content),
-                |s| T::display_width(&s.content),
-            );
-        self.prefix_width()
-            + program_w
-            + self.status.as_ref().map_or(0, separated_width)
-            + T::display_width(&self.title.content)
-            + self.badges.iter().map(separated_width).sum::<usize>()
-            + if closable { 3 } else { 1 }
-    }
-
-    pub fn fit(mut self, width: usize, closable: bool) -> (Vec<Span<'static>>, bool) {
+    pub fn fit(
+        mut self,
+        width: usize,
+        closable: bool,
+        leading_divider: bool,
+    ) -> (Vec<Span<'static>>, bool) {
+        if width == 0 {
+            return (Vec::new(), false);
+        }
         let prefix = self.prefix_width();
+        let left_cap = if !self.elevated && leading_divider {
+            T::span_full(
+                T::VG_TAB_DIV.to_string(),
+                Some(T::SURFACE1),
+                None,
+                false,
+                self.underline,
+            )
+        } else {
+            self.cap
+        };
+        let right_cap = match self.bg {
+            Some(bg) => T::pill_right(bg),
+            None => T::span_full(" ", Some(T::OV0), None, false, self.underline),
+        };
         let digit = |text| {
             T::span_full(
                 text,
                 Some(self.digit_fg),
-                Some(self.bg),
+                self.bg,
                 true,
                 self.underline,
             )
         };
+        let pad_span = |n: usize| {
+            T::span_full(
+                " ".repeat(n),
+                Some(T::OV0),
+                self.bg,
+                false,
+                self.underline,
+            )
+        };
         if width < prefix {
-            return (vec![digit(T::truncate(&self.index, width))], false);
+            let txt = T::truncate(&self.index, width);
+            let pad = width.saturating_sub(T::display_width(&txt));
+            let mut spans = vec![digit(txt)];
+            if pad > 0 {
+                spans.push(pad_span(pad));
+            }
+            return (spans, false);
         }
         if width < prefix + 2 {
-            return (
-                vec![self.cap, digit(self.index), T::pill_right(self.bg)],
-                false,
-            );
+            let pad = width.saturating_sub(self.index.len() + 2);
+            let mut spans = vec![left_cap, digit(self.index)];
+            if pad > 0 {
+                spans.push(pad_span(pad));
+            }
+            spans.push(right_cap);
+            return (spans, false);
         }
 
         let show_close = closable && width >= prefix + 5;
         let mut remaining = width - prefix - if show_close { 3 } else { 1 };
         // Preserve at least one cell for the title. Status outranks the program
-        // icon, followed by progress, layout and attention, in that order.
+        // icon, followed by layout badges, in that order.
         let mut reserve = |need: usize| {
             if need >= remaining {
                 return false;
@@ -365,27 +402,30 @@ impl TabPill {
         if T::display_width(&self.title.content) > remaining {
             self.title.content = T::truncate(&self.title.content, remaining).into();
         }
+        let title_w = T::display_width(&self.title.content);
+        let pad = remaining.saturating_sub(title_w);
 
-        let fg = self.title.style.fg;
-        let space = || T::span_full(" ", fg, Some(self.bg), false, self.underline);
-        let mut spans = vec![self.cap, digit(format!("{} ", self.index))];
+        let mut spans = vec![left_cap, digit(format!("{} ", self.index))];
         if let Some(program) = program {
             spans.push(program);
         }
         if let Some(status) = status {
             spans.push(status);
-            spans.push(space());
+            spans.push(pad_span(1));
         }
         spans.push(self.title);
+        if pad > 0 {
+            spans.push(pad_span(pad));
+        }
         for badge in self.badges {
-            spans.push(space());
+            spans.push(pad_span(1));
             spans.push(badge);
         }
         if show_close {
-            spans.push(space());
+            spans.push(pad_span(1));
             spans.push(self.close);
         }
-        spans.push(T::pill_right(self.bg));
+        spans.push(right_cap);
         (spans, show_close)
     }
 }

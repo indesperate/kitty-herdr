@@ -80,10 +80,39 @@ pub(crate) fn is_static_rex_prog_cp(c: char) -> bool {
 }
 
 /// Canonical `30×24` Rex top-right corner cutout unseen dot geometry (Rex Signature Blue).
-pub(crate) const REX_DOT_CX: f64 = 25.9;
-pub(crate) const REX_DOT_CUT_R: f64 = 5.7;
-const REX_DOT_CUT_PATH: &str = "M20.2 4.1 A5.7 5.7 0 1 0 31.6 4.1 A5.7 5.7 0 1 0 20.2 4.1 Z";
-const REX_DOT_FILL_PATH: &str = "M21.8 4.1 A4.1 4.1 0 1 0 30 4.1 A4.1 4.1 0 1 0 21.8 4.1 Z";
+/// Sized so the colored dot (`x <= 29.5`) clears `halo(0)` cleanly on 2p/3p stacks with `clip=N,evenodd`.
+pub(crate) const REX_DOT_CX: f64 = 25.5;
+pub(crate) const REX_DOT_CY: f64 = 4.1;
+pub(crate) const REX_DOT_R: f64 = 4.0;
+pub(crate) const REX_DOT_CUT_R: f64 = 5.4;
+const REX_DOT_FILL_PATH: &str = "M21.5 4.1 A4 4 0 1 0 29.5 4.1 A4 4 0 1 0 21.5 4.1 Z";
+
+/// Build an SVG circle path in viewBox coordinates for true alpha=0 `clip=N,evenodd` cutouts.
+pub(crate) fn svg_circle(cx: f64, cy: f64, r: f64) -> String {
+    let mut out = String::with_capacity(64);
+    out.push('M');
+    fmt_vg_num(&mut out, cx - r);
+    out.push(' ');
+    fmt_vg_num(&mut out, cy);
+    out.push_str(" A");
+    fmt_vg_num(&mut out, r);
+    out.push(' ');
+    fmt_vg_num(&mut out, r);
+    out.push_str(" 0 1 0 ");
+    fmt_vg_num(&mut out, cx + r);
+    out.push(' ');
+    fmt_vg_num(&mut out, cy);
+    out.push_str(" A");
+    fmt_vg_num(&mut out, r);
+    out.push(' ');
+    fmt_vg_num(&mut out, r);
+    out.push_str(" 0 1 0 ");
+    fmt_vg_num(&mut out, cx - r);
+    out.push(' ');
+    fmt_vg_num(&mut out, cy);
+    out.push_str(" Z");
+    out
+}
 
 /// Dynamic Hub badged Rex capsule pool (`U+100100..=U+10012F`, 48 deterministic slots:
 /// slot 0 = fallback `ICON_TERM`, 1..=41 = core Rex capsules, 42..=47 = extended capsules).
@@ -714,6 +743,7 @@ fn rewrite_dim_paint(out: &mut String, prefix: &str, dim_target: Option<((u8, u8
 
 /// Append a `RexCapsuleSpec`'s `mark` layers (authored in canonical `30×24` capsule space) scaled
 /// by `scale` and translated by `(tx, ty)`, optionally dimming hex colors toward `dim_target`.
+/// Returns the number of layers appended.
 pub(crate) fn append_rex_mark_layers(
     out: &mut String,
     has_layer: &mut bool,
@@ -722,7 +752,8 @@ pub(crate) fn append_rex_mark_layers(
     tx: f64,
     ty: f64,
     dim_target: Option<((u8, u8, u8), f64)>,
-) {
+) -> usize {
+    let mut count = 0usize;
     for layer in mark.split('|') {
         let Some((hdr, path)) = layer.split_once(':') else {
             continue;
@@ -747,6 +778,7 @@ pub(crate) fn append_rex_mark_layers(
             out.push('|');
         }
         *has_layer = true;
+        count += 1;
         rewrite_dim_paint(out, prefix, dim_target);
         out.push_str(",m ");
         fmt_vg_num(out, scale * a);
@@ -763,11 +795,13 @@ pub(crate) fn append_rex_mark_layers(
         out.push(':');
         out.push_str(path);
     }
+    count
 }
 
-/// Append the Rex Signature Blue top-right corner cutout unseen dot layers (`fg = bg` cutout halo
-/// + glossy `#74c0ff → #2578e6` dot + subtle top specular sheen) mapped from canonical `30×24` space.
-pub(crate) fn append_rex_unseen_dot_layers(
+/// Append the 2 glossy Rex Signature Blue corner unseen dot fill layers (`#74c0ff → #2578e6` +
+/// top white specular sheen) mapped from canonical `30×24` space. Pairs with a true alpha=0
+/// `clip=N,evenodd` cutout around the underlying capsule so it works on any transparent or tinted bg.
+pub(crate) fn append_rex_unseen_dot_fill_layers(
     out: &mut String,
     has_layer: &mut bool,
     scale: f64,
@@ -786,7 +820,7 @@ pub(crate) fn append_rex_unseen_dot_layers(
     *has_layer = true;
     let _ = write!(
         out,
-        "fill=nonzero,fg,m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_CUT_PATH}|fill=nonzero,lin(25.9 0 25.9 8.2 / 0 #74c0ff / 1 #2578e6),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}|fill=nonzero,lin(25.9 0 25.9 4.1 / 0 #ffffff80 / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}"
+        "fill=nonzero,lin(25.5 0.1 25.5 8.1 / 0 #74c0ff / 1 #2578e6),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}|fill=nonzero,lin(25.5 0.1 25.5 4.1 / 0 #ffffff80 / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{REX_DOT_FILL_PATH}"
     );
 }
 
@@ -857,8 +891,13 @@ impl RexStaticLayout {
         let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
         let _ = write!(
             out,
-            "\x1b_25a1;r;cp={dest_cp:x};fmt=vg;reply=0;vb=0,0,{},{REX_STATIC_VB_H};fit=contain;fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {} 0 0 {} {} {}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {} 0 0 {} {} {}:{}|stroke=0.9/round/round,{rim},m {} 0 0 {} {} {}:{}",
+            "\x1b_25a1;r;cp={dest_cp:x};fmt=vg;reply=0;vb=0,0,{},{REX_STATIC_VB_H};fit=contain;",
             self.vb_w,
+        );
+        let mut cap_buf = String::with_capacity(512);
+        let _ = write!(
+            cap_buf,
+            "fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {} 0 0 {} {} {}:{}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {} 0 0 {} {} {}:{}|stroke=0.9/round/round,{rim},m {} 0 0 {} {} {}:{}",
             spec.top,
             spec.bot,
             self.scale_s,
@@ -877,10 +916,10 @@ impl RexStaticLayout {
             self.ty_s,
             self.rim_rect,
         );
-        let mut has_layer = true;
-        append_rex_mark_layers(
-            out,
-            &mut has_layer,
+        let mut has_cap_layer = true;
+        let mark_layers = append_rex_mark_layers(
+            &mut cap_buf,
+            &mut has_cap_layer,
             spec.mark,
             self.scale,
             self.tx,
@@ -888,7 +927,21 @@ impl RexStaticLayout {
             None,
         );
         if with_unseen_dot {
-            append_rex_unseen_dot_layers(out, &mut has_layer, self.scale, self.tx, self.ty);
+            let dot_cut = svg_circle(
+                self.tx + REX_DOT_CX * self.scale,
+                self.ty + REX_DOT_CY * self.scale,
+                REX_DOT_CUT_R * self.scale,
+            );
+            let _ = write!(
+                out,
+                "clip={},evenodd:M0 0 H{} V{REX_STATIC_VB_H} H0 Z {dot_cut}|{cap_buf}",
+                3 + mark_layers,
+                self.vb_w,
+            );
+            let mut has_layer = true;
+            append_rex_unseen_dot_fill_layers(out, &mut has_layer, self.scale, self.tx, self.ty);
+        } else {
+            out.push_str(&cap_buf);
         }
         out.push_str("\x1b\\");
     }

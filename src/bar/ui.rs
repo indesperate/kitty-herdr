@@ -132,32 +132,22 @@ fn build_alerts_pill(state: &BarState, hovered: bool, frame: usize) -> Vec<Span<
     segs
 }
 
-fn allocate_tab_widths(ideals: &[usize], usable: usize, active: usize) -> Vec<usize> {
-    if ideals.iter().sum::<usize>() <= usable {
-        return ideals.to_vec();
-    }
-    let base = usable / ideals.len();
-    let mut widths: Vec<_> = ideals.iter().map(|&ideal| ideal.min(base)).collect();
-    let mut extra = usable - widths.iter().sum::<usize>();
-    let add = extra.min(ideals[active] - widths[active]);
-    widths[active] += add;
-    extra -= add;
+/// Chrome-style fixed standard tab width (24 cols ≈ Chrome's 240px desktop tab at ~10px/cell).
+/// When the strip is crowded, all tabs shrink uniformly together.
+pub(super) const CHROME_TAB_WIDTH: usize = 24;
 
-    while extra > 0 {
-        let need = ideals
-            .iter()
-            .zip(&widths)
-            .filter(|(ideal, width)| ideal > width)
-            .count();
-        if need == 0 {
-            break;
-        }
-        let share = (extra / need).max(1);
-        for (&ideal, width) in ideals.iter().zip(&mut widths) {
-            let add = extra.min(share).min(ideal - *width);
-            *width += add;
-            extra -= add;
-        }
+fn allocate_chrome_tab_widths(count: usize, usable: usize, active: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count * CHROME_TAB_WIDTH <= usable {
+        return vec![CHROME_TAB_WIDTH; count];
+    }
+    let base = usable / count;
+    let rem = usable % count;
+    let mut widths = vec![base; count];
+    for offset in 0..rem {
+        widths[(active + offset) % count] += 1;
     }
     widths
 }
@@ -214,7 +204,6 @@ impl BarLine {
 
 fn center_strip(
     state: &BarState,
-    cols: usize,
     available: usize,
     hover: BarHover,
     dragging: Option<i64>,
@@ -223,22 +212,23 @@ fn center_strip(
 ) -> BarLine {
     let mut line = BarLine::default();
     let n = state.tabs.len();
-    let gap = if available >= n * 10 + 3 { 2 } else { 1 };
-    let plus_width = 3 + if n == 0 { 0 } else { gap };
+    // Chrome Seamless: 0-col gap between tabs (adjacent idle tabs separated by 1px hairline divider),
+    // with 1-col breathing space before the `+` button.
+    let plus_gap = usize::from(n > 0);
+    let plus_width = 3 + plus_gap;
     let show_plus = available >= plus_width + n * 3;
     let room = available - if show_plus { plus_width } else { 0 };
 
     if n > 0 && room > 0 {
-        // Each tab must fit at least one cell and its gap. Keep the active
-        // tab on screen even when there are more tabs than terminal columns.
-        let min_width = n.to_string().len();
-        let count = n.min(((room + gap) / (min_width + gap)).max(1));
+        // Keep the active tab on screen even when there are more tabs than terminal columns.
+        let min_width = n.to_string().len().max(1);
+        let count = n.min((room / min_width).max(1));
         let active = state.tabs.iter().position(|t| t.active).unwrap_or(0);
         let first = active.saturating_sub(count / 2).min(n - count);
         let remote = split_session_display(&state.session).0.is_some();
-        let max_title = (cols / 6).saturating_sub(9).clamp(6, 19);
+        let closable = n > 1;
         let tab_ctx = TabRenderCtx {
-            max_title_w: max_title,
+            max_title_w: CHROME_TAB_WIDTH.saturating_sub(if closable { 9 } else { 7 }),
             is_remote: remote,
             hover,
             dragging_id: dragging,
@@ -250,21 +240,20 @@ fn center_strip(
             .enumerate()
             .map(|(i, tab)| TabPill::new(tab, first + i + 1, tab_ctx))
             .collect();
-        let closable = n > 1;
-        let ideals: Vec<_> = pills.iter().map(|p| p.ideal_width(closable)).collect();
-        let widths = allocate_tab_widths(&ideals, room - (count - 1) * gap, active - first);
-        for (pill, width) in pills.into_iter().zip(widths) {
-            if line.col > 0 {
-                line.pad_to(line.col + gap);
-            }
+        let widths = allocate_chrome_tab_widths(count, room, active - first);
+        let mut prev_elevated = true;
+        for (i, (pill, width)) in pills.into_iter().zip(widths).enumerate() {
+            let elevated = pill.is_elevated();
+            let leading_divider = i > 0 && !elevated && !prev_elevated;
+            prev_elevated = elevated;
             let id = pill.id;
-            let (spans, close) = pill.fit(width, closable);
+            let (spans, close) = pill.fit(width, closable, leading_divider);
             line.push(spans, HitKind::Tab, id, close);
         }
     }
     if show_plus {
         if line.col > 0 {
-            line.pad_to(line.col + gap);
+            line.pad_to(line.col + plus_gap);
         }
         let hovered = hover.kind == Some(HitKind::NewTab);
         let bg = if hovered {
@@ -322,7 +311,7 @@ fn layout_bar(
     }
     let right_start = cols - 1 - alerts_w;
     let end = right_start - if alerts_w > 0 { 2 } else { 0 };
-    let center = center_strip(state, cols, end - line.col, hover, dragging, frame, icon_stacks);
+    let center = center_strip(state, end - line.col, hover, dragging, frame, icon_stacks);
     line.append_centered(center, cols, end);
 
     if alerts_w > 0 {
@@ -818,12 +807,12 @@ mod tests {
     }
 
     #[test]
-    fn long_tab_titles_cap_each_tab_to_at_most_one_sixth_of_screen() {
+    fn chrome_seamless_fixed_width_tabs_eliminate_gaps_and_shrink_uniformly() {
         let long_ascii = "Investigating tab width budgeting across ultrawide displays and very long Claude Code OSC titles";
         let long_cjk =
-            "超长中文标签标题测试用于验证单个标签永远不会超过终端屏幕宽度的六分之一并且优雅截断";
+            "超长中文标签标题测试用于验证单个标签永远不会超过固定宽度并且优雅截断";
 
-        // 1. Single tab with an extremely long ASCII or CJK title never exceeds cols/6 (or 28 cols).
+        // 1. Single tab with an extremely long ASCII or CJK title stays at exact CHROME_TAB_WIDTH (24c).
         for title in [long_ascii, long_cjk] {
             for cols in [80u16, 120, 168, 240] {
                 let state = BarState {
@@ -847,10 +836,9 @@ mod tests {
                     .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
                     .unwrap();
                 let tab_w = (tab1.x1 - tab1.x0) as usize;
-                let max_expected = ((cols as usize) / 6).min(28);
-                assert!(
-                    tab_w <= max_expected,
-                    "single tab width {tab_w} exceeded cap {max_expected} at cols={cols}"
+                assert_eq!(
+                    tab_w, CHROME_TAB_WIDTH,
+                    "single uncrowded tab must use fixed Chrome width {CHROME_TAB_WIDTH} at cols={cols}"
                 );
                 let txt: String = (tab1.x0..tab1.x1).map(|x| buf[(x, 1)].symbol()).collect();
                 assert!(
@@ -860,7 +848,9 @@ mod tests {
             }
         }
 
-        // 2. Multi-tab bar: active long tab caps at cols/6 and shares remaining space with other tabs.
+        // 2. Multi-tab bar: all tabs share exact fixed width CHROME_TAB_WIDTH with 0-col gaps,
+        //    right-pinned close buttons, transparent idle tabs, and hairline divider ONLY between
+        //    adjacent idle tabs (hidden next to active/hovered/alert tabs).
         let cols = 120u16;
         let state = BarState {
             session: "dev".into(),
@@ -895,7 +885,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let stacks = IconStackCache::default();
         let hits = render_bar(&mut buf, area, &state, BarHover::default(), None, 0, &stacks);
-        let span_w = |id: i64| -> usize {
+        let span_range = |id: i64| -> (u16, u16) {
             let t = hits
                 .iter()
                 .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
@@ -904,45 +894,89 @@ mod tests {
                 .iter()
                 .find(|h| h.kind == HitKind::Close && h.tab_id == id)
                 .unwrap();
-            (c.x1 - t.x0) as usize
+            (t.x0, c.x1)
         };
-        let w1 = span_w(1);
-        let w2 = span_w(2);
-        let w3 = span_w(3);
-        let sixth = (cols as usize) / 6;
+        let (x1_0, x1_1) = span_range(1);
+        let (x2_0, x2_1) = span_range(2);
+        let (x3_0, x3_1) = span_range(3);
+        assert_eq!((x1_1 - x1_0) as usize, CHROME_TAB_WIDTH);
+        assert_eq!((x2_1 - x2_0) as usize, CHROME_TAB_WIDTH);
+        assert_eq!((x3_1 - x3_0) as usize, CHROME_TAB_WIDTH);
+        // Zero-column gap between tabs: tabs sit flush.
+        assert_eq!(x1_1, x2_0, "tab 1 and tab 2 must sit flush (0-col gap)");
+        assert_eq!(x2_1, x3_0, "tab 2 and tab 3 must sit flush (0-col gap)");
+        // Active tab 1 is elevated (Row 0 cyan top cap); idle tabs 2 & 3 have open air on Row 0.
+        assert_eq!(buf[(x1_0, 0)].symbol(), T::VG_TAB_TL_CYAN.to_string());
+        assert_eq!(buf[(x2_0, 0)].symbol(), " ");
+        assert_eq!(buf[(x3_0, 0)].symbol(), " ");
+        // Hairline divider appears on tab 3 (idle after idle tab 2), NOT on tab 2 (idle after active tab 1).
+        assert_eq!(buf[(x2_0, 1)].symbol(), " ");
+        assert_eq!(buf[(x3_0, 1)].symbol(), T::VG_TAB_DIV.to_string());
+        assert_eq!(buf[(x3_0, 1)].fg, T::SURFACE1);
+        // Idle tab padding must never turn into VG_TAB_RULE dashes inside the tab.
+        let idle3_txt: String = (x3_0..x3_1).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(
-            w1 <= sixth,
-            "active tab width {w1} must not exceed 1/6 screen ({sixth})"
+            !idle3_txt.contains(T::VG_TAB_RULE),
+            "idle tab padding must stay clean without VG_TAB_RULE: {idle3_txt:?}"
         );
-        assert!(
-            w2 <= sixth,
-            "inactive long tab width {w2} must not exceed 1/6 screen ({sixth})"
+        // Hovering tab 2 lifts it into an elevated rounded tab and hides tab 3's leading divider.
+        let mut buf_hov = Buffer::empty(area);
+        let _ = render_bar(
+            &mut buf_hov,
+            area,
+            &state,
+            BarHover {
+                kind: Some(HitKind::Tab),
+                tab_id: 2,
+            },
+            None,
+            0,
+            &stacks,
         );
-        assert!(
-            w2 > w3,
-            "inactive long tab ({w2}) should still receive useful width vs short tab ({w3})"
-        );
+        assert_eq!(buf_hov[(x2_0, 0)].symbol(), T::VG_TAB_TL.to_string());
+        assert_eq!(buf_hov[(x3_0, 1)].symbol(), " ");
+
         for id in [1i64, 2] {
-            let t = hits
-                .iter()
-                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
-                .unwrap();
-            let c = hits
-                .iter()
-                .find(|h| h.kind == HitKind::Close && h.tab_id == id)
-                .unwrap();
-            let txt: String = (t.x0..c.x1).map(|x| buf[(x, 1)].symbol()).collect();
+            let (x0, x1) = span_range(id);
+            let txt: String = (x0..x1).map(|x| buf[(x, 1)].symbol()).collect();
             assert!(
                 txt.contains('…'),
                 "tab {id} should truncate with ellipsis: {txt:?}"
             );
             assert!(
                 txt.contains('×'),
-                "tab {id} should preserve close button: {txt:?}"
+                "tab {id} should preserve right-pinned close button: {txt:?}"
             );
         }
 
-        // 3. Long idle-shell CWD fish-shortens ancestors to keep the leaf directory visible within 1/6.
+        // 3. Crowded bar (6 tabs at 120 cols) shrinks all tabs uniformly together.
+        let crowded = BarState {
+            session: "dev".into(),
+            tabs: (1..=6)
+                .map(|id| BarTab {
+                    tab_id: id,
+                    title: if id == 1 { "claude".into() } else { "fish".into() },
+                    app: if id == 1 { "claude".into() } else { "fish".into() },
+                    active: id == 1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut buf_crowd = Buffer::empty(area);
+        let hits_crowd = render_bar(&mut buf_crowd, area, &crowded, BarHover::default(), None, 0, &stacks);
+        let widths: Vec<usize> = (1..=6)
+            .map(|id| {
+                let t = hits_crowd.iter().find(|h| h.kind == HitKind::Tab && h.tab_id == id).unwrap();
+                let c = hits_crowd.iter().find(|h| h.kind == HitKind::Close && h.tab_id == id).unwrap();
+                (c.x1 - t.x0) as usize
+            })
+            .collect();
+        let min_w = *widths.iter().min().unwrap();
+        let max_w = *widths.iter().max().unwrap();
+        assert!(max_w < CHROME_TAB_WIDTH && max_w - min_w <= 1, "crowded tabs must shrink uniformly: {widths:?}");
+
+        // 4. Long idle-shell CWD fish-shortens ancestors to keep the leaf directory visible within 24c.
         let cwd_state = BarState {
             session: "vps:dev".into(),
             tabs: vec![
@@ -982,7 +1016,7 @@ mod tests {
             .iter()
             .find(|h| h.kind == HitKind::Close && h.tab_id == 1)
             .unwrap();
-        assert!((c1.x1 - t1.x0) as usize <= 168 / 6);
+        assert_eq!((c1.x1 - t1.x0) as usize, CHROME_TAB_WIDTH);
         let cwd_txt: String = (t1.x0..c1.x1).map(|x| buf_cwd[(x, 1)].symbol()).collect();
         assert!(
             cwd_txt.contains("kitty-herdr"),
@@ -1100,7 +1134,7 @@ mod tests {
             "tab 1 must keep right-side split-layout map: {t1:?}"
         );
 
-        // Cutout halo uses cell fg == bg == active tab tint.
+        // Active tab stack sits on active cyan glass tint (with true alpha=0 clip=N,evenodd cutouts).
         let h1 = hits
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
@@ -1110,7 +1144,6 @@ mod tests {
                 buf[(x, 1)].symbol() == char::from_u32(VG_STACK_3P_BASE).unwrap().to_string()
             })
             .unwrap();
-        assert_eq!(buf[(stack_x, 1)].fg, buf[(stack_x, 1)].bg);
         assert_eq!(buf[(stack_x, 1)].bg, T::blend(T::CYAN, 0.14));
 
         // Duplicate fish panes still get their own 4-cell stack + 2h split map.
@@ -1157,7 +1190,7 @@ mod tests {
             },
         );
         // prefix(3) + solo_capsule(3) + min_title(1) + close(3) = 10 -> 5-cell stack(6) cannot fit, solo capsule(3) fits.
-        let (tight_spans, _) = tight_pill.fit(10, true);
+        let (tight_spans, _) = tight_pill.fit(10, true, false);
         let tight_txt: String = tight_spans.iter().map(|s| s.content.as_ref()).collect();
         let solo_claude: String = (0u32..2)
             .map(|o| char::from_u32(VG_STACK_1P_BASE + o).unwrap())
