@@ -311,11 +311,18 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 }
 
 /// Build APC registration sequences for the full 238-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000ED`: base chrome/animation/attach glyphs, 21 Lucide UI and 47 full-color
-/// program brand icons, 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs, Ghost/Search/Eye,
-/// 27-glyph slim inset capsule progress bar, and 43 focus-aware split-layout map variants),
-/// registered once per terminal session with `reply=0`.
+/// (`U+100000..=U+1000ED`) using default `0.50` font cell aspect ratio.
+#[cfg(test)]
 pub fn vg_ui_glyph_registrations() -> String {
+    vg_ui_glyph_registrations_for_aspect(0.50)
+}
+
+/// Build APC registration sequences for the full 238-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000ED`: base chrome/animation/attach glyphs, 21 Lucide UI and 47 full-color
+/// Rex 5:4 capsules sized to `cell_aspect`, 12 Top Bar pill-rail & attached 2-row tab cap/rule
+/// glyphs, Ghost/Search/Eye, 27-glyph slim inset capsule progress bar, and 43 focus-aware
+/// split-layout map variants), registered once per terminal session with `reply=0`.
+pub fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
     let mut out = String::with_capacity(96 * 1024);
 
     // 1. Glass-rim + soft bottom shadow card caps & curved-sheen pill endcaps (U+100000..=U+100007).
@@ -650,9 +657,9 @@ pub fn vg_ui_glyph_registrations() -> String {
         &det_layers,
     );
 
-    // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color official program brand icons
+    // 12. 21 Lucide fg-tinted UI chrome icons + 41 full-color Rex 5:4 program capsules
     //     (U+10005E..=U+10009B, defined in src/icons.rs).
-    crate::icons::append_vg_icon_registrations(&mut out);
+    crate::icons::append_vg_icon_registrations(&mut out, cell_aspect);
 
     // 13. Top Bar pill-rail sentinels / 1-row fallbacks + attached 2-row browser-style tab top caps
     //     & bottom hairline rule (U+10009C..=U+1000A7).
@@ -840,7 +847,7 @@ pub fn vg_ui_glyph_registrations() -> String {
     }
 
     // 19. 6 extended full-color Rex 5:4 capsule program icons (U+1000E8..=U+1000ED, defined in src/icons.rs).
-    crate::icons::append_vg_ext_icon_registrations(&mut out);
+    crate::icons::append_vg_ext_icon_registrations(&mut out, cell_aspect);
 
     out
 }

@@ -1342,8 +1342,16 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
 
     let top_row = buf_text(&buf, Rect::new(0, 0, area.width, 1));
     assert!(
-        top_row.contains("sessions") && !top_row.contains("1/2"),
-        "sessions top border should omit idx/total counter:\n{top_row}"
+        top_row.contains("sessions")
+            && top_row.contains(T::ICON_SESSIONS.trim())
+            && !top_row.contains(T::ICON_SEARCH.trim())
+            && !top_row.contains("1/2"),
+        "sessions top border should use ICON_SESSIONS and omit idx/total counter:\n{top_row}"
+    );
+    let input_row = buf_text(&buf, Rect::new(1, 2, area.width - 2, 1));
+    assert!(
+        !input_row.contains(T::VG_GUTTER_BAR),
+        "compact search input must omit competing cyan focus rail:\n{input_row}"
     );
     let text = buf_text(&buf, area);
     assert!(
@@ -1351,8 +1359,8 @@ fn session_switcher_renders_compact_machine_groups_inline_create_and_minimal_bar
         "machine headers must not render '· current':\n{text}"
     );
     assert!(
-        text.contains("vps"),
-        "missing remote machine header:\n{text}"
+        text.contains("vps") && text.contains(T::VG_FRAME_H),
+        "missing remote machine header or hairline divider rule:\n{text}"
     );
     assert!(
         text.contains(&format!("{}current{}", T::VG_BTN_L, T::VG_BTN_R)),
@@ -1532,9 +1540,23 @@ fn activity_float_renders_status_groups_icons_and_empty_state() {
     assert!(
         !text.contains("current")
             && !text.contains("vps:api")
-            && text.contains("api")
+            && text.contains("· dev")
+            && text.contains("· api")
             && text.contains("75%"),
-        "activity rows must show session name only (no host: prefix or current pill) and progress %:\n{text}"
+        "activity rows must separate session with `·` (no host: prefix or current pill) and show right progress %:\n{text}"
+    );
+    let row0_txt = buf_text(
+        &buf,
+        Rect::new(act_card.x, act_card.y + 1, act_card.width, 1),
+    );
+    let cargo_idx = row0_txt
+        .find(T::program_icon("cargo").0.trim())
+        .expect("cargo Rex capsule on row 0");
+    let msg_idx = row0_txt.find("2 tests failed").expect("message on row 0");
+    let eye_idx = row0_txt.find(T::ICON_UNSEEN.trim()).expect("unseen eye on row 0");
+    assert!(
+        cargo_idx < msg_idx && msg_idx < eye_idx && !row0_txt.contains("cargo"),
+        "activity row should lead with Rex capsule, omit redundant app name, and group status on the right:\n{row0_txt}"
     );
     let bar = buf_text(&buf, Rect::new(0, area.height - 1, area.width, 1));
     assert!(

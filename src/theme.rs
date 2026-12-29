@@ -1558,7 +1558,9 @@ mod tests {
             assert_eq!(parts[1], "fmt=vg");
             assert_eq!(parts[2], "reply=0");
             let expected_ch = char::from_u32(expected_cp).unwrap();
-            let (want_vb, want_fit) = if is_vg_wide_icon(expected_ch) {
+            let (want_vb, want_fit) = if crate::icons::is_static_rex_prog_cp(expected_ch) {
+                ("vb=0,0,1428,1450", "fit=contain")
+            } else if is_vg_wide_icon(expected_ch) {
                 ("vb=0,0,100,145", "fit=contain")
             } else {
                 ("vb=0,0,100,400", "fit=stretch")

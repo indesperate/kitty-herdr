@@ -5,8 +5,10 @@
 //! - `U+100073..=U+10009B` (41 slots) & `U+1000E8..=U+1000ED` (6 slots): Full-color Rex 5:4 (`30×24`)
 //!   capsule program icons (`ICON_PROG_*`, 47 icons).
 //!
-//! Every icon uses `vb=0,0,100,145;fit=contain` (`desired_cells = 2` across monospace font aspects
-//! `1.46..=2.89`) and carries a trailing ASCII space so Kitty renders it at full cap-height.
+//! Lucide monochrome UI icons use `vb=0,0,100,145;fit=contain` (`desired_cells = 2`).
+//! Full-color Rex 5:4 capsules use aspect-aware 2-cell `vb=0,0,{vb_w},1450;fit=contain`
+//! (`vb_w = floor(1450 * 2 * cell_aspect * 0.985)`) so they keep `desired_cells = 2` on every
+//! font while rendering at the exact same height as Top Bar solo capsules.
 
 use crate::theme::{BLUE, CYAN, GREEN, MAUVE, OV1, PEACH, RED, TEXT, YELLOW};
 use crate::vg_atlas::svg_rrect;
@@ -65,6 +67,16 @@ pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
         return spec;
     }
     &FALLBACK_TERM_CAPSULE
+}
+
+/// Whether `cp` is one of the 47 static full-color Rex 5:4 program capsules
+/// (`U+100073..=U+10009B` or `U+1000E8..=U+1000ED`).
+#[cfg(test)]
+pub(crate) fn is_static_rex_prog_cp(c: char) -> bool {
+    matches!(
+        c as u32,
+        VG_PROG_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+    )
 }
 
 /// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`,
@@ -715,13 +727,37 @@ pub(crate) fn append_rex_mark_layers(
     }
 }
 
-fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec]) {
-    // Map canonical 30×24 (5:4) Rex capsules into vb=0,0,100,145 centered at (50, 72.5):
-    // scale = 3.5 -> body 27.6×21.6 maps to 96.6×75.6 at x=1.7..98.3, y=34.7..110.3
-    // (matching the 96-wide bounding box of neighboring Lucide UI glyphs).
-    const STATIC_SCALE: f64 = 3.5;
-    const STATIC_TX: f64 = -2.5;
-    const STATIC_TY: f64 = 30.5;
+const REX_STATIC_VB_H: u32 = 1450;
+
+/// ViewBox width for static 2-cell Rex 5:4 program capsules at `cell_aspect` (`cell_w / cell_h`),
+/// keeping `(vb_w / vb_h) / cell_aspect <= 1.97` so Kitty always allocates `desired_cells = 2`
+/// while filling the full 2-cell width identically to Top Bar solo capsules.
+pub(crate) fn rex_static_vb_w(cell_aspect: f64) -> u32 {
+    let clamped = if cell_aspect.is_finite() {
+        cell_aspect.clamp(0.34, 0.72)
+    } else {
+        0.50
+    };
+    ((f64::from(REX_STATIC_VB_H) * 2.0 * clamped * 0.985).floor() as u32).max(1)
+}
+
+fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec], cell_aspect: f64) {
+    let vb_w = rex_static_vb_w(cell_aspect);
+    let vb_wf = f64::from(vb_w);
+    let vb_hf = f64::from(REX_STATIC_VB_H);
+    // Match Top Bar's solo 2-cell Rex capsule geometry (`AR = 1.25`, `H_FRAC = 0.90`, `FILL = 0.96`).
+    let base_h = (vb_hf * 0.90).min((vb_wf * 0.96) / 1.25);
+    let base_w = base_h * 1.25;
+    let scale = base_h / 24.0;
+    let tx = (vb_wf - base_w) * 0.5;
+    let ty = (vb_hf - base_h) * 0.5;
+    let mut scale_s = String::new();
+    let mut tx_s = String::new();
+    let mut ty_s = String::new();
+    fmt_vg_num(&mut scale_s, scale);
+    fmt_vg_num(&mut tx_s, tx);
+    fmt_vg_num(&mut ty_s, ty);
+
     let body_rect = svg_rrect(1.2, 1.2, 27.6, 21.6, 6.0);
     let rim_rect = svg_rrect(1.75, 1.75, 26.5, 20.5, 5.45);
     for spec in specs {
@@ -729,38 +765,39 @@ fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec]) {
         let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
         let _ = write!(
             out,
-            "\x1b_25a1;r;cp={:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {STATIC_SCALE} 0 0 {STATIC_SCALE} {STATIC_TX} {STATIC_TY}:{body_rect}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {STATIC_SCALE} 0 0 {STATIC_SCALE} {STATIC_TX} {STATIC_TY}:{body_rect}|stroke=0.9/round/round,{rim},m {STATIC_SCALE} 0 0 {STATIC_SCALE} {STATIC_TX} {STATIC_TY}:{rim_rect}",
+            "\x1b_25a1;r;cp={:x};fmt=vg;reply=0;vb=0,0,{vb_w},{REX_STATIC_VB_H};fit=contain;fill=nonzero,lin(0 1.2 0 22.8 / 0 {} / 1 {}),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{body_rect}|fill=nonzero,lin(0 1.2 0 10.9 / 0 {bevel} / 1 #ffffff00),m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{body_rect}|stroke=0.9/round/round,{rim},m {scale_s} 0 0 {scale_s} {tx_s} {ty_s}:{rim_rect}",
             spec.cp, spec.top, spec.bot,
         );
         let mut has_layer = true;
-        append_rex_mark_layers(
-            out,
-            &mut has_layer,
-            spec.mark,
-            STATIC_SCALE,
-            STATIC_TX,
-            STATIC_TY,
-            None,
-        );
+        append_rex_mark_layers(out, &mut has_layer, spec.mark, scale, tx, ty, None);
         out.push_str("\x1b\\");
     }
 }
 
 /// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for the core 62 UI &
 /// program icons (`U+10005E..=U+10009B`) to `out`.
-pub(crate) fn append_vg_icon_registrations(out: &mut String) {
+pub(crate) fn append_vg_icon_registrations(out: &mut String, cell_aspect: f64) {
     for &(cp, layers) in VG_UI_ICON_SPECS {
         let _ = write!(
             out,
             "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;{layers}\x1b\\"
         );
     }
-    append_static_rex_capsules(out, REX_CAPSULE_SPECS);
+    append_static_rex_capsules(out, REX_CAPSULE_SPECS, cell_aspect);
 }
 
 /// Append registration sequences for the 6 extended program capsules (`U+1000E8..=U+1000ED`).
-pub(crate) fn append_vg_ext_icon_registrations(out: &mut String) {
-    append_static_rex_capsules(out, REX_CAPSULE_EXT_SPECS);
+pub(crate) fn append_vg_ext_icon_registrations(out: &mut String, cell_aspect: f64) {
+    append_static_rex_capsules(out, REX_CAPSULE_EXT_SPECS, cell_aspect);
+}
+
+/// Build registration sequences for all 47 static Rex 5:4 program capsules at `cell_aspect`
+/// (used to refresh capsule sizing when terminal font aspect changes on `SIGWINCH`).
+pub(crate) fn vg_rex_capsule_registrations_for_aspect(cell_aspect: f64) -> String {
+    let mut out = String::with_capacity(48 * 1024);
+    append_static_rex_capsules(&mut out, REX_CAPSULE_SPECS, cell_aspect);
+    append_static_rex_capsules(&mut out, REX_CAPSULE_EXT_SPECS, cell_aspect);
+    out
 }
 
 const CMD_WRAPPERS: &[&str] = &[

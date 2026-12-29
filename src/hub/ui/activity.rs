@@ -3,7 +3,7 @@ use super::{
     card::draw_rounded_card_clipped,
     chrome::scroll_indicator_spans,
     format_elapsed,
-    palette::{layout_palette_strip, render_compact_input_bar},
+    palette::{draw_section_rule_header, layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
 use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
@@ -21,14 +21,23 @@ use std::ops::Range;
 const ACTIVITY_PLACEHOLDER: &str = "filter activity…";
 
 enum ActivityLine<'a> {
-    SectionHeader(ActivityGroupKind),
+    SectionHeader {
+        kind: ActivityGroupKind,
+        count: usize,
+    },
     Item {
         abs_idx: usize,
         item: &'a ActivityItem,
     },
 }
 
-fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, frame: usize) {
+fn draw_section_header(
+    buf: &mut Buffer,
+    area: Rect,
+    kind: ActivityGroupKind,
+    count: usize,
+    frame: usize,
+) {
     let icon = match kind {
         ActivityGroupKind::Error => T::ICON_ERR.to_owned(),
         ActivityGroupKind::Blocked => T::ICON_WARN.to_owned(),
@@ -37,7 +46,6 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
     };
     let col = kind.color();
     let spans = vec![
-        Span::raw("  "),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(&icon)),
             Some(col),
@@ -46,7 +54,7 @@ fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, fr
         ),
         T::span_styled(kind.label(), Some(col), None, true),
     ];
-    T::render_spans(buf, area.x, area.y, area.width, spans, None);
+    draw_section_rule_header(buf, area, spans, Some(count));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -68,13 +76,19 @@ fn draw_activity_row(
     let cw = width_outer.saturating_sub(2) as usize;
     let bg = T::surface_bg(st, ctrl.anim_frame, is_sel, true, false);
 
-    // Right side first: `%` + unseen eye icon + elapsed time.
-    let mut right: Vec<Span<'static>> = Vec::new();
+    // Right side ("right status"): status/progress glyph (+ `%`) + unseen eye + elapsed time.
+    let (g, gc) = T::state_glyph_with_progress(st, e.progress, ctrl.anim_frame);
+    let mut right: Vec<Span<'static>> = vec![T::span_styled(
+        format!(" {g}{}", T::icon_gap(&g)),
+        Some(gc),
+        Some(bg),
+        matches!(st, "error" | "blocked"),
+    )];
     if st == "working"
         && let Some(pct) = e.progress
     {
         right.push(T::span_styled(
-            format!(" {pct}%"),
+            format!("{pct}%"),
             Some(T::SUB0),
             Some(bg),
             false,
@@ -99,8 +113,7 @@ fn draw_activity_row(
     right.push(T::span_styled(" ", None, Some(bg), false));
     let right_w = T::spans_width(&right);
 
-    // Left side: rail + animated state glyph + full-color program icon + app + msg/title + session.
-    let (g, gc) = T::state_glyph_with_progress(st, e.progress, ctrl.anim_frame);
+    // Left side: cyan focus rail + full-color Rex program capsule + clean body + `· session`.
     let (pi, pc) = resolve_pane_program_icon(None, Some(e));
     let mut left = vec![
         if is_sel {
@@ -109,12 +122,6 @@ fn draw_activity_row(
             T::span_styled(" ", None, Some(bg), false)
         },
         T::span_styled(" ", None, Some(bg), false),
-        T::span_styled(
-            format!("{g}{}", T::icon_gap(&g)),
-            Some(gc),
-            Some(bg),
-            matches!(st, "error" | "blocked"),
-        ),
         T::span_styled(
             format!("{pi}{}", T::icon_gap(pi)),
             Some(pc),
@@ -139,14 +146,20 @@ fn draw_activity_row(
     } else {
         e.hc_id.as_str()
     };
-    let app_trunc = T::truncate(app_label, 12);
-    left.extend(engine.highlight_spans(query, &app_trunc, false, hl(T::PEACH, true)));
 
-    // Session suffix (`session` name only; host stays searchable and visible in Ctrl+O Peek).
+    let body_raw = if !e.msg.is_empty() {
+        e.msg.as_str()
+    } else if !e.title.is_empty() && !e.title.eq_ignore_ascii_case(app_label) {
+        e.title.as_str()
+    } else {
+        ""
+    };
+
+    // Session suffix (`· session` cleanly separates target session from message text).
     let (mach_opt, short_sess) = split_session_display(&e.session);
     let host_label = mach_opt.unwrap_or("local");
     let sess_spans = if !short_sess.is_empty() {
-        let mut s = vec![T::span_styled(" ", None, Some(bg), false)];
+        let mut s = vec![T::span_styled(" · ", Some(T::OV0), Some(bg), false)];
         let stxt = T::truncate(short_sess, 16);
         s.extend(engine.highlight_session_under_host(query, host_label, &stxt, hl(T::OV1, false)));
         s
@@ -155,23 +168,41 @@ fn draw_activity_row(
     };
     let sess_w = T::spans_width(&sess_spans);
 
-    // Message / title body fills remaining space between app and session suffix.
-    let body_raw = if !e.msg.is_empty() {
-        e.msg.as_str()
-    } else if !e.title.is_empty() && !e.title.eq_ignore_ascii_case(app_label) {
-        e.title.as_str()
-    } else {
-        ""
-    };
+    // Omit redundant app name when a recognizable Rex capsule + message body are both shown,
+    // unless the user's filter query specifically targets the app name.
+    let q_trim = query.trim();
+    let has_brand_capsule = pi != T::ICON_TERM;
+    let query_targets_app = !q_trim.is_empty()
+        && app_label
+            .to_ascii_lowercase()
+            .contains(&q_trim.to_ascii_lowercase())
+        && !body_raw
+            .to_ascii_lowercase()
+            .contains(&q_trim.to_ascii_lowercase());
+    let show_app_prefix = body_raw.is_empty() || !has_brand_capsule || query_targets_app;
+
+    if show_app_prefix {
+        let app_fg = if body_raw.is_empty() {
+            T::TEXT
+        } else {
+            T::PEACH
+        };
+        let app_trunc = T::truncate(app_label, 12);
+        left.extend(engine.highlight_spans(query, &app_trunc, false, hl(app_fg, true)));
+    }
+
     let used = T::spans_width(&left);
-    let msg_budget = cw.saturating_sub(used + sess_w + right_w + 2);
+    let sep_w = usize::from(show_app_prefix);
+    let msg_budget = cw.saturating_sub(used + sess_w + right_w + sep_w + 1);
     if !body_raw.is_empty() && msg_budget >= 4 {
         let msg_fg = match st {
             "error" => T::RED,
             "blocked" => T::YELLOW,
             _ => T::TEXT,
         };
-        left.push(T::span_styled(" ", None, Some(bg), false));
+        if show_app_prefix {
+            left.push(T::span_styled(" ", None, Some(bg), false));
+        }
         let msg_trunc = T::truncate(body_raw, msg_budget);
         left.extend(engine.highlight_spans(query, &msg_trunc, false, hl(msg_fg, false)));
     }
@@ -207,12 +238,13 @@ fn draw_activity_line(
     view: &FrameView<'_>,
 ) {
     match line {
-        ActivityLine::SectionHeader(kind) => {
+        ActivityLine::SectionHeader { kind, count } => {
             if sub_rows.contains(&0) {
                 draw_section_header(
                     buf,
                     Rect::new(x_outer, screen_y, width_outer, 1),
                     *kind,
+                    *count,
                     view.ctrl.anim_frame,
                 );
             }
@@ -246,13 +278,20 @@ pub(super) fn render_activity_pane(
     let body = area.inner(Margin::new(1, 1));
     hit_map.palette_box = body;
 
-    // Build visual lines grouped by Error -> Blocked -> Working -> Done.
+    // Build visual lines grouped by Error -> Blocked -> Working -> Done with per-group counts.
     let mut lines: Vec<ActivityLine<'_>> = Vec::with_capacity(activity.items.len() + 4);
     let mut last_group: Option<ActivityGroupKind> = None;
     let mut sel_line_idx: Option<usize> = None;
     for (idx, item) in activity.items.iter().enumerate() {
         if last_group != Some(item.group) {
-            lines.push(ActivityLine::SectionHeader(item.group));
+            let count = activity.items[idx..]
+                .iter()
+                .take_while(|other| other.group == item.group)
+                .count();
+            lines.push(ActivityLine::SectionHeader {
+                kind: item.group,
+                count,
+            });
             last_group = Some(item.group);
         }
         if idx == activity.sel_idx {
@@ -267,7 +306,7 @@ pub(super) fn render_activity_pane(
     let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
     let line_height = |l: &ActivityLine<'_>| match l {
-        ActivityLine::SectionHeader(_) => 1,
+        ActivityLine::SectionHeader { .. } => 1,
         ActivityLine::Item { .. } => card_h,
     };
     let vp = layout_palette_strip(
@@ -278,7 +317,7 @@ pub(super) fn render_activity_pane(
         activity.reveal_selection,
         sel_line_idx,
         line_height,
-        |l| matches!(l, ActivityLine::SectionHeader(_)),
+        |l| matches!(l, ActivityLine::SectionHeader { .. }),
     );
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;

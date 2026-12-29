@@ -5,7 +5,7 @@ use super::{
         push_session_attach_icon,
     },
     chrome::scroll_indicator_spans,
-    palette::{layout_palette_strip, render_compact_input_bar},
+    palette::{draw_section_rule_header, layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::model::{
     Hit, HitMap, MACHINE_LOCAL, SearchState, resolve_pane_program_icon, session_highest_status,
@@ -30,6 +30,7 @@ enum VisualLine<'a> {
     HostHeader {
         machine_key: &'a str,
         label: &'a str,
+        count: Option<usize>,
     },
     Item {
         abs_idx: usize,
@@ -74,20 +75,18 @@ fn draw_host_header(
     area: Rect,
     machine_key: &str,
     label: &str,
+    count: Option<usize>,
     query: &str,
     view: &FrameView<'_>,
 ) {
     let is_local = machine_key.is_empty();
     let (icon, col) = T::host_visual(is_local, false);
-    let mut spans = vec![
-        Span::raw("  "),
-        T::span_styled(
-            format!("{icon}{}", T::icon_gap(icon)),
-            Some(col),
-            None,
-            false,
-        ),
-    ];
+    let mut spans = vec![T::span_styled(
+        format!("{icon}{}", T::icon_gap(icon)),
+        Some(col),
+        None,
+        false,
+    )];
     let style = HighlightStyle {
         normal_fg: if is_local { T::SUB0 } else { T::MAUVE },
         match_fg: T::CYAN,
@@ -100,7 +99,7 @@ fn draw_host_header(
             .borrow_mut()
             .highlight_spans(query, label, false, style),
     );
-    T::render_spans(buf, area.x, area.y, area.width, spans, None);
+    draw_section_rule_header(buf, area, spans, count);
 }
 
 fn build_state_right_spans(
@@ -114,8 +113,8 @@ fn build_state_right_spans(
     let mut spans = vec![T::span_styled(" ", None, Some(badge.bg), false)];
     spans.extend(T::badge_pill_spans(
         "current",
-        T::SUB0,
-        T::SURFACE0,
+        T::CYAN,
+        T::blend(T::CYAN, 0.22),
         Some(badge.bg),
         false,
     ));
@@ -369,7 +368,7 @@ fn draw_pane_match_row(
     let rem = cw.saturating_sub(T::spans_width(&left) + right_w + 1);
     if rem >= 8 {
         let (pi, pc) = resolve_pane_program_icon(Some(pane), osc);
-        left.push(T::span_styled(" › ", Some(T::CYAN), Some(bg), true));
+        left.push(T::span_styled(" › ", Some(T::OV0), Some(bg), false));
         left.push(T::span_styled(
             format!("{pi}{}", T::icon_gap(pi)),
             Some(pc),
@@ -460,13 +459,18 @@ fn draw_visual_line(
 ) -> Option<(u16, u16)> {
     let query = search.input.value();
     match line {
-        VisualLine::HostHeader { machine_key, label } => {
+        VisualLine::HostHeader {
+            machine_key,
+            label,
+            count,
+        } => {
             if sub_rows.contains(&0) {
                 draw_host_header(
                     buf,
                     Rect::new(x_outer, screen_y, width_outer, 1),
                     machine_key,
                     label,
+                    *count,
                     query,
                     view,
                 );
@@ -629,9 +633,15 @@ pub(super) fn render_search_pane(
         let m_key = item.machine_key();
         if last_host != Some(m_key) {
             let label = if m_key.is_empty() { "local" } else { m_key };
+            let real_count = search.results[idx..]
+                .iter()
+                .take_while(|other| !other.is_create() && other.machine_key() == m_key)
+                .filter(|other| !matches!(other.target, SearchTarget::NewOnMachine { .. }))
+                .count();
             lines.push(VisualLine::HostHeader {
                 machine_key: m_key,
                 label,
+                count: (real_count > 0).then_some(real_count),
             });
             last_host = Some(m_key);
         }
@@ -665,11 +675,11 @@ pub(super) fn render_search_pane(
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;
 
-    // Top glass border: `ICON_SEARCH sessions` on left, clickable `👻 K` + scroll arrows on right.
+    // Top glass border: `ICON_SESSIONS sessions` on left, clickable `👻 K` + scroll arrows on right.
     let left_hdr = vec![
-        T::span_styled(T::ICON_SEARCH, Some(T::CYAN), None, true),
+        T::span_styled(T::ICON_SESSIONS, Some(T::CYAN), None, true),
         T::span_styled(
-            format!("{}sessions", T::icon_gap(T::ICON_SEARCH)),
+            format!("{}sessions", T::icon_gap(T::ICON_SESSIONS)),
             Some(T::CYAN),
             None,
             true,
@@ -790,7 +800,10 @@ pub(super) fn render_search_pane(
                 div_x,
                 div_y,
                 div_w,
-                vec![T::span_fg("─".repeat(div_w as usize), T::DIVIDER)],
+                vec![T::span_fg(
+                    T::VG_FRAME_H.to_string().repeat(div_w as usize),
+                    T::DIVIDER,
+                )],
                 None,
             );
         }

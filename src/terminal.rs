@@ -624,11 +624,14 @@ pub struct TuiHost {
     kitty_keyboard: bool,
     pointer_pushed: bool,
     default_bg: Option<(u8, u8, u8)>,
+    registered_rex_vb_w: u32,
 }
 
 impl TuiHost {
     pub fn enter(kitty_keyboard: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
+        let geom = ScreenGeom::query();
+        let aspect = geom.cell_aspect_ratio();
         let mut out = io::stdout();
         // Alternate screen, disable autowrap, hide cursor, bracketed paste, SGR pixel + full mouse.
         out.write_all(b"\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1016h\x1b[?1003h\x1b[2J")?;
@@ -636,12 +639,11 @@ impl TuiHost {
             // Disambiguate escape codes (1) + report alternate keys (4).
             out.write_all(b"\x1b[>5u")?;
         }
-        out.write_all(crate::theme::vg_ui_glyph_registrations().as_bytes())?;
+        out.write_all(crate::theme::vg_ui_glyph_registrations_for_aspect(aspect).as_bytes())?;
         out.flush()?;
 
         let backend = CrosstermBackend::new(out);
         let terminal = Terminal::new(backend)?;
-        let geom = ScreenGeom::query();
 
         let (winch_rx, winch_tx) = UnixStream::pair()?;
         winch_rx.set_nonblocking(true)?;
@@ -666,6 +668,7 @@ impl TuiHost {
             kitty_keyboard,
             pointer_pushed: false,
             default_bg: None,
+            registered_rex_vb_w: crate::icons::rex_static_vb_w(aspect),
         })
     }
 
@@ -786,6 +789,13 @@ impl TuiHost {
             drain_nonblocking(&mut self.winch_rx);
             self.geom = ScreenGeom::query();
             self.input.set_geom(self.geom);
+            let aspect = self.geom.cell_aspect_ratio();
+            let next_vb_w = crate::icons::rex_static_vb_w(aspect);
+            if next_vb_w != self.registered_rex_vb_w {
+                self.registered_rex_vb_w = next_vb_w;
+                let apc = crate::icons::vg_rex_capsule_registrations_for_aspect(aspect);
+                let _ = self.write_raw(&apc);
+            }
             out.push(TermEvent::Resize);
         }
 
