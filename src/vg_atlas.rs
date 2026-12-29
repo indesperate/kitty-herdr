@@ -1,11 +1,12 @@
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
-// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
+// - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
 // - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
-// - U+1000BD..=U+1003FF (835 slots): free for future custom icon sets.
+// - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
+// - U+1000E8..=U+1003FF (792 slots): free for future custom icon sets.
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
@@ -15,6 +16,8 @@
 //   `desired_cells = 2` for every monospace font with aspect 1.46..2.89), carried with a trailing
 //   ASCII space (matching Nerd Font 2-cell icons) so they render at full font cap-height instead of
 //   half-size dots.
+
+use crate::protocol::SplitKind;
 
 // 1. Glass-rim + drop-shadow rounded card caps & pill endcaps (U+100000..=U+100007).
 pub const VG_CAP_TL: char = '\u{100000}';
@@ -59,7 +62,8 @@ pub const VG_PROG_R_FULL: char = '\u{10003D}';
 pub const VG_PROG_MID_BASE: u32 = 0x10003E; // 9 glyphs: 0/8..=8/8 (U+10003E..=U+100046)
 pub const VG_PROG_SHIMMER: char = '\u{100047}';
 
-// 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F, 8 topologies).
+// 8. Top Bar 1:1 Tab Split-Layout Maps: base slot-0 + uniform `multi` (U+100048..=U+10004F);
+//    additional focus slots & 3h/3v/4l/4r/4t/4b/4h/4v maps continue at U+1000BD..=U+1000E7.
 pub const VG_SPLIT_2H: char = '\u{100048}';
 pub const VG_SPLIT_2V: char = '\u{100049}';
 pub const VG_SPLIT_3L: char = '\u{10004A}';
@@ -122,8 +126,113 @@ pub const VG_SLIM_PROG_R_EMPTY: char = '\u{1000B4}';
 #[cfg(test)]
 pub const VG_SLIM_PROG_R_FULL: char = '\u{1000BC}';
 
+// 16. Focus-aware split-layout variants & extended topologies (U+1000BD..=U+1000E7, 43 slots).
+pub const VG_SPLIT_EXTRA_FIRST_CP: u32 = 0x1000BD;
+
+const SPLIT_BASE_SLOTS: [(char, SplitKind, Option<usize>); 8] = [
+    (VG_SPLIT_2H, SplitKind::H2, Some(0)),
+    (VG_SPLIT_2V, SplitKind::V2, Some(0)),
+    (VG_SPLIT_3L, SplitKind::L3, Some(0)),
+    (VG_SPLIT_3R, SplitKind::R3, Some(0)),
+    (VG_SPLIT_3T, SplitKind::T3, Some(0)),
+    (VG_SPLIT_3B, SplitKind::B3, Some(0)),
+    (VG_SPLIT_4G, SplitKind::G4, Some(0)),
+    (VG_SPLIT_MULTI, SplitKind::Multi, None),
+];
+
+const SPLIT_EXTRA_SLOTS: [(SplitKind, usize); 43] = [
+    (SplitKind::H2, 1),
+    (SplitKind::V2, 1),
+    (SplitKind::L3, 1),
+    (SplitKind::L3, 2),
+    (SplitKind::R3, 1),
+    (SplitKind::R3, 2),
+    (SplitKind::T3, 1),
+    (SplitKind::T3, 2),
+    (SplitKind::B3, 1),
+    (SplitKind::B3, 2),
+    (SplitKind::G4, 1),
+    (SplitKind::G4, 2),
+    (SplitKind::G4, 3),
+    (SplitKind::H3, 0),
+    (SplitKind::H3, 1),
+    (SplitKind::H3, 2),
+    (SplitKind::V3, 0),
+    (SplitKind::V3, 1),
+    (SplitKind::V3, 2),
+    (SplitKind::L4, 0),
+    (SplitKind::L4, 1),
+    (SplitKind::L4, 2),
+    (SplitKind::L4, 3),
+    (SplitKind::R4, 0),
+    (SplitKind::R4, 1),
+    (SplitKind::R4, 2),
+    (SplitKind::R4, 3),
+    (SplitKind::T4, 0),
+    (SplitKind::T4, 1),
+    (SplitKind::T4, 2),
+    (SplitKind::T4, 3),
+    (SplitKind::B4, 0),
+    (SplitKind::B4, 1),
+    (SplitKind::B4, 2),
+    (SplitKind::B4, 3),
+    (SplitKind::H4, 0),
+    (SplitKind::H4, 1),
+    (SplitKind::H4, 2),
+    (SplitKind::H4, 3),
+    (SplitKind::V4, 0),
+    (SplitKind::V4, 1),
+    (SplitKind::V4, 2),
+    (SplitKind::V4, 3),
+];
+
+pub const VG_SPLIT_EXTRA_LAST_CP: u32 =
+    VG_SPLIT_EXTRA_FIRST_CP + SPLIT_EXTRA_SLOTS.len() as u32 - 1;
+
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_SLIM_PROG_R_FULL as u32;
+pub const VG_LAST_REGISTERED_CP: u32 = VG_SPLIT_EXTRA_LAST_CP;
+
+/// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
+pub fn is_split_map_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x100048..=0x10004F | VG_SPLIT_EXTRA_FIRST_CP..=VG_SPLIT_EXTRA_LAST_CP
+    )
+}
+
+/// Resolve the focus-aware `fmt=vg` split-layout glyph for `(kind, focus_slot)`.
+pub fn split_map_vg_char(kind: SplitKind, focus: Option<usize>) -> char {
+    if kind == SplitKind::Multi {
+        return VG_SPLIT_MULTI;
+    }
+    let slot = focus.unwrap_or(0);
+    let cp = match (kind, slot) {
+        (SplitKind::H2, 0) => VG_SPLIT_2H as u32,
+        (SplitKind::H2, _) => VG_SPLIT_EXTRA_FIRST_CP,
+        (SplitKind::V2, 0) => VG_SPLIT_2V as u32,
+        (SplitKind::V2, _) => VG_SPLIT_EXTRA_FIRST_CP + 1,
+        (SplitKind::L3, 0) => VG_SPLIT_3L as u32,
+        (SplitKind::L3, s) => VG_SPLIT_EXTRA_FIRST_CP + 2 + (s - 1).min(1) as u32,
+        (SplitKind::R3, 0) => VG_SPLIT_3R as u32,
+        (SplitKind::R3, s) => VG_SPLIT_EXTRA_FIRST_CP + 4 + (s - 1).min(1) as u32,
+        (SplitKind::T3, 0) => VG_SPLIT_3T as u32,
+        (SplitKind::T3, s) => VG_SPLIT_EXTRA_FIRST_CP + 6 + (s - 1).min(1) as u32,
+        (SplitKind::B3, 0) => VG_SPLIT_3B as u32,
+        (SplitKind::B3, s) => VG_SPLIT_EXTRA_FIRST_CP + 8 + (s - 1).min(1) as u32,
+        (SplitKind::G4, 0) => VG_SPLIT_4G as u32,
+        (SplitKind::G4, s) => VG_SPLIT_EXTRA_FIRST_CP + 10 + (s - 1).min(2) as u32,
+        (SplitKind::H3, s) => VG_SPLIT_EXTRA_FIRST_CP + 13 + s.min(2) as u32,
+        (SplitKind::V3, s) => VG_SPLIT_EXTRA_FIRST_CP + 16 + s.min(2) as u32,
+        (SplitKind::L4, s) => VG_SPLIT_EXTRA_FIRST_CP + 19 + s.min(3) as u32,
+        (SplitKind::R4, s) => VG_SPLIT_EXTRA_FIRST_CP + 23 + s.min(3) as u32,
+        (SplitKind::T4, s) => VG_SPLIT_EXTRA_FIRST_CP + 27 + s.min(3) as u32,
+        (SplitKind::B4, s) => VG_SPLIT_EXTRA_FIRST_CP + 31 + s.min(3) as u32,
+        (SplitKind::H4, s) => VG_SPLIT_EXTRA_FIRST_CP + 35 + s.min(3) as u32,
+        (SplitKind::V4, s) => VG_SPLIT_EXTRA_FIRST_CP + 39 + s.min(3) as u32,
+        (SplitKind::Multi, _) => VG_SPLIT_MULTI as u32,
+    };
+    char::from_u32(cp).unwrap_or(VG_SPLIT_MULTI)
+}
 
 pub const GLYPH_PROTOCOL_CLEAR: &str = "\x1b_25a1;c;reply=0\x1b\\";
 
@@ -200,10 +309,11 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 189-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000BC`: base chrome/animation/attach glyphs + 21 Lucide UI + 41 full-color
-/// program brand icons + 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs + Ghost/Search/Eye
-/// + 27-glyph slim inset capsule progress bar), registered once per terminal session with `reply=0`.
+/// Build APC registration sequences for the full 232-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000E7`: base chrome/animation/attach glyphs, 21 Lucide UI and 41 full-color
+/// program brand icons, 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs, Ghost/Search/Eye,
+/// 27-glyph slim inset capsule progress bar, and 43 focus-aware split-layout map variants),
+/// registered once per terminal session with `reply=0`.
 pub fn vg_ui_glyph_registrations() -> String {
     let mut out = String::with_capacity(96 * 1024);
 
@@ -453,82 +563,15 @@ pub fn vg_ui_glyph_registrations() -> String {
         "fill=nonzero,fg:M0 120 H100 V280 H0 Z|fill=nonzero,lin(0 0 100 0 / 0 #ffffff00 / 0.5 #ffffff70 / 1 #ffffff00):M0 120 H100 V280 H0 Z",
     );
 
-    // 8. Top Bar 1:1 Tab Split-Layout Maps (U+100048..=U+10004F, 2-cell cap-height icon).
-    // Box x: 2..98 (w=96), y: 24.5..120.5 (h=96), gap=8, corner radius=9.
-    type SplitRect = (&'static str, f64, f64, f64, f64);
-    let split_specs: [(char, &[SplitRect]); 8] = [
-        (
-            VG_SPLIT_2H,
-            &[
-                ("fg", 2.0, 24.5, 44.0, 96.0),
-                ("fg@0.42", 54.0, 24.5, 44.0, 96.0),
-            ],
-        ),
-        (
-            VG_SPLIT_2V,
-            &[
-                ("fg", 2.0, 24.5, 96.0, 44.0),
-                ("fg@0.42", 2.0, 76.5, 96.0, 44.0),
-            ],
-        ),
-        (
-            VG_SPLIT_3L,
-            &[
-                ("fg", 2.0, 24.5, 44.0, 96.0),
-                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
-            ],
-        ),
-        (
-            VG_SPLIT_3R,
-            &[
-                ("fg@0.42", 2.0, 24.5, 44.0, 44.0),
-                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
-                ("fg", 54.0, 24.5, 44.0, 96.0),
-            ],
-        ),
-        (
-            VG_SPLIT_3T,
-            &[
-                ("fg", 2.0, 24.5, 96.0, 44.0),
-                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
-            ],
-        ),
-        (
-            VG_SPLIT_3B,
-            &[
-                ("fg@0.42", 2.0, 24.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
-                ("fg", 2.0, 76.5, 96.0, 44.0),
-            ],
-        ),
-        (
-            VG_SPLIT_4G,
-            &[
-                ("fg", 2.0, 24.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 24.5, 44.0, 44.0),
-                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
-            ],
-        ),
-        (
-            VG_SPLIT_MULTI,
-            &[
-                ("fg", 2.0, 24.5, 28.0, 44.0),
-                ("fg@0.42", 36.0, 24.5, 28.0, 44.0),
-                ("fg@0.42", 70.0, 24.5, 28.0, 44.0),
-                ("fg@0.42", 2.0, 76.5, 44.0, 44.0),
-                ("fg@0.42", 54.0, 76.5, 44.0, 44.0),
-            ],
-        ),
-    ];
-    for (ch, rects) in split_specs {
-        let layers: Vec<String> = rects
-            .iter()
-            .map(|&(col, x, y, w, h)| format!("fill=nonzero,{col}:{}", svg_rrect(x, y, w, h, 9.0)))
-            .collect();
-        push_vg(&mut out, ch as u32, ICON_VB, "contain", &layers.join("|"));
+    // 8. Top Bar 1:1 Tab Split-Layout Maps — base slots (U+100048..=U+10004F, 2-cell cap-height icon).
+    for (ch, kind, focus) in SPLIT_BASE_SLOTS {
+        push_vg(
+            &mut out,
+            ch as u32,
+            ICON_VB,
+            "contain",
+            &split_map_vg_layers(kind, focus),
+        );
     }
 
     // 9. Slim Inset Capsule Progress Bar middle segments 0/8..=8/8 (U+100050..=U+100058, 1-cell stretch).
@@ -784,7 +827,139 @@ pub fn vg_ui_glyph_registrations() -> String {
         );
     }
 
+    // 18. Focus-aware split-layout variants & extended topologies (U+1000BD..=U+1000E7, 2-cell cap-height icon).
+    for (idx, &(kind, focus)) in SPLIT_EXTRA_SLOTS.iter().enumerate() {
+        push_vg(
+            &mut out,
+            VG_SPLIT_EXTRA_FIRST_CP + idx as u32,
+            ICON_VB,
+            "contain",
+            &split_map_vg_layers(kind, Some(focus)),
+        );
+    }
+
     out
+}
+
+/// Box `x: 2..98 (w=96)`, `y: 24.5..120.5 (h=96)` with `gap >= 6` for crisp legibility at 2-cell cap-height.
+fn split_kind_geometry(kind: SplitKind) -> (f64, &'static [(f64, f64, f64, f64)]) {
+    const H2: &[(f64, f64, f64, f64)] = &[(2.0, 24.5, 44.0, 96.0), (54.0, 24.5, 44.0, 96.0)];
+    const V2: &[(f64, f64, f64, f64)] = &[(2.0, 24.5, 96.0, 44.0), (2.0, 76.5, 96.0, 44.0)];
+    const L3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 96.0),
+        (54.0, 24.5, 44.0, 44.0),
+        (54.0, 76.5, 44.0, 44.0),
+    ];
+    const R3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 44.0),
+        (2.0, 76.5, 44.0, 44.0),
+        (54.0, 24.5, 44.0, 96.0),
+    ];
+    const T3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 96.0, 44.0),
+        (2.0, 76.5, 44.0, 44.0),
+        (54.0, 76.5, 44.0, 44.0),
+    ];
+    const B3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 44.0),
+        (54.0, 24.5, 44.0, 44.0),
+        (2.0, 76.5, 96.0, 44.0),
+    ];
+    const H3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 28.0, 96.0),
+        (36.0, 24.5, 28.0, 96.0),
+        (70.0, 24.5, 28.0, 96.0),
+    ];
+    const V3: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 96.0, 28.0),
+        (2.0, 58.5, 96.0, 28.0),
+        (2.0, 92.5, 96.0, 28.0),
+    ];
+    const G4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 44.0),
+        (54.0, 24.5, 44.0, 44.0),
+        (2.0, 76.5, 44.0, 44.0),
+        (54.0, 76.5, 44.0, 44.0),
+    ];
+    const L4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 96.0),
+        (54.0, 24.5, 44.0, 28.0),
+        (54.0, 58.5, 44.0, 28.0),
+        (54.0, 92.5, 44.0, 28.0),
+    ];
+    const R4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 44.0, 28.0),
+        (2.0, 58.5, 44.0, 28.0),
+        (2.0, 92.5, 44.0, 28.0),
+        (54.0, 24.5, 44.0, 96.0),
+    ];
+    const T4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 96.0, 44.0),
+        (2.0, 76.5, 28.0, 44.0),
+        (36.0, 76.5, 28.0, 44.0),
+        (70.0, 76.5, 28.0, 44.0),
+    ];
+    const B4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 28.0, 44.0),
+        (36.0, 24.5, 28.0, 44.0),
+        (70.0, 24.5, 28.0, 44.0),
+        (2.0, 76.5, 96.0, 44.0),
+    ];
+    const H4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 19.5, 96.0),
+        (27.5, 24.5, 19.5, 96.0),
+        (53.0, 24.5, 19.5, 96.0),
+        (78.5, 24.5, 19.5, 96.0),
+    ];
+    const V4: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 96.0, 19.5),
+        (2.0, 50.0, 96.0, 19.5),
+        (2.0, 75.5, 96.0, 19.5),
+        (2.0, 101.0, 96.0, 19.5),
+    ];
+    const MULTI: &[(f64, f64, f64, f64)] = &[
+        (2.0, 24.5, 28.0, 44.0),
+        (36.0, 24.5, 28.0, 44.0),
+        (70.0, 24.5, 28.0, 44.0),
+        (2.0, 76.5, 44.0, 44.0),
+        (54.0, 76.5, 44.0, 44.0),
+    ];
+
+    match kind {
+        SplitKind::H2 => (9.0, H2),
+        SplitKind::V2 => (9.0, V2),
+        SplitKind::L3 => (9.0, L3),
+        SplitKind::R3 => (9.0, R3),
+        SplitKind::T3 => (9.0, T3),
+        SplitKind::B3 => (9.0, B3),
+        SplitKind::H3 => (8.0, H3),
+        SplitKind::V3 => (8.0, V3),
+        SplitKind::G4 => (9.0, G4),
+        SplitKind::L4 => (8.0, L4),
+        SplitKind::R4 => (8.0, R4),
+        SplitKind::T4 => (8.0, T4),
+        SplitKind::B4 => (8.0, B4),
+        SplitKind::H4 => (5.5, H4),
+        SplitKind::V4 => (5.5, V4),
+        SplitKind::Multi => (8.0, MULTI),
+    }
+}
+
+fn split_map_vg_layers(kind: SplitKind, focus: Option<usize>) -> String {
+    let (radius, rects) = split_kind_geometry(kind);
+    let layers: Vec<String> = rects
+        .iter()
+        .enumerate()
+        .map(|(idx, &(x, y, w, h))| {
+            let col = match focus {
+                Some(slot) if idx == slot => "fg",
+                Some(_) => "fg@0.42",
+                None => "fg@0.72",
+            };
+            format!("fill=nonzero,{col}:{}", svg_rrect(x, y, w, h, radius))
+        })
+        .collect();
+    layers.join("|")
 }
 
 fn spinner_vg_layers(idx: usize, use_orbital: bool) -> String {
@@ -847,5 +1022,86 @@ mod tests {
         // Adjacent frames must animate (differ in opacity/radius).
         assert_ne!(spinner_vg_layers(0, false), spinner_vg_layers(4, false));
         assert_ne!(spinner_vg_layers(0, true), spinner_vg_layers(4, true));
+    }
+
+    #[test]
+    fn split_map_glyphs_cover_all_focus_slots_and_uniform_multi() {
+        use std::collections::{HashMap, HashSet};
+
+        let regs = vg_ui_glyph_registrations();
+        let mut by_cp: HashMap<u32, &str> = HashMap::new();
+        for msg in regs.split("\x1b\\").filter(|s| !s.is_empty()) {
+            let body = msg.strip_prefix("\x1b_25a1;r;").unwrap();
+            let parts: Vec<&str> = body.split(';').collect();
+            let cp = u32::from_str_radix(parts[0].strip_prefix("cp=").unwrap(), 16).unwrap();
+            by_cp.insert(cp, parts[5]);
+        }
+
+        let exact_kinds = [
+            (SplitKind::H2, 2usize),
+            (SplitKind::V2, 2),
+            (SplitKind::L3, 3),
+            (SplitKind::R3, 3),
+            (SplitKind::T3, 3),
+            (SplitKind::B3, 3),
+            (SplitKind::H3, 3),
+            (SplitKind::V3, 3),
+            (SplitKind::G4, 4),
+            (SplitKind::L4, 4),
+            (SplitKind::R4, 4),
+            (SplitKind::T4, 4),
+            (SplitKind::B4, 4),
+            (SplitKind::H4, 4),
+            (SplitKind::V4, 4),
+        ];
+
+        let mut seen = HashSet::new();
+        for (kind, slots) in exact_kinds {
+            let (rad, rects) = split_kind_geometry(kind);
+            assert_eq!(rects.len(), slots);
+            for &(x, y, w, h) in rects {
+                assert!(x >= 2.0 && x + w <= 98.0 + 1e-6, "{kind:?} x out of bounds");
+                assert!(
+                    y >= 24.5 && y + h <= 120.5 + 1e-6,
+                    "{kind:?} y out of bounds"
+                );
+                assert!(rad <= w * 0.5 && rad <= h * 0.5, "{kind:?} radius too big");
+            }
+            for slot in 0..slots {
+                let ch = split_map_vg_char(kind, Some(slot));
+                assert!(is_split_map_char(ch), "{kind:?} slot {slot} not split char");
+                assert!(seen.insert(ch), "duplicate split char for {kind:?} slot {slot}");
+                let payload = by_cp[&(ch as u32)];
+                let layers: Vec<&str> = payload.split('|').collect();
+                assert_eq!(layers.len(), slots);
+                for (i, layer) in layers.iter().enumerate() {
+                    if i == slot {
+                        assert!(
+                            layer.starts_with("fill=nonzero,fg:"),
+                            "{kind:?} slot {slot} layer {i} should be focused fg: {layer}"
+                        );
+                    } else {
+                        assert!(
+                            layer.starts_with("fill=nonzero,fg@0.42:"),
+                            "{kind:?} slot {slot} layer {i} should be dim fg@0.42: {layer}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Multi uses uniform opacity across all 5 rects (never fakes a focused pane).
+        let multi = split_map_vg_char(SplitKind::Multi, Some(2));
+        assert_eq!(multi, VG_SPLIT_MULTI);
+        assert!(seen.insert(multi));
+        let multi_layers: Vec<&str> = by_cp[&(multi as u32)].split('|').collect();
+        assert_eq!(multi_layers.len(), 5);
+        assert!(
+            multi_layers
+                .iter()
+                .all(|l| l.starts_with("fill=nonzero,fg@0.72:")),
+            "multi should be uniform without fake focus: {multi_layers:?}"
+        );
+        assert_eq!(seen.len(), SPLIT_BASE_SLOTS.len() + SPLIT_EXTRA_SLOTS.len());
     }
 }

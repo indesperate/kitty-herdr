@@ -156,7 +156,7 @@ impl TabPill {
                 Cow::Borrowed(T::ICON_ZOOM),
                 if tab.active { T::CYAN } else { T::OV1 },
             ));
-        } else if let Some(split_g) = T::split_map_glyph(tab.split_kind()) {
+        } else if let Some(split_map) = tab.split_map() {
             let split_col = if tab.active {
                 accent
             } else if matches!(tab.status.as_str(), "error" | "blocked") {
@@ -164,7 +164,7 @@ impl TabPill {
             } else {
                 T::OV1
             };
-            badges.push((Cow::Owned(split_g), split_col));
+            badges.push((Cow::Owned(T::split_map_glyph(split_map)), split_col));
         }
         if tab.needs_attention && !tab.active && tab.status != "done" {
             badges.push((Cow::Borrowed(T::ICON_UNSEEN), T::YELLOW));

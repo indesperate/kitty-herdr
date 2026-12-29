@@ -124,8 +124,9 @@ fn is_glyph_protocol_cp(c: char) -> bool {
 pub fn is_vg_wide_icon(c: char) -> bool {
     matches!(
         c as u32,
-        VG_SPINNER_BASE..=0x100038 | 0x100048..=0x10004F | 0x10005C..=0x10005D | 0x1000A8..=0x1000AA
-    ) || crate::icons::is_vg_icon_cp(c)
+        VG_SPINNER_BASE..=0x100038 | 0x10005C..=0x10005D | 0x1000A8..=0x1000AA
+    ) || is_split_map_char(c)
+        || crate::icons::is_vg_icon_cp(c)
 }
 
 /// 2-cell cap-height vector icon + color for attached (`open`) vs. detached state.
@@ -852,24 +853,14 @@ fn donut_glyph(progress: i64) -> String {
     format!("{} ", donut_char(progress))
 }
 
-/// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (`None` for single-pane tabs).
-fn split_map_char(kind: &str) -> Option<char> {
-    match kind {
-        "2h" => Some(VG_SPLIT_2H),
-        "2v" => Some(VG_SPLIT_2V),
-        "3l" => Some(VG_SPLIT_3L),
-        "3r" => Some(VG_SPLIT_3R),
-        "3t" => Some(VG_SPLIT_3T),
-        "3b" => Some(VG_SPLIT_3B),
-        "4g" => Some(VG_SPLIT_4G),
-        "multi" => Some(VG_SPLIT_MULTI),
-        _ => None,
-    }
+/// Top Bar 1:1 Tab Split-Layout Map glyph for split tabs (focus-aware for exact layouts, uniform for `multi`).
+pub fn split_map_char(map: crate::protocol::SplitMap) -> char {
+    split_map_vg_char(map.kind, map.focus)
 }
 
 /// 2-cell Top Bar Tab Split-Layout Map with trailing ASCII space for Kitty `desired_cells = 2` rendering.
-pub fn split_map_glyph(kind: &str) -> Option<String> {
-    split_map_char(kind).map(|c| format!("{c} "))
+pub fn split_map_glyph(map: crate::protocol::SplitMap) -> String {
+    format!("{} ", split_map_char(map))
 }
 
 /// Seamless vertical glowing rail glyph for a `total`-row stack at 0-based `idx`.
@@ -1545,7 +1536,7 @@ mod tests {
             assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
         }
 
-        // Verify all 189 registrations (U+100000..=U+1000BC) conform to fmt=vg APC framing.
+        // Verify all 232 registrations (U+100000..=U+1000E7) conform to fmt=vg APC framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
         assert_eq!(

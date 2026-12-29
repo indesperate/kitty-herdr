@@ -206,6 +206,10 @@ class BarBridge:
         groups = list(tab.windows.iter_all_layoutable_groups())
         panes = [_Pane.capture(win) for group in groups for win in group]
         active = tab.windows.active_main_window
+        active_group = getattr(tab.windows, "active_main_group", None)
+        active_group_id = active_group.id if active_group is not None else None
+        if active_group_id is None and active is not None:
+            active_group_id = next((g.id for g in groups if active in g), None)
         pinned = tab.name.strip()
         title = pinned or (active.title.strip() if active else "")
         if not title:
@@ -239,8 +243,11 @@ class BarBridge:
             entry["status_count"] = count
         if progress is not None:
             entry["progress"] = progress
-        if 1 < len(groups) <= 4 and layout.name == "splits":
-            entry["splits"] = _strip_pair_bias(layout.layout_state()["pairs"])
+        if 1 < len(groups) <= 4:
+            if active_group_id is not None:
+                entry["active_group_id"] = active_group_id
+            if layout.name == "splits":
+                entry["splits"] = _strip_pair_bias(layout.layout_state()["pairs"])
         return entry
 
     def build_payload_for_tm(self, tm: Any) -> dict[str, Any]:

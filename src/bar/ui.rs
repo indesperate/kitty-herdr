@@ -508,13 +508,76 @@ mod tests {
         assert!(!t3.contains(T::VG_SPLIT_4G));
 
         let t4 = tab_text(4);
-        assert!(
-            !t4.chars()
-                .any(|c| (T::VG_SPLIT_2H..=T::VG_SPLIT_MULTI).contains(&c))
-        );
+        assert!(!t4.chars().any(T::is_split_map_char));
 
         let t5 = tab_text(5);
         assert!(t5.contains(T::spinner_char(6)));
+
+        // Switching active_group_id updates the split icon to highlight the focused pane,
+        // and extended topologies like 3h / 4l render their own focus-aware glyphs.
+        let mut focus_state = BarState {
+            session: "vps:dev".into(),
+            tabs: vec![
+                BarTab {
+                    tab_id: 1,
+                    title: "three-cols".into(),
+                    active: true,
+                    layout: "splits".into(),
+                    group_ids: vec![1, 2, 3],
+                    active_group_id: Some(1),
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(1))),
+                        two: Some(Box::new(BarSplitNode::Branch {
+                            h: true,
+                            one: Some(Box::new(BarSplitNode::Leaf(2))),
+                            two: Some(Box::new(BarSplitNode::Leaf(3))),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+                BarTab {
+                    tab_id: 2,
+                    title: "tall-four".into(),
+                    active: false,
+                    layout: "splits".into(),
+                    group_ids: vec![10, 20, 30, 40],
+                    active_group_id: Some(30),
+                    splits: Some(BarSplitNode::Branch {
+                        h: true,
+                        one: Some(Box::new(BarSplitNode::Leaf(10))),
+                        two: Some(Box::new(BarSplitNode::Branch {
+                            h: false,
+                            one: Some(Box::new(BarSplitNode::Leaf(20))),
+                            two: Some(Box::new(BarSplitNode::Branch {
+                                h: false,
+                                one: Some(Box::new(BarSplitNode::Leaf(30))),
+                                two: Some(Box::new(BarSplitNode::Leaf(40))),
+                            })),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let render_tab_text = |st: &BarState, id: i64| -> String {
+            let mut b = Buffer::empty(area);
+            let hs = render_bar(&mut b, area, st, BarHover::default(), None, 0);
+            let h = hs
+                .iter()
+                .find(|h| h.kind == HitKind::Tab && h.tab_id == id)
+                .unwrap();
+            (h.x0..h.x1).map(|x| b[(x, 0)].symbol()).collect()
+        };
+        let h3_s0 = render_tab_text(&focus_state, 1);
+        let l4_s2 = render_tab_text(&focus_state, 2);
+        assert!(h3_s0.contains(T::split_map_vg_char(crate::protocol::SplitKind::H3, Some(0))));
+        assert!(l4_s2.contains(T::split_map_vg_char(crate::protocol::SplitKind::L4, Some(2))));
+        focus_state.tabs[0].active_group_id = Some(3);
+        let h3_s2 = render_tab_text(&focus_state, 1);
+        assert!(h3_s2.contains(T::split_map_vg_char(crate::protocol::SplitKind::H3, Some(2))));
+        assert_ne!(h3_s0, h3_s2);
     }
 
     #[test]

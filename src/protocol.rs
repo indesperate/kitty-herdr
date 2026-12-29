@@ -195,6 +195,57 @@ pub enum BarSplitNode {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitKind {
+    H2,
+    V2,
+    L3,
+    R3,
+    T3,
+    B3,
+    H3,
+    V3,
+    G4,
+    L4,
+    R4,
+    T4,
+    B4,
+    H4,
+    V4,
+    Multi,
+}
+
+#[cfg(test)]
+impl SplitKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::H2 => "2h",
+            Self::V2 => "2v",
+            Self::L3 => "3l",
+            Self::R3 => "3r",
+            Self::T3 => "3t",
+            Self::B3 => "3b",
+            Self::H3 => "3h",
+            Self::V3 => "3v",
+            Self::G4 => "4g",
+            Self::L4 => "4l",
+            Self::R4 => "4r",
+            Self::T4 => "4t",
+            Self::B4 => "4b",
+            Self::H4 => "4h",
+            Self::V4 => "4v",
+            Self::Multi => "multi",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitMap {
+    pub kind: SplitKind,
+    /// Spatial slot index (`0..pane_count`) of the tab's focused group, or `None` for `Multi` / unknown.
+    pub focus: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BarTab {
@@ -211,6 +262,7 @@ pub struct BarTab {
     pub needs_attention: bool,
     pub layout: String,
     pub group_ids: Vec<i64>,
+    pub active_group_id: Option<i64>,
     pub splits: Option<BarSplitNode>,
 }
 
@@ -219,61 +271,173 @@ impl BarTab {
         self.layout == "stack"
     }
 
-    /// Classify this tab's non-float split topology (`""` for single pane, or
-    /// `"2h" | "2v" | "3l" | "3r" | "3t" | "3b" | "4g" | "multi"`).
-    pub fn split_kind(&self) -> &'static str {
+    /// Classify this tab's non-float split topology and focused pane slot (`None` for single pane).
+    ///
+    /// Supported exact topologies (focus-aware):
+    /// - All 2-pane: `2h`, `2v`
+    /// - All 3-pane: `3l`, `3r`, `3t`, `3b`, `3h`, `3v`
+    /// - Regular 4-pane: `4g` (2×2 grid), `4l`/`4r`/`4t`/`4b` (master + 3 stack), `4h`/`4v` (4-strip)
+    /// - Fallback (`Multi`, no focused slot): asymmetric nested 4-pane trees and 5+ panes.
+    pub fn split_map(&self) -> Option<SplitMap> {
         let count = self.group_ids.len();
         if count <= 1 {
-            return "";
+            return None;
         }
         if count > 4 {
-            return "multi";
+            return Some(SplitMap {
+                kind: SplitKind::Multi,
+                focus: None,
+            });
         }
+        let focus_in = |ids: &[i64]| {
+            self.active_group_id
+                .and_then(|active| ids.iter().position(|&id| id == active))
+        };
         if let Some(tree) = &self.splits {
-            match tree.shape(&self.group_ids) {
-                Some(SplitShape::Pair(true)) => return "2h",
-                Some(SplitShape::Pair(false)) => return "2v",
-                Some(SplitShape::Map(kind)) => return kind,
-                _ => {}
+            match tree.eval(&self.group_ids) {
+                Some(SplitEval::Strip { h, ids }) => {
+                    let kind = match (h, ids.len()) {
+                        (true, 2) => SplitKind::H2,
+                        (false, 2) => SplitKind::V2,
+                        (true, 3) => SplitKind::H3,
+                        (false, 3) => SplitKind::V3,
+                        (true, 4) => SplitKind::H4,
+                        (false, 4) => SplitKind::V4,
+                        _ => {
+                            return Some(SplitMap {
+                                kind: SplitKind::Multi,
+                                focus: None,
+                            });
+                        }
+                    };
+                    return Some(SplitMap {
+                        kind,
+                        focus: focus_in(&ids),
+                    });
+                }
+                Some(SplitEval::Mapped(kind, ids)) => {
+                    return Some(SplitMap {
+                        kind,
+                        focus: focus_in(&ids),
+                    });
+                }
+                Some(SplitEval::Multi) => {
+                    return Some(SplitMap {
+                        kind: SplitKind::Multi,
+                        focus: None,
+                    });
+                }
+                Some(SplitEval::Leaf(_)) | None => {}
             }
         }
-        match (self.layout.as_str(), count) {
-            ("vertical" | "fat", 2) => "2v",
-            ("fat", 3) => "3t",
-            ("horizontal" | "tall", 2) => "2h",
-            ("tall", 3) => "3l",
-            ("horizontal" | "vertical" | "fat" | "tall", _) => "multi",
-            (_, 2) => "2h",
-            (_, 3) => "3l",
-            _ => "4g",
+        let active_idx = focus_in(&self.group_ids);
+        let (kind, focus) = match (self.layout.as_str(), count) {
+            ("horizontal", 2) => (SplitKind::H2, active_idx),
+            ("horizontal", 3) => (SplitKind::H3, active_idx),
+            ("horizontal", 4) => (SplitKind::H4, active_idx),
+            ("vertical", 2) => (SplitKind::V2, active_idx),
+            ("vertical", 3) => (SplitKind::V3, active_idx),
+            ("vertical", 4) => (SplitKind::V4, active_idx),
+            ("tall", 2) => (SplitKind::H2, active_idx),
+            ("tall", 3) => (SplitKind::L3, active_idx),
+            ("tall", 4) => (SplitKind::L4, active_idx),
+            ("fat", 2) => (SplitKind::V2, active_idx),
+            ("fat", 3) => (SplitKind::T3, active_idx),
+            ("fat", 4) => (SplitKind::T4, active_idx),
+            (_, 2) => (SplitKind::H2, active_idx),
+            (_, 3) => (SplitKind::L3, active_idx),
+            // Kitty's `grid` lays out 4 windows column-major: [TL, BL, TR, BR] -> [0, 2, 1, 3].
+            (_, 4) => (
+                SplitKind::G4,
+                active_idx.and_then(|i| [0, 2, 1, 3].get(i).copied()),
+            ),
+            _ => (SplitKind::Multi, None),
+        };
+        Some(SplitMap { kind, focus })
+    }
+
+    /// Classify this tab's non-float split topology name (`""` for single pane).
+    #[cfg(test)]
+    pub fn split_kind(&self) -> &'static str {
+        self.split_map().map_or("", |m| m.kind.as_str())
+    }
+}
+
+enum SplitEval {
+    Leaf(i64),
+    Strip { h: bool, ids: Vec<i64> },
+    Mapped(SplitKind, Vec<i64>),
+    Multi,
+}
+
+impl SplitEval {
+    fn strip_ids(&self, axis: bool) -> Option<&[i64]> {
+        match self {
+            Self::Leaf(id) => Some(std::slice::from_ref(id)),
+            Self::Strip { h, ids } if *h == axis => Some(ids),
+            _ => None,
         }
     }
 }
 
-enum SplitShape {
-    Pane,
-    Pair(bool),
-    Map(&'static str),
-}
-
 impl BarSplitNode {
-    // Collapse stale leaves as we classify, without allocating a second split tree.
-    fn shape(&self, groups: &[i64]) -> Option<SplitShape> {
-        use SplitShape::{Map, Pair, Pane};
+    // Collapse stale leaves as we classify, preserving spatial slot order for focus tracking.
+    fn eval(&self, groups: &[i64]) -> Option<SplitEval> {
+        use SplitEval::{Leaf, Mapped, Multi, Strip};
         let (h, one, two) = match self {
-            Self::Leaf(id) => return groups.contains(id).then_some(Pane),
-            Self::Branch { h, one, two } => (h, one, two),
+            Self::Leaf(id) => return groups.contains(id).then_some(Leaf(*id)),
+            Self::Branch { h, one, two } => (*h, one, two),
         };
-        let left = one.as_deref().and_then(|n| n.shape(groups));
-        let right = two.as_deref().and_then(|n| n.shape(groups));
-        match (left, right) {
-            (None, other) | (other, None) => other,
-            (Some(Pane), Some(Pane)) => Some(Pair(*h)),
-            (Some(Pane), Some(Pair(axis))) if axis != *h => Some(Map(if *h { "3l" } else { "3t" })),
-            (Some(Pair(axis)), Some(Pane)) if axis != *h => Some(Map(if *h { "3r" } else { "3b" })),
-            (Some(Pair(a)), Some(Pair(b))) if a != *h && b != *h => Some(Map("4g")),
-            _ => Some(Map("multi")),
+        let left = one.as_deref().and_then(|n| n.eval(groups));
+        let right = two.as_deref().and_then(|n| n.eval(groups));
+        let (l, r) = match (left, right) {
+            (None, other) | (other, None) => return other,
+            (Some(l), Some(r)) => (l, r),
+        };
+        if let (Some(a), Some(b)) = (l.strip_ids(h), r.strip_ids(h)) {
+            if a.len() + b.len() <= 4 {
+                let mut ids = Vec::with_capacity(a.len() + b.len());
+                ids.extend_from_slice(a);
+                ids.extend_from_slice(b);
+                return Some(Strip { h, ids });
+            }
+            return Some(Multi);
         }
+        Some(match (l, r) {
+            (Leaf(a), Strip { h: ch, ids }) if ch != h => match ids.len() {
+                2 => Mapped(
+                    if h { SplitKind::L3 } else { SplitKind::T3 },
+                    vec![a, ids[0], ids[1]],
+                ),
+                3 => Mapped(
+                    if h { SplitKind::L4 } else { SplitKind::T4 },
+                    vec![a, ids[0], ids[1], ids[2]],
+                ),
+                _ => Multi,
+            },
+            (Strip { h: ch, ids }, Leaf(b)) if ch != h => match ids.len() {
+                2 => Mapped(
+                    if h { SplitKind::R3 } else { SplitKind::B3 },
+                    vec![ids[0], ids[1], b],
+                ),
+                3 => Mapped(
+                    if h { SplitKind::R4 } else { SplitKind::B4 },
+                    vec![ids[0], ids[1], ids[2], b],
+                ),
+                _ => Multi,
+            },
+            (Strip { h: h1, ids: a }, Strip { h: h2, ids: b })
+                if h1 != h && h2 != h && a.len() == 2 && b.len() == 2 =>
+            {
+                let slots = if h {
+                    vec![a[0], b[0], a[1], b[1]]
+                } else {
+                    vec![a[0], a[1], b[0], b[1]]
+                };
+                Mapped(SplitKind::G4, slots)
+            }
+            _ => Multi,
+        })
     }
 }
 
@@ -782,70 +946,230 @@ mod tests {
         assert_eq!(parse(r#"{"group_ids":[1]}"#).split_kind(), "");
         assert_eq!(parse(r#"{"group_ids":[]}"#).split_kind(), "");
 
-        // 2h / 2v.
+        // 2h / 2v + focus tracking.
         assert_eq!(
-            parse(r#"{"group_ids":[1,2],"splits":{"h":true,"one":1,"two":2}}"#).split_kind(),
-            "2h"
+            parse(r#"{"group_ids":[1,2],"active_group_id":2,"splits":{"h":true,"one":1,"two":2}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H2,
+                focus: Some(1)
+            })
         );
         assert_eq!(
-            parse(r#"{"group_ids":[1,2],"splits":{"h":false,"one":1,"two":2}}"#).split_kind(),
-            "2v"
-        );
-
-        // 3l / 3r / 3t / 3b.
-        assert_eq!(
-            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}"#)
-                .split_kind(),
-            "3l"
-        );
-        assert_eq!(
-            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":3}}"#)
-                .split_kind(),
-            "3r"
-        );
-        assert_eq!(
-            parse(r#"{"group_ids":[1,2,3],"splits":{"h":false,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
-                .split_kind(),
-            "3t"
-        );
-        assert_eq!(
-            parse(r#"{"group_ids":[1,2,3],"splits":{"h":false,"one":{"h":true,"one":1,"two":2},"two":3}}"#)
-                .split_kind(),
-            "3b"
+            parse(r#"{"group_ids":[1,2],"active_group_id":1,"splits":{"h":false,"one":1,"two":2}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::V2,
+                focus: Some(0)
+            })
         );
 
-        // 4g (2x2 grid) and multi (5 panes or 3 columns).
+        // All 6 3-pane topologies: 3l / 3r / 3t / 3b / 3h / 3v.
         assert_eq!(
-            parse(r#"{"group_ids":[1,2,3,4],"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
-                .split_kind(),
-            "4g"
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":3,"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":3}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::L3,
+                focus: Some(2)
+            })
         );
         assert_eq!(
-            parse(r#"{"group_ids":[1,2,3],"splits":{"h":true,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
-                .split_kind(),
-            "multi"
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":3,"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":3}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::R3,
+                focus: Some(2)
+            })
         );
-        assert_eq!(parse(r#"{"group_ids":[1,2,3,4,5]}"#).split_kind(), "multi");
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":2,"splits":{"h":false,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::T3,
+                focus: Some(1)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":1,"splits":{"h":false,"one":{"h":true,"one":1,"two":2},"two":3}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::B3,
+                focus: Some(0)
+            })
+        );
+        // 3 columns (both right-leaning and left-leaning trees) and 3 rows.
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":2,"splits":{"h":true,"one":1,"two":{"h":true,"one":2,"two":3}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H3,
+                focus: Some(1)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":3,"splits":{"h":true,"one":{"h":true,"one":1,"two":2},"two":3}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H3,
+                focus: Some(2)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3],"active_group_id":2,"splits":{"h":false,"one":1,"two":{"h":false,"one":2,"two":3}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::V3,
+                focus: Some(1)
+            })
+        );
+
+        // 4g (2x2 grid): both H-then-V and V-then-H map leaves to spatial [TL, TR, BL, BR].
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":2,"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::G4,
+                focus: Some(2) // leaf 2 is bottom-left!
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":3,"splits":{"h":true,"one":{"h":false,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::G4,
+                focus: Some(1) // leaf 3 is top-right!
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":2,"splits":{"h":false,"one":{"h":true,"one":1,"two":2},"two":{"h":true,"one":3,"two":4}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::G4,
+                focus: Some(1) // leaf 2 is top-right!
+            })
+        );
+
+        // Regular 4-pane master+3 (4l / 4r / 4t / 4b) and 4-strip (4h / 4v).
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":3,"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":{"h":false,"one":3,"two":4}}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::L4,
+                focus: Some(2)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":4,"splits":{"h":true,"one":{"h":false,"one":{"h":false,"one":1,"two":2},"two":3},"two":4}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::R4,
+                focus: Some(3)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":2,"splits":{"h":false,"one":1,"two":{"h":true,"one":2,"two":{"h":true,"one":3,"two":4}}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::T4,
+                focus: Some(1)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":4,"splits":{"h":false,"one":{"h":true,"one":1,"two":{"h":true,"one":2,"two":3}},"two":4}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::B4,
+                focus: Some(3)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":3,"splits":{"h":true,"one":{"h":true,"one":1,"two":2},"two":{"h":true,"one":3,"two":4}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H4,
+                focus: Some(2)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":4,"splits":{"h":false,"one":1,"two":{"h":false,"one":2,"two":{"h":false,"one":3,"two":4}}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::V4,
+                focus: Some(3)
+            })
+        );
+
+        // Asymmetric nested 4-pane trees and 5+ panes intentionally fall back to uniform Multi.
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":3,"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":{"h":true,"one":3,"two":4}}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::Multi,
+                focus: None
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4],"active_group_id":3,"splits":{"h":true,"one":{"h":true,"one":1,"two":2},"two":{"h":false,"one":3,"two":4}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::Multi,
+                focus: None
+            })
+        );
+        assert_eq!(
+            parse(r#"{"group_ids":[1,2,3,4,5],"active_group_id":2}"#).split_map(),
+            Some(SplitMap {
+                kind: SplitKind::Multi,
+                focus: None
+            })
+        );
 
         // A group can disappear while Kitty updates the split tree.
         assert_eq!(
-            parse(r#"{"group_ids":[1,2],"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":99}}}"#)
-                .split_kind(),
-            "2h"
+            parse(r#"{"group_ids":[1,2],"active_group_id":2,"splits":{"h":true,"one":1,"two":{"h":false,"one":2,"two":99}}}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H2,
+                focus: Some(1)
+            })
         );
 
-        // Non-splits layout fallbacks & stack zoom detection.
+        // Non-splits layout fallbacks & stack zoom detection (with focus slots).
         assert_eq!(
-            parse(r#"{"layout":"vertical","group_ids":[1,2]}"#).split_kind(),
-            "2v"
+            parse(r#"{"layout":"vertical","group_ids":[1,2],"active_group_id":2}"#).split_map(),
+            Some(SplitMap {
+                kind: SplitKind::V2,
+                focus: Some(1)
+            })
         );
         assert_eq!(
-            parse(r#"{"layout":"fat","group_ids":[1,2,3]}"#).split_kind(),
-            "3t"
+            parse(r#"{"layout":"horizontal","group_ids":[1,2,3],"active_group_id":2}"#).split_map(),
+            Some(SplitMap {
+                kind: SplitKind::H3,
+                focus: Some(1)
+            })
         );
         assert_eq!(
-            parse(r#"{"layout":"tall","group_ids":[1,2,3]}"#).split_kind(),
-            "3l"
+            parse(r#"{"layout":"fat","group_ids":[1,2,3,4],"active_group_id":4}"#).split_map(),
+            Some(SplitMap {
+                kind: SplitKind::T4,
+                focus: Some(3)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"layout":"tall","group_ids":[1,2,3,4],"active_group_id":3}"#).split_map(),
+            Some(SplitMap {
+                kind: SplitKind::L4,
+                focus: Some(2)
+            })
+        );
+        assert_eq!(
+            parse(r#"{"layout":"grid","group_ids":[10,20,30,40],"active_group_id":20}"#)
+                .split_map(),
+            Some(SplitMap {
+                kind: SplitKind::G4,
+                focus: Some(2) // column-major index 1 is bottom-left!
+            })
         );
         assert!(parse(r#"{"layout":"stack","group_ids":[1,2]}"#).is_zoomed());
     }
