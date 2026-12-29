@@ -1241,18 +1241,6 @@ pub fn kind_spans(kind: &str, bg: Option<Color>) -> Vec<Span<'static>> {
     ]
 }
 
-/// Single-tone soft tinted rounded chip (pairs cleanly with full-color Rex 5:4 capsules).
-pub fn chip_spans(icon: &str, label: &str, color: Color) -> Vec<Span<'static>> {
-    let bg = blend(color, 0.14);
-    let safe_label = ensure_pua_cow(label);
-    vec![
-        pill_left(bg),
-        span_styled(format!("{icon}{}", icon_gap(icon)), Some(color), Some(bg), false),
-        span_styled(safe_label.into_owned(), Some(TEXT), Some(bg), false),
-        pill_right(bg),
-    ]
-}
-
 fn keycap_symbol(part: &str) -> &str {
     match part {
         "ctrl" => "⌃",
@@ -1261,62 +1249,51 @@ fn keycap_symbol(part: &str) -> &str {
     }
 }
 
-/// Style A Chrome Seamless Keycap button (`Key + Label`, transparent at rest with dark rounded
-/// keycaps, soft single-tone tinted pill for `primary`, single-tone semantic hover lift + inverted
-/// keycaps). Modifier combos like `"ctrl+o"` / `"alt+n"` / `"alt+h"` split into compact symbol
-/// keycaps (`[⌃]+[o]`, `[⌥]+[n]`, `[⌥]+[h]`). Width is invariant across resting and hovered states.
+/// Style 2 Elevated Button + Recessed Keycap (`Key + Label`):
+/// every button sits in a full rounded elevated Mocha surface (`#2c2e40`) with a recessed dark
+/// keycap well (`#1b1c2a`, `fg = btn.color`). Hover and active states (`primary`, e.g. active
+/// toggles or modal confirms) shift ONLY the outer button surface ("pane color") to a semantic
+/// tint (`22%` hover / `18%` active) while keeping the recessed keycap steady. Modifier combos
+/// (`"ctrl+o"`, `"alt+n"`, `"alt+h"`) split into compact 1-char symbol keycaps (`[⌃]+[o]`,
+/// `[⌥]+[n]`, `[⌥]+[h]`). Width is invariant across resting, active, and hovered states.
 pub fn button_spans_on(
     btn: ActionBtn,
     hovered: bool,
     compact: bool,
     outer_bg: Option<Color>,
 ) -> Vec<Span<'static>> {
-    const CRUST: Color = Color::Rgb(0x11, 0x11, 0x1b);
-    const KEYCAP_IDLE_BG: Color = Color::Rgb(0x29, 0x2b, 0x3d);
+    const BTN_REST_BG: Color = Color::Rgb(0x2c, 0x2e, 0x40);
+    const KEYCAP_WELL_BG: Color = Color::Rgb(0x1b, 0x1c, 0x2a);
 
     let outer_base = outer_bg.unwrap_or(TERM_BG);
-    let has_pill = hovered || btn.primary;
+    let active = hovered || btn.primary;
     let pill_bg = if hovered {
-        Some(mix_rgb(outer_base, btn.color, 0.22))
+        mix_rgb(outer_base, btn.color, 0.22)
     } else if btn.primary {
-        Some(mix_rgb(outer_base, btn.color, 0.14))
+        mix_rgb(outer_base, btn.color, 0.18)
     } else {
-        outer_bg
+        BTN_REST_BG
     };
-    let key_bg = if hovered {
-        btn.color
-    } else if let Some(pbg) = pill_bg.filter(|_| btn.primary) {
-        mix_rgb(pbg, CRUST, 0.36)
-    } else {
-        KEYCAP_IDLE_BG
-    };
-    let key_fg = if hovered { CRUST } else { btn.color };
-    let plus_fg = if has_pill { btn.color } else { OV0 };
-    let label_fg = if has_pill { TEXT } else { SUB0 };
-    let bold = has_pill;
+    let plus_fg = if active { btn.color } else { OV0 };
 
     let mut spans = Vec::with_capacity(10);
-    spans.push(if let Some(pbg) = pill_bg.filter(|_| has_pill) {
-        pill_left_on(pbg, outer_bg)
-    } else {
-        span_styled(" ", None, outer_bg, false)
-    });
+    spans.push(pill_left_on(pill_bg, outer_bg));
 
     let push_keycap = |out: &mut Vec<Span<'static>>, part: &str| {
         let sym = keycap_symbol(part);
         if compact {
-            out.push(span_styled(sym, Some(key_fg), Some(key_bg), true));
+            out.push(span_styled(sym, Some(btn.color), Some(KEYCAP_WELL_BG), true));
         } else {
-            out.push(pill_left_on(key_bg, pill_bg));
-            out.push(span_styled(sym, Some(key_fg), Some(key_bg), true));
-            out.push(pill_right_on(key_bg, pill_bg));
+            out.push(pill_left_on(KEYCAP_WELL_BG, Some(pill_bg)));
+            out.push(span_styled(sym, Some(btn.color), Some(KEYCAP_WELL_BG), true));
+            out.push(pill_right_on(KEYCAP_WELL_BG, Some(pill_bg)));
         }
     };
 
     if btn.key.len() > 1 && btn.key.contains('+') {
         for (idx, part) in btn.key.split('+').enumerate() {
             if idx > 0 {
-                spans.push(span_styled("+", Some(plus_fg), pill_bg, false));
+                spans.push(span_styled("+", Some(plus_fg), Some(pill_bg), false));
             }
             push_keycap(&mut spans, part);
         }
@@ -1326,15 +1303,11 @@ pub fn button_spans_on(
 
     spans.push(span_styled(
         format!(" {}", btn.label),
-        Some(label_fg),
-        pill_bg,
-        bold,
+        Some(TEXT),
+        Some(pill_bg),
+        active,
     ));
-    spans.push(if let Some(pbg) = pill_bg.filter(|_| has_pill) {
-        pill_right_on(pbg, outer_bg)
-    } else {
-        span_styled(" ", None, outer_bg, false)
-    });
+    spans.push(pill_right_on(pill_bg, outer_bg));
     spans
 }
 
@@ -1667,19 +1640,15 @@ mod tests {
     }
 
     #[test]
-    fn style_a_keycap_buttons_single_tone_chips_and_session_icons() {
+    fn style_2_elevated_keycap_buttons_and_session_icons() {
         // Hidden+open vs tucked hidden sessions use distinct Rex Ghost capsules.
         assert_eq!(session_icon(true, true), (ICON_GHOST_OPEN, GREEN));
         assert_eq!(session_icon(false, true), (ICON_GHOST, SURFACE2));
         assert_eq!(session_icon(true, false), (ICON_ATTACHED, GREEN));
         assert_eq!(session_icon(false, false), (ICON_DETACHED, OV1));
 
-        // Single-tone chip shares one background across icon and label.
-        let chip = chip_spans(ICON_FOLDER, "~/code", PEACH);
-        assert_eq!(chip[1].style.bg, chip[2].style.bg);
-        assert!(chip[1].style.bg.is_some());
-
-        // Style A Chrome Seamless Keycap buttons keep width invariant across resting, primary, and hover.
+        // Style 2 Elevated Button + Recessed Keycap keeps width invariant across resting, active,
+        // and hover; hover shifts ONLY the outer button pane color while the recessed keycap stays steady.
         let sec = ActionBtn {
             key: "ctrl+o",
             label: "peek",
@@ -1694,11 +1663,29 @@ mod tests {
             assert_eq!(spans_width(&idle), spans_width(&primary));
             assert_eq!(spans_width(&idle), spans_width(&hovered));
             let text: String = idle.iter().map(|s| s.content.as_ref()).collect();
-            assert!(text.contains('⌃') && text.contains('+') && text.contains("o") && text.contains("peek"), "expected split symbol keycaps for ctrl+o, got: {text:?}");
-            // Resting secondary outer background stays transparent (None); primary & hover lift.
-            assert_eq!(idle[0].style.bg, None);
+            assert!(
+                text.contains('⌃') && text.contains('+') && text.contains("o") && text.contains("peek"),
+                "expected split symbol keycaps for ctrl+o, got: {text:?}"
+            );
+            // Outer button always wraps in rounded VG_BTN_L .. VG_BTN_R with elevated resting fill.
+            assert_eq!(idle[0].content.as_ref(), VG_BTN_L.to_string());
             assert_eq!(primary[0].content.as_ref(), VG_BTN_L.to_string());
             assert_eq!(hovered[0].content.as_ref(), VG_BTN_L.to_string());
+            assert_ne!(idle[0].style.fg, hovered[0].style.fg);
+            assert_ne!(idle[0].style.fg, primary[0].style.fg);
+            // Recessed keycap cell keeps identical dark bg and accent fg across resting, active, and hover.
+            let key_style = |spans: &[Span<'static>]| {
+                spans
+                    .iter()
+                    .find(|s| s.content.as_ref() == "⌃")
+                    .expect("keycap span")
+                    .style
+            };
+            assert_eq!(key_style(&idle).bg, key_style(&hovered).bg);
+            assert_eq!(key_style(&idle).fg, Some(CYAN));
+            assert_eq!(key_style(&hovered).fg, Some(CYAN));
+            assert_eq!(key_style(&primary).bg, key_style(&idle).bg);
+            assert_eq!(key_style(&primary).fg, Some(CYAN));
         }
 
         let alt = ActionBtn {

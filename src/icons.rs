@@ -423,13 +423,13 @@ const REX_UI_TAIL_SPECS: &[RexCapsuleSpec] = &[
         light: false,
         mark: "stroke=2.2/round/round,#2b1e08:M9.0 8.2 L13.8 12 L9.0 15.8 M15.4 15.6 H21.0",
     },
-    // 0x10006B ICON_PLUS — Emerald-Green Satin + Crisp White `+`
+    // 0x10006B ICON_PLUS — Frosted Light Mint-Pearl + Bold Deep-Forest `+` (distinct from emerald ICON_ATTACHED)
     RexCapsuleSpec {
         cp: 0x10006B,
-        top: "#5bd98d",
-        bot: "#22964e",
-        light: false,
-        mark: "stroke=2.4/round/round,#ffffff:M15 7.4 V16.6 M10.4 12 H19.6",
+        top: "#e0fcf0",
+        bot: "#a8ebd0",
+        light: true,
+        mark: "stroke=2.7/round/round,#0f5c3e:M15 7.2 V16.8 M10.2 12 H19.8",
     },
     // 0x10006C ICON_EDIT — Mauve-Violet Satin + Crisp White Pencil
     RexCapsuleSpec {

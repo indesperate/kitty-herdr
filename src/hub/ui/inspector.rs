@@ -1,7 +1,5 @@
 use super::{FrameView, chrome::scroll_indicator_spans, format_elapsed};
-use crate::hub::model::{
-    HitMap, LeftRow, Mode, inspector_pane_rank, resolve_pane_program_icon,
-};
+use crate::hub::model::{HitMap, LeftRow, Mode, inspector_pane_rank};
 use crate::hub::state::HubController;
 use crate::hub::tiles::Tile;
 use crate::protocol::{StatusEntry, StatusSnapshot, collapse_ws};
@@ -129,82 +127,50 @@ fn has_active_toast(ctrl: &HubController) -> bool {
     matches!(ctrl.mode, Mode::Normal) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
 }
 
-fn resolve_inspector_prog(
-    inspected: &InspectedPane<'_>,
-) -> Option<((&'static str, Color), String)> {
-    let icon = resolve_pane_program_icon(inspected.pane, inspected.osc);
-    // Prefer explicit app (OSC 7501 app, then foreground command fallback on pane) over titles.
-    for entry in [inspected.osc, inspected.pane].into_iter().flatten() {
-        let app = collapse_ws(&entry.app);
-        if !app.is_empty() {
-            return Some((icon, app));
-        }
-    }
-    for entry in [inspected.pane, inspected.osc].into_iter().flatten() {
-        let title = collapse_ws(&entry.title);
-        if !title.is_empty() && title != entry.hc_id && !T::is_title_dir_path(&title) {
-            return Some((icon, title));
-        }
-    }
-    None
-}
-
 fn build_inspector_header(
     width: usize,
     hc_id: &str,
     is_open: bool,
     is_hidden: bool,
-    prog: Option<((&'static str, Color), &str)>,
     cwd: &str,
     is_remote: bool,
 ) -> Vec<Span<'static>> {
     let mut left: Vec<Span<'static>> = Vec::new();
-    let hc_max = if prog.is_some() {
-        (width / 3).saturating_sub(5).clamp(4, 14)
-    } else {
-        (width / 2).saturating_sub(8).max(4)
-    };
-    if !hc_id.is_empty() && width >= 14 {
+    let hc_max = (width / 2).saturating_sub(4).max(4);
+    if !hc_id.is_empty() && width >= 10 {
         let (st_icon, st_col) = if is_hidden && !is_open {
             (T::ICON_GHOST, T::OV1)
         } else {
             T::session_icon(is_open, is_hidden)
         };
         left.push(Span::raw(" "));
-        left.extend(T::chip_spans(st_icon, &T::truncate(hc_id, hc_max), st_col));
-    }
-    let left1_w = T::spans_width(&left);
-
-    if let Some(((p_icon, p_col), p_label)) = prog
-        && !p_label.is_empty()
-    {
-        let right_reserve = if cwd.is_empty() { 1 } else { 12 };
-        let avail_for_prog = width.saturating_sub(left1_w + right_reserve);
-        if avail_for_prog >= 7 {
-            let prog_max = (avail_for_prog - 5).min(18);
-            left.push(Span::raw("  "));
-            left.push(T::span_styled(
-                format!("{p_icon}{}", T::icon_gap(p_icon)),
-                Some(p_col),
-                None,
-                false,
-            ));
-            left.push(T::span_styled(
-                T::truncate(p_label, prog_max),
-                Some(T::TEXT),
-                None,
-                true,
-            ));
-        }
+        left.push(T::span_styled(
+            format!("{st_icon}{}", T::icon_gap(st_icon)),
+            Some(st_col),
+            None,
+            false,
+        ));
+        left.push(T::span_styled(
+            T::truncate(hc_id, hc_max),
+            Some(T::TEXT),
+            None,
+            true,
+        ));
     }
     let left_w = T::spans_width(&left);
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let cwd_max = width.saturating_sub(left_w + 8);
+    let cwd_max = width.saturating_sub(left_w + 6);
     if !cwd.is_empty() && cwd_max >= 4 {
         let short = T::short_cwd(cwd, cwd_max, is_remote);
         if !short.is_empty() {
-            right.extend(T::chip_spans(T::ICON_FOLDER, &short, T::PEACH));
+            right.push(T::span_styled(
+                format!("{}{}", T::ICON_FOLDER, T::icon_gap(T::ICON_FOLDER)),
+                Some(T::PEACH),
+                None,
+                false,
+            ));
+            right.push(T::span_styled(short, Some(T::SUB0), None, false));
             right.push(Span::raw(" "));
         }
     }
@@ -691,16 +657,11 @@ fn build_inspector(
     }
 
     let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
-    let prog_owned = resolve_inspector_prog(inspected);
-    let prog_ref = prog_owned
-        .as_ref()
-        .map(|&(icon, ref label)| (icon, label.as_str()));
     let header_spans = build_inspector_header(
         width,
         inspected.hc_id,
         is_open,
         row.entry.hidden,
-        prog_ref,
         header_cwd,
         is_remote,
     );
@@ -831,18 +792,9 @@ mod tests {
 
     #[test]
     fn narrow_inspector_header_keeps_hc_id_visible() {
-        let hdr_narrow: String = build_inspector_header(
-            18,
-            "t1",
-            true,
-            false,
-            Some((T::program_icon("btop"), "btop")),
-            "/srv/repo",
-            true,
-        )
-        .into_iter()
-        .map(|s| s.content.into_owned())
-        .collect();
+        let spans = build_inspector_header(18, "t1", true, false, "/srv/repo", true);
+        assert!(spans.iter().all(|s| s.style.bg.is_none()));
+        let hdr_narrow: String = spans.into_iter().map(|s| s.content.into_owned()).collect();
         assert!(
             hdr_narrow.contains("t1"),
             "narrow header lost hc_id: {hdr_narrow:?}"

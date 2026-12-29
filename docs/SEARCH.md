@@ -24,7 +24,7 @@ Single-column glass frame (`66×26`) using the same 3-row rounded glass-rim card
 - **Hidden (`👻`) Daemon Sessions**:
   - On empty query, detached hidden sessions stay tucked unless `show_hidden` is toggled on (`Alt+H` or clicking `👻 N`).
   - On non-empty query, positive tokens match hidden sessions immediately so you can jump to or `Ctrl+O` peek background services without toggling `Alt+H` first.
-- **Bottom action bar**: Style A Chrome Seamless split-symbol keycap buttons — `[⌃]+[o] peek` (or `[tab] host` when an unlocked create card is focused), `[⌥]+[n] new`, and right-aligned `[⌥]+[h] hidden` (no `↵ jump`, `esc`, `Ctrl+N`/`Ctrl+P`, or delete hints).
+- **Bottom action bar**: Elevated keycap buttons (`#2c2e40` surface + `#1b1c2a` recessed keycaps) — `[⌃]+[o] peek` (or `[tab] host` when an unlocked create card is focused), `[⌥]+[n] new`, and right-aligned `[⌥]+[h] hidden` (no `↵ jump`, `esc`, `Ctrl+N`/`Ctrl+P`, or delete hints).
 
 ## 2. Compact Activity Float (`Alt+.`)
 
@@ -35,7 +35,7 @@ Identical `66×26` single-column glass frame using Hub's 3-row rounded glass-rim
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_REX_ACTIVITY_DONE`, **unseen only**, matching Top Bar `snapshot_counts` 1-to-1 and clearing once visited).
 - **Hub rounded activity cards**: Left-aligned cyan focus rail + full-color `ICON_PROG_*` Rex capsule (wearing the **Rex Signature Blue corner cutout dot** when unseen) + concise message/title + `· session` (omitting redundant app name when a recognizable capsule + message exist; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned status/progress glyph (+ `%`) + elapsed time.
 - **Empty state**: Centered unboxed `✓ All quiet` text on the transparent glass backdrop (or `No activity matching "…"` when filtered).
-- **Bottom action bar**: Fixed 1-row Style A Chrome Seamless keycap bar displaying only `[⌃]+[o] peek` when an item is selected.
+- **Bottom action bar**: Fixed 1-row elevated keycap bar displaying only `[⌃]+[o] peek` when an item is selected.
 
 ## 3. Multi-Token Field-Scoped Fuzzy Matching
 

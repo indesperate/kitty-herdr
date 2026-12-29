@@ -400,17 +400,17 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         "expected Kitty Glyph Protocol SVG card caps in Peek:\n{right_text}"
     );
 
-    let mut found_cwd_chip_bg = false;
-    for y in right_area.top()..right_area.bottom() {
-        for x in right_area.left()..right_area.right() {
-            if buf_live[(x, y)].bg == T::blend(T::PEACH, 0.14) {
-                found_cwd_chip_bg = true;
-            }
-        }
+    let header_row = right_area.top();
+    for x in right_area.left()..right_area.right() {
+        assert_eq!(
+            buf_live[(x, header_row)].bg,
+            Color::Reset,
+            "Peek header hc and cwd must render cleanly without pill backgrounds:\n{right_text}"
+        );
     }
     assert!(
-        found_cwd_chip_bg,
-        "expected single-tone peach cwd chip on Peek header:\n{right_text}"
+        !header_line.contains("claude"),
+        "Peek header must omit redundant app label:\n{header_line}"
     );
 
     // 3 independent precision glass boxes with Left active in CYAN and Panes/Peek in BORDER.
@@ -767,7 +767,7 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
 }
 
 #[test]
-fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
+fn inspector_header_renders_unboxed_hc_and_cwd_without_app_or_pill_bg() {
     let now_ms = 5_000_000u64;
     let mut snap = StatusSnapshot::default();
     snap.entries.push(StatusEntry {
@@ -845,7 +845,7 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     });
     ctrl.focus_col = FocusCol::Panes;
 
-    // 1. Plain non-OSC `btop` pane shows [attach t1] [btop icon + btop] ... [folder /srv/repo].
+    // 1. Plain non-OSC `btop` pane shows unboxed attach + t1 (left) and folder + /srv/repo (right), omitting `btop` and pill backgrounds.
     ctrl.detail_sel_idx = 0;
     let area = Rect::new(0, 0, 140, 22);
     let mut buf1 = Buffer::empty(area);
@@ -860,22 +860,17 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     let hdr1 = txt1.lines().find(|l| l.contains("t1")).unwrap_or("");
     assert!(
         hdr1.contains(VG::ICON_ATTACHED.trim())
-            && hdr1.contains(T::program_icon("btop").0.trim())
-            && hdr1.contains("btop")
-            && hdr1.contains("repo"),
-        "expected btop program chip in plain pane Inspector header:\n{txt1}"
+            && hdr1.contains(T::ICON_FOLDER.trim())
+            && hdr1.contains("repo")
+            && !hdr1.contains("btop")
+            && !hdr1.contains(VG::VG_BTN_L),
+        "expected clean unboxed hc + cwd without app or pill bg:\n{txt1}"
     );
-    // Program Rex capsule sits cleanly unboxed (Color::Reset bg) rather than double-boxed.
-    let btop_sym = T::program_icon("btop").0.trim().to_owned();
-    let btop_cell = (right1.x..right1.right())
-        .find_map(|x| {
-            let c = &buf1[(x, right1.y)];
-            (c.symbol() == btop_sym).then_some(c)
-        })
-        .expect("btop Rex capsule cell in inspector header");
-    assert_eq!(btop_cell.bg, Color::Reset);
+    for x in right1.x..right1.right() {
+        assert_eq!(buf1[(x, right1.y)].bg, Color::Reset);
+    }
 
-    // 2. OSC 7501 `claude` pane shows [attach t2] [claude icon + claude] ... [folder /srv/repo].
+    // 2. OSC 7501 `claude` pane also shows clean unboxed attach + t2 and folder + /srv/repo without app.
     ctrl.detail_sel_idx = 1;
     let mut buf2 = Buffer::empty(area);
     let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
@@ -889,27 +884,24 @@ fn inspector_header_renders_program_chip_for_osc_and_plain_panes() {
     let hdr2 = txt2.lines().find(|l| l.contains("t2")).unwrap_or("");
     assert!(
         hdr2.contains(VG::ICON_ATTACHED.trim())
-            && hdr2.contains(T::program_icon("claude").0.trim())
-            && hdr2.contains("claude"),
-        "expected claude program chip in OSC pane Inspector header:\n{txt2}"
+            && hdr2.contains(T::ICON_FOLDER.trim())
+            && hdr2.contains("repo")
+            && !hdr2.contains("claude")
+            && !hdr2.contains(VG::VG_BTN_L),
+        "expected clean unboxed hc + cwd on OSC pane Peek header:\n{txt2}"
     );
 
-    // 3. Directory-path title (`~/go`) does not emit a duplicate or false-matched Go chip.
-    ctrl.detail_sel_idx = 2;
-    let mut buf3 = Buffer::empty(area);
-    let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
-    let right3 = Rect::new(
-        l3.hit_map.panes.right(),
-        l3.hit_map.left.y,
-        area.width - l3.hit_map.panes.right(),
-        l3.hit_map.left.height,
-    );
-    let txt3 = buf_text(&buf3, right3);
-    let hdr3 = txt3.lines().find(|l| l.contains("t3")).unwrap_or("");
-    assert!(
-        !hdr3.contains(T::program_icon("go").0.trim()),
-        "directory title ~/go must not false-match Go chip:\n{txt3}"
-    );
+    // 3. All resting Hub Panes toolbar buttons share identical elevated button bg (no default primary highlight).
+    assert!(l2.hit_map.buttons.len() >= 3);
+    let first_btn_fg = buf2[(l2.hit_map.buttons[0].rect.x, l2.hit_map.buttons[0].rect.y)].fg;
+    for b in &l2.hit_map.buttons {
+        assert_eq!(
+            buf2[(b.rect.x, b.rect.y)].fg,
+            first_btn_fg,
+            "resting toolbar button {:?} should not have a separate primary highlight",
+            b.target
+        );
+    }
 }
 
 #[test]

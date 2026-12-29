@@ -469,7 +469,7 @@ const NEW_SESSION: ActionBtn = ActionBtn {
     key: "a",
     label: "new",
     color: T::GREEN,
-    primary: true,
+    primary: false,
 };
 const SPLIT_RIGHT: ActionBtn = ActionBtn {
     key: "|",
@@ -493,7 +493,7 @@ const PEEK: ActionBtn = ActionBtn {
     key: "p",
     label: "peek",
     color: T::CYAN,
-    primary: true,
+    primary: false,
 };
 const NEW_TAB: ActionBtn = ActionBtn {
     key: "a",
