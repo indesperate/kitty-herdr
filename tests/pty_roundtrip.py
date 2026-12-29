@@ -259,7 +259,7 @@ def test_bar(bin_path: str) -> None:
         )
         vg_split_3l = "\U0010004A".encode()
         vg_donut_50 = "\U00100030".encode()
-        # Solo 1-pane tabs render via 2-cell dynamic glass capsules (nvim=slot 0 U+100100..101, term=slot 1, fish=slot 2 U+100104..105).
+        # Solo 1-pane tabs render via 2-cell dynamic Rex capsules (nvim=slot 0 U+100100..101, term=slot 1, fish=slot 2 U+100104..105).
         vg_solo_nvim = "\U00100100\U00100101".encode()
         vg_solo_fish = "\U00100104\U00100105".encode()
         full_bar = read_until_bytes(fd, vg_solo_fish, timeout=1.5)
@@ -271,17 +271,17 @@ def test_bar(bin_path: str) -> None:
             f"expected 50% radial progress donut in bar output: {full_bar!r}"
         )
         assert vg_solo_nvim in bar_frames, (
-            f"expected Neovim 2-cell solo glass capsule in bar output: {full_bar!r}"
+            f"expected Neovim 2-cell solo Rex capsule in bar output: {full_bar!r}"
         )
         assert vg_solo_fish in full_bar, (
-            f"expected Fish 2-cell solo glass capsule in bar output: {full_bar!r}"
+            f"expected Fish 2-cell solo Rex capsule in bar output: {full_bar!r}"
         )
         assert b"\x1b_25a1;r;cp=100104;fmt=vg;reply=0;vb=0,0,714,1450;fit=stretch;" in full_bar, (
-            f"expected dynamic 2-cell solo glass capsule APC registration for fish: {full_bar!r}"
+            f"expected dynamic 2-cell solo Rex capsule APC registration for fish: {full_bar!r}"
         )
 
-        # Multi-pane tab with `panes` dynamically registers a 6-cell (3-pane) glass capsule stack
-        # in the 3-pane bucket (U+100280..=U+100285) sized to the PTY's cell aspect ratio (10x20 -> vb=0,0,714,1450)
+        # Multi-pane tab with `panes` dynamically registers a 5-cell (3-pane) Rex 5:4 capsule stack
+        # in the 3-pane bucket (U+100280..=U+100284) sized to the PTY's cell aspect ratio (10x20 -> vb=0,0,714,1450)
         # alongside the split-layout map.
         os.write(
             fd,
@@ -319,14 +319,14 @@ def test_bar(bin_path: str) -> None:
             ),
         )
         vg_stack_glyphs = (
-            "\U00100280\U00100281\U00100282\U00100283\U00100284\U00100285".encode()
+            "\U00100280\U00100281\U00100282\U00100283\U00100284".encode()
         )
         stack_out = read_until_bytes(fd, vg_stack_glyphs, timeout=1.5)
         assert b"\x1b_25a1;r;cp=100280;fmt=vg;reply=0;vb=0,0,714,1450;fit=stretch;" in stack_out, (
-            f"expected dynamic 6-cell 3-pane glass capsule stack APC registration: {stack_out!r}"
+            f"expected dynamic 5-cell 3-pane Rex capsule stack APC registration: {stack_out!r}"
         )
         assert vg_stack_glyphs in stack_out, (
-            f"expected 6-cell glass capsule stack glyphs in bar frame: {stack_out!r}"
+            f"expected 5-cell Rex capsule stack glyphs in bar frame: {stack_out!r}"
         )
         assert vg_split_3l in stack_out, (
             f"expected split-layout map alongside composite icon stack: {stack_out!r}"

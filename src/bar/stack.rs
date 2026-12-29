@@ -1,52 +1,42 @@
-use crate::icons::{ICON_TERM, vg_capsule_icon_layers};
+use crate::icons::{
+    ICON_TERM, append_rex_mark_layers, blend_hex_toward, is_rex_capsule_cp, rex_capsule_spec,
+};
 use crate::vg_atlas::svg_rrect;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Dynamic Top Bar glass-capsule icon pool inside the reserved Glyph Protocol block
-/// (`U+100100..=U+1003FF`, 768 codepoints partitioned into 3 per-width LRU buckets):
+/// Dynamic Top Bar Rex 5:4 capsule icon pool inside the reserved Glyph Protocol block
+/// (`U+100100..=U+1003FB`, 764 codepoints partitioned into 3 per-width LRU buckets):
 /// - 1-pane solo capsules (`2` cells): `U+100100..=U+10017F` (64 slots × 2 cells)
 /// - 2-pane capsule stacks (`4` cells): `U+100180..=U+10027F` (64 slots × 4 cells)
-/// - 3-pane capsule stacks (`6` cells): `U+100280..=U+1003FF` (64 slots × 6 cells)
+/// - 3-pane capsule stacks (`5` cells): `U+100280..=U+1003FB` (76 slots × 5 cells)
 pub(super) const VG_STACK_1P_BASE: u32 = 0x100100;
 pub(super) const VG_STACK_2P_BASE: u32 = 0x100180;
 pub(super) const VG_STACK_3P_BASE: u32 = 0x100280;
-pub(super) const VG_STACK_BUCKET_SLOTS: usize = 64;
+const VG_STACK_1P_SLOTS: usize = 64;
+const VG_STACK_2P_SLOTS: usize = 64;
+const VG_STACK_3P_SLOTS: usize = 76;
 pub(super) const MAX_STACK_ICONS: usize = 3;
-pub(super) const MAX_STACK_CELLS: usize = 6;
+pub(super) const MAX_STACK_CELLS: usize = 5;
 const VG_STACK_VB_H: u32 = 1450;
 
-// Light 16% + Wide Glass Capsule (Centered) visual parameters.
-const CAPSULE_H_FRAC: f64 = 0.92;
-const SOLO_CAPSULE_AR: f64 = 1.12;
-const STACK_CAPSULE_AR: f64 = 1.22;
-const STACK_STEP_FRAC: f64 = 0.84; // 16% overlap
+// Authentic Rex 5:4 (`30×24` = 1.25) capsule deck with medium-open centered spacing & step-down depth.
+const CAPSULE_AR: f64 = 1.25;
+const CAPSULE_H_FRAC: f64 = 0.90;
 const SPAN_FILL_FRAC: f64 = 0.96;
-const CAPSULE_RADIUS_FRAC: f64 = 0.30;
-const HALO_PAD_FRAC: f64 = 0.08;
-const HALO_RADIUS_EXTRA: f64 = 0.45;
-const FRONT_INNER_FRAC: f64 = 0.78;
-const BACK_INNER_FRAC: f64 = 0.72;
-const FRONT_FILL_HEX: &str = "#151624";
-const BACK_FILL_HEX: &str = "#12131f";
-const FRONT_SHEEN_TOP: &str = "#cdd6f42e"; // 18%
-const BACK_SHEEN_TOP: &str = "#cdd6f417"; // 9%
-const SHEEN_MID: &str = "#cdd6f405"; // 2%
-const FRONT_RIM_HEX: &str = "#cdd6f452"; // 32%
-const BACK_RIM_HEX: &str = "#cdd6f429"; // 16%
-const RIM_STROKE_W: f64 = 64.0;
-/// Gentle 8% blend toward `#12131f` for back capsule artwork (matching 0.92 opacity on dark glass).
-const BACK_ICON_DIM: f64 = 0.08;
-const BACK_CAPSULE_RGB: (u8, u8, u8) = (0x12, 0x13, 0x1f);
-/// Pin monochrome `ICON_TERM` to crisp neutral slate inside dark glass capsules
-/// so cell `fg` remains free for live `body_bg` cutout halos.
-const FALLBACK_TERM_HEX: &str = "#9399b2";
+const STEP_2P_FRAC: f64 = 0.68; // 68% peek / 32% overlap in 4 cells
+const STEP_3P_FRAC: f64 = 0.64; // 64% peek / 36% overlap in 5 cells
+const DEPTH_SCALES: [f64; MAX_STACK_ICONS] = [1.0, 0.91, 0.83];
+const DEPTH_DIMS: [f64; MAX_STACK_ICONS] = [0.0, 0.08, 0.16];
+const DEPTH_DARK_RGB: (u8, u8, u8) = (0x0d, 0x0f, 0x17);
+const HALO_PAD_FRAC: f64 = 0.085;
+const HALO_RADIUS_FRAC: f64 = 0.28;
 /// Horizontal clamp margin for off-screen capsule rect edges inside each 1-cell slice:
 /// `vb_size = 1450`, so `[-1000, slice_w + 1000]` stays strictly inside Kitty's
 /// `[-1450, slice_w + 1450]` coordinate limit while keeping off-screen corners invisible.
 const SLICE_CLAMP_PAD: f64 = 1000.0;
 
-/// Ordered 1-, 2-, or 3-icon glass capsule key (`icons[0]` is front/active pane; `icons[1..len]` cascade right).
+/// Ordered 1-, 2-, or 3-icon Rex capsule key (`icons[0]` is front/active pane; `icons[1..len]` cascade right).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct StackKey {
     icons: [u32; MAX_STACK_ICONS],
@@ -62,11 +52,7 @@ impl StackKey {
         let fallback = icon_str_cp(ICON_TERM);
         let mut icons = [0u32; MAX_STACK_ICONS];
         for (slot, &cp) in icons.iter_mut().zip(cps.iter()).take(len) {
-            *slot = if vg_capsule_icon_layers(cp).is_some() {
-                cp
-            } else {
-                fallback
-            };
+            *slot = if is_rex_capsule_cp(cp) { cp } else { fallback };
         }
         Some(Self {
             icons,
@@ -79,11 +65,15 @@ impl StackKey {
     }
 
     pub fn cells(&self) -> usize {
-        usize::from(self.len) * 2
+        match self.len {
+            1 => 2,
+            2 => 4,
+            _ => 5,
+        }
     }
 }
 
-/// Resolved 2-, 4-, or 6-cell composite glyph sequence for a Top Bar glass capsule icon cluster.
+/// Resolved 2-, 4-, or 5-cell composite glyph sequence for a Top Bar Rex capsule cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StackGlyphs {
     chars: [char; MAX_STACK_CELLS],
@@ -149,12 +139,12 @@ struct StackBucket {
 }
 
 impl StackBucket {
-    fn new(base_cp: u32, cells: usize) -> Self {
+    fn new(base_cp: u32, cells: usize, capacity: usize) -> Self {
         Self {
             base_cp,
             cells,
             by_key: HashMap::new(),
-            slots: (0..VG_STACK_BUCKET_SLOTS).map(|_| None).collect(),
+            slots: (0..capacity).map(|_| None).collect(),
         }
     }
 
@@ -185,8 +175,8 @@ impl StackBucket {
     }
 }
 
-/// On-demand per-width LRU cache mapping 1-, 2-, or 3-pane icon stacks to 2-, 4-, or 6-cell
-/// `fmt=vg` glass capsule glyph sequences.
+/// On-demand per-width LRU cache mapping 1-, 2-, or 3-pane icon stacks to 2-, 4-, or 5-cell
+/// `fmt=vg` Rex 5:4 capsule glyph sequences.
 #[derive(Debug)]
 pub(super) struct IconStackCache {
     slice_w: u32,
@@ -206,9 +196,9 @@ impl IconStackCache {
         Self {
             slice_w: slice_width_for_aspect(cell_aspect),
             buckets: [
-                StackBucket::new(VG_STACK_1P_BASE, 2),
-                StackBucket::new(VG_STACK_2P_BASE, 4),
-                StackBucket::new(VG_STACK_3P_BASE, 6),
+                StackBucket::new(VG_STACK_1P_BASE, 2, VG_STACK_1P_SLOTS),
+                StackBucket::new(VG_STACK_2P_BASE, 4, VG_STACK_2P_SLOTS),
+                StackBucket::new(VG_STACK_3P_BASE, 5, VG_STACK_3P_SLOTS),
             ],
             generation: 0,
             pending_apc: String::new(),
@@ -232,7 +222,7 @@ impl IconStackCache {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Resolve (and register if unseen) a 2-, 4-, or 6-cell glass capsule sequence for `key`.
+    /// Resolve (and register if unseen) a 2-, 4-, or 5-cell Rex capsule sequence for `key`.
     pub fn resolve(&mut self, key: StackKey) -> StackGlyphs {
         let bucket = &mut self.buckets[usize::from(key.len) - 1];
         if let Some(&slot_idx) = bucket.by_key.get(&key) {
@@ -274,176 +264,42 @@ impl IconStackCache {
     }
 }
 
-fn fmt_num(out: &mut String, value: f64) {
-    let rounded = if value.abs() < 5e-5 { 0.0 } else { value };
-    let mut tmp = format!("{rounded:.4}");
-    if tmp.contains('.') {
-        while tmp.ends_with('0') {
-            tmp.pop();
-        }
-        if tmp.ends_with('.') {
-            tmp.pop();
-        }
-    }
-    if tmp == "-0" {
-        out.push('0');
-    } else {
-        out.push_str(&tmp);
-    }
-}
-
-fn blend_hex_toward_capsule(hex: &str, t: f64) -> Option<String> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 6 && bytes.len() != 8 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    let inv = 1.0 - t;
-    let nr = (f64::from(r) * inv + f64::from(BACK_CAPSULE_RGB.0) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let ng = (f64::from(g) * inv + f64::from(BACK_CAPSULE_RGB.1) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let nb = (f64::from(b) * inv + f64::from(BACK_CAPSULE_RGB.2) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    if bytes.len() == 8 {
-        Some(format!("#{nr:02x}{ng:02x}{nb:02x}{}", &hex[6..8]))
-    } else {
-        Some(format!("#{nr:02x}{ng:02x}{nb:02x}"))
-    }
-}
-
-fn rewrite_paint_prefix(out: &mut String, prefix: &str, dim: bool) {
-    // Monochrome ICON_TERM uses `fg`; pin it so cell `fg` remains free for live `body_bg` cutouts.
-    let owned;
-    let src = if let Some(stripped) = prefix.strip_suffix(",fg") {
-        owned = format!("{stripped},{FALLBACK_TERM_HEX}");
-        owned.as_str()
-    } else {
-        prefix
-    };
-    if !dim {
-        out.push_str(src);
-        return;
-    }
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let rem = &bytes[i + 1..];
-            let hex_len = rem.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-            let take = if hex_len >= 8 {
-                8
-            } else if hex_len >= 6 {
-                6
-            } else {
-                0
-            };
-            if take > 0
-                && let Some(blended) =
-                    blend_hex_toward_capsule(&src[i + 1..i + 1 + take], BACK_ICON_DIM)
-            {
-                out.push_str(&blended);
-                i += 1 + take;
-                continue;
-            }
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-}
-
-fn append_transformed_icon_layers(
-    out: &mut String,
-    has_layer: &mut bool,
-    cp: u32,
-    cx: f64,
-    cy: f64,
-    size: f64,
-    dim: bool,
-) {
-    let Some(spec) =
-        vg_capsule_icon_layers(cp).or_else(|| vg_capsule_icon_layers(icon_str_cp(ICON_TERM)))
-    else {
-        return;
-    };
-    // Original brand icon artwork spans 92x92 centered at (50, 72.5) inside vb=0,0,100,145.
-    let k = size / 92.0;
-    let tx = cx - 50.0 * k;
-    let ty = cy - 72.5 * k;
-
-    for layer in spec.split('|') {
-        let Some((hdr, path)) = layer.split_once(':') else {
-            continue;
-        };
-        let Some((prefix, mat)) = hdr.rsplit_once(",m ") else {
-            continue;
-        };
-        let mut nums = mat.split_whitespace().filter_map(|s| s.parse::<f64>().ok());
-        let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
-            nums.next(),
-            nums.next(),
-            nums.next(),
-            nums.next(),
-            nums.next(),
-            nums.next(),
-        ) else {
-            continue;
-        };
-        if *has_layer {
-            out.push('|');
-        }
-        *has_layer = true;
-        rewrite_paint_prefix(out, prefix, dim);
-        out.push_str(",m ");
-        fmt_num(out, k * a);
-        out.push(' ');
-        fmt_num(out, k * b);
-        out.push(' ');
-        fmt_num(out, k * c);
-        out.push(' ');
-        fmt_num(out, k * d);
-        out.push(' ');
-        fmt_num(out, k * e + tx);
-        out.push(' ');
-        fmt_num(out, k * f + ty);
-        out.push(':');
-        out.push_str(path);
-    }
-}
-
-struct CapsuleLayout {
-    cap_w: f64,
-    cap_h: f64,
+struct DeckLayout {
+    base_w: f64,
+    base_h: f64,
     cxs: [f64; MAX_STACK_ICONS],
 }
 
-fn capsule_layout(count: usize, total_w: f64) -> CapsuleLayout {
+fn deck_layout(count: usize, total_w: f64) -> DeckLayout {
     let target_h = f64::from(VG_STACK_VB_H) * CAPSULE_H_FRAC;
     let mut cxs = [0.0; MAX_STACK_ICONS];
     if count <= 1 {
         let max_w = total_w * SPAN_FILL_FRAC;
-        let cap_h = target_h.min(max_w / SOLO_CAPSULE_AR);
-        let cap_w = max_w.min(cap_h * SOLO_CAPSULE_AR);
+        let base_h = target_h.min(max_w / CAPSULE_AR);
+        let base_w = base_h * CAPSULE_AR;
         cxs[0] = total_w * 0.5;
-        CapsuleLayout { cap_w, cap_h, cxs }
+        DeckLayout {
+            base_w,
+            base_h,
+            cxs,
+        }
     } else {
         let n = count.min(MAX_STACK_ICONS);
-        let max_w = (total_w * SPAN_FILL_FRAC) / (1.0 + (n - 1) as f64 * STACK_STEP_FRAC);
-        let cap_h = target_h.min(max_w / STACK_CAPSULE_AR);
-        let cap_w = cap_h * STACK_CAPSULE_AR;
-        let step = cap_w * STACK_STEP_FRAC;
-        let span = cap_w + (n - 1) as f64 * step;
-        let start_cx = (total_w - span) * 0.5 + cap_w * 0.5;
+        let step_frac = if n == 2 { STEP_2P_FRAC } else { STEP_3P_FRAC };
+        let max_w = (total_w * SPAN_FILL_FRAC) / (1.0 + (n - 1) as f64 * step_frac);
+        let base_h = target_h.min(max_w / CAPSULE_AR);
+        let base_w = base_h * CAPSULE_AR;
+        let step = base_w * step_frac;
+        let span = base_w + (n - 1) as f64 * step;
+        let start_cx = (total_w - span) * 0.5 + base_w * 0.5;
         for (i, cx) in cxs.iter_mut().enumerate().take(n) {
             *cx = start_cx + i as f64 * step;
         }
-        CapsuleLayout { cap_w, cap_h, cxs }
+        DeckLayout {
+            base_w,
+            base_h,
+            cxs,
+        }
     }
 }
 
@@ -460,8 +316,7 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
     let slice_wf = f64::from(slice_w);
     let total_w = slice_wf * cells as f64;
     let cy = f64::from(VG_STACK_VB_H) * 0.5;
-    let layout = capsule_layout(count, total_w);
-    let rad = layout.cap_h * CAPSULE_RADIUS_FRAC;
+    let layout = deck_layout(count, total_w);
 
     for slice_idx in 0..cells as u32 {
         let cp = base_cp + slice_idx;
@@ -471,19 +326,27 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
             "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb=0,0,{slice_w},{VG_STACK_VB_H};fit=stretch;"
         );
         let mut has_layer = false;
-        // Paint back-to-front so index 0 (active pane) always sits on top on the left.
+        // Paint back-to-front so index 0 (active pane) always leads on the left at full 100% scale.
         for i in (0..count).rev() {
+            let depth_scale = if count > 1 { DEPTH_SCALES[i] } else { 1.0 };
+            let dim = if count > 1 { DEPTH_DIMS[i] } else { 0.0 };
+            let h = layout.base_h * depth_scale;
+            let w = layout.base_w * depth_scale;
+            let scale = h / 24.0;
             let local_cx = layout.cxs[i] - slice_x0;
-            let bx = local_cx - layout.cap_w * 0.5;
-            let by = cy - layout.cap_h * 0.5;
-            let front = i == 0;
+            let x0 = local_cx - w * 0.5;
+            let y0 = cy - h * 0.5;
+
+            // Inner 30×24 Rex capsule body rect: x=1.2..28.8 (27.6), y=1.2..22.8 (21.6), r=6.0.
+            let bx = x0 + 1.2 * scale;
+            let by = y0 + 1.2 * scale;
+            let bw = 27.6 * scale;
+            let bh = 21.6 * scale;
+            let rad = 6.0 * scale;
+
             let has_behind = i + 1 < count;
-            let halo = if has_behind {
-                layout.cap_h * HALO_PAD_FRAC
-            } else {
-                0.0
-            };
-            if bx + layout.cap_w + halo <= 0.0 || bx - halo >= slice_wf {
+            let halo = if has_behind { h * HALO_PAD_FRAC } else { 0.0 };
+            if bx + bw + halo <= 0.0 || bx - halo >= slice_wf {
                 continue;
             }
 
@@ -495,54 +358,64 @@ fn append_stack_apc(out: &mut String, base_cp: u32, key: StackKey, slice_w: u32)
                 let halo_rect = clamped_rrect(
                     bx - halo,
                     by - halo,
-                    layout.cap_w + halo * 2.0,
-                    layout.cap_h + halo * 2.0,
-                    rad + halo * HALO_RADIUS_EXTRA,
+                    bw + halo * 2.0,
+                    bh + halo * 2.0,
+                    h * HALO_RADIUS_FRAC,
                     slice_wf,
                 );
                 let _ = write!(out, "fill=nonzero,fg:{halo_rect}");
             }
 
-            if bx + layout.cap_w > 0.0 && bx < slice_wf {
-                let cap_rect = clamped_rrect(bx, by, layout.cap_w, layout.cap_h, rad, slice_wf);
-                let fill_hex = if front { FRONT_FILL_HEX } else { BACK_FILL_HEX };
-                let sheen_top = if front {
-                    FRONT_SHEEN_TOP
+            let spec = rex_capsule_spec(icons[i]);
+            if bx + bw > 0.0 && bx < slice_wf {
+                let top = if dim > 0.0 {
+                    blend_hex_toward(spec.top, DEPTH_DARK_RGB, dim)
+                        .unwrap_or_else(|| spec.top.to_owned())
                 } else {
-                    BACK_SHEEN_TOP
+                    spec.top.to_owned()
                 };
-                let rim_hex = if front { FRONT_RIM_HEX } else { BACK_RIM_HEX };
-                let y1 = by + layout.cap_h;
+                let bot = if dim > 0.0 {
+                    blend_hex_toward(spec.bot, DEPTH_DARK_RGB, dim)
+                        .unwrap_or_else(|| spec.bot.to_owned())
+                } else {
+                    spec.bot.to_owned()
+                };
+                let bevel = if spec.light { "#ffffff90" } else { "#ffffff36" };
+                let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
+                let body_rect = clamped_rrect(bx, by, bw, bh, rad, slice_wf);
+                let by1 = by + bh;
+                let bevel_y1 = by + bh * 0.45;
                 if has_layer {
                     out.push('|');
                 }
                 has_layer = true;
                 let _ = write!(
                     out,
-                    "fill=nonzero,{fill_hex}:{cap_rect}|fill=nonzero,lin(0 {by:.1} 0 {y1:.1} / 0 {sheen_top} / 0.48 {SHEEN_MID} / 1 #00000000):{cap_rect}"
+                    "fill=nonzero,lin(0 {by:.1} 0 {by1:.1} / 0 {top} / 1 {bot}):{body_rect}|fill=nonzero,lin(0 {by:.1} 0 {bevel_y1:.1} / 0 {bevel} / 1 #ffffff00):{body_rect}"
                 );
-                let inset = RIM_STROKE_W * 0.5;
+                let rim_inset = 0.55 * scale;
+                let rim_w = (0.9 * scale).max(1.0);
                 let rim_rect = clamped_rrect(
-                    bx + inset,
-                    by + inset,
-                    layout.cap_w - RIM_STROKE_W,
-                    layout.cap_h - RIM_STROKE_W,
-                    (rad - inset).max(0.0),
+                    bx + rim_inset,
+                    by + rim_inset,
+                    bw - rim_inset * 2.0,
+                    bh - rim_inset * 2.0,
+                    (rad - 0.45 * scale).max(0.0),
                     slice_wf,
                 );
-                let _ = write!(out, "|stroke={RIM_STROKE_W:.0},{rim_hex}:{rim_rect}");
+                let _ = write!(out, "|stroke={rim_w:.1}/round/round,{rim}:{rim_rect}");
             }
 
-            let inner = layout.cap_h * if front { FRONT_INNER_FRAC } else { BACK_INNER_FRAC };
-            if local_cx + inner * 0.58 > 0.0 && local_cx - inner * 0.58 < slice_wf {
-                append_transformed_icon_layers(
+            // Centered mark inside canonical 30×24 space stays within ±0.38*w of local_cx.
+            if local_cx + w * 0.42 > 0.0 && local_cx - w * 0.42 < slice_wf {
+                append_rex_mark_layers(
                     out,
                     &mut has_layer,
-                    icons[i],
-                    local_cx,
-                    cy,
-                    inner,
-                    !front,
+                    spec.mark,
+                    scale,
+                    x0,
+                    y0,
+                    (dim > 0.0).then_some((DEPTH_DARK_RGB, dim)),
                 );
             }
         }
@@ -559,7 +432,7 @@ mod tests {
     use crate::theme as T;
 
     #[test]
-    fn generates_valid_glass_capsule_apc_for_every_embedded_program_icon() {
+    fn generates_valid_rex_capsule_apc_for_every_embedded_program_icon() {
         let mut cache = IconStackCache::new(0.50);
         let term_cp = icon_str_cp(ICON_TERM);
         let mut cps = vec![term_cp];
@@ -580,7 +453,7 @@ mod tests {
             }
         }
 
-        // 2-pane (4-cell) and 3-pane (6-cell) stacks covering every icon in front and back.
+        // 2-pane (4-cell) and 3-pane (5-cell) stacks covering every icon in front, mid, and back.
         for pair in cps.chunks(2) {
             let mut two = pair.to_vec();
             while two.len() < 2 {
@@ -600,18 +473,18 @@ mod tests {
                 triple.push(term_cp);
             }
             let key = StackKey::from_cps(&triple).unwrap();
-            assert_eq!(key.cells(), 6);
+            assert_eq!(key.cells(), 5);
             let glyphs = cache.resolve(key);
-            assert_eq!(glyphs.as_slice().len(), 6);
+            assert_eq!(glyphs.as_slice().len(), 5);
             for &c in glyphs.as_slice() {
-                assert!(matches!(c as u32, 0x100280..=0x1003FF));
+                assert!(matches!(c as u32, 0x100280..=0x1003FB));
             }
         }
 
         let apc = cache.take_pending_apc();
         assert!(!apc.is_empty());
         let msgs: Vec<&str> = apc.split("\x1b\\").filter(|s| !s.is_empty()).collect();
-        let expected_msgs = cps.len() * 2 + cps.len().div_ceil(2) * 4 + cps.len().div_ceil(3) * 6;
+        let expected_msgs = cps.len() * 2 + cps.len().div_ceil(2) * 4 + cps.len().div_ceil(3) * 5;
         assert_eq!(msgs.len(), expected_msgs);
         for msg in msgs {
             let body = msg.strip_prefix("\x1b_25a1;r;").unwrap();
@@ -644,17 +517,17 @@ mod tests {
     }
 
     #[test]
-    fn bash_inside_glass_capsule_uses_unboxed_inner_artwork() {
+    fn bash_capsule_uses_neutral_rex_rim_without_green_border() {
         let mut cache = IconStackCache::new(0.50);
         let bash_key = StackKey::from_cps(&[0x10007B]).unwrap();
         let _ = cache.resolve(bash_key);
         let apc = cache.take_pending_apc();
-        // Should contain the glass capsule dark fill (#151624) and crisp $_ (#f8fafc, #4ade80),
-        // NOT the standalone Bash Obsidian badge gradient (#2b3344 -> #171b26).
-        assert!(apc.contains("#151624"));
+        assert!(apc.contains("#363b47"));
+        assert!(apc.contains("#ffffff24"));
         assert!(apc.contains("#f8fafc"));
         assert!(apc.contains("#4ade80"));
-        assert!(!apc.contains("#2b3344"));
+        assert!(!apc.contains("#4ade8070"));
+        assert!(!apc.contains("#4ade80bf"));
     }
 
     #[test]
@@ -671,8 +544,8 @@ mod tests {
         assert_eq!(g1.as_slice()[0] as u32, VG_STACK_1P_BASE);
         assert_eq!(g2.as_slice()[0] as u32, VG_STACK_2P_BASE);
         assert_eq!(g3.as_slice()[0] as u32, VG_STACK_3P_BASE);
+        assert_eq!(g3.as_slice().len(), 5);
         let apc = cache.take_pending_apc();
-        // Multi-pane stacks emit live `fg` halo cutouts between overlapping capsules.
         assert!(apc.contains("fill=nonzero,fg:"));
 
         // Cache hit emits zero APC bytes.

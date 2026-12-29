@@ -45,7 +45,7 @@ fn resolve_tab_icon_parts(
     (prog_icon, fast_title_prog.is_some())
 }
 
-/// Resolve the solo 1-pane glass capsule key for a tab's active program icon.
+/// Resolve the solo 1-pane Rex capsule key for a tab's active program icon.
 pub(super) fn resolve_tab_solo_icon_key(tab: &BarTab) -> Option<StackKey> {
     let raw_title = crate::protocol::collapse_ws(&tab.title);
     let raw_app = crate::protocol::collapse_ws(&tab.app);
@@ -218,7 +218,7 @@ impl TabPill {
                     )
                 },
             );
-        // Composite 4-cell (2-pane) or 6-cell (3-pane) glass capsule stack uses cell `fg = body_bg`
+        // Composite 4-cell (2-pane) or 5-cell (3-pane) Rex capsule stack uses cell `fg = body_bg`
         // for seamless halo cutouts between overlapping capsules.
         let program_stack = resolve_tab_icon_stack_key(tab)
             .and_then(|key| icon_stacks.get(key))

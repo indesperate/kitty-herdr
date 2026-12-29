@@ -1086,10 +1086,10 @@ mod tests {
         };
 
         let t1 = tab_text(&buf, &hits, 1);
-        let s1: String = (0u32..6)
+        let s1: String = (0u32..5)
             .map(|o| char::from_u32(VG_STACK_3P_BASE + o).unwrap())
             .collect();
-        assert!(t1.contains(&s1), "tab 1 missing 6-cell 3-pane glass stack: {t1:?}");
+        assert!(t1.contains(&s1), "tab 1 missing 5-cell 3-pane Rex stack: {t1:?}");
         assert!(
             t1.contains(T::VG_SPLIT_3L),
             "tab 1 must keep right-side split-layout map: {t1:?}"
@@ -1116,29 +1116,29 @@ mod tests {
         assert!(t2.contains(&s2), "tab 2 duplicate fish panes should stack: {t2:?}");
         assert!(t2.contains(T::VG_SPLIT_2H));
 
-        // Single-pane tab gets a 2-cell solo glass capsule (slot 1 in 1p bucket, after claude slot 0).
+        // Single-pane tab gets a 2-cell solo Rex capsule (slot 1 in 1p bucket, after claude slot 0).
         let t3 = tab_text(&buf, &hits, 3);
         let solo_fish: String = (2u32..4)
             .map(|o| char::from_u32(VG_STACK_1P_BASE + o).unwrap())
             .collect();
-        assert!(t3.contains(&solo_fish), "tab 3 should render solo glass capsule: {t3:?}");
+        assert!(t3.contains(&solo_fish), "tab 3 should render solo Rex capsule: {t3:?}");
 
-        // Cycling active pane brings nvim to front and registers a distinct 6-cell stack slot.
+        // Cycling active pane brings nvim to front and registers a distinct 5-cell stack slot.
         state.tabs[0].panes.rotate_left(1);
         state.tabs[0].active_group_id = Some(2);
         prepare_bar_icon_stacks(&state, &mut stacks);
         assert!(
             stacks
                 .take_pending_apc()
-                .contains(&format!("cp={:x};fmt=vg;", VG_STACK_3P_BASE + 6))
+                .contains(&format!("cp={:x};fmt=vg;", VG_STACK_3P_BASE + 5))
         );
         let mut buf2 = Buffer::empty(area);
         let hits2 = render_bar(&mut buf2, area, &state, BarHover::default(), None, 0, &stacks);
         let t1_after = tab_text(&buf2, &hits2, 1);
         assert!(!t1_after.contains(&s1));
-        assert!(t1_after.contains(char::from_u32(VG_STACK_3P_BASE + 6).unwrap()));
+        assert!(t1_after.contains(char::from_u32(VG_STACK_3P_BASE + 5).unwrap()));
 
-        // Tight single-tab width degrades gracefully from 7-cell 3-pane stack to 3-cell solo capsule.
+        // Tight single-tab width degrades gracefully from 5-cell 3-pane stack to 2-cell solo capsule.
         let tight_pill = TabPill::new(
             &state.tabs[0],
             1,
@@ -1151,7 +1151,7 @@ mod tests {
                 icon_stacks: &stacks,
             },
         );
-        // prefix(3) + solo_capsule(3) + min_title(1) + close(3) = 10 -> 6-cell stack(7) cannot fit, solo capsule(3) fits.
+        // prefix(3) + solo_capsule(3) + min_title(1) + close(3) = 10 -> 5-cell stack(6) cannot fit, solo capsule(3) fits.
         let (tight_spans, _) = tight_pill.fit(10, true);
         let tight_txt: String = tight_spans.iter().map(|s| s.content.as_ref()).collect();
         let solo_claude: String = (0u32..2)
@@ -1159,7 +1159,7 @@ mod tests {
             .collect();
         assert!(
             tight_txt.contains(&solo_claude),
-            "tight tab should fall back to 2-cell solo glass capsule: {tight_txt:?}"
+            "tight tab should fall back to 2-cell solo Rex capsule: {tight_txt:?}"
         );
     }
 }

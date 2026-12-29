@@ -1,13 +1,13 @@
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
 // - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
-// - U+100073..=U+10009B (41 slots): full-color official brand program icons (src/icons.rs).
+// - U+100073..=U+10009B (41 slots): full-color Rex 5:4 capsule program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
 // - U+1000E8..=U+1000FF (24 slots): reserved for future static UI glyphs.
-// - U+100100..=U+1003FF (768 slots: 64×2c solo + 64×4c 2-pane + 64×6c 3-pane): dynamic Top Bar glass-capsule icon stacks (src/bar/stack.rs).
+// - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
 // - Seamless structural chrome uses `vb=0,0,100,400;fit=stretch` so adjacent cells join with
