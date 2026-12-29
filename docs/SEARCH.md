@@ -8,14 +8,14 @@
 | `Alt+.` | `--view activity` | `size=66x26 anchor=center` | Compact **Activity** — status-grouped alerts (`Error → Blocked → Working → Done`, unseen `Done` only) across all machines with live fuzzy filter and `Ctrl+O` Peek |
 | `Ctrl+.` | `--view sessions` (default) | `size=80%x65% anchor=center` | Full 3-pane **Sessions Hub** — Host Bar tabs, full-height Sessions cards, proportional 2D split-layout Panes tiles, and live scrollable Peek |
 
-All three surfaces share live view-switching (pressing another surface's shortcut resizes and swaps the float in place; pressing the active surface's shortcut closes it), silent `Ctrl+N`/`Ctrl+P` navigation, and zero live preview polling while in compact floats (`HubAction::Inspect { window_id: None }`).
+All three surfaces share Kitty's unified native 1pt rounded Crust float chrome (`border-style=solid border-width=1pt border-radius=10pt border-color=#45475a border-active-color=#45475a shadow=none`, `--color=background=#11111b` + startup `OSC 11`, `--spacing=padding-v=6 --spacing=padding-h=10`), live view-switching (pressing another surface's shortcut resizes and swaps the float in place; pressing the active surface's shortcut closes it), silent `Ctrl+N`/`Ctrl+P` navigation, and zero live preview polling while in compact floats (`HubAction::Inspect { window_id: None }`).
 
 ## 1. Compact Session Switcher (`Alt+K`)
 
-Single-column glass frame (`66×26`) using the same 3-row rounded glass-rim cards (`draw_rounded_card`) as the Sessions Hub, with no side Peek split and no destructive delete actions:
+Unboxed single-column float (`66×26`) sitting directly inside the native 1pt rounded Crust shell (zero outer TUI wireframe box), using the same 3-row rounded glass-rim cards (`draw_rounded_card_clipped`, neutral `SURFACE0` focused fill + exclusive `CYAN` left rail) as the Sessions Hub, with no side Peek split and no destructive delete actions:
 
-- **Top border**: Rex 5:4 Session capsule (`ICON_REX_SESSION_LOCAL` / `ICON_REX_SESSION_REMOTE`) + `sessions` on the left; clickable `👻 N` hidden-daemon indicator (when hidden sessions exist) and `↑`/`↓` scroll hints (when overflowing) on the right.
-- **Input card**: 3-row rounded `SURFACE0` filter card (`filter or create (host:name)…`, inset 1 cell horizontally) with glowing cyan gutter rail and clickable `×` clear button.
+- **Top header row (`Row 0`)**: Clean unboxed `draw_header_row` with Rex 5:4 Session capsule (`ICON_REX_SESSION_LOCAL` / `ICON_REX_SESSION_REMOTE`) + bold `TEXT` `sessions` on the left; clickable `👻 N` hidden-daemon indicator (when hidden sessions exist) and `↑`/`↓` scroll hints (when overflowing) on the right.
+- **Input card**: 3-row rounded `SURFACE0` filter card (`filter or create (host:name)…`, inset 1 cell horizontally) with search glyph (`OV1` idle / `CYAN` active) and clickable `×` clear button.
 - **Machine-grouped Hub cards**: Groups results by machine (`local`, then connected remote hosts), rendering each item as a 3-row rounded glass-rim card with Rex 5:4 attached/detached/ghost (`ICON_ATTACHED`, `ICON_DETACHED`, `ICON_GHOST`, `ICON_GHOST_OPEN`) capsules, a rounded `current` pill on the active session, color + status icon only (Sonar Radar Beacons + breathing surface tints on `error`/`blocked`, 3-dot wave / radial progress donut on `working`, monochrome `ICON_CHECK` on `done`), and full-color `ICON_PROG_*` capsules on deep-pane match cards. Any connected machine with `0` visible sessions still appears under its host header with a selectable `+ new session` card (`Enter` or click creates and opens a new session on that machine).
 - **Inline + Host Pill Create-by-Typing**:
   - Typing a non-existent session name (`gpu-run`) appends an inline green `+ create "gpu-run"` card with a clickable target-host pill defaulting to the current OS window's machine (`Tab` / `Shift+Tab` or clicking the pill cycles eligible connected machines that do not already have that session name; auto-selected when 0 existing matches, and wrapping cleanly across match groups when existing matches are also present).
@@ -28,13 +28,13 @@ Single-column glass frame (`66×26`) using the same 3-row rounded glass-rim card
 
 ## 2. Compact Activity Float (`Alt+.`)
 
-Identical `66×26` single-column glass frame using Hub's 3-row rounded glass-rim cards, with no side Peek split and no delete actions:
+Identical `66×26` unboxed single-column float inside the native 1pt rounded Crust shell using Hub's 3-row rounded glass-rim cards, with no side Peek split and no delete actions:
 
-- **Top border**: Adaptive Rex 5:4 Activity capsule (`ICON_REX_ACTIVITY_{QUIET,WORKING,BLOCKED,ERROR,DONE}`) + `activity` on the left; compact global status counts (or `✓ quiet` in green) on the right.
+- **Top header row (`Row 0`)**: Clean unboxed `draw_header_row` with adaptive Rex 5:4 Activity capsule (`ICON_REX_ACTIVITY_{QUIET,WORKING,BLOCKED,ERROR,DONE}`) + bold `TEXT` `activity` on the left; compact global status counts (or `✓ quiet` in green) and `↑`/`↓` scroll hints on the right.
 - **Input card**: 3-row rounded `SURFACE0` filter card (`filter activity…`) matching app, title, message, session, host, state, or short CWD.
 - **Status-grouped sections (All Machines)**: Groups primary OSC 7501 items strictly as `Error` (`ICON_ERR`) → `Blocked` (`ICON_WARN`) → `Working` (3-dot wave) → `Done` (`ICON_REX_ACTIVITY_DONE`, **unseen only**, matching Top Bar `snapshot_counts` 1-to-1 and clearing once visited).
-- **Hub rounded activity cards**: Left-aligned cyan focus rail + full-color `ICON_PROG_*` Rex capsule (wearing the **Rex Signature Blue corner cutout dot** when unseen) + concise message/title + `· session` (omitting redundant app name when a recognizable capsule + message exist; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned status/progress glyph (+ `%`) + elapsed time.
-- **Empty state**: Centered unboxed `✓ All quiet` text on the transparent glass backdrop (or `No activity matching "…"` when filtered).
+- **Hub rounded activity cards**: Neutral `SURFACE0` focus fill + left-aligned cyan focus rail + full-color `ICON_PROG_*` Rex capsule (wearing the **Rex Signature Blue corner cutout dot** when unseen) + concise message/title + `· session` (omitting redundant app name when a recognizable capsule + message exist; host remains filterable and is shown in `Ctrl+O` Peek); right-aligned status/progress glyph (+ `%`) + elapsed time.
+- **Empty state**: Centered unboxed `✓ All quiet` text on the Crust backdrop (or `No activity matching "…"` when filtered).
 - **Bottom action bar**: Fixed 1-row elevated keycap bar displaying only `[⌃]+[o] peek` when an item is selected.
 
 ## 3. Multi-Token Field-Scoped Fuzzy Matching
@@ -53,7 +53,7 @@ Both compact floats use [`nucleo-matcher`](https://crates.io/crates/nucleo-match
 
 Both compact floats (`Alt+K` and `Alt+.`) lay out their grouped card lists (`1`-row headers + `3`-row rounded Hub cards) as a **continuous virtual row strip** (`layout_palette_strip` + `draw_rounded_card_clipped`):
 
-- **1-row smooth scrolling & zero trailing dead space**: Overflowing lists fill every row of the list viewport (`18` rows in `Alt+K`, `20` rows in `Alt+.`), slicing 3-row rounded cards cleanly at the top and bottom edges (`card_cap_top` / body / `card_cap_bot`) instead of jumping by whole 3-row cards or leaving 1–3 blank rows above the footer divider or bottom glass border. Mouse/trackpad wheel steps advance 1 cell row at a time (matching Kitty's 1-event-per-cell-height trackpad scroll scaling).
+- **1-row smooth scrolling & zero trailing dead space**: Dropping the outer TUI wireframe box gives overflowing lists `19` rows in `Alt+K` and `21` rows in `Alt+.` (at `66×26`), slicing 3-row rounded cards cleanly at the top and bottom edges (`card_cap_top` / body / `card_cap_bot`) instead of jumping by whole 3-row cards or leaving blank trailing rows above the footer divider or action bar. Mouse/trackpad wheel steps advance 1 cell row at a time (matching Kitty's 1-event-per-cell-height trackpad scroll scaling).
 - **Last-input-wins pointer + keyboard coordination**:
   - Moving the mouse to a new cell directly focuses the hovered row (single highlight — no dual focus/hover clutter).
   - Stationary/duplicate pointer coordinates are ignored so keyboard navigation (`↑`/`↓`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K`) is never hijacked by a parked cursor; `MouseLeave` resets pointer tracking.

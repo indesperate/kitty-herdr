@@ -1,10 +1,10 @@
 use super::{
     FrameView,
     card::{
-        StatusBadgeSpec, build_status_badge, card_surface_bg, current_session_pill,
-        draw_rounded_card, push_session_attach_icon,
+        StatusBadgeSpec, build_status_badge, card_surface_bg_on, current_session_pill,
+        draw_rounded_card_on, push_session_attach_icon,
     },
-    chrome::{build_hidden_header_right, scroll_indicator_spans},
+    chrome::{HiddenHeaderSpec, build_hidden_header_right, scroll_indicator_spans},
 };
 use crate::hub::model::{
     DELETE_MIN_W, DELETE_RESERVE_W, DeleteTarget, FocusCol, Hit, HitMap, LeftRow, close_slot_span,
@@ -14,12 +14,7 @@ use crate::hub::search::default_session_pane;
 use crate::protocol::StatusSnapshot;
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{
-    buffer::Buffer,
-    layout::{Margin, Rect},
-    style::Color,
-    text::Span,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 
 fn clamp_scroll(sel: Option<usize>, scroll: usize, total: usize, cap: usize) -> usize {
     if total <= cap || cap == 0 {
@@ -103,6 +98,8 @@ fn draw_session_row(
     area: Rect,
     r: &LeftRow,
     view: &FrameView<'_>,
+    panel_bg: Color,
+    resting_bg: Color,
     hit_map: &mut HitMap,
 ) {
     let ctrl = view.ctrl;
@@ -120,13 +117,14 @@ fn draw_session_row(
     let is_open = e.is_open();
     let is_tucked = e.is_tucked_hidden();
     let sess_st = session_highest_status(e);
-    let bg = card_surface_bg(
+    let bg = card_surface_bg_on(
         sess_st,
         is_tucked,
         is_sel,
         left_active,
         is_hov,
         ctrl.anim_frame,
+        resting_bg,
     );
     let mut prefix = T::card_gutter(
         r.digit,
@@ -195,14 +193,14 @@ fn draw_session_row(
         Some(bg),
         is_open || is_sel,
     ));
-    draw_rounded_card(buf, area, prefix, badge, bg);
+    draw_rounded_card_on(buf, area, prefix, badge, bg, Some(panel_bg));
     hit_map.left_rows.push(Hit {
         rect: area,
         target: r.key.clone(),
     });
 }
 
-/// Render the full-height Sessions column (`100%` height, 3-row rounded cards).
+/// Render the full-height Sessions tonal column panel (`100%` height, 3-row rounded cards).
 pub(super) fn render_left_pane(
     buf: &mut Buffer,
     area: Rect,
@@ -210,11 +208,17 @@ pub(super) fn render_left_pane(
     hit_map: &mut HitMap,
 ) -> usize {
     let ctrl = view.ctrl;
-    let body = area.inner(Margin::new(1, 1));
+    let focused = view.focus.sessions;
+    let panel_bg = if focused { T::TERM_BG } else { T::TILE_BG };
+    let resting_bg = if focused {
+        T::TILE_BG
+    } else {
+        T::PANEL_TILE_BG
+    };
+    let body = hit_map.left;
     let height = body.height as usize;
     let allow_caps = height >= 6;
     let (card_h, visible) = card_layout(height, allow_caps);
-    let focused = view.colors.f_sessions;
     let reveal = ctrl
         .reveal_selection
         .then(|| ctrl.rows.iter().position(|r| r.key == ctrl.selected_key))
@@ -224,24 +228,42 @@ pub(super) fn render_left_pane(
     let show_hidden = ctrl.snapshot.show_hidden;
 
     let sess_icon = T::session_rex_icon(ctrl.active_machine != crate::hub::model::MACHINE_LOCAL);
-    let left_spans = vec![T::span_styled(
+    let hdr_fg = if focused { T::CYAN } else { T::OV1 };
+    let mut left_spans = vec![T::span_styled(
         sess_icon,
-        Some(if focused { T::CYAN } else { T::SUB1 }),
-        None,
+        Some(hdr_fg),
+        Some(panel_bg),
         focused,
     )];
-    let scroll_hint =
-        scroll_indicator_spans(scroll > 0, scroll + visible < ctrl.rows.len(), focused);
+    if area.width >= 15 {
+        left_spans.push(T::span_styled(
+            format!("{}sessions", T::icon_gap(sess_icon)),
+            Some(hdr_fg),
+            Some(panel_bg),
+            focused,
+        ));
+    }
+    let header_rect = Rect::new(area.x, T::tonal_panel_header_y(area), area.width, 1);
+    let scroll_hint = scroll_indicator_spans(
+        scroll > 0,
+        scroll + visible < ctrl.rows.len(),
+        focused,
+        Some(panel_bg),
+    );
     let right_spans = build_hidden_header_right(
-        area,
-        T::spans_width(&left_spans),
-        tucked_hidden,
-        show_hidden,
+        HiddenHeaderSpec {
+            header_rect,
+            inset: 1,
+            left_w: T::spans_width(&left_spans),
+            tucked: tucked_hidden,
+            show_hidden,
+            bg: Some(panel_bg),
+        },
         scroll_hint,
         hit_map,
     );
 
-    T::draw_glass_frame(buf, area, view.colors.left, left_spans, right_spans, None);
+    let (_, panel_bg) = T::draw_tonal_panel(buf, area, focused, left_spans, right_spans);
 
     hit_map.sessions_max_scroll = ctrl.rows.len().saturating_sub(visible);
     if body.is_empty() {
@@ -250,19 +272,24 @@ pub(super) fn render_left_pane(
     if ctrl.rows.is_empty() {
         let hint = if tucked_hidden > 0 {
             vec![
-                T::span_styled("  a", Some(T::PEACH), None, true),
-                T::span_fg(" new · ", T::OV1),
-                T::span_styled(".", Some(T::CYAN), None, true),
-                T::span_fg(format!(" {tucked_hidden} hidden"), T::OV1),
+                T::span_styled("  a", Some(T::PEACH), Some(panel_bg), true),
+                T::span_styled(" new · ", Some(T::OV1), Some(panel_bg), false),
+                T::span_styled(".", Some(T::CYAN), Some(panel_bg), true),
+                T::span_styled(
+                    format!(" {tucked_hidden} hidden"),
+                    Some(T::OV1),
+                    Some(panel_bg),
+                    false,
+                ),
             ]
         } else {
             vec![
-                T::span_styled("  a", Some(T::PEACH), None, true),
-                T::span_fg("  new session", T::OV1),
+                T::span_styled("  a", Some(T::PEACH), Some(panel_bg), true),
+                T::span_styled("  new session", Some(T::OV1), Some(panel_bg), false),
             ]
         };
         let y = body.y + u16::from(card_h == 3);
-        T::render_spans(buf, body.x, y, body.width, hint, None);
+        T::render_spans(buf, body.x, y, body.width, hint, Some(panel_bg));
         return scroll;
     }
 
@@ -273,7 +300,7 @@ pub(super) fn render_left_pane(
             break;
         }
         let card = Rect::new(body.x, y, body.width, row_h);
-        draw_session_row(buf, card, row, view, hit_map);
+        draw_session_row(buf, card, row, view, panel_bg, resting_bg, hit_map);
     }
     scroll
 }

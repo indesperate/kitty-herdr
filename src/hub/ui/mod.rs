@@ -26,12 +26,7 @@ use chrome::{render_buttons, render_host_bar, render_split_action_bar, scroll_in
 use inspector::{render_inspector, resolve_inspected_pane};
 use left::render_left_pane;
 use overlays::{render_confirm_modal, render_prompt_modal, render_toast};
-use ratatui::{
-    buffer::Buffer,
-    layout::{Margin, Rect},
-    style::Color,
-    text::Span,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 use search::render_search_pane;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -93,27 +88,17 @@ fn activity_actions(has_hc_id: bool) -> &'static [ActionBtn] {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FrameColors {
-    left: Color,
-    panes: Color,
-    peek: Color,
-    f_sessions: bool,
-    f_panes: bool,
-    f_peek: bool,
+struct ColumnFocus {
+    sessions: bool,
+    panes: bool,
+    peek: bool,
 }
 
-fn frame_colors(active_col: FocusCol, in_normal: bool) -> FrameColors {
-    let f_sessions = in_normal && active_col == FocusCol::Left;
-    let f_panes = in_normal && active_col == FocusCol::Panes;
-    let f_peek = in_normal && active_col == FocusCol::Peek;
-    let (fc, bc) = (T::CYAN, T::BORDER);
-    FrameColors {
-        left: if f_sessions { fc } else { bc },
-        panes: if f_panes { fc } else { bc },
-        peek: if f_peek { fc } else { bc },
-        f_sessions,
-        f_panes,
-        f_peek,
+fn column_focus(active_col: FocusCol, in_normal: bool) -> ColumnFocus {
+    ColumnFocus {
+        sessions: in_normal && active_col == FocusCol::Left,
+        panes: in_normal && active_col == FocusCol::Panes,
+        peek: in_normal && active_col == FocusCol::Peek,
     }
 }
 
@@ -160,7 +145,7 @@ fn tabs_and_panes_for_row<'a>(
 /// Snapshot lookups shared by the visible cards, compact floats, and inspector in a single frame.
 struct FrameView<'a> {
     ctrl: &'a HubController,
-    colors: FrameColors,
+    focus: ColumnFocus,
     now_ms: u64,
     osc_by_hc: HashMap<&'a str, &'a StatusEntry>,
     unseen_sessions: HashSet<&'a str>,
@@ -224,39 +209,52 @@ fn render_right_details(
     view: &FrameView<'_>,
     row: Option<&LeftRow>,
     hit_map: &mut HitMap,
-) -> (Option<i64>, u16, usize) {
+) -> (Option<i64>, u16, usize, Color) {
     let ctrl = view.ctrl;
-    let fc = view.colors;
-    let panes_col = if fc.f_panes { T::CYAN } else { T::SUB1 };
-    let draw_panes_frame = |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>| {
-        T::draw_glass_frame(
-            buf,
-            panes_box,
-            fc.panes,
-            vec![T::span_styled(
-                T::ICON_TAB,
+    let panes_focused = view.focus.panes;
+    let panes_panel_bg = if panes_focused {
+        T::TERM_BG
+    } else {
+        T::TILE_BG
+    };
+    let panes_resting_bg = if panes_focused {
+        T::TILE_BG
+    } else {
+        T::PANEL_TILE_BG
+    };
+    let panes_col = if panes_focused { T::CYAN } else { T::OV1 };
+    let draw_panes_panel = |buf: &mut Buffer, scroll_hint: Vec<Span<'static>>| {
+        let mut left_hdr = vec![T::span_styled(
+            T::ICON_TAB,
+            Some(panes_col),
+            Some(panes_panel_bg),
+            panes_focused,
+        )];
+        if panes_box.width >= 15 {
+            left_hdr.push(T::span_styled(
+                format!("{}panes", T::icon_gap(T::ICON_TAB)),
                 Some(panes_col),
-                None,
-                fc.f_panes,
-            )],
-            scroll_hint,
-            None,
-        );
+                Some(panes_panel_bg),
+                panes_focused,
+            ));
+        }
+        T::draw_tonal_panel(buf, panes_box, panes_focused, left_hdr, scroll_hint)
     };
 
     let Some(row) = row else {
-        draw_panes_frame(buf, Vec::new());
-        render_inspector(buf, peek_box, None, view, hit_map);
-        let peek_area = peek_box.inner(Margin::new(1, 1));
+        draw_panes_panel(buf, Vec::new());
+        let (_, peek_panel_bg) = render_inspector(buf, peek_box, None, view, hit_map);
+        let peek_area = hit_map.peek;
+        let bg = Some(peek_panel_bg);
         let msg = vec![
-            T::span_fg("Press ", T::OV0),
-            T::span_styled("a", Some(T::TEXT), None, true),
-            T::span_fg(" or click ", T::OV0),
-            T::span_styled("new", Some(T::GREEN), None, true),
-            T::span_fg(" below to create a session", T::OV0),
+            T::span_styled("Press ", Some(T::OV0), bg, false),
+            T::span_styled("a", Some(T::TEXT), bg, true),
+            T::span_styled(" or click ", Some(T::OV0), bg, false),
+            T::span_styled("new", Some(T::GREEN), bg, true),
+            T::span_styled(" below to create a session", Some(T::OV0), bg, false),
         ];
         let pad = (peek_area.width as usize).saturating_sub(T::spans_width(&msg)) / 2;
-        let mut line = vec![Span::raw(" ".repeat(pad))];
+        let mut line = vec![T::span_styled(" ".repeat(pad), None, bg, false)];
         line.extend(msg);
         T::render_spans(
             buf,
@@ -264,9 +262,9 @@ fn render_right_details(
             peek_area.y + peek_area.height / 2,
             peek_area.width,
             line,
-            None,
+            bg,
         );
-        return (None, 0, 0);
+        return (None, 0, 0, peek_panel_bg);
     };
 
     let (tabs, panes_by_hc) = tabs_and_panes_for_row(row, &ctrl.snapshot);
@@ -286,9 +284,17 @@ fn render_right_details(
         hover_key: &ctrl.hover.tile,
         hover_delete_key,
         highlight_hc_id: "",
+        panel_bg: panes_panel_bg,
+        resting_bg: panes_resting_bg,
         frame: ctrl.anim_frame,
     };
-    let area = panes_box.inner(Margin::new(2, 1));
+    let panes_body = hit_map.panes;
+    let area = Rect::new(
+        panes_body.x.saturating_add(1),
+        panes_body.y,
+        panes_body.width.saturating_sub(2),
+        panes_body.height,
+    );
     // A collapsed Panes column still supplies a Peek target, but no hits.
     let expanded = area.width >= MIN_TILE_W;
     let plan_area = if expanded {
@@ -299,7 +305,7 @@ fn render_right_details(
     let plan = plan_tabs_tiles(plan_area, &params);
     let inspected = resolve_inspected_pane(view, &plan.tiles);
     let inspected_wid = inspected.as_ref().and_then(|ins| ins.window_id());
-    let peek_scroll = render_inspector(
+    let (peek_scroll, peek_panel_bg) = render_inspector(
         buf,
         peek_box,
         inspected.as_ref().map(|ins| (row, ins)),
@@ -311,20 +317,25 @@ fn render_right_details(
         hit_map.inspected_entry = ins.pane.or(ins.osc).cloned();
     }
     if !expanded {
-        draw_panes_frame(buf, Vec::new());
-        return (inspected_wid, 0, peek_scroll);
+        draw_panes_panel(buf, Vec::new());
+        return (inspected_wid, 0, peek_scroll, peek_panel_bg);
     }
 
-    draw_panes_frame(
+    draw_panes_panel(
         buf,
-        scroll_indicator_spans(plan.has_above, plan.has_below, fc.f_panes),
+        scroll_indicator_spans(
+            plan.has_above,
+            plan.has_below,
+            panes_focused,
+            Some(panes_panel_bg),
+        ),
     );
     hit_map
         .delete_hits
         .extend(draw_planned_tiles(buf, area, &plan, &params));
     hit_map.tiles = plan.tiles;
     hit_map.panes_snap_ys = plan.snap_ys;
-    (inspected_wid, plan.scroll_y, peek_scroll)
+    (inspected_wid, plan.scroll_y, peek_scroll, peek_panel_bg)
 }
 
 fn palette_toast_anchor(palette_box: Rect) -> Rect {
@@ -384,6 +395,7 @@ fn render_search_frame(
         palette_toast_anchor(hit_map.palette_box),
         ctrl,
         now,
+        None,
         &mut hit_map,
     );
 
@@ -431,6 +443,7 @@ fn render_activity_frame(
         palette_toast_anchor(hit_map.palette_box),
         ctrl,
         now,
+        None,
         &mut hit_map,
     );
 
@@ -448,24 +461,17 @@ fn render_activity_frame(
 pub(super) fn render_loading_frame(buf: &mut Buffer, area: Rect, frame: usize) -> FrameLayout {
     let cols = area.width.max(7);
     let rows = area.height.max(HUB_MIN_ROWS);
-    T::draw_glass_frame(
-        buf,
-        Rect::new(0, 0, cols, rows),
-        T::BORDER,
-        Vec::new(),
-        Vec::new(),
-        None,
-    );
-    if rows >= 3 {
+    T::clear_rect(buf, Rect::new(0, 0, cols, rows));
+    if rows >= 2 {
         T::render_spans(
             buf,
             1,
             1,
             cols.saturating_sub(2),
-            vec![
-                Span::raw(" "),
-                T::span_fg(T::spinner_glyph(frame), T::state_color("working")),
-            ],
+            vec![T::span_fg(
+                T::spinner_glyph(frame),
+                T::state_color("working"),
+            )],
             None,
         );
     }
@@ -489,11 +495,11 @@ fn render_frame_at(
     let bar_y = term_rows.saturating_sub(1);
     let bar_area = Rect::new(1, bar_y, cols.saturating_sub(2), 1);
 
-    let colors = frame_colors(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal));
+    let focus = column_focus(ctrl.focus_col, matches!(ctrl.mode, Mode::Normal));
     if let Mode::Activity(activity_state) = &ctrl.mode {
         let view = FrameView {
             ctrl,
-            colors,
+            focus,
             now_ms,
             osc_by_hc: HashMap::new(),
             unseen_sessions: HashSet::new(),
@@ -504,7 +510,7 @@ fn render_frame_at(
     let primary_osc = PrimaryOscIndex::build(&ctrl.snapshot.entries);
     let view = FrameView {
         ctrl,
-        colors,
+        focus,
         now_ms,
         osc_by_hc: primary_osc.by_hc,
         unseen_sessions: primary_osc.unseen_sessions,
@@ -524,22 +530,24 @@ fn render_frame_at(
     let box_y0: u16 = host_bar_h;
     let box_h = bar_y.saturating_sub(box_y0).max(3);
 
-    // Independent rounded glass boxes (Sessions + Panes + Peek) with a 1-col gap.
+    // Three borderless tonal column panels (Sessions + Panes + Peek) over the Crust outer shell.
     let gap: u16 = if cols >= 64 { 1 } else { 0 };
-    let avail = (cols as usize).saturating_sub(6 + 2 * gap as usize).max(3);
-    let left_w = ((avail * 20) / 100).clamp(1, 28) as u16;
-    let panes_w = ((avail * 36) / 100).clamp(1, 54) as u16;
+    let avail = (cols as usize).saturating_sub(2 * gap as usize).max(3);
+    let left_w = ((avail * 20) / 100).clamp(1, 30) as u16;
+    let panes_w = ((avail * 36) / 100).clamp(1, 56) as u16;
     let peek_w = (avail as u16).saturating_sub(left_w + panes_w).max(1);
 
-    let left_box = Rect::new(0, box_y0, left_w + 2, box_h);
-    let panes_box = Rect::new(left_box.right() + gap, box_y0, panes_w + 2, box_h);
-    let peek_box = Rect::new(panes_box.right() + gap, box_y0, peek_w + 2, box_h);
+    let left_box = Rect::new(0, box_y0, left_w, box_h);
+    let panes_box = Rect::new(left_box.right() + gap, box_y0, panes_w, box_h);
+    let peek_box = Rect::new(panes_box.right() + gap, box_y0, peek_w, box_h);
 
-    let margin = Margin::new(1, 1);
     let mut hit_map = HitMap {
-        left: left_box.inner(margin),
-        panes: panes_box.inner(margin),
-        peek: peek_box.inner(margin),
+        left: T::tonal_panel_body_rect(left_box),
+        panes: T::tonal_panel_body_rect(panes_box),
+        peek: T::tonal_panel_body_rect(peek_box),
+        left_panel: left_box,
+        panes_panel: panes_box,
+        peek_panel: peek_box,
         ..Default::default()
     };
 
@@ -555,7 +563,7 @@ fn render_frame_at(
 
     let sessions_scroll = render_left_pane(buf, left_box, &view, &mut hit_map);
     let cur = ctrl.current_row();
-    let (inspected_window_id, panes_scroll, peek_scroll) =
+    let (inspected_window_id, panes_scroll, peek_scroll, peek_panel_bg) =
         render_right_details(buf, panes_box, peek_box, &view, cur, &mut hit_map);
 
     let left_btns = actions_for(cur, ctrl.focus_col, &ctrl.snapshot);
@@ -576,7 +584,14 @@ fn render_frame_at(
             None
         }
         Mode::Normal => {
-            render_toast(buf, hit_map.peek, ctrl, now, &mut hit_map);
+            render_toast(
+                buf,
+                hit_map.peek,
+                ctrl,
+                now,
+                Some(peek_panel_bg),
+                &mut hit_map,
+            );
             None
         }
         Mode::Search(_) | Mode::Activity(_) => unreachable!(),

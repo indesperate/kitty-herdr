@@ -22,10 +22,12 @@ pub const OV0: Color = Color::Rgb(0x6c, 0x70, 0x86);
 pub const SURFACE2: Color = Color::Rgb(0x58, 0x5b, 0x70);
 pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
 pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
+pub const HOVER_BG: Color = Color::Rgb(0x26, 0x27, 0x38);
+pub const UNFOCUSED_SEL_BG: Color = Color::Rgb(0x24, 0x25, 0x35);
+pub const PANEL_TILE_BG: Color = Color::Rgb(0x14, 0x14, 0x1f);
 pub const TILE_BG: Color = Color::Rgb(0x18, 0x18, 0x25);
 pub const TERM_BG: Color = Color::Rgb(0x1e, 0x1e, 0x2e);
 pub const BAR_BG: Color = TILE_BG;
-pub const BORDER: Color = SURFACE2;
 pub const DIVIDER: Color = SURFACE1;
 pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
 pub const GREEN: Color = Color::Rgb(0xa6, 0xe3, 0xa1);
@@ -54,12 +56,13 @@ pub use crate::vg_atlas::{
 use crate::vg_atlas::{
     ICON_ATTACHED, ICON_DETACHED, VG_BTN_L, VG_BTN_L_DONE, VG_BTN_L_RAIL, VG_BTN_R, VG_CAP_BL,
     VG_CAP_BOT, VG_CAP_BR, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR, VG_DONUT_BASE, VG_DONUT_STEPS,
-    VG_FRAME_BL, VG_FRAME_BR, VG_FRAME_TL, VG_FRAME_TR, VG_FRAME_V, VG_PROG_L_EMPTY,
-    VG_PROG_L_FULL, VG_PROG_MID_BASE, VG_PROG_R_EMPTY, VG_PROG_R_FULL, VG_PROG_SHIMMER,
-    VG_RAIL_BOT, VG_RAIL_MID, VG_RAIL_TOP, VG_SLIM_PROG_L_BASE, VG_SLIM_PROG_MID_BASE,
-    VG_SLIM_PROG_R_BASE, VG_SONAR_BASE, VG_SONAR_COUNT, VG_SPINNER_BASE, VG_SPINNER_COUNT,
-    VG_TAB_TL, VG_TAB_TL_CYAN, VG_TAB_TL_GREEN, VG_TAB_TOP, VG_TAB_TOP_CYAN, VG_TAB_TOP_GREEN,
-    VG_TAB_TR, VG_TAB_TR_CYAN, VG_TAB_TR_GREEN, is_split_map_char, split_map_vg_char,
+    VG_FRAME_BL, VG_FRAME_BR, VG_FRAME_TL, VG_FRAME_TR, VG_FRAME_V, VG_PANEL_TL_CYAN,
+    VG_PANEL_TOP_CYAN, VG_PANEL_TR_CYAN, VG_PROG_L_EMPTY, VG_PROG_L_FULL, VG_PROG_MID_BASE,
+    VG_PROG_R_EMPTY, VG_PROG_R_FULL, VG_PROG_SHIMMER, VG_RAIL_BOT, VG_RAIL_MID, VG_RAIL_TOP,
+    VG_SLIM_PROG_L_BASE, VG_SLIM_PROG_MID_BASE, VG_SLIM_PROG_R_BASE, VG_SONAR_BASE,
+    VG_SONAR_COUNT, VG_SPINNER_BASE, VG_SPINNER_COUNT, VG_TAB_TL, VG_TAB_TL_CYAN, VG_TAB_TL_GREEN,
+    VG_TAB_TOP, VG_TAB_TOP_CYAN, VG_TAB_TOP_GREEN, VG_TAB_TR, VG_TAB_TR_CYAN, VG_TAB_TR_GREEN,
+    is_split_map_char, split_map_vg_char,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -567,23 +570,138 @@ fn build_frame_rule(
     rule
 }
 
-/// Compute the starting column of `header_right` inside a `draw_glass_frame*` top border,
-/// matching `build_frame_rule` so hitboxes and rendered border rules share one source of truth.
-pub fn frame_header_right_x(rect: Rect, left_w: usize, right_w: usize) -> Option<u16> {
-    if rect.width < 3 || right_w == 0 {
+/// Compute the starting column of `header_right` inside a `draw_header_row` / `draw_tonal_panel`
+/// header row with horizontal `inset`, keeping hitboxes and rendered spans in sync.
+pub fn header_right_x(rect: Rect, inset: u16, left_w: usize, right_w: usize) -> Option<u16> {
+    let inner = rect.width.saturating_sub(inset.saturating_mul(2)) as usize;
+    if right_w == 0 || inner < right_w {
         return None;
     }
-    let inner = rect.width.saturating_sub(2) as usize;
-    let has_left = left_w > 0 && inner >= left_w + 3;
-    let left_need = if has_left { 2 + left_w + 1 } else { 0 };
-    if inner < left_need + right_w + 3 {
+    if left_w > 0 && left_w + 1 + right_w > inner {
         return None;
     }
-    Some(rect.right().saturating_sub(3 + right_w as u16))
+    Some(rect.right().saturating_sub(inset + right_w as u16))
+}
+
+/// Render an unboxed 1-row header with horizontal `inset`, left-aligned `left_spans`,
+/// and right-aligned `right_spans` painted cleanly on `fill_bg`.
+pub fn draw_header_row(
+    buf: &mut Buffer,
+    rect: Rect,
+    inset: u16,
+    left_spans: Vec<Span<'static>>,
+    right_spans: Vec<Span<'static>>,
+    fill_bg: Option<Color>,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let lw = spans_width(&left_spans);
+    let rw = spans_width(&right_spans);
+    let inset_u = inset as usize;
+    let inner = rect.width.saturating_sub(inset.saturating_mul(2)) as usize;
+    let show_right = rw > 0 && (lw == 0 || lw + 1 + rw <= inner) && rw <= inner;
+
+    let mut row = Vec::with_capacity(left_spans.len() + right_spans.len() + 3);
+    if inset_u > 0 {
+        row.push(span_styled(" ".repeat(inset_u), None, fill_bg, false));
+    }
+    row.extend(left_spans);
+    if show_right {
+        let gap = inner.saturating_sub(lw + rw);
+        if gap > 0 {
+            row.push(span_styled(" ".repeat(gap), None, fill_bg, false));
+        }
+        row.extend(right_spans);
+    }
+    render_spans(buf, rect.x, rect.y, rect.width, row, fill_bg);
+}
+
+/// Row coordinate where `draw_tonal_panel` paints its header row inside `rect`.
+pub fn tonal_panel_header_y(rect: Rect) -> u16 {
+    if rect.height >= 5 && rect.width >= 3 {
+        rect.y + 1
+    } else {
+        rect.y
+    }
+}
+
+/// Inner body rectangle painted by `draw_tonal_panel(rect, ...)`.
+pub fn tonal_panel_body_rect(rect: Rect) -> Rect {
+    if rect.width == 0 || rect.height == 0 {
+        return Rect::default();
+    }
+    if rect.height >= 5 && rect.width >= 3 {
+        Rect::new(rect.x, rect.y + 2, rect.width, rect.height - 3)
+    } else if rect.height >= 2 {
+        Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1)
+    } else {
+        rect
+    }
+}
+
+/// Draw a borderless rounded tonal column panel for Full Hub (`TERM_BG` + delicate cyan top rim
+/// when focused, `TILE_BG` when unfocused) over the Crust (`Color::Reset`) outer float canvas,
+/// returning `(body_rect, panel_bg)`.
+pub fn draw_tonal_panel(
+    buf: &mut Buffer,
+    rect: Rect,
+    focused: bool,
+    header_left: Vec<Span<'static>>,
+    header_right: Vec<Span<'static>>,
+) -> (Rect, Color) {
+    let panel_bg = if focused { TERM_BG } else { TILE_BG };
+    let body = tonal_panel_body_rect(rect);
+    if rect.width == 0 || rect.height == 0 {
+        return (body, panel_bg);
+    }
+    if rect.height >= 5 && rect.width >= 3 {
+        let top_cap = if focused {
+            panel_cap_top_focused(rect.width as usize, panel_bg)
+        } else {
+            card_cap_top(rect.width as usize, panel_bg)
+        };
+        render_spans(buf, rect.x, rect.y, rect.width, vec![top_cap], None);
+        draw_header_row(
+            buf,
+            Rect::new(rect.x, rect.y + 1, rect.width, 1),
+            1,
+            header_left,
+            header_right,
+            Some(panel_bg),
+        );
+        for y in body.y..body.bottom() {
+            render_spans(buf, rect.x, y, rect.width, Vec::new(), Some(panel_bg));
+        }
+        render_spans(
+            buf,
+            rect.x,
+            rect.bottom() - 1,
+            rect.width,
+            vec![card_cap_bot(rect.width as usize, panel_bg)],
+            None,
+        );
+        return (body, panel_bg);
+    }
+
+    for y in rect.y..rect.bottom() {
+        render_spans(buf, rect.x, y, rect.width, Vec::new(), Some(panel_bg));
+    }
+    if rect.height >= 2 {
+        draw_header_row(
+            buf,
+            Rect::new(rect.x, rect.y, rect.width, 1),
+            1,
+            header_left,
+            header_right,
+            Some(panel_bg),
+        );
+    }
+    (body, panel_bg)
 }
 
 /// Draw the shared Catppuccin Glass Minimal precision rounded frame
-/// on Kitty's native `Color::Reset` translucent canvas (shared by Hub panes, floats, and modals).
+/// on Kitty's native `Color::Reset` translucent canvas (used by floating Hub modals).
 pub fn draw_glass_frame(
     buf: &mut Buffer,
     rect: Rect,
@@ -648,7 +766,14 @@ pub fn draw_glass_frame(
     );
 }
 
-fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Span<'static> {
+fn build_cap_span(
+    width: usize,
+    bg: Color,
+    outer_bg: Option<Color>,
+    tl: char,
+    mid: char,
+    tr: char,
+) -> Span<'static> {
     let mut s = String::with_capacity(width * 4);
     if width >= 2 {
         s.push(tl);
@@ -659,17 +784,39 @@ fn build_cap_span(width: usize, bg: Color, tl: char, mid: char, tr: char) -> Spa
     } else if width == 1 {
         s.push(mid);
     }
-    span_fg(s, bg)
+    span_styled(s, Some(bg), outer_bg, false)
+}
+
+/// Top rounded half-block cap for filled cards painted over `outer_bg` (`None` = `Color::Reset`).
+pub fn card_cap_top_on(width: usize, bg: Color, outer_bg: Option<Color>) -> Span<'static> {
+    build_cap_span(width, bg, outer_bg, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR)
+}
+
+/// Bottom rounded half-block cap for filled cards painted over `outer_bg` (`None` = `Color::Reset`).
+pub fn card_cap_bot_on(width: usize, bg: Color, outer_bg: Option<Color>) -> Span<'static> {
+    build_cap_span(width, bg, outer_bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
 }
 
 /// Top rounded half-block cap for filled cards (Kitty Glyph Protocol `fmt=vg`).
 pub fn card_cap_top(width: usize, bg: Color) -> Span<'static> {
-    build_cap_span(width, bg, VG_CAP_TL, VG_CAP_TOP, VG_CAP_TR)
+    card_cap_top_on(width, bg, None)
 }
 
 /// Bottom rounded half-block cap for filled cards (Kitty Glyph Protocol `fmt=vg`).
 pub fn card_cap_bot(width: usize, bg: Color) -> Span<'static> {
-    build_cap_span(width, bg, VG_CAP_BL, VG_CAP_BOT, VG_CAP_BR)
+    card_cap_bot_on(width, bg, None)
+}
+
+/// Top rounded half-block cap for a focused Full Hub tonal panel with delicate cyan top glass rim.
+pub fn panel_cap_top_focused(width: usize, bg: Color) -> Span<'static> {
+    build_cap_span(
+        width,
+        bg,
+        None,
+        VG_PANEL_TL_CYAN,
+        VG_PANEL_TOP_CYAN,
+        VG_PANEL_TR_CYAN,
+    )
 }
 
 /// Sub-cell slim rounded capsule progress bar (`VG_SLIM_PROG_*`, `frac` in `0.0..=1.0`,
@@ -990,21 +1137,30 @@ pub fn status_accent(state: &str) -> Option<Color> {
     matches!(state, "blocked" | "error").then(|| state_color(state))
 }
 
-/// Card background for status-driven surfaces (`blocked`/`error` pulsing tint; others neutral `TILE_BG`).
-pub fn status_card_bg(state: &str, frame: usize) -> Color {
-    status_accent(state).map_or(TILE_BG, |col| {
+/// Card background for status-driven surfaces (`blocked`/`error` pulsing tint; others `resting_bg`).
+pub fn status_card_bg_on(state: &str, frame: usize, resting_bg: Color) -> Color {
+    status_accent(state).map_or(resting_bg, |col| {
         let w = pulse_state(state, frame).unwrap_or(0.0);
         blend(col, 0.09 + 0.08 * w)
     })
 }
 
-/// Card/row background for Hub Sessions, Activity, and Pane tiles (`TILE_BG` resting surface).
-pub fn surface_bg(
+/// Card background for status-driven surfaces (`blocked`/`error` pulsing tint; others neutral `TILE_BG`).
+#[cfg(test)]
+pub fn status_card_bg(state: &str, frame: usize) -> Color {
+    status_card_bg_on(state, frame, TILE_BG)
+}
+
+/// Card/row background for Hub Sessions, Activity, and Pane tiles over `resting_bg`.
+/// Focused selection lifts into neutral Mocha `SURFACE0` (paired with the exclusive `CYAN` left rail)
+/// rather than a cyan wash; urgent `error`/`blocked` retain semantic breathing tints.
+pub fn surface_bg_on(
     state: &str,
     frame: usize,
     is_sel: bool,
     col_focused: bool,
     is_hov: bool,
+    resting_bg: Color,
 ) -> Color {
     if let Some(col) = status_accent(state) {
         let w = pulse_state(state, frame).unwrap_or(0.0);
@@ -1023,20 +1179,31 @@ pub fn surface_bg(
     }
     if is_sel {
         return if col_focused {
-            blend(CYAN, 0.24)
-        } else {
             SURFACE0
+        } else {
+            UNFOCUSED_SEL_BG
         };
     }
     if is_hov {
-        return blend(CYAN, 0.14);
+        return HOVER_BG;
     }
     if state == "working"
         && let Some(w) = pulse_state("working", frame)
     {
-        return mix_rgb(TILE_BG, blend(BLUE, 0.14), w * 0.45);
+        return mix_rgb(resting_bg, blend(BLUE, 0.14), w * 0.45);
     }
-    TILE_BG
+    resting_bg
+}
+
+/// Card/row background for Hub Sessions, Activity, and Pane tiles (`TILE_BG` resting surface).
+pub fn surface_bg(
+    state: &str,
+    frame: usize,
+    is_sel: bool,
+    col_focused: bool,
+    is_hov: bool,
+) -> Color {
+    surface_bg_on(state, frame, is_sel, col_focused, is_hov, TILE_BG)
 }
 
 /// Subtle Mocha lift for hovered Chrome Seamless Top Bar controls & tabs above Mantle `BAR_BG`.
@@ -1520,6 +1687,13 @@ mod tests {
             assert_eq!(pulse_state(st, 0), None);
             assert_eq!(pulse_color(st, 0), state_color(st));
             assert_eq!(surface_bg(st, 0, false, false, false), TILE_BG);
+            assert_eq!(surface_bg(st, 0, true, true, false), SURFACE0);
+            assert_eq!(surface_bg(st, 0, true, false, false), UNFOCUSED_SEL_BG);
+            assert_eq!(surface_bg(st, 0, false, true, true), HOVER_BG);
+            assert_eq!(
+                surface_bg_on(st, 0, false, false, false, PANEL_TILE_BG),
+                PANEL_TILE_BG
+            );
         }
         assert_eq!(
             state_glyph_with_progress("working", None, 0).0,

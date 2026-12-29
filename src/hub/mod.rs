@@ -19,6 +19,7 @@ use ui::{render_frame, render_loading_frame};
 
 pub(crate) fn run(initial_view: &str) -> io::Result<()> {
     let mut host = TuiHost::enter(true)?;
+    host.set_default_bg(crate::theme::BASE)?;
     host.set_pointer_hand(true)?;
 
     let mut ctrl = HubController::new(initial_view);

@@ -794,25 +794,33 @@ class PreviewTests(unittest.TestCase):
                 self.assertIn("opacity=0.8 ", spec)
                 self.assertIn("shadow=none", spec)
 
-            self.assertIn("border-radius=8pt", _float_spec(7))
-            self.assertIn("border-radius=8pt", _palette_float_spec(7))
-            for card_spec in (
+            for solid_spec in (
+                _float_spec(7),
+                _palette_float_spec(7),
+                _peek_float_spec(7),
                 _toast_float_spec(7),
                 compute_transfer_float_spec(target_win),
                 compute_remote_file_float_spec(target_win),
             ):
-                self.assertIn("border-style=solid", card_spec)
-                self.assertIn("border-width=1pt", card_spec)
-                self.assertIn("border-radius=10pt", card_spec)
+                self.assertIn("border-style=solid", solid_spec)
+                self.assertIn("border-width=1pt", solid_spec)
+                self.assertIn("border-radius=10pt", solid_spec)
+
+            for hub_spec in (_float_spec(7), _palette_float_spec(7)):
+                self.assertIn("border-color=#45475a", hub_spec)
+                self.assertIn("border-active-color=#45475a", hub_spec)
 
             toast_win = hub.ensure_toast_in_tm(tm)
             hub_win, _ = hub.show_in_tm(tm, view="sessions")
             transfer_win = hub.open_transfer_float_for_window(target_win, 1)
             rf_win = hub.open_remote_file_float_for_window(target_win, 2)
 
-            # Hub preserves default outer padding; Toast, Transfer, and Remote-file set #181825 + native padding.
+            # Hub sets Crust (#11111b) + native padding; Toast, Transfer, and Remote-file set #181825 + native padding.
             hub_launch_args = launched_args[1]
-            self.assertFalse(any(a.startswith("--spacing=") for a in hub_launch_args))
+            self.assertIn("--color=background=#11111b", hub_launch_args)
+            self.assertIn("--spacing=padding-v=6", hub_launch_args)
+            self.assertIn("--spacing=padding-h=10", hub_launch_args)
+            self.assertIn("--spacing=margin=0", hub_launch_args)
             for card_args in (launched_args[0], launched_args[2], launched_args[3]):
                 self.assertIn("--color=background=#181825", card_args)
                 self.assertIn("--spacing=margin=0", card_args)

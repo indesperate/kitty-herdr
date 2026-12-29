@@ -10,12 +10,7 @@ use crate::hub::model::{Hit, HitMap, program_capsule_span, resolve_pane_program_
 use crate::hub::search::HighlightStyle;
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{
-    buffer::Buffer,
-    layout::{Margin, Rect},
-    style::Color,
-    text::Span,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 
 const ACTIVITY_PLACEHOLDER: &str = "filter activity…";
 
@@ -234,7 +229,7 @@ fn draw_activity_line(
     }
 }
 
-/// Render the compact single-column `Alt+.` Activity float using Hub's 3-row rounded cards.
+/// Render the compact single-column `Alt+.` Activity float inside Kitty's native 1pt rounded Crust shell.
 pub(super) fn render_activity_pane(
     buf: &mut Buffer,
     area: Rect,
@@ -243,7 +238,14 @@ pub(super) fn render_activity_pane(
     hit_map: &mut HitMap,
 ) -> (usize, Option<(u16, u16)>) {
     let ctrl = view.ctrl;
-    let body = area.inner(Margin::new(1, 1));
+    T::clear_rect(buf, area);
+    let header_rect = Rect::new(area.x, area.y, area.width, u16::from(area.height > 0));
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
     hit_map.palette_box = body;
 
     // Build visual lines grouped by Error -> Blocked -> Working -> Done.
@@ -278,15 +280,15 @@ pub(super) fn render_activity_pane(
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;
 
-    // Top glass border: adaptive Rex Activity capsule + `activity` left; compact status counts or `✓ quiet` right.
+    // Clean unboxed top header: adaptive Rex Activity capsule + `activity` left; global counts or `✓ quiet` right.
     let counts = counts_from_items(&activity.items);
     let top_state = counts.nonzero().next().map(|(st, _)| st);
     let act_icon = T::activity_rex_icon(top_state);
     let left_hdr = vec![
-        T::span_styled(act_icon, Some(T::CYAN), None, false),
+        T::span_styled(act_icon, Some(T::TEXT), None, false),
         T::span_styled(
             format!("{}activity", T::icon_gap(act_icon)),
-            Some(T::CYAN),
+            Some(T::TEXT),
             None,
             true,
         ),
@@ -300,13 +302,13 @@ pub(super) fn render_activity_pane(
             false,
         ));
     }
-    let scroll_hint = scroll_indicator_spans(vp.has_above, vp.has_below, true);
+    let scroll_hint = scroll_indicator_spans(vp.has_above, vp.has_below, true, None);
     if !scroll_hint.is_empty() {
         right_hdr.push(Span::raw(" "));
         right_hdr.extend(scroll_hint);
     }
 
-    T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);
+    T::draw_header_row(buf, header_rect, 1, left_hdr, right_hdr, None);
 
     if body.is_empty() {
         return (vp.scroll, None);

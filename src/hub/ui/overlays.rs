@@ -313,12 +313,13 @@ pub(super) fn render_confirm_modal(
     }
 }
 
-/// Floating top-right slide-in toast clipped cleanly inside the Peek glass box.
+/// Floating top-right slide-in toast clipped cleanly inside Peek or a compact float.
 pub(super) fn render_toast(
     buf: &mut Buffer,
     peek_inner: Rect,
     ctrl: &HubController,
     now: Instant,
+    outer_bg: Option<Color>,
     hit_map: &mut HitMap,
 ) {
     let (raw_text, is_error, slide_p) = if let Some(t) = ctrl.active_toast(now) {
@@ -365,7 +366,7 @@ pub(super) fn render_toast(
     }
     let txt = T::truncate(&clean, max_txt);
     let segs = vec![
-        T::pill_left(card_bg),
+        T::pill_left_on(card_bg, outer_bg),
         T::span_styled(
             T::VG_GUTTER_BAR.to_string(),
             Some(accent),
@@ -374,7 +375,7 @@ pub(super) fn render_toast(
         ),
         T::span_styled(icon_seg, Some(gcol), Some(card_bg), st != "working"),
         T::span_styled(format!("{txt} "), Some(txt_fg), Some(card_bg), true),
-        T::pill_right(card_bg),
+        T::pill_right_on(card_bg, outer_bg),
     ];
     let toast_w = T::spans_width(&segs) as u16;
     let right_limit = peek_inner.right();
@@ -387,7 +388,11 @@ pub(super) fn render_toast(
     }
     let vis_w = (right_limit - draw_x).min(toast_w);
     let clear_x = draw_x.saturating_sub(1).max(peek_inner.x);
-    T::clear_rect(buf, Rect::new(clear_x, y, right_limit - clear_x, 1));
-    T::render_spans(buf, draw_x, y, vis_w, segs, None);
+    if let Some(bg) = outer_bg {
+        T::render_spans(buf, clear_x, y, right_limit - clear_x, Vec::new(), Some(bg));
+    } else {
+        T::clear_rect(buf, Rect::new(clear_x, y, right_limit - clear_x, 1));
+    }
+    T::render_spans(buf, draw_x, y, vis_w, segs, outer_bg);
     hit_map.toast_rect = Some(Rect::new(draw_x, y, vis_w, 1));
 }

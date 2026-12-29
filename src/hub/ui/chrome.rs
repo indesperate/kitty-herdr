@@ -163,6 +163,7 @@ pub(super) fn scroll_indicator_spans(
     has_above: bool,
     has_below: bool,
     focused: bool,
+    bg: Option<ratatui::style::Color>,
 ) -> Vec<Span<'static>> {
     let txt = match (has_above, has_below) {
         (true, true) => "↑↓",
@@ -170,31 +171,47 @@ pub(super) fn scroll_indicator_spans(
         (false, true) => "↓",
         (false, false) => return Vec::new(),
     };
-    vec![T::span_fg(txt, if focused { T::SUB0 } else { T::OV1 })]
+    vec![T::span_styled(
+        txt,
+        Some(if focused { T::SUB0 } else { T::OV1 }),
+        bg,
+        false,
+    )]
 }
 
-/// Build the top-right border header combining the clickable `[👻 N]` hidden-sessions toggle
+pub(super) struct HiddenHeaderSpec {
+    pub(super) header_rect: Rect,
+    pub(super) inset: u16,
+    pub(super) left_w: usize,
+    pub(super) tucked: usize,
+    pub(super) show_hidden: bool,
+    pub(super) bg: Option<ratatui::style::Color>,
+}
+
+/// Build the top-right header combining the clickable `[👻 N]` hidden-sessions toggle
 /// (registering `hit_map.hidden_toggle`) and any scroll indicator arrows.
 pub(super) fn build_hidden_header_right(
-    area: Rect,
-    left_w: usize,
-    tucked: usize,
-    show_hidden: bool,
+    spec: HiddenHeaderSpec,
     scroll_hint: Vec<Span<'static>>,
     hit_map: &mut HitMap,
 ) -> Vec<Span<'static>> {
     let mut right_spans = Vec::new();
     let mut ghost_w = 0usize;
-    if tucked > 0 || show_hidden {
-        let (col, bold) = if show_hidden {
+    if spec.tucked > 0 || spec.show_hidden {
+        let (col, bold) = if spec.show_hidden {
             (T::CYAN, true)
         } else {
             (T::OV0, false)
         };
         let ghost = T::span_styled(
-            format!("{}{}{}", T::ICON_GHOST, T::icon_gap(T::ICON_GHOST), tucked),
+            format!(
+                "{}{}{}",
+                T::ICON_GHOST,
+                T::icon_gap(T::ICON_GHOST),
+                spec.tucked
+            ),
             Some(col),
-            None,
+            spec.bg,
             bold,
         );
         ghost_w = T::display_width(ghost.content.as_ref());
@@ -202,15 +219,20 @@ pub(super) fn build_hidden_header_right(
     }
     if !scroll_hint.is_empty() {
         if !right_spans.is_empty() {
-            right_spans.push(Span::raw(" "));
+            right_spans.push(T::span_styled(" ", None, spec.bg, false));
         }
         right_spans.extend(scroll_hint);
     }
     if ghost_w > 0
-        && area.height >= 2
-        && let Some(rx) = T::frame_header_right_x(area, left_w, T::spans_width(&right_spans))
+        && spec.header_rect.height >= 1
+        && let Some(rx) = T::header_right_x(
+            spec.header_rect,
+            spec.inset,
+            spec.left_w,
+            T::spans_width(&right_spans),
+        )
     {
-        hit_map.hidden_toggle = Some(Rect::new(rx, area.y, ghost_w as u16, 1));
+        hit_map.hidden_toggle = Some(Rect::new(rx, spec.header_rect.y, ghost_w as u16, 1));
     }
     right_spans
 }

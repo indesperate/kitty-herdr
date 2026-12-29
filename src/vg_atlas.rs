@@ -9,7 +9,8 @@
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
 // - U+1000EE (1 slot): Chrome Seamless 1px vertical hairline tab divider (`VG_TAB_DIV`).
 // - U+1000EF..=U+1000F8 (10 slots): Frost Terminal fallback (`ICON_PROG_TERM`), `sleep` (`ICON_PROG_SLEEP`), 7 Session/Activity Rex 5:4 capsules, and Hidden+Open Ghost (`ICON_GHOST_OPEN`).
-// - U+1000F9..=U+1000FF (7 slots): reserved for future static UI glyphs.
+// - U+1000F9..=U+1000FB (3 slots): Full Hub focused tonal panel rounded top caps with delicate cyan top glass rim (`VG_PANEL_TL_CYAN`, `VG_PANEL_TOP_CYAN`, `VG_PANEL_TR_CYAN`).
+// - U+1000FC..=U+1000FF (4 slots): reserved for future static UI glyphs.
 // - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
@@ -186,8 +187,13 @@ const VG_SPLIT_EXTRA_LAST_CP: u32 =
 // 17. Chrome Seamless 1px vertical hairline tab divider (U+1000EE, 1-cell stretch).
 pub const VG_TAB_DIV: char = '\u{1000EE}';
 
+// 18. Focused tonal panel rounded top caps with subtle cyan glass rim (U+1000F9..=U+1000FB, 1-cell stretch).
+pub(crate) const VG_PANEL_TL_CYAN: char = '\u{1000F9}';
+pub(crate) const VG_PANEL_TOP_CYAN: char = '\u{1000FA}';
+pub(crate) const VG_PANEL_TR_CYAN: char = '\u{1000FB}';
+
 #[cfg(test)]
-pub(crate) const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_STATIC_LAST_CP;
+pub(crate) const VG_LAST_REGISTERED_CP: u32 = VG_PANEL_TR_CYAN as u32;
 
 /// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
 pub(crate) fn is_split_map_char(c: char) -> bool {
@@ -779,8 +785,31 @@ pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "fill=nonzero,fg:M4 88 C4 83.6 7.1 80 11 80 C14.9 80 18 83.6 18 88 V312 C18 316.4 14.9 320 11 320 C7.1 320 4 316.4 4 312 Z",
     );
 
-    // 21. 2 additional full-color Rex 5:4 program capsules (U+1000EF..=U+1000F0: Frost Terminal & sleep).
+    // 21. Additional full-color Rex 5:4 capsules (U+1000EF..=U+1000F8: Frost Terminal, sleep, Session/Activity & Ghost Open).
     crate::icons::append_vg_ext2_icon_registrations(&mut out, cell_aspect);
+
+    // 22. Focused tonal panel rounded top caps with delicate cyan top glass rim (U+1000F9..=U+1000FB).
+    push_vg(
+        &mut out,
+        VG_PANEL_TL_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|clip=1,nonzero:M0 400 L0 360 C0 271.6 36.7 200 82 200 L100 200 L100 400 Z|stroke=36/butt/round,#94e2d558:M0 360 C0 271.6 36.7 200 82 200 L100 200",
+    );
+    push_vg(
+        &mut out,
+        VG_PANEL_TOP_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 200 H100 V400 H0 Z|fill=nonzero,#94e2d558:M0 200 H100 V218 H0 Z",
+    );
+    push_vg(
+        &mut out,
+        VG_PANEL_TR_CYAN as u32,
+        STRETCH_VB,
+        "stretch",
+        "fill=nonzero,fg:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|clip=1,nonzero:M0 200 L18 200 C63.3 200 100 271.6 100 360 L100 400 L0 400 Z|stroke=36/butt/round,#94e2d558:M0 200 L18 200 C63.3 200 100 271.6 100 360",
+    );
 
     out
 }

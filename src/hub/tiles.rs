@@ -243,7 +243,14 @@ fn draw_tile(
     let is_hov = is_hovered && !is_sel;
     let hi = is_focused || is_hov;
     let is_alert = T::is_program_status(&tile.entry.state);
-    let bg = T::surface_bg(&tile.entry.state, frame, is_sel, is_focused, is_hov);
+    let bg = T::surface_bg_on(
+        &tile.entry.state,
+        frame,
+        is_sel,
+        is_focused,
+        is_hov,
+        params.resting_bg,
+    );
     let content_y = if th >= 3 { (th - 1) / 2 } else { 0 };
     let can_delete = !tile.entry.hc_id.is_empty() && tw >= DELETE_MIN_W;
     let reserve_close = can_delete && tw >= DELETE_RESERVE_W;
@@ -255,11 +262,25 @@ fn draw_tile(
     for local_y in 0..th {
         let sy = r.y + local_y;
         if th >= 3 && local_y == 0 {
-            T::render_spans(buf, r.x, sy, r.width, vec![T::card_cap_top(tw, bg)], None);
+            T::render_spans(
+                buf,
+                r.x,
+                sy,
+                r.width,
+                vec![T::card_cap_top_on(tw, bg, Some(params.panel_bg))],
+                Some(params.panel_bg),
+            );
             continue;
         }
         if th >= 3 && local_y == th - 1 {
-            T::render_spans(buf, r.x, sy, r.width, vec![T::card_cap_bot(tw, bg)], None);
+            T::render_spans(
+                buf,
+                r.x,
+                sy,
+                r.width,
+                vec![T::card_cap_bot_on(tw, bg, Some(params.panel_bg))],
+                Some(params.panel_bg),
+            );
             continue;
         }
         let rail_ch = if th >= 3 {
@@ -370,6 +391,8 @@ pub(super) struct TileRenderParams<'a> {
     pub(super) hover_key: &'a str,
     pub(super) hover_delete_key: Option<&'a str>,
     pub(super) highlight_hc_id: &'a str,
+    pub(super) panel_bg: ratatui::style::Color,
+    pub(super) resting_bg: ratatui::style::Color,
     pub(super) frame: usize,
 }
 
@@ -567,8 +590,13 @@ pub(super) fn draw_planned_tiles(
             area.x,
             sep_y,
             area.width,
-            vec![T::span_fg("─".repeat(area.width as usize), T::SURFACE0)],
-            None,
+            vec![T::span_styled(
+                "─".repeat(area.width as usize),
+                Some(T::SURFACE0),
+                Some(params.panel_bg),
+                false,
+            )],
+            Some(params.panel_bg),
         );
     }
 
@@ -815,6 +843,8 @@ mod tests {
             hover_key: "",
             hover_delete_key: None,
             highlight_hc_id: "",
+            panel_bg: T::TERM_BG,
+            resting_bg: T::TILE_BG,
             frame: 0,
         };
 
@@ -930,6 +960,8 @@ mod tests {
             hover_key: "",
             hover_delete_key: None,
             highlight_hc_id: "",
+            panel_bg: T::TERM_BG,
+            resting_bg: T::TILE_BG,
             frame: 0,
         };
         let plan0 = plan_tabs_tiles(area, &params0);
@@ -1004,6 +1036,8 @@ mod tests {
             hover_key: "",
             hover_delete_key: None,
             highlight_hc_id: "",
+            panel_bg: T::TERM_BG,
+            resting_bg: T::TILE_BG,
             frame: 0,
         };
         let plan_tall = plan_tabs_tiles(area, &p_tall);

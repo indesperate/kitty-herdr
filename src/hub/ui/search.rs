@@ -4,7 +4,7 @@ use super::{
         CardSlice, StatusBadgeSpec, build_status_badge, card_surface_bg, current_session_pill,
         draw_rounded_card_clipped, push_session_attach_icon,
     },
-    chrome::{build_hidden_header_right, scroll_indicator_spans},
+    chrome::{HiddenHeaderSpec, build_hidden_header_right, scroll_indicator_spans},
     palette::{layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::model::{
@@ -16,12 +16,7 @@ use crate::hub::tiles::format_pane_tile_label;
 use crate::protocol::{StatusEntry, StatusSnapshot};
 use crate::session::split_session_display;
 use crate::theme as T;
-use ratatui::{
-    buffer::Buffer,
-    layout::{Margin, Rect},
-    style::Color,
-    text::Span,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span};
 
 const SEARCH_PLACEHOLDER: &str = "filter or create (host:name)…";
 
@@ -493,7 +488,7 @@ fn draw_footer(
     }
 }
 
-/// Render the compact single-column `Alt+K` Session Switcher float using Hub's 3-row rounded cards.
+/// Render the compact single-column `Alt+K` Session Switcher float inside Kitty's native 1pt rounded Crust shell.
 pub(super) fn render_search_pane(
     buf: &mut Buffer,
     area: Rect,
@@ -502,7 +497,14 @@ pub(super) fn render_search_pane(
     hit_map: &mut HitMap,
 ) -> (usize, Option<(u16, u16)>) {
     let ctrl = view.ctrl;
-    let body = area.inner(Margin::new(1, 1));
+    T::clear_rect(buf, area);
+    let header_rect = Rect::new(area.x, area.y, area.width, u16::from(area.height > 0));
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
     hit_map.palette_box = body;
 
     // Build visual lines: machine headers + Hub rounded session/pane/empty-host/create cards.
@@ -551,31 +553,35 @@ pub(super) fn render_search_pane(
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;
 
-    // Top glass border: Rex Session capsule + `sessions` on left, clickable `👻 K` + scroll arrows on right.
+    // Clean unboxed top header: Rex Session capsule + `sessions` on left, clickable `👻 K` + scroll arrows on right.
     let sess_icon = T::session_rex_icon(
         split_session_display(&ctrl.snapshot.current_session)
             .0
             .is_some(),
     );
     let left_hdr = vec![
-        T::span_styled(sess_icon, Some(T::CYAN), None, false),
+        T::span_styled(sess_icon, Some(T::TEXT), None, false),
         T::span_styled(
             format!("{}sessions", T::icon_gap(sess_icon)),
-            Some(T::CYAN),
+            Some(T::TEXT),
             None,
             true,
         ),
     ];
     let right_hdr = build_hidden_header_right(
-        area,
-        T::spans_width(&left_hdr),
-        tucked_hidden_total(&ctrl.snapshot),
-        ctrl.snapshot.show_hidden,
-        scroll_indicator_spans(vp.has_above, vp.has_below, true),
+        HiddenHeaderSpec {
+            header_rect,
+            inset: 1,
+            left_w: T::spans_width(&left_hdr),
+            tucked: tucked_hidden_total(&ctrl.snapshot),
+            show_hidden: ctrl.snapshot.show_hidden,
+            bg: None,
+        },
+        scroll_indicator_spans(vp.has_above, vp.has_below, true, None),
         hit_map,
     );
 
-    T::draw_glass_frame(buf, area, T::CYAN, left_hdr, right_hdr, None);
+    T::draw_header_row(buf, header_rect, 1, left_hdr, right_hdr, None);
 
     if body.is_empty() {
         return (vp.scroll, None);

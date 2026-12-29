@@ -77,7 +77,8 @@ def effective_bg_opacity(os_wid: int | None = None) -> float:
 def _glass_float_chrome(os_wid: int | None = None) -> str:
     opacity = f"{effective_bg_opacity(os_wid):.4g}"
     return (
-        f"opacity={opacity} border-style=none border-radius=8pt "
+        f"opacity={opacity} border-style=solid border-width=1pt border-radius=10pt "
+        "border-color=#45475a border-active-color=#45475a "
         "shadow=none modal=no"
     )
 
@@ -100,8 +101,8 @@ def _peek_float_spec(os_wid: int | None = None) -> str:
     opacity = f"{effective_bg_opacity(os_wid):.4g}"
     return (
         f"size={_HUB_WIDTH_PCT}%x{_HUB_HEIGHT_PCT}% anchor=center "
-        f"opacity={opacity} border-style=solid border-width=1pt border-radius=8pt "
-        "border-color=#585b70 border-active-color=#94e2d5 "
+        f"opacity={opacity} border-style=solid border-width=1pt border-radius=10pt "
+        "border-color=#45475a border-active-color=#547b7d "
         "shadow=none modal=no"
     )
 
@@ -800,6 +801,10 @@ class HubWindowManager:
             [
                 "--type=float-os-window",
                 f"--float-spec={target_spec}",
+                "--color=background=#11111b",
+                "--spacing=padding-v=6",
+                "--spacing=padding-h=10",
+                "--spacing=margin=0",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
             ],

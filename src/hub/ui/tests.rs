@@ -350,9 +350,9 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
     assert_eq!(layout.inspected_window_id, Some(2));
     ctrl.commit_render(layout);
 
-    // 3-column Sessions | Panes | Peek proportions (single-host hides top host bar -> body_y0 = 1).
+    // 3-column Sessions | Panes | Peek proportions (single-host hides top host bar -> cap row 0, header row 1, body_y0 = 2).
     assert!(ctrl.hit_map.host_pills.is_empty());
-    assert_eq!(ctrl.hit_map.left.y, 1);
+    assert_eq!(ctrl.hit_map.left.y, 2);
     let left_w = ctrl.hit_map.left.width;
     let panes_w = ctrl.hit_map.panes.width;
     assert!(
@@ -400,12 +400,12 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         "expected Kitty Glyph Protocol SVG card caps in Peek:\n{right_text}"
     );
 
-    let header_row = right_area.top();
-    for x in right_area.left()..right_area.right() {
+    let header_row = layout.hit_map.peek.top();
+    for x in layout.hit_map.peek.left()..layout.hit_map.peek.right() {
         assert_eq!(
             buf_live[(x, header_row)].bg,
-            Color::Reset,
-            "Peek header hc and cwd must render cleanly without pill backgrounds:\n{right_text}"
+            T::TILE_BG,
+            "Peek header hc and cwd must render cleanly on panel_bg without pill backgrounds:\n{right_text}"
         );
     }
     assert!(
@@ -413,33 +413,42 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
         "Peek header must omit redundant app label:\n{header_line}"
     );
 
-    // 3 independent precision glass boxes with Left active in CYAN and Panes/Peek in BORDER.
+    // 3 borderless tonal column panels: focused Left elevates to TERM_BG with delicate cyan top rim,
+    // while unfocused Panes and Peek stay in Mantle TILE_BG with zero wireframe box borders.
     let top_row: String = (0..area.width).map(|x| buf_live[(x, 0)].symbol()).collect();
     let bot_box_row: String = (0..area.width)
         .map(|x| buf_live[(x, layout.hit_map.left.bottom())].symbol())
         .collect();
-    assert_eq!(
-        top_row.matches(VG::VG_FRAME_TL).count(),
-        3,
-        "expected 3 precision glass boxes:\n{top_row}"
+    assert!(
+        !top_row.contains(VG::VG_FRAME_TL),
+        "Full Hub tonal panels must not draw wireframe box borders:\n{top_row}"
     );
     assert_eq!(
-        top_row.matches(VG::VG_FRAME_TR).count(),
-        3,
-        "expected 3 precision glass boxes:\n{top_row}"
+        top_row.matches(VG::VG_PANEL_TL_CYAN).count(),
+        1,
+        "expected exactly 1 focused tonal panel top cap:\n{top_row}"
     );
     assert_eq!(
-        bot_box_row.matches(VG::VG_FRAME_BL).count(),
-        3,
-        "expected 3 precision glass box bottoms:\n{bot_box_row}"
+        top_row.matches(VG::VG_CAP_TL).count(),
+        2,
+        "expected 2 unfocused tonal panel top caps:\n{top_row}"
     );
     assert_eq!(
-        bot_box_row.matches(VG::VG_FRAME_BR).count(),
+        bot_box_row.matches(VG::VG_CAP_BL).count(),
         3,
-        "expected 3 precision glass box bottoms:\n{bot_box_row}"
+        "expected 3 tonal panel bottom caps:\n{bot_box_row}"
     );
-    assert_eq!(buf_live[(0, 0)].fg, T::CYAN);
-    assert_eq!(buf_live[(layout.hit_map.panes.x - 1, 0)].fg, T::BORDER);
+    assert_eq!(
+        bot_box_row.matches(VG::VG_CAP_BR).count(),
+        3,
+        "expected 3 tonal panel bottom caps:\n{bot_box_row}"
+    );
+    assert_eq!(buf_live[(0, 0)].symbol(), VG::VG_PANEL_TL_CYAN.to_string());
+    assert_eq!(buf_live[(0, 0)].fg, T::TERM_BG);
+    assert_eq!(buf_live[(layout.hit_map.panes.x, 0)].fg, T::TILE_BG);
+    assert_eq!(buf_live[(layout.hit_map.peek.x, 0)].fg, T::TILE_BG);
+    assert_eq!(buf_live[(0, 1)].bg, T::TERM_BG);
+    assert_eq!(buf_live[(layout.hit_map.panes.x, 1)].bg, T::TILE_BG);
 
     // Selected session row with error+blocked syncs highlight background to highest_status (RED) and pulses.
     let left_mid_y = layout.hit_map.left.y + 1;
@@ -754,7 +763,7 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
         "Multi-row Peek rail should use seamless VG_RAIL_TOP/MID/BOT instead of notched VG_GUTTER_BAR:\n{peek_txt}"
     );
 
-    // Locate "WORKING" in Peek and verify both card bg and status label bg are neutral TILE_BG.
+    // Locate "WORKING" in unfocused Peek and verify its neutral resting card recesses to PANEL_TILE_BG.
     let working_pos = (0..area.height)
         .find_map(|y| {
             (layout.hit_map.panes.right()..area.width.saturating_sub(6)).find_map(|x| {
@@ -763,7 +772,7 @@ fn hub_animates_error_and_keeps_working_peek_neutral() {
             })
         })
         .expect("WORKING label in Peek");
-    assert_eq!(buf[working_pos].bg, T::TILE_BG);
+    assert_eq!(buf[working_pos].bg, T::PANEL_TILE_BG);
 }
 
 #[test]
@@ -866,8 +875,8 @@ fn inspector_header_renders_unboxed_hc_and_cwd_without_app_or_pill_bg() {
             && !hdr1.contains(VG::VG_BTN_L),
         "expected clean unboxed hc + cwd without app or pill bg:\n{txt1}"
     );
-    for x in right1.x..right1.right() {
-        assert_eq!(buf1[(x, right1.y)].bg, Color::Reset);
+    for x in l1.hit_map.peek.left()..l1.hit_map.peek.right() {
+        assert_eq!(buf1[(x, l1.hit_map.peek.top())].bg, T::TILE_BG);
     }
 
     // 2. OSC 7501 `claude` pane also shows clean unboxed attach + t2 and folder + /srv/repo without app.
@@ -968,14 +977,14 @@ fn item_bound_digits_and_scroll_indicators_across_sessions_and_panes() {
         buf
     };
 
-    // 1. Full-height Sessions gets 21 inner rows -> 7 visible 3-row cards (`sessions_max_scroll = 5`),
-    //    and overflowing Sessions + Panes show ↓ scroll indicators on their top borders.
+    // 1. Full-height Sessions tonal panel gets 20 body rows -> 6 visible 3-row cards (`sessions_max_scroll = 6`),
+    //    and overflowing Sessions + Panes show ↓ scroll indicators in their row-1 panel headers.
     let buf0 = render(&mut ctrl);
-    assert_eq!(ctrl.hit_map.sessions_max_scroll, 5);
-    let top_row: String = (0..area.width).map(|x| buf0[(x, 0)].symbol()).collect();
+    assert_eq!(ctrl.hit_map.sessions_max_scroll, 6);
+    let hdr_row: String = (0..area.width).map(|x| buf0[(x, 1)].symbol()).collect();
     assert!(
-        top_row.contains('↓'),
-        "expected ↓ indicator on top boxes: {top_row:?}"
+        hdr_row.contains('↓'),
+        "expected ↓ indicator in tonal panel header row: {hdr_row:?}"
     );
 
     // Pressing '9' jumps straight to hidden item #9 (`s09`) and scrolls it into view!
@@ -985,21 +994,21 @@ fn item_bound_digits_and_scroll_indicators_across_sessions_and_panes() {
     let left_txt = buf_text(&buf_9, ctrl.hit_map.left);
     assert!(left_txt.contains("s09") && !left_txt.contains("s01"));
 
-    // 2. Scroll Sessions to item 12 -> shown items are s06..=s12; s06 keeps item digit '6',
+    // 2. Scroll Sessions to item 12 -> shown items are s07..=s12; s07 keeps item digit '7',
     //    s09 keeps '9', items 10..=12 show blank gutter, and pressing '1' jumps back to s01!
     for _ in 0..3 {
         assert!(ctrl.handle_char('j'));
     }
     assert_eq!(ctrl.selected_key, "session:s12");
     let buf_s = render(&mut ctrl);
-    assert_eq!(ctrl.sessions_scroll, 5);
+    assert_eq!(ctrl.sessions_scroll, 6);
     let card_x0 = ctrl.hit_map.left.x + 1;
     let first_mid_y = ctrl.hit_map.left.y + 1;
+    let third_mid_y = first_mid_y + 6;
     let fourth_mid_y = first_mid_y + 9;
-    let fifth_mid_y = first_mid_y + 12;
-    assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "6");
-    assert_eq!(buf_s[(card_x0 + 1, fourth_mid_y)].symbol(), "9");
-    assert_eq!(buf_s[(card_x0 + 1, fifth_mid_y)].symbol(), " ");
+    assert_eq!(buf_s[(card_x0 + 1, first_mid_y)].symbol(), "7");
+    assert_eq!(buf_s[(card_x0 + 1, third_mid_y)].symbol(), "9");
+    assert_eq!(buf_s[(card_x0 + 1, fourth_mid_y)].symbol(), " ");
     assert!(ctrl.handle_char('1'));
     assert_eq!(ctrl.selected_key, "session:s01");
 
@@ -1156,12 +1165,16 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
     assert!(ctrl.handle_char('l'));
     assert_eq!(ctrl.focus_col, FocusCol::Peek);
     let buf_peek_focus = render(&mut ctrl);
-    // Selected tile `t2` (wid 12) stays inspected when moving from Panes -> Peek, and Peek frame glows CYAN!
+    // Selected tile `t2` (wid 12) stays inspected when moving from Panes -> Peek, and Peek tonal panel elevates to TERM_BG!
     assert_eq!(ctrl.hit_map.inspected_entry.as_ref().unwrap().hc_id, "t2");
-    let peek_frame_x = ctrl.hit_map.peek.x - 1;
-    assert_eq!(buf_peek_focus[(peek_frame_x, 0)].fg, T::CYAN);
-    assert_eq!(buf_peek_focus[(ctrl.hit_map.panes.x - 1, 0)].fg, T::BORDER);
-    assert_eq!(buf_peek_focus[(0, 0)].fg, T::BORDER);
+    let peek_x = ctrl.hit_map.peek.x;
+    assert_eq!(
+        buf_peek_focus[(peek_x, 0)].symbol(),
+        VG::VG_PANEL_TL_CYAN.to_string()
+    );
+    assert_eq!(buf_peek_focus[(peek_x, 0)].fg, T::TERM_BG);
+    assert_eq!(buf_peek_focus[(ctrl.hit_map.panes.x, 0)].fg, T::TILE_BG);
+    assert_eq!(buf_peek_focus[(0, 0)].fg, T::TILE_BG);
 
     // Short 3-line preview fits completely -> wheel and j/k are no-ops.
     assert!(ctrl.apply_preview(PreviewMessage {
@@ -1181,22 +1194,17 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
     }));
     let buf_bot = render(&mut ctrl);
     assert!(ctrl.hit_map.peek_max_scroll > 20);
-    let peek_rect = Rect::new(
-        peek_frame_x,
-        0,
-        ctrl.hit_map.peek.right() - peek_frame_x + 1,
-        area.height - 1,
-    );
+    let peek_rect = Rect::new(peek_x, 0, ctrl.hit_map.peek.width, area.height - 1);
     let txt_bot = buf_text(&buf_bot, peek_rect);
     assert!(
         txt_bot.contains("log-line-59"),
         "expected latest line at bottom:\n{txt_bot}"
     );
     assert!(!txt_bot.contains("log-line-00"));
-    let peek_top_border: String = (peek_frame_x..peek_rect.right())
-        .map(|x| buf_bot[(x, 0)].symbol())
+    let peek_hdr_row: String = (peek_x..peek_rect.right())
+        .map(|x| buf_bot[(x, 1)].symbol())
         .collect();
-    assert!(peek_top_border.contains('↑') && !peek_top_border.contains('↓'));
+    assert!(peek_hdr_row.contains('↑') && !peek_hdr_row.contains('↓'));
 
     // Scroll up in Peek via `k` and mouse wheel -> shows both `↑↓`, reveals older lines,
     // and keeps reading position anchored when new lines stream in at the bottom!
@@ -1207,12 +1215,12 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
     let txt_mid = buf_text(&buf_mid, peek_rect);
     assert!(txt_mid.contains("log-line-55"));
     assert!(!txt_mid.contains("log-line-59"));
-    let mid_border: String = (peek_frame_x..peek_rect.right())
-        .map(|x| buf_mid[(x, 0)].symbol())
+    let mid_hdr: String = (peek_x..peek_rect.right())
+        .map(|x| buf_mid[(x, 1)].symbol())
         .collect();
     assert!(
-        mid_border.contains("↑↓"),
-        "expected ↑↓ mid-scroll: {mid_border:?}"
+        mid_hdr.contains("↑↓"),
+        "expected ↑↓ mid-scroll: {mid_hdr:?}"
     );
 
     // Streaming 5 new lines at bottom preserves the user's scrolled reading anchor (`log-line-55`)!
@@ -1716,7 +1724,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         })
     };
 
-    // 1. Overflowing `Alt+K` Session Switcher: 1 local header + 5 local cards + 1 vps header + 5 vps cards = 32 rows > list_h (18).
+    // 1. Overflowing `Alt+K` Session Switcher: 1 local header + 5 local cards + 1 vps header + 5 vps cards = 32 rows > list_h (19).
     let mut entries = Vec::new();
     for i in 0..5 {
         entries.push(StatusEntry {
@@ -1751,8 +1759,8 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
     let mut buf = Buffer::empty(area);
     let layout0 = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
     let body = layout0.hit_map.palette_box;
-    let list_rect = Rect::new(body.x, body.y + 3, body.width, 18);
-    assert_eq!(layout0.hit_map.palette_max_scroll, 32 - 18);
+    let list_rect = Rect::new(body.x, body.y + 3, body.width, 19);
+    assert_eq!(layout0.hit_map.palette_max_scroll, 32 - 19);
     for y in list_rect.top()..list_rect.bottom() {
         assert!(
             row_has_content(&buf, list_rect, y),
@@ -1760,6 +1768,11 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
             buf_text(&buf, area)
         );
     }
+    // Native 1pt float omits outer TUI box frame and lifts focused card into neutral SURFACE0 (#313244).
+    assert_ne!(buf[(0, 0)].symbol(), VG::VG_FRAME_TL.to_string());
+    let first_hit = &layout0.hit_map.palette_rows[0].rect;
+    assert_eq!(buf[(first_hit.x + 2, first_hit.y + 1)].bg, T::SURFACE0);
+
     // Bottom-most visible card is cleanly clipped (height < 3) flush with list_rect.bottom().
     let last_hit = layout0.hit_map.palette_rows.last().expect("visible rows");
     assert!(
@@ -1768,7 +1781,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         last_hit.rect
     );
 
-    // Wheel-scrolling down 1 step advances by 1 row (slicing the top card cleanly) while keeping all 18 rows full.
+    // Wheel-scrolling down 1 step advances by 1 row (slicing the top card cleanly) while keeping all 19 rows full.
     ctrl.commit_render(layout0);
     assert!(ctrl.handle_mouse_wheel(list_rect.x + 2, list_rect.y + 2, false));
     let mut buf1 = Buffer::empty(area);
@@ -1782,7 +1795,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         );
     }
 
-    // 2. Overflowing `Alt+.` Activity float: 9 items across 3 groups => 3 + 27 = 30 rows > list_h (20).
+    // 2. Overflowing `Alt+.` Activity float: 9 items across 3 groups => 3 + 27 = 30 rows > list_h (21).
     let mut act_entries = Vec::new();
     for i in 0..9 {
         let state = match i / 3 {
@@ -1813,9 +1826,10 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
     });
     let mut act_buf = Buffer::empty(area);
     let act_layout = render_frame_at(&mut act_buf, area, &act, now_ms, Instant::now());
+    assert_ne!(act_buf[(0, 0)].symbol(), VG::VG_FRAME_TL.to_string());
     let act_body = act_layout.hit_map.palette_box;
-    let act_list = Rect::new(act_body.x, act_body.y + 3, act_body.width, 20);
-    assert_eq!(act_layout.hit_map.palette_max_scroll, 30 - 20);
+    let act_list = Rect::new(act_body.x, act_body.y + 3, act_body.width, 21);
+    assert_eq!(act_layout.hit_map.palette_max_scroll, 30 - 21);
     for y in act_list.top()..act_list.bottom() {
         assert!(
             row_has_content(&act_buf, act_list, y),

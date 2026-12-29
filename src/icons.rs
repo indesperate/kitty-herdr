@@ -31,8 +31,6 @@ const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
 const VG_PROG_EXT2_FIRST_CP: u32 = 0x1000EF;
 const VG_PROG_EXT2_LAST_CP: u32 = 0x1000F7;
 const VG_GHOST_OPEN_CP: u32 = 0x1000F8;
-#[cfg(test)]
-pub(crate) const VG_STATIC_LAST_CP: u32 = VG_GHOST_OPEN_CP;
 
 /// Whether `c` is a 2-cell UI or full-color Rex capsule icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {

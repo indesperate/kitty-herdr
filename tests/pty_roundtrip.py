@@ -362,6 +362,9 @@ def test_hub(bin_path: str) -> None:
         raw, acts = read_osc_actions(fd, wait_count=1)
         assert acts and acts[0] == {"action": "ready"}, f"unexpected hub ready: {acts!r}"
         assert b"\x1b[>5u" in raw, "expected Kitty keyboard mode push"
+        assert b"\x1b]11;#11111b\x1b\\" in raw, (
+            f"expected Mocha Crust #11111b Hub OSC 11 default background: {raw!r}"
+        )
 
         snap_json = json.dumps(
             {
@@ -440,6 +443,12 @@ def test_hub(bin_path: str) -> None:
         )
         rendered = read_until_bytes(fd, b"vps", timeout=1.5)
         assert b"vps" in rendered, f"expected top host bar to render: {rendered!r}"
+        assert "\U001000f9".encode("utf-8") in rendered, (
+            f"expected focused Full Hub tonal panel cyan top cap VG_PANEL_TL_CYAN: {rendered!r}"
+        )
+        assert "\U00100008".encode("utf-8") not in rendered, (
+            f"Full Hub tonal panels must not emit outer wireframe VG_FRAME_TL: {rendered!r}"
+        )
         wait_for_action(rendered, {"action": "inspect", "window_id": 10})
         os.write(
             fd,
@@ -477,6 +486,9 @@ def test_hub(bin_path: str) -> None:
         assert b"Approve?" in rendered and b"activity" in rendered, (
             f"expected compact activity entry to render: {rendered!r}"
         )
+        assert "\U00100008".encode("utf-8") not in rendered, (
+            f"compact Activity must not emit outer wireframe VG_FRAME_TL: {rendered!r}"
+        )
 
         # Overlay Peek: pressing Ctrl+O on Activity row emits `peek` while keeping float open underneath.
         os.write(fd, b"\x0f")
@@ -510,6 +522,9 @@ def test_hub(bin_path: str) -> None:
             and alt_n in plain_search
             and alt_h in plain_search
         ), f"expected compact session switcher chrome: {rendered_search!r}"
+        assert "\U00100008".encode("utf-8") not in rendered_search, (
+            f"compact Session Switcher must not emit outer wireframe VG_FRAME_TL: {rendered_search!r}"
+        )
         os.write(fd, b"claude\x1b[13u")
         _, acts = read_osc_actions(fd, wait_count=1)
         assert acts == [

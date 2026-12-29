@@ -172,27 +172,31 @@ pub(super) struct HitMap {
     pub(super) left: Rect,
     pub(super) panes: Rect,
     pub(super) peek: Rect,
+    pub(super) left_panel: Rect,
+    pub(super) panes_panel: Rect,
+    pub(super) peek_panel: Rect,
     pub(super) modal_rect: Option<Rect>,
     pub(super) toast_rect: Option<Rect>,
 }
 
 impl HitMap {
-    /// Whether `pos` falls inside an inner box `area` or its 1-row top/bottom glass borders.
+    /// Whether `pos` falls inside a compact palette body `area` or its 1-row unboxed header above.
     pub(super) fn box_contains(area: Rect, pos: Position) -> bool {
         !area.is_empty()
             && (area.x..area.right()).contains(&pos.x)
-            && (area.y.saturating_sub(1)..=area.bottom()).contains(&pos.y)
+            && (area.y.saturating_sub(1)..area.bottom()).contains(&pos.y)
     }
 
     pub(super) fn column_at(&self, pos: Position) -> Option<FocusCol> {
-        // Include the header and bottom border, but not the host or action bars.
+        // Match the full visual tonal panel (top cap, header, body, bottom cap),
+        // strictly excluding the top Host Bar and bottom Action Bar.
         [
-            (self.left, FocusCol::Left),
-            (self.panes, FocusCol::Panes),
-            (self.peek, FocusCol::Peek),
+            (self.left_panel, FocusCol::Left),
+            (self.panes_panel, FocusCol::Panes),
+            (self.peek_panel, FocusCol::Peek),
         ]
         .into_iter()
-        .find(|(area, _)| Self::box_contains(*area, pos))
+        .find(|(area, _)| area.contains(pos))
         .map(|(_, column)| column)
     }
 

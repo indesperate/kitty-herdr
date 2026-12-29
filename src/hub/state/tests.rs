@@ -289,7 +289,7 @@ fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
     ctrl.take_actions();
 
     // Hover over the last tile (`t3`, wid 12): Peek switches to `t3`, middle tile keeps
-    // exclusive CYAN rail, and `t3` shows calm OV1 rail + SURFACE0 (not a second CYAN rail).
+    // exclusive CYAN rail + neutral SURFACE0, and `t3` shows calm OV1 rail + UNFOCUSED_SEL_BG.
     assert!(ctrl.handle_mouse_move(last_rect.x + 1, last_rect.y + 1));
     let buf_hov = render(&mut ctrl);
     assert_eq!(ctrl.detail_sel_idx, 1);
@@ -299,16 +299,16 @@ fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
         T::VG_GUTTER_BAR.to_string()
     );
     assert_eq!(buf_hov[(mid_rect.x, mid_rect.y + 1)].fg, T::CYAN);
-    assert_eq!(
-        buf_hov[(mid_rect.x + 1, mid_rect.y + 1)].bg,
-        T::blend(T::CYAN, 0.24)
-    );
+    assert_eq!(buf_hov[(mid_rect.x + 1, mid_rect.y + 1)].bg, T::SURFACE0);
     assert_eq!(
         buf_hov[(last_rect.x, last_rect.y + 1)].symbol(),
         T::VG_GUTTER_BAR.to_string()
     );
     assert_eq!(buf_hov[(last_rect.x, last_rect.y + 1)].fg, T::OV1);
-    assert_eq!(buf_hov[(last_rect.x + 1, last_rect.y + 1)].bg, T::SURFACE0);
+    assert_eq!(
+        buf_hov[(last_rect.x + 1, last_rect.y + 1)].bg,
+        T::UNFOCUSED_SEL_BG
+    );
     assert!(ctrl.apply_preview(PreviewMessage {
         window_id: 12,
         lines: (0..60).map(|i| format!("last-line-{i:02}")).collect(),
@@ -324,7 +324,10 @@ fn sticky_tile_hover_peeks_without_snapback_or_duplicate_cyan_rail() {
     assert_eq!(ctrl.inspected_window_id, Some(12));
     assert!(ctrl.take_actions().is_empty());
     assert_eq!(buf_down[(last_rect.x, last_rect.y + 1)].fg, T::OV1);
-    assert_eq!(buf_down[(last_rect.x + 1, last_rect.y + 1)].bg, T::SURFACE0);
+    assert_eq!(
+        buf_down[(last_rect.x + 1, last_rect.y + 1)].bg,
+        T::UNFOCUSED_SEL_BG
+    );
 
     // Moving onto the 1-row separator above `t3` or leaving Hub keeps Peek on `t3`.
     let _ = ctrl.handle_mouse_move(last_rect.x + 1, last_rect.y.saturating_sub(1));
@@ -984,7 +987,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));
 
-    // 4. Floating top-right slide-in toast renders at body_y0 inside right border, click & TTL dismiss.
+    // 4. Floating top-right slide-in toast renders at body_y0 inside Peek's tonal panel, click & TTL dismiss.
     ctrl.set_toast("created fresh", false);
     if let Some(t) = ctrl.toast.as_mut() {
         t.created_at = Instant::now() - Duration::from_millis(TOAST_SLIDE_MS + 50);
@@ -994,10 +997,11 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     let tr = t_layout.hit_map.toast_rect.expect("floating toast_rect");
     assert_eq!(tr.y, t_layout.hit_map.left.y);
     assert!(tr.right() < area.width);
-    assert_eq!(toast_buf[(tr.x, tr.y)].bg, Color::Reset);
+    assert_eq!(toast_buf[(tr.x, tr.y)].bg, crate::theme::TILE_BG);
+    assert_eq!(toast_buf[(area.width - 1, tr.y)].symbol(), " ");
     assert_eq!(
-        toast_buf[(area.width - 1, tr.y)].symbol(),
-        crate::vg_atlas::VG_FRAME_V.to_string()
+        toast_buf[(area.width - 1, tr.y)].bg,
+        crate::theme::TILE_BG
     );
     ctrl.commit_render(t_layout);
     assert!(ctrl.handle_click(tr.x + 1, tr.y, false));
@@ -2122,8 +2126,8 @@ fn compact_floats_scroll_row_by_row_and_hit_test_sliced_edge_cards() {
 
     let bx = ctrl.hit_map.palette_box.x + 4;
     let by = ctrl.hit_map.palette_box.y + 4;
-    // 1 local header + 9 * 3-row cards = 28 rows in 18-row list -> max_scroll = 10 rows.
-    assert_eq!(ctrl.hit_map.palette_max_scroll, 10);
+    // 1 local header + 9 * 3-row cards = 28 rows in 19-row unboxed list -> max_scroll = 9 rows.
+    assert_eq!(ctrl.hit_map.palette_max_scroll, 9);
 
     // Wheel steps 1 virtual row at a time (instead of jumping 3-row cards).
     assert!(ctrl.handle_mouse_wheel(bx, by, false));

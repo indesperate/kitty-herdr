@@ -54,6 +54,23 @@ fn summary_icon_span(
     })
 }
 
+pub(super) fn card_surface_bg_on(
+    raw_st: &str,
+    is_tucked: bool,
+    is_sel: bool,
+    col_active: bool,
+    is_hov: bool,
+    anim_frame: usize,
+    resting_bg: Color,
+) -> Color {
+    let bg_st = if is_tucked && raw_st == "working" {
+        ""
+    } else {
+        raw_st
+    };
+    T::surface_bg_on(bg_st, anim_frame, is_sel, col_active, is_hov, resting_bg)
+}
+
 pub(super) fn card_surface_bg(
     raw_st: &str,
     is_tucked: bool,
@@ -62,12 +79,15 @@ pub(super) fn card_surface_bg(
     is_hov: bool,
     anim_frame: usize,
 ) -> Color {
-    let bg_st = if is_tucked && raw_st == "working" {
-        ""
-    } else {
-        raw_st
-    };
-    T::surface_bg(bg_st, anim_frame, is_sel, col_active, is_hov)
+    card_surface_bg_on(
+        raw_st,
+        is_tucked,
+        is_sel,
+        col_active,
+        is_hov,
+        anim_frame,
+        T::TILE_BG,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -137,18 +157,19 @@ pub(super) fn push_session_attach_icon(
     ));
 }
 
-/// Draw a 1-row or 3-row rounded Hub card, rendering only the sub-row slice in `slice`
-/// (`0..card_h`) starting at `slice.screen_y`.
+/// Draw a 1-row or 3-row rounded Hub card over `outer_bg` (`None` = `Color::Reset`),
+/// rendering only the sub-row slice in `slice` (`0..card_h`) starting at `slice.screen_y`.
 ///
 /// Each sub-row of a 3-row rounded card is self-contained (`0` = top cap, `1` = content + badge,
 /// `2` = bottom cap), allowing compact floats to clip cards cleanly at viewport edges without
 /// leaving dead empty space.
-pub(super) fn draw_rounded_card_clipped(
+pub(super) fn draw_rounded_card_clipped_on(
     buf: &mut Buffer,
     slice: CardSlice,
     mut content: Vec<Span<'static>>,
     badge: Vec<Span<'static>>,
     bg: Color,
+    outer_bg: Option<Color>,
 ) {
     let sub_rows = slice.sub_rows();
     if sub_rows.is_empty() || slice.width_outer == 0 || slice.card_h == 0 {
@@ -191,8 +212,8 @@ pub(super) fn draw_rounded_card_clipped(
                 x,
                 y,
                 width,
-                vec![T::card_cap_top(width as usize, bg)],
-                None,
+                vec![T::card_cap_top_on(width as usize, bg, outer_bg)],
+                outer_bg,
             );
         } else if slice.card_h == 3 && sub == 2 {
             T::render_spans(
@@ -200,8 +221,8 @@ pub(super) fn draw_rounded_card_clipped(
                 x,
                 y,
                 width,
-                vec![T::card_cap_bot(width as usize, bg)],
-                None,
+                vec![T::card_cap_bot_on(width as usize, bg, outer_bg)],
+                outer_bg,
             );
         } else if sub == mid_sub {
             T::render_spans(buf, x, y, width, std::mem::take(&mut content), Some(bg));
@@ -209,15 +230,26 @@ pub(super) fn draw_rounded_card_clipped(
     }
 }
 
-pub(super) fn draw_rounded_card(
+pub(super) fn draw_rounded_card_clipped(
+    buf: &mut Buffer,
+    slice: CardSlice,
+    content: Vec<Span<'static>>,
+    badge: Vec<Span<'static>>,
+    bg: Color,
+) {
+    draw_rounded_card_clipped_on(buf, slice, content, badge, bg, None);
+}
+
+pub(super) fn draw_rounded_card_on(
     buf: &mut Buffer,
     area: Rect,
     content: Vec<Span<'static>>,
     badge: Vec<Span<'static>>,
     bg: Color,
+    outer_bg: Option<Color>,
 ) {
     let card_h = area.height as usize;
-    draw_rounded_card_clipped(
+    draw_rounded_card_clipped_on(
         buf,
         CardSlice {
             x_outer: area.x,
@@ -230,5 +262,6 @@ pub(super) fn draw_rounded_card(
         content,
         badge,
         bg,
+        outer_bg,
     );
 }

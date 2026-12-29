@@ -127,14 +127,27 @@ fn has_active_toast(ctrl: &HubController) -> bool {
     matches!(ctrl.mode, Mode::Normal) && (ctrl.toast.is_some() || !ctrl.snapshot.error.is_empty())
 }
 
-fn build_inspector_header(
+struct InspectorHeaderSpec<'a> {
     width: usize,
-    hc_id: &str,
+    hc_id: &'a str,
     is_open: bool,
     is_hidden: bool,
-    cwd: &str,
+    cwd: &'a str,
     is_remote: bool,
-) -> Vec<Span<'static>> {
+    panel_bg: Color,
+}
+
+fn build_inspector_header(spec: InspectorHeaderSpec<'_>) -> Vec<Span<'static>> {
+    let InspectorHeaderSpec {
+        width,
+        hc_id,
+        is_open,
+        is_hidden,
+        cwd,
+        is_remote,
+        panel_bg,
+    } = spec;
+    let outer = Some(panel_bg);
     let mut left: Vec<Span<'static>> = Vec::new();
     let hc_max = (width / 2).saturating_sub(4).max(4);
     if !hc_id.is_empty() && width >= 10 {
@@ -143,17 +156,17 @@ fn build_inspector_header(
         } else {
             T::session_icon(is_open, is_hidden)
         };
-        left.push(Span::raw(" "));
+        left.push(T::span_styled(" ", None, outer, false));
         left.push(T::span_styled(
             format!("{st_icon}{}", T::icon_gap(st_icon)),
             Some(st_col),
-            None,
+            outer,
             false,
         ));
         left.push(T::span_styled(
             T::truncate(hc_id, hc_max),
             Some(T::TEXT),
-            None,
+            outer,
             true,
         ));
     }
@@ -167,16 +180,16 @@ fn build_inspector_header(
             right.push(T::span_styled(
                 format!("{}{}", T::ICON_FOLDER, T::icon_gap(T::ICON_FOLDER)),
                 Some(T::PEACH),
-                None,
+                outer,
                 false,
             ));
-            right.push(T::span_styled(short, Some(T::SUB0), None, false));
-            right.push(Span::raw(" "));
+            right.push(T::span_styled(short, Some(T::SUB0), outer, false));
+            right.push(T::span_styled(" ", None, outer, false));
         }
     }
     let fill = width.saturating_sub(left_w + T::spans_width(&right));
     if fill > 0 {
-        left.push(Span::raw(" ".repeat(fill)));
+        left.push(T::span_styled(" ".repeat(fill), None, outer, false));
     }
     left.extend(right);
     left
@@ -196,13 +209,14 @@ struct PeekScrollMeta {
 struct PeekStyle {
     bar_col: Color,
     card_bg: Color,
+    panel_bg: Color,
     is_alert: bool,
 }
 
 impl PeekStyle {
     fn prefix(self) -> Vec<Span<'static>> {
         vec![
-            Span::raw(" "),
+            T::span_styled(" ", None, Some(self.panel_bg), false),
             T::span_styled(
                 T::VG_GUTTER_BAR.to_string(),
                 Some(self.bar_col),
@@ -362,23 +376,28 @@ struct InspectorCtx<'a> {
     preview_lines: Option<&'a [String]>,
     has_live_preview: bool,
     peek_scroll: usize,
+    panel_bg: Color,
+    resting_bg: Color,
+    focused: bool,
     header_spans: Vec<Span<'static>>,
 }
 
 fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorView {
     let mut out = Vec::new();
+    let bar_col = if ctx.focused { T::CYAN } else { T::SURFACE2 };
     let meta = push_peek_tail(
         &mut out,
         &ctx,
         PeekStyle {
-            bar_col: T::SURFACE2,
-            card_bg: T::TILE_BG,
-            is_alert: false,
+            bar_col,
+            card_bg: ctx.resting_bg,
+            panel_bg: ctx.panel_bg,
+            is_alert: ctx.focused,
         },
     );
     InspectorView {
         header_spans: ctx.header_spans,
-        card_bg: T::TILE_BG,
+        card_bg: ctx.resting_bg,
         lines: out,
         meta,
     }
@@ -478,16 +497,19 @@ fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView 
     let ctrl = ctx.view.ctrl;
     let scol = T::state_color(&e.state);
     let is_alert = T::is_program_status(&e.state);
-    let card_bg = T::status_card_bg(&e.state, ctrl.anim_frame);
+    let card_bg = T::status_card_bg_on(&e.state, ctrl.anim_frame, ctx.resting_bg);
     let bar_col = if is_alert {
         T::pulse_color(&e.state, ctrl.anim_frame)
+    } else if ctx.focused {
+        T::CYAN
     } else {
         T::SURFACE2
     };
     let style = PeekStyle {
         bar_col,
         card_bg,
-        is_alert,
+        panel_bg: ctx.panel_bg,
+        is_alert: is_alert || ctx.focused,
     };
 
     let mut out = Vec::new();
@@ -635,6 +657,8 @@ fn build_inspector(
     view: &FrameView<'_>,
     layout: PeekLayout,
     row: &LeftRow,
+    panel_bg: Color,
+    focused: bool,
 ) -> Option<InspectorView> {
     let ctrl = view.ctrl;
     let inspected_wid = inspected.window_id();
@@ -657,15 +681,21 @@ fn build_inspector(
     }
 
     let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
-    let header_spans = build_inspector_header(
+    let header_spans = build_inspector_header(InspectorHeaderSpec {
         width,
-        inspected.hc_id,
+        hc_id: inspected.hc_id,
         is_open,
-        row.entry.hidden,
-        header_cwd,
+        is_hidden: row.entry.hidden,
+        cwd: header_cwd,
         is_remote,
-    );
+        panel_bg,
+    });
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
+    let resting_bg = if focused {
+        T::TILE_BG
+    } else {
+        T::PANEL_TILE_BG
+    };
     let ctx = InspectorCtx {
         view,
         layout,
@@ -681,6 +711,9 @@ fn build_inspector(
         } else {
             0
         },
+        panel_bg,
+        resting_bg,
+        focused,
         header_spans,
     };
 
@@ -690,23 +723,24 @@ fn build_inspector(
     }
 }
 
-fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView) {
+fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView, panel_bg: Color) {
     let PeekLayout {
         area,
         draw_header,
         use_caps,
         max_lines,
     } = layout;
+    let outer = Some(panel_bg);
     let card_w = area.width.saturating_sub(2) as usize;
     if iv.lines.is_empty() {
         if !iv.header_spans.is_empty() {
-            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, None);
+            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, outer);
         }
         return;
     }
     let mut sy = area.y;
     if draw_header {
-        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, None);
+        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, outer);
         sy += 1;
     }
     if use_caps {
@@ -716,11 +750,11 @@ fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView)
             sy,
             area.width,
             vec![
-                Span::raw(" "),
-                T::card_cap_top(card_w, iv.card_bg),
-                Span::raw(" "),
+                T::span_styled(" ", None, outer, false),
+                T::card_cap_top_on(card_w, iv.card_bg, outer),
+                T::span_styled(" ", None, outer, false),
             ],
-            None,
+            outer,
         );
         sy += 1;
     }
@@ -746,11 +780,11 @@ fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView)
             sy,
             area.width,
             vec![
-                Span::raw(" "),
-                T::card_cap_bot(card_w, iv.card_bg),
-                Span::raw(" "),
+                T::span_styled(" ", None, outer, false),
+                T::card_cap_bot_on(card_w, iv.card_bg, outer),
+                T::span_styled(" ", None, outer, false),
             ],
-            None,
+            outer,
         );
     }
 }
@@ -761,29 +795,38 @@ pub(super) fn render_inspector(
     target: Option<(&LeftRow, &InspectedPane<'_>)>,
     view: &FrameView<'_>,
     hit_map: &mut HitMap,
-) -> usize {
-    let layout = PeekLayout::new(peek_box.inner(ratatui::layout::Margin::new(1, 1)));
-    let inspector =
-        target.and_then(|(row, inspected)| build_inspector(inspected, view, layout, row));
+) -> (usize, Color) {
+    let focused = view.focus.peek;
+    let panel_bg = if focused { T::TERM_BG } else { T::TILE_BG };
+    let peek_body = T::tonal_panel_body_rect(peek_box);
+    let layout = PeekLayout::new(peek_body);
+    let inspector = target
+        .and_then(|(row, inspected)| build_inspector(inspected, view, layout, row, panel_bg, focused));
     let meta = inspector.as_ref().map(|iv| iv.meta).unwrap_or_default();
     hit_map.peek_max_scroll = meta.max_scroll;
     hit_map.peek_page_step = meta.page_step;
     hit_map.peek_bottom_anchored = meta.bottom_anchored;
-    let focused = view.colors.f_peek;
-    let hints = scroll_indicator_spans(meta.has_above, meta.has_below, focused);
-    let fg = if focused { T::CYAN } else { T::SUB1 };
-    T::draw_glass_frame(
-        buf,
-        peek_box,
-        view.colors.peek,
-        vec![T::span_styled(T::ICON_TERM, Some(fg), None, focused)],
-        hints,
-        None,
-    );
-    if let Some(iv) = inspector {
-        draw_inspector_block(buf, layout, iv);
+    let hints = scroll_indicator_spans(meta.has_above, meta.has_below, focused, Some(panel_bg));
+    let fg = if focused { T::CYAN } else { T::OV1 };
+    let mut left_hdr = vec![T::span_styled(
+        T::ICON_TERM,
+        Some(fg),
+        Some(panel_bg),
+        focused,
+    )];
+    if peek_box.width >= 15 {
+        left_hdr.push(T::span_styled(
+            format!("{}peek", T::icon_gap(T::ICON_TERM)),
+            Some(fg),
+            Some(panel_bg),
+            focused,
+        ));
     }
-    meta.peek_scroll
+    let (_, panel_bg) = T::draw_tonal_panel(buf, peek_box, focused, left_hdr, hints);
+    if let Some(iv) = inspector {
+        draw_inspector_block(buf, layout, iv, panel_bg);
+    }
+    (meta.peek_scroll, panel_bg)
 }
 
 #[cfg(test)]
@@ -792,8 +835,16 @@ mod tests {
 
     #[test]
     fn narrow_inspector_header_keeps_hc_id_visible() {
-        let spans = build_inspector_header(18, "t1", true, false, "/srv/repo", true);
-        assert!(spans.iter().all(|s| s.style.bg.is_none()));
+        let spans = build_inspector_header(InspectorHeaderSpec {
+            width: 18,
+            hc_id: "t1",
+            is_open: true,
+            is_hidden: false,
+            cwd: "/srv/repo",
+            is_remote: true,
+            panel_bg: T::TILE_BG,
+        });
+        assert!(spans.iter().all(|s| s.style.bg == Some(T::TILE_BG)));
         let hdr_narrow: String = spans.into_iter().map(|s| s.content.into_owned()).collect();
         assert!(
             hdr_narrow.contains("t1"),
