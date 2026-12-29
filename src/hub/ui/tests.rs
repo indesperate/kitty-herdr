@@ -1922,6 +1922,7 @@ fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
     assert_eq!(h_local.right(), h_vps.x, "host tabs must sit flush (0-col gap)");
     assert_eq!(h_vps.right(), h_gpu.x, "host tabs must sit flush (0-col gap)");
     assert_eq!(buf[(h_local.x, 0)].symbol(), VG::VG_TAB_TL_CYAN.to_string());
+    assert_eq!(buf[(h_local.x, 0)].fg, T::TERM_BG);
     assert_eq!(buf[(h_vps.x, 0)].symbol(), " ");
     assert_eq!(buf[(h_gpu.x, 0)].symbol(), " ");
     assert_eq!(buf[(h_vps.x, 1)].symbol(), " ");
@@ -1932,11 +1933,12 @@ fn hub_host_bar_chrome_seamless_and_sessions_current_pill() {
     let host_row1 = buf_text(&buf, Rect::new(0, 1, area.width, 1));
     assert!(!host_row1.contains('\u{1000A3}'));
 
-    // Hovering `vps` lifts it into an elevated rounded tab and hides `gpu`'s leading divider.
+    // Hovering `vps` lifts it into an elevated Mantle rounded tab and hides `gpu`'s leading divider.
     ctrl.hover.host = Some("vps".into());
     let mut buf_hov = Buffer::empty(area);
     let _ = render_frame_at(&mut buf_hov, area, &ctrl, now_ms, Instant::now());
     assert_eq!(buf_hov[(h_vps.x, 0)].symbol(), VG::VG_TAB_TL.to_string());
+    assert_eq!(buf_hov[(h_vps.x, 0)].fg, T::TILE_BG);
     assert_eq!(buf_hov[(h_gpu.x, 1)].symbol(), " ");
 
     // Full Hub Sessions column shows the cyan `current` pill on the active OS-window session.

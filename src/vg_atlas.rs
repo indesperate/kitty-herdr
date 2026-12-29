@@ -278,34 +278,38 @@ fn push_accent_tab_caps(
     tl: char,
     top: char,
     tr: char,
-    solid_hex: &str,
-    wash_hex: &str,
+    rim_hex: &str,
 ) {
-    let accent = format!(
-        "fill=nonzero,lin(0 240 0 384 / 0 {wash_hex} / 1 {solid_hex}00):M0 240 H100 V384 H0 Z|fill=nonzero,{solid_hex}:M0 240 H100 V274 H0 Z"
-    );
     const TL_SHAPE: &str = "M0 400 L0 384 C0 304.5 34.0 240 76 240 L100 240 L100 400 Z";
     const TR_SHAPE: &str = "M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z";
+    const TL_RIM: &str = "M0 384 C0 304.5 34.0 240 76 240 L100 240";
+    const TR_RIM: &str = "M0 240 L24 240 C66.0 240 100 304.5 100 384";
     push_vg(
         out,
         tl as u32,
         STRETCH_VB,
         "stretch",
-        &format!("fill=nonzero,fg:{TL_SHAPE}|clip=2,nonzero:{TL_SHAPE}|{accent}"),
+        &format!(
+            "fill=nonzero,fg:{TL_SHAPE}|clip=1,nonzero:{TL_SHAPE}|stroke=36/butt/round,{rim_hex}:{TL_RIM}"
+        ),
     );
     push_vg(
         out,
         top as u32,
         STRETCH_VB,
         "stretch",
-        &format!("fill=nonzero,fg:M0 240 H100 V400 H0 Z|{accent}"),
+        &format!(
+            "fill=nonzero,fg:M0 240 H100 V400 H0 Z|fill=nonzero,{rim_hex}:M0 240 H100 V258 H0 Z"
+        ),
     );
     push_vg(
         out,
         tr as u32,
         STRETCH_VB,
         "stretch",
-        &format!("fill=nonzero,fg:{TR_SHAPE}|clip=2,nonzero:{TR_SHAPE}|{accent}"),
+        &format!(
+            "fill=nonzero,fg:{TR_SHAPE}|clip=1,nonzero:{TR_SHAPE}|stroke=36/butt/round,{rim_hex}:{TR_RIM}"
+        ),
     );
 }
 
@@ -666,23 +670,22 @@ pub(crate) fn vg_ui_glyph_registrations_for_aspect(cell_aspect: f64) -> String {
         "stretch",
         "fill=nonzero,fg:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|clip=1,nonzero:M0 240 L24 240 C66.0 240 100 304.5 100 384 L100 400 L0 400 Z|stroke=32/butt/round,#cdd6f424:M0 240 L24 240 C66.0 240 100 304.5 100 384",
     );
-    // Focused/dragged tab top caps carry a clipped (clip=2) ~2px glowing CYAN top accent bar + soft downward wash.
+    // Focused/dragged tab & active Hub machine top caps match Hub's focused tonal panel
+    // (`VG_PANEL_*_CYAN`): delicate ~1px curved `#94e2d558` glass rim with zero downward wash.
     push_accent_tab_caps(
         &mut out,
         VG_TAB_TL_CYAN,
         VG_TAB_TOP_CYAN,
         VG_TAB_TR_CYAN,
-        "#94e2d5",
-        "#94e2d53a",
+        "#94e2d558",
     );
-    // Inactive `done` tab top caps carry a clipped (clip=2) ~2px calm GREEN top accent bar + soft downward wash (zero-width, 0px slide).
+    // Inactive `done` tab top caps share the same ~1px curved glass rim in soft GREEN (`#a6e3a166`, zero-width, 0px slide).
     push_accent_tab_caps(
         &mut out,
         VG_TAB_TL_GREEN,
         VG_TAB_TOP_GREEN,
         VG_TAB_TR_GREEN,
-        "#a6e3a1",
-        "#a6e3a134",
+        "#a6e3a166",
     );
     // 1-row left endcap with calm GREEN vertical rail for inactive `done` tabs (and 2-row sentinel for `VG_TAB_*_GREEN`).
     push_rail_btn_l(&mut out, VG_BTN_L_DONE, "#a6e3a1", "#a6e3a142");
@@ -1076,5 +1079,40 @@ mod tests {
             "multi should be uniform without fake focus: {multi_layers:?}"
         );
         assert_eq!(seen.len(), SPLIT_BASE_SLOTS.len() + SPLIT_EXTRA_SLOTS.len());
+    }
+
+    #[test]
+    fn accent_tab_caps_match_hub_curved_glass_rim() {
+        let regs = vg_ui_glyph_registrations();
+        let payload_for = |ch: char| -> &str {
+            let key = format!("cp={:x};", ch as u32);
+            let msg = regs
+                .split("\x1b\\")
+                .find(|m| m.contains(&key))
+                .expect("glyph registered");
+            msg.rsplit(';').next().unwrap()
+        };
+        for (tl, top, tr, rim) in [
+            (VG_TAB_TL_CYAN, VG_TAB_TOP_CYAN, VG_TAB_TR_CYAN, "#94e2d558"),
+            (
+                VG_TAB_TL_GREEN,
+                VG_TAB_TOP_GREEN,
+                VG_TAB_TR_GREEN,
+                "#a6e3a166",
+            ),
+        ] {
+            for corner in [tl, tr] {
+                let p = payload_for(corner);
+                assert!(p.contains("clip=1,nonzero:"), "corner {corner:?}: {p}");
+                assert!(p.contains(&format!("stroke=36/butt/round,{rim}:")), "{p}");
+                assert!(!p.contains("lin("), "no downward wash on {corner:?}: {p}");
+            }
+            let top_p = payload_for(top);
+            assert!(
+                top_p.contains(&format!("fill=nonzero,{rim}:M0 240 H100 V258 H0 Z")),
+                "straight top rim mismatch: {top_p}"
+            );
+            assert!(!top_p.contains("lin("), "no downward wash on top: {top_p}");
+        }
     }
 }

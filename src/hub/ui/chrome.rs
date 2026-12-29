@@ -18,11 +18,12 @@ fn build_host_pill(
     let offline = !matches!(m.state.as_str(), "connected" | "connecting");
     let (icon, icon_col) = T::host_visual(m.key == MACHINE_LOCAL, offline);
     // Chrome Seamless single-tone host tabs: transparent idle (with 1px hairline dividers),
-    // subtle neutral surface lift on selected/hover (CYAN top rail on selected), soft ruby tint when offline.
+    // Mocha Base (`TERM_BG`) + Hub delicate cyan glass rim on selected (matching focused tonal panels),
+    // Mantle (`TILE_BG`) lift on hover, and soft ruby tint when offline.
     let bg = if is_sel {
-        Some(T::mix_rgb(T::TERM_BG, T::SURFACE0, 0.45))
+        Some(T::TERM_BG)
     } else if is_hov {
-        Some(T::mix_rgb(T::TERM_BG, T::SURFACE0, 0.28))
+        Some(T::TILE_BG)
     } else if offline {
         Some(T::blend(T::RED, 0.11))
     } else {
