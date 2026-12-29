@@ -1536,7 +1536,7 @@ mod tests {
             assert_eq!(char_width(ch), 1, "U+{cp:X} must report 1-cell width");
         }
 
-        // Verify all 232 registrations (U+100000..=U+1000E7) conform to fmt=vg APC framing.
+        // Verify all 238 registrations (U+100000..=U+1000ED) conform to fmt=vg APC framing.
         let regs = vg_ui_glyph_registrations();
         let messages: Vec<&str> = regs.split("\x1b\\").filter(|s| !s.is_empty()).collect();
         assert_eq!(

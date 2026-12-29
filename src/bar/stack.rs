@@ -437,6 +437,7 @@ mod tests {
         let term_cp = icon_str_cp(ICON_TERM);
         let mut cps = vec![term_cp];
         cps.extend(0x100073u32..=0x10009Bu32);
+        cps.extend(0x1000E8u32..=0x1000EDu32);
 
         // 1-pane solo capsules (2 cells each) for every icon.
         for &cp in &cps {

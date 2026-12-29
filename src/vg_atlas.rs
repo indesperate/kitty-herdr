@@ -1,12 +1,12 @@
 // Kitty Glyph Protocol (25a1, fmt=vg) UI glyph atlas in reserved PUA-B:
 // - U+100000..=U+10005D (94 slots): base glass chrome, animations, donuts, base split maps, slim-capsule mid 0/8..=8/8, rails & attach/detach.
 // - U+10005E..=U+100072 (21 slots): Lucide fg-tinted UI chrome icons (src/icons.rs).
-// - U+100073..=U+10009B (41 slots): full-color Rex 5:4 capsule program icons (src/icons.rs).
+// - U+100073..=U+10009B (41 slots) & U+1000E8..=U+1000ED (6 slots): full-color Rex 5:4 capsule program icons (src/icons.rs).
 // - U+10009C..=U+1000A7 (12 slots): Top Bar pill-rail sentinels/1-row fallbacks + 2-row attached tab caps & bottom hairline rule.
 // - U+1000A8..=U+1000AA (3 slots): Hidden/Daemon session Ghost icon, Search magnifying glass & Unseen attention Eye.
 // - U+1000AB..=U+1000BC (18 slots): Slim Inset Capsule Progress Bar rounded endcaps (0/8..=8/8 L & R).
 // - U+1000BD..=U+1000E7 (43 slots): Focus-aware split-layout variants & 3h/3v/4l/4r/4t/4b/4h/4v maps.
-// - U+1000E8..=U+1000FF (24 slots): reserved for future static UI glyphs.
+// - U+1000EE..=U+1000FF (18 slots): reserved for future static UI glyphs.
 // - U+100100..=U+1003FB (764 slots: 64×2c solo + 64×4c 2-pane + 76×5c 3-pane): dynamic Top Bar Rex 5:4 capsule icon stacks (src/bar/stack.rs).
 //
 // Sizing contract (verified against kitty/fonts.c):
@@ -191,7 +191,7 @@ pub const VG_SPLIT_EXTRA_LAST_CP: u32 =
     VG_SPLIT_EXTRA_FIRST_CP + SPLIT_EXTRA_SLOTS.len() as u32 - 1;
 
 #[cfg(test)]
-pub const VG_LAST_REGISTERED_CP: u32 = VG_SPLIT_EXTRA_LAST_CP;
+pub const VG_LAST_REGISTERED_CP: u32 = crate::icons::VG_PROG_EXT_LAST_CP;
 
 /// Whether `c` is any Top Bar split-layout map glyph (`U+100048..=U+10004F` or `U+1000BD..=U+1000E7`).
 pub fn is_split_map_char(c: char) -> bool {
@@ -310,8 +310,8 @@ fn svg_rot_line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("M{ax:.1} {ay:.1} L{bx:.1} {by:.1}")
 }
 
-/// Build APC registration sequences for the full 232-slot `fmt=vg` glyph atlas
-/// (`U+100000..=U+1000E7`: base chrome/animation/attach glyphs, 21 Lucide UI and 41 full-color
+/// Build APC registration sequences for the full 238-slot `fmt=vg` glyph atlas
+/// (`U+100000..=U+1000ED`: base chrome/animation/attach glyphs, 21 Lucide UI and 47 full-color
 /// program brand icons, 12 Top Bar pill-rail & attached 2-row tab cap/rule glyphs, Ghost/Search/Eye,
 /// 27-glyph slim inset capsule progress bar, and 43 focus-aware split-layout map variants),
 /// registered once per terminal session with `reply=0`.
@@ -838,6 +838,9 @@ pub fn vg_ui_glyph_registrations() -> String {
             &split_map_vg_layers(kind, Some(focus)),
         );
     }
+
+    // 19. 6 extended full-color Rex 5:4 capsule program icons (U+1000E8..=U+1000ED, defined in src/icons.rs).
+    crate::icons::append_vg_ext_icon_registrations(&mut out);
 
     out
 }

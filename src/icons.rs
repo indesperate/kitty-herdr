@@ -2,7 +2,8 @@
 //!
 //! Atlas allocation (continuing after the 94 base UI chrome/animation glyphs `U+100000..=U+10005D`):
 //! - `U+10005E..=U+100072` (21 slots): Lucide monochrome `fg`-tinted UI chrome icons (`ICON_*`).
-//! - `U+100073..=U+10009B` (41 slots): Full-color Rex 5:4 (`30×24`) capsule program icons (`ICON_PROG_*`, covering 43 programs).
+//! - `U+100073..=U+10009B` (41 slots) & `U+1000E8..=U+1000ED` (6 slots): Full-color Rex 5:4 (`30×24`)
+//!   capsule program icons (`ICON_PROG_*`, 47 icons).
 //!
 //! Every icon uses `vb=0,0,100,145;fit=contain` (`desired_cells = 2` across monospace font aspects
 //! `1.46..=2.89`) and carries a trailing ASCII space so Kitty renders it at full cap-height.
@@ -15,10 +16,15 @@ use std::fmt::Write as _;
 const VG_ICON_FIRST_CP: u32 = 0x10005E;
 const VG_PROG_FIRST_CP: u32 = 0x100073;
 const VG_ICON_LAST_CP: u32 = 0x10009B;
+pub(crate) const VG_PROG_EXT_FIRST_CP: u32 = 0x1000E8;
+pub(crate) const VG_PROG_EXT_LAST_CP: u32 = 0x1000ED;
 
 /// Whether `c` is a 2-cell Lucide UI or full-color program icon registered by this module.
 pub(crate) fn is_vg_icon_cp(c: char) -> bool {
-    matches!(c as u32, VG_ICON_FIRST_CP..=VG_ICON_LAST_CP)
+    matches!(
+        c as u32,
+        VG_ICON_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+    )
 }
 
 /// Specification for a unified 5:4 (`30×24`, center `(15, 12)`) Rex-style program capsule.
@@ -46,14 +52,29 @@ pub(crate) const FALLBACK_TERM_CAPSULE: RexCapsuleSpec = RexCapsuleSpec {
 
 /// Resolve the 5:4 Rex capsule spec for any program icon codepoint (falling back to dark shell `>_`).
 pub(crate) fn rex_capsule_spec(cp: u32) -> &'static RexCapsuleSpec {
-    cp.checked_sub(VG_PROG_FIRST_CP)
+    if let Some(spec) = cp
+        .checked_sub(VG_PROG_FIRST_CP)
         .and_then(|idx| REX_CAPSULE_SPECS.get(idx as usize))
-        .unwrap_or(&FALLBACK_TERM_CAPSULE)
+    {
+        return spec;
+    }
+    if let Some(spec) = cp
+        .checked_sub(VG_PROG_EXT_FIRST_CP)
+        .and_then(|idx| REX_CAPSULE_EXT_SPECS.get(idx as usize))
+    {
+        return spec;
+    }
+    &FALLBACK_TERM_CAPSULE
 }
 
-/// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`) or `ICON_TERM`.
+/// Whether `cp` has an explicit Rex capsule program icon (`U+100073..=U+10009B`,
+/// `U+1000E8..=U+1000ED`) or `ICON_TERM`.
 pub(crate) fn is_rex_capsule_cp(cp: u32) -> bool {
-    cp == FALLBACK_TERM_CAPSULE.cp || matches!(cp, VG_PROG_FIRST_CP..=VG_ICON_LAST_CP)
+    cp == FALLBACK_TERM_CAPSULE.cp
+        || matches!(
+            cp,
+            VG_PROG_FIRST_CP..=VG_ICON_LAST_CP | VG_PROG_EXT_FIRST_CP..=VG_PROG_EXT_LAST_CP
+        )
 }
 
 // 21 Lucide fg-tinted UI chrome icons (U+10005E..=U+100072).
@@ -122,6 +143,14 @@ const ICON_PROG_YARN: &str = "\u{100098} ";
 const ICON_PROG_CMAKE: &str = "\u{100099} ";
 const ICON_PROG_MAKE: &str = "\u{10009a} ";
 const ICON_PROG_NINJA: &str = "\u{10009b} ";
+
+// 6 extended full-color Rex 5:4 capsule program icons (U+1000E8..=U+1000ED).
+const ICON_PROG_CLANG: &str = "\u{1000e8} ";
+const ICON_PROG_LOGS: &str = "\u{1000e9} ";
+const ICON_PROG_FFMPEG: &str = "\u{1000ea} ";
+const ICON_PROG_SYNC: &str = "\u{1000eb} ";
+const ICON_PROG_JUPYTER: &str = "\u{1000ec} ";
+const ICON_PROG_DISK: &str = "\u{1000ed} ";
 
 const ICON_VB: &str = "0,0,100,145";
 
@@ -505,6 +534,58 @@ const REX_CAPSULE_SPECS: &[RexCapsuleSpec] = &[
     },
 ];
 
+/// 6 extended unified Rex 5:4 (`30×24`) program capsules (`U+1000E8..=U+1000ED`).
+const REX_CAPSULE_EXT_SPECS: &[RexCapsuleSpec] = &[
+    // 0x1000E8 ICON_PROG_CLANG — ISO C++ Sapphire + Crisp White C & Sky ++
+    RexCapsuleSpec {
+        cp: 0x1000E8,
+        top: "#2f64c8",
+        bot: "#183982",
+        light: false,
+        mark: "stroke=2.4/round/round,#ffffff:M13.9 8.5 A4.6 4.6 0 1 0 13.9 15.5|stroke=1.8/round/round,#93c5fd:M15.6 12 H19.2 M17.4 10.2 V13.8 M20.4 12 H24.0 M22.2 10.2 V13.8",
+    },
+    // 0x1000E9 ICON_PROG_LOGS — Deep Petrol Slate + Severity-Coded Live Log Lines
+    RexCapsuleSpec {
+        cp: 0x1000E9,
+        top: "#1e3a4c",
+        bot: "#0f202c",
+        light: false,
+        mark: "fill=nonzero,#4ade80:M7.25 7.6 A1.35 1.35 0 1 0 9.95 7.6 A1.35 1.35 0 1 0 7.25 7.6 Z|fill=nonzero,#fbbf24:M7.25 12 A1.35 1.35 0 1 0 9.95 12 A1.35 1.35 0 1 0 7.25 12 Z|fill=nonzero,#f87171:M7.25 16.4 A1.35 1.35 0 1 0 9.95 16.4 A1.35 1.35 0 1 0 7.25 16.4 Z|stroke=2.1/round/round,#f8fafc:M12.4 7.6 H22.0 M12.4 12 H19.2 M12.4 16.4 H21.0",
+    },
+    // 0x1000EA ICON_PROG_FFMPEG — Jade Emerald + Iconic White FFmpeg Zigzag
+    RexCapsuleSpec {
+        cp: 0x1000EA,
+        top: "#059669",
+        bot: "#065f46",
+        light: false,
+        mark: "stroke=2.0/round/round,#ffffff:M7.4 6.8 H12.4 L7.4 11.8 V17.2 L17.8 6.8 H22.6 L12.2 17.2 H17.6 L22.6 12.2 V17.2",
+    },
+    // 0x1000EB ICON_PROG_SYNC — Ice Pearl + Bidirectional Sapphire & Emerald Transfer Arrows
+    RexCapsuleSpec {
+        cp: 0x1000EB,
+        top: "#f2f7ff",
+        bot: "#d5e2f5",
+        light: true,
+        mark: "stroke=2.15/round/round,#2563eb:M7.8 9.0 H21.6 M18.0 5.9 L21.8 9.0 L18.0 12.1|stroke=2.15/round/round,#059669:M22.2 15.0 H8.4 M12.0 11.9 L8.2 15.0 L12.0 18.1",
+    },
+    // 0x1000EC ICON_PROG_JUPYTER — Warm Ivory Pearl + Iconic Jupyter Orange Orbits & Slate Moons
+    RexCapsuleSpec {
+        cp: 0x1000EC,
+        top: "#fffaf5",
+        bot: "#ebe1d6",
+        light: true,
+        mark: "fill=nonzero,#f37626:M7.8 10.3 C9.6 7.1 12.2 6.0 15 6.0 C17.8 6.0 20.4 7.1 22.2 10.3 C20.1 8.8 17.7 8.1 15 8.1 C12.3 8.1 9.9 8.8 7.8 10.3 Z|fill=nonzero,#f37626:M7.8 13.7 C9.9 15.2 12.3 15.9 15 15.9 C17.7 15.9 20.1 15.2 22.2 13.7 C20.4 16.9 17.8 18.0 15 18.0 C12.2 18.0 9.6 16.9 7.8 13.7 Z|fill=nonzero,#64748b:M18.15 5.7 A1.45 1.45 0 1 0 21.05 5.7 A1.45 1.45 0 1 0 18.15 5.7 Z|fill=nonzero,#64748b:M8.55 18.2 A1.65 1.65 0 1 0 11.85 18.2 A1.65 1.65 0 1 0 8.55 18.2 Z|fill=nonzero,#94a3b8:M8.75 6.0 A1.05 1.05 0 1 0 10.85 6.0 A1.05 1.05 0 1 0 8.75 6.0 Z",
+    },
+    // 0x1000ED ICON_PROG_DISK — Deep Navy Slate + Ice-Sky & Popped Amber Disk Usage Donut
+    RexCapsuleSpec {
+        cp: 0x1000ED,
+        top: "#293852",
+        bot: "#151e30",
+        light: false,
+        mark: "fill=nonzero,#bae6fd:M14.3 12.7 L20.1 12.7 A5.8 5.8 0 1 1 14.3 6.9 Z|fill=nonzero,#fbbf24:M15.7 11.3 L15.7 5.6 A5.7 5.7 0 0 1 21.4 11.3 Z|fill=nonzero,#1b263b:M12.2 12.7 A2.1 2.1 0 1 0 16.4 12.7 A2.1 2.1 0 1 0 12.2 12.7 Z",
+    },
+];
+
 pub(crate) fn fmt_vg_num(out: &mut String, value: f64) {
     let rounded = if value.abs() < 5e-5 { 0.0 } else { value };
     let mut tmp = format!("{rounded:.4}");
@@ -634,16 +715,7 @@ pub(crate) fn append_rex_mark_layers(
     }
 }
 
-/// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for all 62 UI & program
-/// icons (`U+10005E..=U+10009B`) to `out`.
-pub(crate) fn append_vg_icon_registrations(out: &mut String) {
-    for &(cp, layers) in VG_UI_ICON_SPECS {
-        let _ = write!(
-            out,
-            "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;{layers}\x1b\\"
-        );
-    }
-
+fn append_static_rex_capsules(out: &mut String, specs: &[RexCapsuleSpec]) {
     // Map canonical 30×24 (5:4) Rex capsules into vb=0,0,100,145 centered at (50, 72.5):
     // scale = 3.5 -> body 27.6×21.6 maps to 96.6×75.6 at x=1.7..98.3, y=34.7..110.3
     // (matching the 96-wide bounding box of neighboring Lucide UI glyphs).
@@ -652,7 +724,7 @@ pub(crate) fn append_vg_icon_registrations(out: &mut String) {
     const STATIC_TY: f64 = 30.5;
     let body_rect = svg_rrect(1.2, 1.2, 27.6, 21.6, 6.0);
     let rim_rect = svg_rrect(1.75, 1.75, 26.5, 20.5, 5.45);
-    for spec in REX_CAPSULE_SPECS {
+    for spec in specs {
         let bevel = if spec.light { "#ffffff90" } else { "#ffffff36" };
         let rim = if spec.light { "#ffffffaa" } else { "#ffffff24" };
         let _ = write!(
@@ -672,6 +744,23 @@ pub(crate) fn append_vg_icon_registrations(out: &mut String) {
         );
         out.push_str("\x1b\\");
     }
+}
+
+/// Append Kitty Glyph Protocol (`25a1`, `fmt=vg`) registration sequences for the core 62 UI &
+/// program icons (`U+10005E..=U+10009B`) to `out`.
+pub(crate) fn append_vg_icon_registrations(out: &mut String) {
+    for &(cp, layers) in VG_UI_ICON_SPECS {
+        let _ = write!(
+            out,
+            "\x1b_25a1;r;cp={cp:x};fmt=vg;reply=0;vb={ICON_VB};fit=contain;{layers}\x1b\\"
+        );
+    }
+    append_static_rex_capsules(out, REX_CAPSULE_SPECS);
+}
+
+/// Append registration sequences for the 6 extended program capsules (`U+1000E8..=U+1000ED`).
+pub(crate) fn append_vg_ext_icon_registrations(out: &mut String) {
+    append_static_rex_capsules(out, REX_CAPSULE_EXT_SPECS);
 }
 
 const CMD_WRAPPERS: &[&str] = &[
@@ -718,14 +807,14 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["jj", "jujutsu"], (ICON_PROG_JJ, BLUE)),
     (&["yazi", "y"], (ICON_PROG_YAZI, YELLOW)),
     (&["tuicr", "cr"], (ICON_PROG_TUICR, BLUE)),
-    (&["gdb", "gd", "gdt"], (ICON_PROG_GDB, RED)),
+    (&["gdb", "gd", "gdt", "lldb"], (ICON_PROG_GDB, RED)),
     (&["tmux"], (ICON_PROG_TMUX, GREEN)),
     (&["ssh", "kssh", "mosh", "mosh-client", "sftp", "scp"], (ICON_PROG_SSH, CYAN)),
     (&["paru", "pacman", "yay"], (ICON_PROG_PARU, BLUE)),
     (&["mpv"], (ICON_PROG_MPV, MAUVE)),
     (&["btop", "htop", "btm", "bottom", "top"], (ICON_PROG_BTOP, CYAN)),
     (&["man", "less", "more", "most", "ov"], (ICON_PROG_MAN, RED)),
-    (&["cargo", "rustc", "rustup"], (ICON_PROG_CARGO, PEACH)),
+    (&["cargo", "rustc", "rustup", "bacon"], (ICON_PROG_CARGO, PEACH)),
     (&["gh"], (ICON_PROG_GH, TEXT)),
     (&["go"], (ICON_PROG_GO, CYAN)),
     (&["bun", "bunx"], (ICON_PROG_BUN, YELLOW)),
@@ -733,7 +822,7 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["just"], (ICON_PROG_JUST, BLUE)),
     (&["fzf"], (ICON_PROG_FZF, BLUE)),
     (&["bat", "batcat"], (ICON_PROG_BAT, MAUVE)),
-    (&["docker", "podman", "docker-compose"], (ICON_PROG_DOCKER, BLUE)),
+    (&["docker", "podman", "docker-compose", "lazydocker"], (ICON_PROG_DOCKER, BLUE)),
     (&["python", "python3", "ipython", "pytest"], (ICON_PROG_PYTHON, YELLOW)),
     (&["node", "nodejs"], (ICON_PROG_NODE, GREEN)),
     (&["uv", "uvx"], (ICON_PROG_UV, MAUVE)),
@@ -744,6 +833,12 @@ const PROG_MATCHES: &[(&[&str], (&str, Color))] = &[
     (&["cmake", "ctest", "cpack"], (ICON_PROG_CMAKE, BLUE)),
     (&["make", "gmake"], (ICON_PROG_MAKE, YELLOW)),
     (&["ninja"], (ICON_PROG_NINJA, RED)),
+    (&["clang", "clang++", "gcc", "g++", "cc", "c++"], (ICON_PROG_CLANG, BLUE)),
+    (&["journalctl", "tail", "lnav", "multitail", "stern"], (ICON_PROG_LOGS, CYAN)),
+    (&["ffmpeg", "ffprobe", "ffplay", "yt-dlp", "youtube-dl"], (ICON_PROG_FFMPEG, GREEN)),
+    (&["rsync", "rclone", "aria2c"], (ICON_PROG_SYNC, BLUE)),
+    (&["jupyter", "jupyter-lab", "jupyter-notebook", "marimo"], (ICON_PROG_JUPYTER, PEACH)),
+    (&["ncdu", "gdu", "dua", "dust", "dysk"], (ICON_PROG_DISK, YELLOW)),
 ];
 
 const SCRIPT_EXTS: &[&str] = &[".exe", ".js", ".mjs", ".cjs", ".ts", ".py", ".sh"];
@@ -825,11 +920,20 @@ fn match_prog_name(raw: &str) -> Option<(&'static str, Color)> {
     if is_prefixed_variant(name, "docker") {
         return Some((ICON_PROG_DOCKER, BLUE));
     }
-    if is_prefixed_variant(name, "gdb") {
+    if is_prefixed_variant(name, "gdb") || is_prefixed_variant(name, "lldb") {
         return Some((ICON_PROG_GDB, RED));
     }
     if is_prefixed_variant(name, "btop") || is_prefixed_variant(name, "htop") {
         return Some((ICON_PROG_BTOP, CYAN));
+    }
+    if is_prefixed_variant(name, "clang")
+        || is_prefixed_variant(name, "gcc")
+        || is_prefixed_variant(name, "g++")
+    {
+        return Some((ICON_PROG_CLANG, BLUE));
+    }
+    if is_prefixed_variant(name, "jupyter") {
+        return Some((ICON_PROG_JUPYTER, PEACH));
     }
     None
 }
@@ -1010,6 +1114,7 @@ mod tests {
     fn codepoint_table_is_contiguous_and_valid() {
         assert_eq!(VG_UI_ICON_SPECS.len(), 21);
         assert_eq!(REX_CAPSULE_SPECS.len(), 41);
+        assert_eq!(REX_CAPSULE_EXT_SPECS.len(), 6);
         for (i, &(cp, payload)) in VG_UI_ICON_SPECS.iter().enumerate() {
             let expected = VG_ICON_FIRST_CP + i as u32;
             assert_eq!(cp, expected, "non-contiguous UI icon cp at index {i}");
@@ -1020,21 +1125,27 @@ mod tests {
                 "invalid payload char in U+{cp:X}"
             );
         }
-        for (i, spec) in REX_CAPSULE_SPECS.iter().enumerate() {
-            let expected = VG_PROG_FIRST_CP + i as u32;
-            assert_eq!(spec.cp, expected, "non-contiguous program capsule cp at index {i}");
-            assert!(is_vg_icon_cp(char::from_u32(spec.cp).unwrap()));
-            assert!(is_rex_capsule_cp(spec.cp));
-            assert!(!spec.mark.is_empty());
-            assert!(
-                spec.mark
-                    .bytes()
-                    .all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
-                "invalid mark char in U+{:X}",
-                spec.cp
-            );
+        for (base, table, last) in [
+            (VG_PROG_FIRST_CP, REX_CAPSULE_SPECS, VG_ICON_LAST_CP),
+            (VG_PROG_EXT_FIRST_CP, REX_CAPSULE_EXT_SPECS, VG_PROG_EXT_LAST_CP),
+        ] {
+            for (i, spec) in table.iter().enumerate() {
+                let expected = base + i as u32;
+                assert_eq!(spec.cp, expected, "non-contiguous program capsule cp at index {i}");
+                assert!(is_vg_icon_cp(char::from_u32(spec.cp).unwrap()));
+                assert!(is_rex_capsule_cp(spec.cp));
+                assert_eq!(rex_capsule_spec(spec.cp).cp, spec.cp);
+                assert!(!spec.mark.is_empty());
+                assert!(
+                    spec.mark
+                        .bytes()
+                        .all(|b| (0x20..=0x7E).contains(&b) && b != b';'),
+                    "invalid mark char in U+{:X}",
+                    spec.cp
+                );
+            }
+            assert_eq!(table.last().unwrap().cp, last);
         }
-        assert_eq!(REX_CAPSULE_SPECS.last().unwrap().cp, VG_ICON_LAST_CP);
         assert_eq!(rex_capsule_spec(0x100069).cp, FALLBACK_TERM_CAPSULE.cp);
     }
 
@@ -1108,6 +1219,24 @@ mod tests {
         assert_eq!(program_icon("ninja -C build").0, ICON_PROG_NINJA);
         assert_eq!(program_icon("uv sync").0, ICON_PROG_UV);
         assert_eq!(program_icon("zig build").0, ICON_PROG_ZIG);
+
+        // Extended long-running tools & bonus aliases
+        assert_eq!(program_icon("clang++ -O2 main.cc").0, ICON_PROG_CLANG);
+        assert_eq!(program_icon("gcc-14 app.c").0, ICON_PROG_CLANG);
+        assert_eq!(program_icon("journalctl -fu sshd").0, ICON_PROG_LOGS);
+        assert_eq!(program_icon("tail -f app.log").0, ICON_PROG_LOGS);
+        assert_eq!(program_icon("lnav /var/log/syslog").0, ICON_PROG_LOGS);
+        assert_eq!(program_icon("ffmpeg -i a.mp4 out.mkv").0, ICON_PROG_FFMPEG);
+        assert_eq!(program_icon("yt-dlp https://example.com").0, ICON_PROG_FFMPEG);
+        assert_eq!(program_icon("rsync -av src/ dst/").0, ICON_PROG_SYNC);
+        assert_eq!(program_icon("rclone sync a b").0, ICON_PROG_SYNC);
+        assert_eq!(program_icon("jupyter-lab").0, ICON_PROG_JUPYTER);
+        assert_eq!(program_icon("marimo edit nb.py").0, ICON_PROG_JUPYTER);
+        assert_eq!(program_icon("ncdu /home").0, ICON_PROG_DISK);
+        assert_eq!(program_icon("gdu").0, ICON_PROG_DISK);
+        assert_eq!(program_icon("lldb ./app").0, ICON_PROG_GDB);
+        assert_eq!(program_icon("lazydocker").0, ICON_PROG_DOCKER);
+        assert_eq!(program_icon("bacon").0, ICON_PROG_CARGO);
 
         // Directory paths must never falsely match Go/Git/Node; real bin paths still match.
         assert_eq!(program_icon_match("~/go"), None);
