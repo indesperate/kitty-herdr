@@ -21,6 +21,39 @@ fn resolve_pane_icon(app: &str, title: &str, allow_fast_title: bool) -> (&'stati
         .unwrap_or((T::ICON_TERM, T::OV1))
 }
 
+fn resolve_tab_icon_parts(
+    tab: &BarTab,
+    raw_app: &str,
+    raw_title: &str,
+    raw_osc_title: &str,
+) -> ((&'static str, Color), bool) {
+    // 0ms fast-path when daemon `app` is absent (unmanaged Kitty tab) or still reports a shell
+    // (e.g. fish already updated OSC 2 to "btop ~" or "gitui ~" right before herdr-core's
+    // 500ms watch_foreground emits "foreground").
+    let fast_title_prog = (!tab.pinned_title
+        && raw_osc_title.is_empty()
+        && (raw_app.is_empty() || T::is_shell_program(raw_app))
+        && !T::is_shell_program(raw_title))
+    .then(|| T::program_icon_match_title(raw_title))
+    .flatten();
+
+    let prog_icon = fast_title_prog
+        .or_else(|| T::program_icon_match(raw_app))
+        .or_else(|| T::program_icon_match_title(raw_title))
+        .unwrap_or((T::ICON_TERM, T::OV1));
+
+    (prog_icon, fast_title_prog.is_some())
+}
+
+/// Resolve the solo 1-pane glass capsule key for a tab's active program icon.
+pub(super) fn resolve_tab_solo_icon_key(tab: &BarTab) -> Option<StackKey> {
+    let raw_title = crate::protocol::collapse_ws(&tab.title);
+    let raw_app = crate::protocol::collapse_ws(&tab.app);
+    let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
+    let ((icon, _), _) = resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
+    StackKey::from_cps(&[icon_str_cp(icon)])
+}
+
 /// Resolve the ordered 2- or 3-icon stack key for multi-pane tabs (`None` for single-pane tabs).
 /// Preserves duplicates (no deduplication) with the active pane (`panes[0]`) in front.
 pub(super) fn resolve_tab_icon_stack_key(tab: &BarTab) -> Option<StackKey> {
@@ -47,26 +80,14 @@ fn resolve_tab_icon_and_title(
     let raw_osc_title = crate::protocol::collapse_ws(&tab.osc_title);
     let raw_cwd = crate::protocol::collapse_ws(&tab.cwd);
 
-    // 0ms fast-path when daemon `app` is absent (unmanaged Kitty tab) or still reports a shell
-    // (e.g. fish already updated OSC 2 to "btop ~" or "gitui ~" right before herdr-core's
-    // 500ms watch_foreground emits "foreground").
-    let fast_title_prog = (!tab.pinned_title
-        && raw_osc_title.is_empty()
-        && (raw_app.is_empty() || T::is_shell_program(&raw_app))
-        && !T::is_shell_program(&raw_title))
-    .then(|| T::program_icon_match_title(&raw_title))
-    .flatten();
-
-    let prog_icon = fast_title_prog
-        .or_else(|| T::program_icon_match(&raw_app))
-        .or_else(|| T::program_icon_match_title(&raw_title))
-        .unwrap_or((T::ICON_TERM, T::OV1));
+    let (prog_icon, has_fast_title_prog) =
+        resolve_tab_icon_parts(tab, &raw_app, &raw_title, &raw_osc_title);
 
     let title = if tab.pinned_title && !raw_title.is_empty() {
         raw_title
     } else if !raw_osc_title.is_empty() {
         raw_osc_title
-    } else if fast_title_prog.is_some() {
+    } else if has_fast_title_prog {
         T::first_command_token(&raw_title)
             .unwrap_or(raw_title.as_str())
             .to_owned()
@@ -175,19 +196,35 @@ impl TabPill {
 
         let ((icon, icon_fg), title) =
             resolve_tab_icon_and_title(tab, index, is_remote, max_title_w);
-        let program = T::span_full(
-            format!("{icon}{}", T::icon_gap(icon)),
-            Some(icon_fg),
-            Some(body_bg),
-            false,
-            ul,
-        );
-        // Composite 3-cell overlapping icon stack uses cell `fg = body_bg` for seamless cutout backdrops.
+        let program = StackKey::from_cps(&[icon_str_cp(icon)])
+            .and_then(|key| icon_stacks.get(key))
+            .map_or_else(
+                || {
+                    T::span_full(
+                        format!("{icon}{}", T::icon_gap(icon)),
+                        Some(icon_fg),
+                        Some(body_bg),
+                        false,
+                        ul,
+                    )
+                },
+                |glyphs| {
+                    T::span_full(
+                        glyphs.to_padded_string(),
+                        Some(body_bg),
+                        Some(body_bg),
+                        false,
+                        ul,
+                    )
+                },
+            );
+        // Composite 4-cell (2-pane) or 6-cell (3-pane) glass capsule stack uses cell `fg = body_bg`
+        // for seamless halo cutouts between overlapping capsules.
         let program_stack = resolve_tab_icon_stack_key(tab)
             .and_then(|key| icon_stacks.get(key))
-            .map(|[c0, c1, c2]| {
+            .map(|glyphs| {
                 T::span_full(
-                    format!("{c0}{c1}{c2} "),
+                    glyphs.to_padded_string(),
                     Some(body_bg),
                     Some(body_bg),
                     false,

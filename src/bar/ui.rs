@@ -1,7 +1,7 @@
 use super::{
     BarHit, BarHover, HitKind,
     stack::IconStackCache,
-    tab::{TabPill, TabRenderCtx, resolve_tab_icon_stack_key},
+    tab::{TabPill, TabRenderCtx, resolve_tab_icon_stack_key, resolve_tab_solo_icon_key},
 };
 use crate::protocol::BarState;
 use crate::session::split_session_display;
@@ -11,6 +11,9 @@ use ratatui::{buffer::Buffer, layout::Rect, text::Span};
 pub(super) fn prepare_bar_icon_stacks(state: &BarState, icon_stacks: &mut IconStackCache) {
     icon_stacks.begin_frame();
     for tab in &state.tabs {
+        if let Some(solo) = resolve_tab_solo_icon_key(tab) {
+            icon_stacks.resolve(solo);
+        }
         if let Some(key) = resolve_tab_icon_stack_key(tab) {
             icon_stacks.resolve(key);
         }
@@ -984,8 +987,8 @@ mod tests {
 
     #[test]
     fn renders_rex_horizontal_overlapping_pane_icons_alongside_split_map() {
+        use crate::bar::stack::{VG_STACK_1P_BASE, VG_STACK_2P_BASE, VG_STACK_3P_BASE};
         use crate::protocol::{BarPane, BarSplitNode};
-        use crate::bar::stack::VG_STACK_FIRST_CP;
 
         let mut state = BarState {
             session: "vps:dev".into(),
@@ -1065,8 +1068,10 @@ mod tests {
         let mut stacks = IconStackCache::new(0.50);
         prepare_bar_icon_stacks(&state, &mut stacks);
         let apc = stacks.take_pending_apc();
-        assert!(apc.contains("cp=100100;fmt=vg;"));
-        assert!(apc.contains("cp=100103;fmt=vg;"));
+        // Solo capsules in 1p bucket, 2-pane stack in 2p bucket, 3-pane stack in 3p bucket.
+        assert!(apc.contains(&format!("cp={VG_STACK_1P_BASE:x};fmt=vg;")));
+        assert!(apc.contains(&format!("cp={VG_STACK_2P_BASE:x};fmt=vg;")));
+        assert!(apc.contains(&format!("cp={VG_STACK_3P_BASE:x};fmt=vg;")));
 
         let area = Rect::new(0, 0, 140, 2);
         let mut buf = Buffer::empty(area);
@@ -1081,52 +1086,59 @@ mod tests {
         };
 
         let t1 = tab_text(&buf, &hits, 1);
-        let s1: String = [0u32, 1, 2]
-            .into_iter()
-            .map(|o| char::from_u32(VG_STACK_FIRST_CP + o).unwrap())
+        let s1: String = (0u32..6)
+            .map(|o| char::from_u32(VG_STACK_3P_BASE + o).unwrap())
             .collect();
-        assert!(t1.contains(&s1), "tab 1 missing 3-cell icon stack: {t1:?}");
+        assert!(t1.contains(&s1), "tab 1 missing 6-cell 3-pane glass stack: {t1:?}");
         assert!(
             t1.contains(T::VG_SPLIT_3L),
             "tab 1 must keep right-side split-layout map: {t1:?}"
         );
 
-        // Cutout backdrop uses cell fg == bg == active tab tint.
+        // Cutout halo uses cell fg == bg == active tab tint.
         let h1 = hits
             .iter()
             .find(|h| h.kind == HitKind::Tab && h.tab_id == 1)
             .unwrap();
         let stack_x = (h1.x0..h1.x1)
-            .find(|&x| buf[(x, 1)].symbol() == char::from_u32(VG_STACK_FIRST_CP).unwrap().to_string())
+            .find(|&x| {
+                buf[(x, 1)].symbol() == char::from_u32(VG_STACK_3P_BASE).unwrap().to_string()
+            })
             .unwrap();
         assert_eq!(buf[(stack_x, 1)].fg, buf[(stack_x, 1)].bg);
         assert_eq!(buf[(stack_x, 1)].bg, T::blend(T::CYAN, 0.14));
 
-        // Duplicate fish panes still get their own 3-cell stack + 2h split map.
+        // Duplicate fish panes still get their own 4-cell stack + 2h split map.
         let t2 = tab_text(&buf, &hits, 2);
-        let s2: String = [3u32, 4, 5]
-            .into_iter()
-            .map(|o| char::from_u32(VG_STACK_FIRST_CP + o).unwrap())
+        let s2: String = (0u32..4)
+            .map(|o| char::from_u32(VG_STACK_2P_BASE + o).unwrap())
             .collect();
         assert!(t2.contains(&s2), "tab 2 duplicate fish panes should stack: {t2:?}");
         assert!(t2.contains(T::VG_SPLIT_2H));
 
-        // Single-pane tab stays on standard 2-cell brand icon.
+        // Single-pane tab gets a 2-cell solo glass capsule (slot 1 in 1p bucket, after claude slot 0).
         let t3 = tab_text(&buf, &hits, 3);
-        assert!(t3.contains(T::program_icon("fish").0.trim()));
+        let solo_fish: String = (2u32..4)
+            .map(|o| char::from_u32(VG_STACK_1P_BASE + o).unwrap())
+            .collect();
+        assert!(t3.contains(&solo_fish), "tab 3 should render solo glass capsule: {t3:?}");
 
-        // Cycling active pane brings nvim to front and registers a distinct stack slot.
+        // Cycling active pane brings nvim to front and registers a distinct 6-cell stack slot.
         state.tabs[0].panes.rotate_left(1);
         state.tabs[0].active_group_id = Some(2);
         prepare_bar_icon_stacks(&state, &mut stacks);
-        assert!(stacks.take_pending_apc().contains("cp=100106;fmt=vg;"));
+        assert!(
+            stacks
+                .take_pending_apc()
+                .contains(&format!("cp={:x};fmt=vg;", VG_STACK_3P_BASE + 6))
+        );
         let mut buf2 = Buffer::empty(area);
         let hits2 = render_bar(&mut buf2, area, &state, BarHover::default(), None, 0, &stacks);
         let t1_after = tab_text(&buf2, &hits2, 1);
         assert!(!t1_after.contains(&s1));
-        assert!(t1_after.contains(char::from_u32(VG_STACK_FIRST_CP + 6).unwrap()));
+        assert!(t1_after.contains(char::from_u32(VG_STACK_3P_BASE + 6).unwrap()));
 
-        // Tight single-tab width degrades gracefully from 4-cell stack to 3-cell active icon before dropping icon.
+        // Tight single-tab width degrades gracefully from 7-cell 3-pane stack to 3-cell solo capsule.
         let tight_pill = TabPill::new(
             &state.tabs[0],
             1,
@@ -1139,12 +1151,15 @@ mod tests {
                 icon_stacks: &stacks,
             },
         );
-        // prefix(3) + fallback_prog(3) + min_title(1) + close(3) = 10 -> stack(4) cannot fit, fallback(3) fits.
+        // prefix(3) + solo_capsule(3) + min_title(1) + close(3) = 10 -> 6-cell stack(7) cannot fit, solo capsule(3) fits.
         let (tight_spans, _) = tight_pill.fit(10, true);
         let tight_txt: String = tight_spans.iter().map(|s| s.content.as_ref()).collect();
+        let solo_claude: String = (0u32..2)
+            .map(|o| char::from_u32(VG_STACK_1P_BASE + o).unwrap())
+            .collect();
         assert!(
-            tight_txt.contains(T::program_icon("claude").0.trim()),
-            "tight tab should fall back to 2-cell active icon: {tight_txt:?}"
+            tight_txt.contains(&solo_claude),
+            "tight tab should fall back to 2-cell solo glass capsule: {tight_txt:?}"
         );
     }
 }
