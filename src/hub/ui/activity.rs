@@ -3,7 +3,7 @@ use super::{
     card::draw_rounded_card_clipped,
     chrome::scroll_indicator_spans,
     format_elapsed,
-    palette::{draw_section_rule_header, layout_palette_strip, render_compact_input_bar},
+    palette::{layout_palette_strip, render_compact_input_bar},
 };
 use crate::hub::activity::{ActivityGroupKind, ActivityItem, ActivityState};
 use crate::hub::model::{Hit, HitMap, counts_from_primary, resolve_pane_program_icon};
@@ -21,23 +21,14 @@ use std::ops::Range;
 const ACTIVITY_PLACEHOLDER: &str = "filter activity…";
 
 enum ActivityLine<'a> {
-    SectionHeader {
-        kind: ActivityGroupKind,
-        count: usize,
-    },
+    SectionHeader(ActivityGroupKind),
     Item {
         abs_idx: usize,
         item: &'a ActivityItem,
     },
 }
 
-fn draw_section_header(
-    buf: &mut Buffer,
-    area: Rect,
-    kind: ActivityGroupKind,
-    count: usize,
-    frame: usize,
-) {
+fn draw_section_header(buf: &mut Buffer, area: Rect, kind: ActivityGroupKind, frame: usize) {
     let icon = match kind {
         ActivityGroupKind::Error => T::ICON_ERR.to_owned(),
         ActivityGroupKind::Blocked => T::ICON_WARN.to_owned(),
@@ -46,6 +37,7 @@ fn draw_section_header(
     };
     let col = kind.color();
     let spans = vec![
+        Span::raw("  "),
         T::span_styled(
             format!("{icon}{}", T::icon_gap(&icon)),
             Some(col),
@@ -54,7 +46,7 @@ fn draw_section_header(
         ),
         T::span_styled(kind.label(), Some(col), None, true),
     ];
-    draw_section_rule_header(buf, area, spans, Some(count));
+    T::render_spans(buf, area.x, area.y, area.width, spans, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,13 +230,12 @@ fn draw_activity_line(
     view: &FrameView<'_>,
 ) {
     match line {
-        ActivityLine::SectionHeader { kind, count } => {
+        ActivityLine::SectionHeader(kind) => {
             if sub_rows.contains(&0) {
                 draw_section_header(
                     buf,
                     Rect::new(x_outer, screen_y, width_outer, 1),
                     *kind,
-                    *count,
                     view.ctrl.anim_frame,
                 );
             }
@@ -278,20 +269,13 @@ pub(super) fn render_activity_pane(
     let body = area.inner(Margin::new(1, 1));
     hit_map.palette_box = body;
 
-    // Build visual lines grouped by Error -> Blocked -> Working -> Done with per-group counts.
+    // Build visual lines grouped by Error -> Blocked -> Working -> Done.
     let mut lines: Vec<ActivityLine<'_>> = Vec::with_capacity(activity.items.len() + 4);
     let mut last_group: Option<ActivityGroupKind> = None;
     let mut sel_line_idx: Option<usize> = None;
     for (idx, item) in activity.items.iter().enumerate() {
         if last_group != Some(item.group) {
-            let count = activity.items[idx..]
-                .iter()
-                .take_while(|other| other.group == item.group)
-                .count();
-            lines.push(ActivityLine::SectionHeader {
-                kind: item.group,
-                count,
-            });
+            lines.push(ActivityLine::SectionHeader(item.group));
             last_group = Some(item.group);
         }
         if idx == activity.sel_idx {
@@ -306,7 +290,7 @@ pub(super) fn render_activity_pane(
     let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
     let line_height = |l: &ActivityLine<'_>| match l {
-        ActivityLine::SectionHeader { .. } => 1,
+        ActivityLine::SectionHeader(_) => 1,
         ActivityLine::Item { .. } => card_h,
     };
     let vp = layout_palette_strip(
@@ -317,7 +301,7 @@ pub(super) fn render_activity_pane(
         activity.reveal_selection,
         sel_line_idx,
         line_height,
-        |l| matches!(l, ActivityLine::SectionHeader { .. }),
+        |l| matches!(l, ActivityLine::SectionHeader(_)),
     );
     hit_map.palette_max_scroll = vp.max_scroll;
     hit_map.palette_page_step = vp.page_step;

@@ -1,7 +1,7 @@
 use super::overlays::render_text_input_field;
 use crate::hub::model::CLOSE_SLOT;
 use crate::theme as T;
-use ratatui::{buffer::Buffer, layout::Rect, text::Span};
+use ratatui::{buffer::Buffer, layout::Rect};
 
 /// Shared Hub-style rounded input bar for compact floats (`Alt+K` Session, `Alt+.` Activity).
 ///
@@ -75,52 +75,6 @@ pub(super) fn render_compact_input_bar(
     );
     let cx = text_x + cursor as u16;
     (cx < x + w && mid_y < buf.area.bottom()).then_some((cx, mid_y))
-}
-
-/// Draw a 1-row section/host header inset cleanly to match rounded card content edges,
-/// extending a hairline vector rule (`VG_FRAME_H`) to an optional right-aligned count.
-pub(super) fn draw_section_rule_header(
-    buf: &mut Buffer,
-    area: Rect,
-    mut left: Vec<Span<'static>>,
-    count: Option<usize>,
-) {
-    let x = area.x + 2;
-    let w = area.width.saturating_sub(4);
-    let tw = w as usize;
-    if tw == 0 {
-        return;
-    }
-    let left_w = T::spans_width(&left);
-    let count_str = count.map(|n| n.to_string());
-    let right_w = count_str.as_ref().map_or(0, String::len);
-    let rem = tw.saturating_sub(left_w + right_w);
-    match count_str {
-        Some(cs) => {
-            if rem >= 4 {
-                left.push(Span::raw(" "));
-                left.push(T::span_fg(
-                    T::VG_FRAME_H.to_string().repeat(rem - 2),
-                    T::DIVIDER,
-                ));
-                left.push(Span::raw(" "));
-                left.push(T::span_fg(cs, T::OV0));
-            } else if rem >= 1 {
-                left.push(Span::raw(" ".repeat(rem)));
-                left.push(T::span_fg(cs, T::OV0));
-            }
-        }
-        None => {
-            if rem >= 3 {
-                left.push(Span::raw(" "));
-                left.push(T::span_fg(
-                    T::VG_FRAME_H.to_string().repeat(rem - 1),
-                    T::DIVIDER,
-                ));
-            }
-        }
-    }
-    T::render_spans(buf, x, area.y, w, left, None);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
