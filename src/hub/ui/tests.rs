@@ -1761,7 +1761,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         })
     };
 
-    // 1. Overflowing `Alt+K` Session Switcher: 1 local header + 5 local cards + 1 vps header + 5 vps cards = 32 rows > list_h (19).
+    // 1. Overflowing `Alt+K` Session Switcher: 1 local header + 5 local cards + 1 vps header + 5 vps cards = 32 rows > list_h (18).
     let mut entries = Vec::new();
     for i in 0..5 {
         entries.push(StatusEntry {
@@ -1796,8 +1796,8 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
     let mut buf = Buffer::empty(area);
     let layout0 = render_frame_at(&mut buf, area, &ctrl, now_ms, Instant::now());
     let body = layout0.hit_map.palette_box;
-    let list_rect = Rect::new(body.x, body.y + 3, body.width, 19);
-    assert_eq!(layout0.hit_map.palette_max_scroll, 32 - 19);
+    let list_rect = Rect::new(body.x, body.y + 3, body.width, 18);
+    assert_eq!(layout0.hit_map.palette_max_scroll, 32 - 18);
     for y in list_rect.top()..list_rect.bottom() {
         assert!(
             row_has_content(&buf, list_rect, y),
@@ -1805,6 +1805,12 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
             buf_text(&buf, area)
         );
     }
+    // 1-row open Crust breathing gap separates `Create random session` (Row 23) from the Row 25 action buttons.
+    assert!(
+        !row_has_content(&buf, area, area.height - 2),
+        "Alt+K must keep a 1-row open breathing gap above the action bar:\n{}",
+        buf_text(&buf, area)
+    );
     // Native 1pt float omits outer TUI box frame and lifts focused card into neutral SURFACE0 (#313244).
     assert_ne!(buf[(0, 0)].symbol(), VG::VG_FRAME_TL.to_string());
     let first_hit = &layout0.hit_map.palette_rows[0].rect;
@@ -1818,7 +1824,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         last_hit.rect
     );
 
-    // Wheel-scrolling down 1 step advances by 1 row (slicing the top card cleanly) while keeping all 19 rows full.
+    // Wheel-scrolling down 1 step advances by 1 row (slicing the top card cleanly) while keeping all 18 rows full.
     ctrl.commit_render(layout0);
     assert!(ctrl.handle_mouse_wheel(list_rect.x + 2, list_rect.y + 2, false));
     let mut buf1 = Buffer::empty(area);
@@ -1832,7 +1838,7 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
         );
     }
 
-    // 2. Overflowing `Alt+.` Activity float: 9 items across 3 groups => 3 + 27 = 30 rows > list_h (21).
+    // 2. Overflowing `Alt+.` Activity float: 9 items across 3 groups => 3 + 27 = 30 rows > list_h (20).
     let mut act_entries = Vec::new();
     for i in 0..9 {
         let state = match i / 3 {
@@ -1865,8 +1871,8 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
     let act_layout = render_frame_at(&mut act_buf, area, &act, now_ms, Instant::now());
     assert_ne!(act_buf[(0, 0)].symbol(), VG::VG_FRAME_TL.to_string());
     let act_body = act_layout.hit_map.palette_box;
-    let act_list = Rect::new(act_body.x, act_body.y + 3, act_body.width, 21);
-    assert_eq!(act_layout.hit_map.palette_max_scroll, 30 - 21);
+    let act_list = Rect::new(act_body.x, act_body.y + 3, act_body.width, 20);
+    assert_eq!(act_layout.hit_map.palette_max_scroll, 30 - 20);
     for y in act_list.top()..act_list.bottom() {
         assert!(
             row_has_content(&act_buf, act_list, y),
@@ -1874,6 +1880,12 @@ fn compact_search_and_activity_fill_all_rows_without_empty_bottom_gap() {
             buf_text(&act_buf, area)
         );
     }
+    // 1-row open Crust breathing gap separates the bottom Activity card (Row 23) from `[⌃]+[o] peek` (Row 25).
+    assert!(
+        !row_has_content(&act_buf, area, area.height - 2),
+        "Alt+. must keep a 1-row open breathing gap above the action bar:\n{}",
+        buf_text(&act_buf, area)
+    );
 }
 
 #[test]

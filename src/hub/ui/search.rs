@@ -599,7 +599,8 @@ pub(super) fn render_search_pane(
 
     let input_h: u16 = if body.height >= 10 { 3 } else { 1 };
     let show_footer = body.height >= input_h + 5;
-    let footer_rows: u16 = if show_footer { 2 } else { 0 };
+    let bar_gap: u16 = u16::from(body.height >= input_h + 6);
+    let footer_rows: u16 = if show_footer { 2 + bar_gap } else { bar_gap };
     let list_y = body.y + input_h;
     let list_h = body.height.saturating_sub(input_h + footer_rows) as usize;
     let card_h: usize = if list_h >= 6 { 3 } else { 1 };
@@ -698,7 +699,8 @@ pub(super) fn render_search_pane(
     }
 
     if show_footer {
-        let div_y = body.bottom() - 2;
+        let footer_y = body.bottom() - 1 - bar_gap;
+        let div_y = footer_y - 1;
         let div_x = body.x + 1;
         let div_w = body.width.saturating_sub(2);
         if div_w > 0 {
@@ -716,7 +718,7 @@ pub(super) fn render_search_pane(
         }
         draw_footer(
             buf,
-            Rect::new(body.x, body.bottom() - 1, body.width, 1),
+            Rect::new(body.x, footer_y, body.width, 1),
             search,
             view,
             hit_map,

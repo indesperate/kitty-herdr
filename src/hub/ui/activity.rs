@@ -264,8 +264,9 @@ pub(super) fn render_activity_pane(
     }
 
     let input_h: u16 = if body.height >= 10 { 3 } else { 1 };
+    let bar_gap: u16 = u16::from(body.height >= input_h + 4);
     let list_y = body.y + input_h;
-    let list_h = body.height.saturating_sub(input_h) as usize;
+    let list_h = body.height.saturating_sub(input_h + bar_gap) as usize;
     let card_h: usize = if list_h >= 6 { 3 } else { 1 };
 
     let vp = layout_palette_strip(

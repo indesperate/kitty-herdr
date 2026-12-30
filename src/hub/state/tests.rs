@@ -2126,8 +2126,8 @@ fn compact_floats_scroll_row_by_row_and_hit_test_sliced_edge_cards() {
 
     let bx = ctrl.hit_map.palette_box.x + 4;
     let by = ctrl.hit_map.palette_box.y + 4;
-    // 1 local header + 9 * 3-row cards = 28 rows in 19-row unboxed list -> max_scroll = 9 rows.
-    assert_eq!(ctrl.hit_map.palette_max_scroll, 9);
+    // 1 local header + 9 * 3-row cards = 28 rows in 18-row unboxed list (1-row gap above bar) -> max_scroll = 10 rows.
+    assert_eq!(ctrl.hit_map.palette_max_scroll, 10);
 
     // Wheel steps 1 virtual row at a time (instead of jumping 3-row cards).
     assert!(ctrl.handle_mouse_wheel(bx, by, false));
