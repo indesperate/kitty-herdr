@@ -584,9 +584,15 @@ fn render_frame_at(
             None
         }
         Mode::Normal => {
+            let toast_anchor = Rect::new(
+                hit_map.peek_panel.x,
+                T::tonal_panel_header_y(hit_map.peek_panel),
+                hit_map.peek_panel.width,
+                1,
+            );
             render_toast(
                 buf,
-                hit_map.peek,
+                toast_anchor,
                 ctrl,
                 now,
                 Some(peek_panel_bg),

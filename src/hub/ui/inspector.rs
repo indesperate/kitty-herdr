@@ -82,8 +82,15 @@ impl InspectedPane<'_> {
     }
 }
 
+struct InspectorBody {
+    card_bg: Color,
+    lines: Vec<Vec<Span<'static>>>,
+    meta: PeekScrollMeta,
+}
+
 struct InspectorView {
-    header_spans: Vec<Span<'static>>,
+    header_left: Vec<Span<'static>>,
+    header_right: Vec<Span<'static>>,
     card_bg: Color,
     lines: Vec<Vec<Span<'static>>>,
     meta: PeekScrollMeta,
@@ -135,9 +142,32 @@ struct InspectorHeaderSpec<'a> {
     cwd: &'a str,
     is_remote: bool,
     panel_bg: Color,
+    focused: bool,
+    hints: Vec<Span<'static>>,
 }
 
-fn build_inspector_header(spec: InspectorHeaderSpec<'_>) -> Vec<Span<'static>> {
+fn fallback_peek_header(width: usize, focused: bool, panel_bg: Color) -> Vec<Span<'static>> {
+    let fg = if focused { T::CYAN } else { T::OV1 };
+    let mut left_hdr = vec![T::span_styled(
+        T::ICON_TERM,
+        Some(fg),
+        Some(panel_bg),
+        focused,
+    )];
+    if width >= 15 {
+        left_hdr.push(T::span_styled(
+            format!("{}peek", T::icon_gap(T::ICON_TERM)),
+            Some(fg),
+            Some(panel_bg),
+            focused,
+        ));
+    }
+    left_hdr
+}
+
+fn build_inspector_header(
+    spec: InspectorHeaderSpec<'_>,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let InspectorHeaderSpec {
         width,
         hc_id,
@@ -146,17 +176,19 @@ fn build_inspector_header(spec: InspectorHeaderSpec<'_>) -> Vec<Span<'static>> {
         cwd,
         is_remote,
         panel_bg,
+        focused,
+        hints,
     } = spec;
     let outer = Some(panel_bg);
+    let inner = width.saturating_sub(2);
     let mut left: Vec<Span<'static>> = Vec::new();
-    let hc_max = (width / 2).saturating_sub(4).max(4);
+    let hc_max = (inner / 2).saturating_sub(3).max(4);
     if !hc_id.is_empty() && width >= 10 {
         let (st_icon, st_col) = if is_hidden && !is_open {
             (T::ICON_GHOST, T::OV1)
         } else {
             T::session_icon(is_open, is_hidden)
         };
-        left.push(T::span_styled(" ", None, outer, false));
         left.push(T::span_styled(
             format!("{st_icon}{}", T::icon_gap(st_icon)),
             Some(st_col),
@@ -165,34 +197,40 @@ fn build_inspector_header(spec: InspectorHeaderSpec<'_>) -> Vec<Span<'static>> {
         ));
         left.push(T::span_styled(
             T::truncate(hc_id, hc_max),
-            Some(T::TEXT),
+            Some(if focused { T::CYAN } else { T::TEXT }),
             outer,
             true,
         ));
+    } else {
+        left = fallback_peek_header(width, focused, panel_bg);
     }
     let left_w = T::spans_width(&left);
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let cwd_max = width.saturating_sub(left_w + 6);
+    let hints_w = T::spans_width(&hints);
+    let hints_extra = if hints_w > 0 { hints_w + 1 } else { 0 };
+    let folder_prefix = format!("{}{}", T::ICON_FOLDER, T::icon_gap(T::ICON_FOLDER));
+    let folder_w = T::display_width(&folder_prefix);
+    let cwd_max = inner.saturating_sub(left_w + 2 + folder_w + hints_extra);
     if !cwd.is_empty() && cwd_max >= 4 {
         let short = T::short_cwd(cwd, cwd_max, is_remote);
+        let short = if T::display_width(&short) > cwd_max {
+            T::truncate(&short, cwd_max)
+        } else {
+            short
+        };
         if !short.is_empty() {
-            right.push(T::span_styled(
-                format!("{}{}", T::ICON_FOLDER, T::icon_gap(T::ICON_FOLDER)),
-                Some(T::PEACH),
-                outer,
-                false,
-            ));
+            right.push(T::span_styled(folder_prefix, Some(T::PEACH), outer, false));
             right.push(T::span_styled(short, Some(T::SUB0), outer, false));
-            right.push(T::span_styled(" ", None, outer, false));
         }
     }
-    let fill = width.saturating_sub(left_w + T::spans_width(&right));
-    if fill > 0 {
-        left.push(T::span_styled(" ".repeat(fill), None, outer, false));
+    if !hints.is_empty() {
+        if !right.is_empty() {
+            right.push(T::span_styled(" ", None, outer, false));
+        }
+        right.extend(hints);
     }
-    left.extend(right);
-    left
+    (left, right)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -346,19 +384,16 @@ fn push_peek_tail(
 #[derive(Clone, Copy)]
 struct PeekLayout {
     area: Rect,
-    draw_header: bool,
     use_caps: bool,
     max_lines: usize,
 }
 
 impl PeekLayout {
     fn new(area: Rect) -> Self {
-        let draw_header = area.height >= 2;
-        let use_caps = area.height >= 4 && area.width > 2;
-        let chrome_rows = usize::from(draw_header) + if use_caps { 2 } else { 0 };
+        let use_caps = area.height >= 3 && area.width > 2;
+        let chrome_rows = if use_caps { 2 } else { 0 };
         Self {
             area,
-            draw_header,
             use_caps,
             max_lines: (area.height as usize).saturating_sub(chrome_rows).max(1),
         }
@@ -379,10 +414,9 @@ struct InspectorCtx<'a> {
     panel_bg: Color,
     resting_bg: Color,
     focused: bool,
-    header_spans: Vec<Span<'static>>,
 }
 
-fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorView {
+fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorBody {
     let mut out = Vec::new();
     let bar_col = if ctx.focused { T::CYAN } else { T::SURFACE2 };
     let meta = push_peek_tail(
@@ -395,8 +429,7 @@ fn build_plain_inspector(ctx: InspectorCtx<'_>) -> InspectorView {
             is_alert: ctx.focused,
         },
     );
-    InspectorView {
-        header_spans: ctx.header_spans,
+    InspectorBody {
         card_bg: ctx.resting_bg,
         lines: out,
         meta,
@@ -493,7 +526,7 @@ fn push_sub_agent_rows(
     }
 }
 
-fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView {
+fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorBody {
     let ctrl = ctx.view.ctrl;
     let scol = T::state_color(&e.state);
     let is_alert = T::is_program_status(&e.state);
@@ -644,8 +677,7 @@ fn build_osc_inspector(e: &StatusEntry, ctx: InspectorCtx<'_>) -> InspectorView 
 
     let meta = push_peek_tail(&mut out, &ctx, style);
 
-    InspectorView {
-        header_spans: ctx.header_spans,
+    InspectorBody {
         card_bg,
         lines: out,
         meta,
@@ -680,16 +712,6 @@ fn build_inspector(
         return None;
     }
 
-    let header_cwd = if has_active_toast(ctrl) { "" } else { cwd };
-    let header_spans = build_inspector_header(InspectorHeaderSpec {
-        width,
-        hc_id: inspected.hc_id,
-        is_open,
-        is_hidden: row.entry.hidden,
-        cwd: header_cwd,
-        is_remote,
-        panel_bg,
-    });
     let preview_lines = inspected_wid.and_then(|wid| ctrl.preview_lines(wid));
     let resting_bg = if focused {
         T::TILE_BG
@@ -714,35 +736,56 @@ fn build_inspector(
         panel_bg,
         resting_bg,
         focused,
-        header_spans,
     };
 
-    match inspected.osc {
-        None => Some(build_plain_inspector(ctx)),
-        Some(e) => Some(build_osc_inspector(e, ctx)),
-    }
+    let body = match inspected.osc {
+        None => build_plain_inspector(ctx),
+        Some(e) => build_osc_inspector(e, ctx),
+    };
+    let suppress_right = has_active_toast(ctrl);
+    let hints = if suppress_right {
+        Vec::new()
+    } else {
+        scroll_indicator_spans(
+            body.meta.has_above,
+            body.meta.has_below,
+            focused,
+            Some(panel_bg),
+        )
+    };
+    let header_cwd = if suppress_right { "" } else { cwd };
+    let (header_left, header_right) = build_inspector_header(InspectorHeaderSpec {
+        width,
+        hc_id: inspected.hc_id,
+        is_open,
+        is_hidden: row.entry.hidden,
+        cwd: header_cwd,
+        is_remote,
+        panel_bg,
+        focused,
+        hints,
+    });
+    Some(InspectorView {
+        header_left,
+        header_right,
+        card_bg: body.card_bg,
+        lines: body.lines,
+        meta: body.meta,
+    })
 }
 
 fn draw_inspector_block(buf: &mut Buffer, layout: PeekLayout, iv: InspectorView, panel_bg: Color) {
     let PeekLayout {
         area,
-        draw_header,
         use_caps,
         max_lines,
     } = layout;
-    let outer = Some(panel_bg);
-    let card_w = area.width.saturating_sub(2) as usize;
     if iv.lines.is_empty() {
-        if !iv.header_spans.is_empty() {
-            T::render_spans(buf, area.x, area.y, area.width, iv.header_spans, outer);
-        }
         return;
     }
+    let outer = Some(panel_bg);
+    let card_w = area.width.saturating_sub(2) as usize;
     let mut sy = area.y;
-    if draw_header {
-        T::render_spans(buf, area.x, sy, area.width, iv.header_spans, outer);
-        sy += 1;
-    }
     if use_caps {
         T::render_spans(
             buf,
@@ -800,29 +843,23 @@ pub(super) fn render_inspector(
     let panel_bg = if focused { T::TERM_BG } else { T::TILE_BG };
     let peek_body = T::tonal_panel_body_rect(peek_box);
     let layout = PeekLayout::new(peek_body);
-    let inspector = target
+    let mut inspector = target
         .and_then(|(row, inspected)| build_inspector(inspected, view, layout, row, panel_bg, focused));
     let meta = inspector.as_ref().map(|iv| iv.meta).unwrap_or_default();
     hit_map.peek_max_scroll = meta.max_scroll;
     hit_map.peek_page_step = meta.page_step;
     hit_map.peek_bottom_anchored = meta.bottom_anchored;
-    let hints = scroll_indicator_spans(meta.has_above, meta.has_below, focused, Some(panel_bg));
-    let fg = if focused { T::CYAN } else { T::OV1 };
-    let mut left_hdr = vec![T::span_styled(
-        T::ICON_TERM,
-        Some(fg),
-        Some(panel_bg),
-        focused,
-    )];
-    if peek_box.width >= 15 {
-        left_hdr.push(T::span_styled(
-            format!("{}peek", T::icon_gap(T::ICON_TERM)),
-            Some(fg),
-            Some(panel_bg),
-            focused,
-        ));
-    }
-    let (_, panel_bg) = T::draw_tonal_panel(buf, peek_box, focused, left_hdr, hints);
+    let (left_hdr, right_hdr) = match inspector.as_mut() {
+        Some(iv) => (
+            std::mem::take(&mut iv.header_left),
+            std::mem::take(&mut iv.header_right),
+        ),
+        None => (
+            fallback_peek_header(peek_box.width as usize, focused, panel_bg),
+            Vec::new(),
+        ),
+    };
+    let (_, panel_bg) = T::draw_tonal_panel(buf, peek_box, focused, left_hdr, right_hdr);
     if let Some(iv) = inspector {
         draw_inspector_block(buf, layout, iv, panel_bg);
     }
@@ -834,21 +871,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_inspector_header_keeps_hc_id_visible() {
-        let spans = build_inspector_header(InspectorHeaderSpec {
+    fn narrow_inspector_header_keeps_hc_id_visible_and_preserves_scroll_hints() {
+        let hints = scroll_indicator_spans(true, true, true, Some(T::TERM_BG));
+        let (left, right) = build_inspector_header(InspectorHeaderSpec {
             width: 18,
             hc_id: "t1",
             is_open: true,
             is_hidden: false,
             cwd: "/srv/repo",
             is_remote: true,
-            panel_bg: T::TILE_BG,
+            panel_bg: T::TERM_BG,
+            focused: true,
+            hints,
         });
-        assert!(spans.iter().all(|s| s.style.bg == Some(T::TILE_BG)));
-        let hdr_narrow: String = spans.into_iter().map(|s| s.content.into_owned()).collect();
+        assert!(left.iter().all(|s| s.style.bg == Some(T::TERM_BG)));
+        assert!(right.iter().all(|s| s.style.bg == Some(T::TERM_BG)));
+        let left_w = T::spans_width(&left);
+        let right_w = T::spans_width(&right);
         assert!(
-            hdr_narrow.contains("t1"),
-            "narrow header lost hc_id: {hdr_narrow:?}"
+            left_w + 1 + right_w <= 16,
+            "merged tonal header must fit within inset inner width: left={left_w} right={right_w}"
         );
+        let left_txt: String = left.into_iter().map(|s| s.content.into_owned()).collect();
+        let right_txt: String = right.into_iter().map(|s| s.content.into_owned()).collect();
+        assert!(
+            left_txt.contains("t1"),
+            "narrow header lost hc_id: {left_txt:?}"
+        );
+        assert!(
+            right_txt.contains("↑↓"),
+            "narrow header lost scroll hints: {right_txt:?}"
+        );
+
+        let (fb_left, fb_right) = build_inspector_header(InspectorHeaderSpec {
+            width: 24,
+            hc_id: "",
+            is_open: false,
+            is_hidden: false,
+            cwd: "",
+            is_remote: false,
+            panel_bg: T::TILE_BG,
+            focused: false,
+            hints: Vec::new(),
+        });
+        let fb_txt: String = fb_left.into_iter().map(|s| s.content.into_owned()).collect();
+        assert!(
+            fb_txt.contains(T::ICON_TERM.trim()) && fb_txt.contains("peek"),
+            "empty hc_id should fall back to peek label: {fb_txt:?}"
+        );
+        assert!(fb_right.is_empty());
     }
 }

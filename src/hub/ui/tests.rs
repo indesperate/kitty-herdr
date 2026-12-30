@@ -370,25 +370,28 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
     }));
     let mut buf_live = Buffer::empty(area);
     let layout = render_frame_at(&mut buf_live, area, &ctrl, now_ms, Instant::now());
+    let peek_hdr_y = T::tonal_panel_header_y(layout.hit_map.peek_panel);
     let right_area = Rect::new(
         layout.hit_map.panes.x,
-        layout.hit_map.left.y,
+        peek_hdr_y,
         area.width.saturating_sub(layout.hit_map.panes.x + 1),
-        layout.hit_map.left.height,
+        layout.hit_map.left.height + (layout.hit_map.left.y - peek_hdr_y),
     );
     let right_text = buf_text(&buf_live, right_area);
 
-    let header_line = right_text
-        .lines()
-        .find(|l| l.contains("t2") && l.contains("app"))
-        .unwrap_or("");
+    let header_line: String = (layout.hit_map.peek.left()..layout.hit_map.peek.right())
+        .map(|x| buf_live[(x, peek_hdr_y)].symbol())
+        .collect();
     assert!(
         header_line.contains(VG::ICON_ATTACHED.trim())
+            && header_line.contains("t2")
+            && header_line.contains("app")
+            && !header_line.contains("peek")
             && right_text.contains("BLOCKED")
             && right_text.contains("Allow cargo test?")
             && right_text.contains("Do you want to proceed?")
             && right_text.contains("❯ 1. Yes"),
-        "expected OSC + live ANSI Peek in 3-col layout:\n{right_text}"
+        "expected merged tonal Peek header + OSC + live ANSI Peek in 3-col layout:\n{right_text}"
     );
     assert!(
         right_text.contains(VG::VG_CAP_TL)
@@ -399,13 +402,17 @@ fn live_inspector_colors_status_tiles_and_follows_focus() {
             && right_text.contains(VG::VG_CAP_BR),
         "expected Kitty Glyph Protocol SVG card caps in Peek:\n{right_text}"
     );
+    assert_eq!(
+        buf_live[(layout.hit_map.peek.x + 1, layout.hit_map.peek.y)].symbol(),
+        VG::VG_CAP_TL.to_string(),
+        "Peek inner card top cap should align flush with Sessions and Panes cards"
+    );
 
-    let header_row = layout.hit_map.peek.top();
     for x in layout.hit_map.peek.left()..layout.hit_map.peek.right() {
         assert_eq!(
-            buf_live[(x, header_row)].bg,
+            buf_live[(x, peek_hdr_y)].bg,
             T::TILE_BG,
-            "Peek header hc and cwd must render cleanly on panel_bg without pill backgrounds:\n{right_text}"
+            "Peek tonal header hc and cwd must render cleanly on panel_bg without pill backgrounds:\n{header_line}"
         );
     }
     assert!(
@@ -854,50 +861,53 @@ fn inspector_header_renders_unboxed_hc_and_cwd_without_app_or_pill_bg() {
     });
     ctrl.focus_col = FocusCol::Panes;
 
-    // 1. Plain non-OSC `btop` pane shows unboxed attach + t1 (left) and folder + /srv/repo (right), omitting `btop` and pill backgrounds.
+    // 1. Plain non-OSC `btop` pane merges unboxed attach + t1 (left) and folder + /srv/repo (right)
+    // onto Peek's single tonal panel header row, omitting `peek`, `btop`, and pill backgrounds.
     ctrl.detail_sel_idx = 0;
     let area = Rect::new(0, 0, 140, 22);
     let mut buf1 = Buffer::empty(area);
     let l1 = render_frame_at(&mut buf1, area, &ctrl, now_ms, Instant::now());
-    let right1 = Rect::new(
-        l1.hit_map.panes.right(),
-        l1.hit_map.left.y,
-        area.width - l1.hit_map.panes.right(),
-        l1.hit_map.left.height,
-    );
-    let txt1 = buf_text(&buf1, right1);
-    let hdr1 = txt1.lines().find(|l| l.contains("t1")).unwrap_or("");
+    let hdr_y1 = T::tonal_panel_header_y(l1.hit_map.peek_panel);
+    let hdr1: String = (l1.hit_map.peek.left()..l1.hit_map.peek.right())
+        .map(|x| buf1[(x, hdr_y1)].symbol())
+        .collect();
     assert!(
         hdr1.contains(VG::ICON_ATTACHED.trim())
+            && hdr1.contains("t1")
             && hdr1.contains(T::ICON_FOLDER.trim())
             && hdr1.contains("repo")
+            && !hdr1.contains("peek")
             && !hdr1.contains("btop")
             && !hdr1.contains(VG::VG_BTN_L),
-        "expected clean unboxed hc + cwd without app or pill bg:\n{txt1}"
+        "expected clean merged tonal header hc + cwd without peek/app or pill bg: {hdr1:?}"
     );
     for x in l1.hit_map.peek.left()..l1.hit_map.peek.right() {
-        assert_eq!(buf1[(x, l1.hit_map.peek.top())].bg, T::TILE_BG);
+        assert_eq!(buf1[(x, hdr_y1)].bg, T::TILE_BG);
     }
+    assert_eq!(
+        buf1[(l1.hit_map.peek.x + 1, l1.hit_map.peek.top())].symbol(),
+        VG::VG_CAP_TL.to_string(),
+        "Peek card cap should start flush on peek body row 0"
+    );
 
-    // 2. OSC 7501 `claude` pane also shows clean unboxed attach + t2 and folder + /srv/repo without app.
+    // 2. OSC 7501 `claude` pane also renders clean unboxed attach + t2 and folder + /srv/repo;
+    // focusing Peek elevates panel_bg to TERM_BG and tints `t2` in CYAN.
     ctrl.detail_sel_idx = 1;
     let mut buf2 = Buffer::empty(area);
     let l2 = render_frame_at(&mut buf2, area, &ctrl, now_ms, Instant::now());
-    let right2 = Rect::new(
-        l2.hit_map.panes.right(),
-        l2.hit_map.left.y,
-        area.width - l2.hit_map.panes.right(),
-        l2.hit_map.left.height,
-    );
-    let txt2 = buf_text(&buf2, right2);
-    let hdr2 = txt2.lines().find(|l| l.contains("t2")).unwrap_or("");
+    let hdr_y2 = T::tonal_panel_header_y(l2.hit_map.peek_panel);
+    let hdr2: String = (l2.hit_map.peek.left()..l2.hit_map.peek.right())
+        .map(|x| buf2[(x, hdr_y2)].symbol())
+        .collect();
     assert!(
         hdr2.contains(VG::ICON_ATTACHED.trim())
+            && hdr2.contains("t2")
             && hdr2.contains(T::ICON_FOLDER.trim())
             && hdr2.contains("repo")
+            && !hdr2.contains("peek")
             && !hdr2.contains("claude")
             && !hdr2.contains(VG::VG_BTN_L),
-        "expected clean unboxed hc + cwd on OSC pane Peek header:\n{txt2}"
+        "expected clean merged tonal header on OSC pane Peek: {hdr2:?}"
     );
 
     // 3. All resting Hub Panes toolbar buttons share identical elevated button bg (no default primary highlight).
@@ -911,6 +921,35 @@ fn inspector_header_renders_unboxed_hc_and_cwd_without_app_or_pill_bg() {
             b.target
         );
     }
+
+    // 4. Focusing Peek tints `t2` in CYAN on TERM_BG.
+    ctrl.focus_col = FocusCol::Peek;
+    let mut buf3 = Buffer::empty(area);
+    let l3 = render_frame_at(&mut buf3, area, &ctrl, now_ms, Instant::now());
+    let hdr_y3 = T::tonal_panel_header_y(l3.hit_map.peek_panel);
+    let t2_x = (l3.hit_map.peek.left()..l3.hit_map.peek.right())
+        .find(|&x| buf3[(x, hdr_y3)].symbol() == "t")
+        .expect("t2 label on focused Peek tonal header");
+    assert_eq!(buf3[(t2_x, hdr_y3)].fg, T::CYAN);
+    assert_eq!(buf3[(t2_x, hdr_y3)].bg, T::TERM_BG);
+
+    // 5. Empty session with no inspected pane falls back to ICON_TERM + `peek`.
+    let mut empty_ctrl = HubController::new(HUB_VIEW_SESSIONS);
+    empty_ctrl.apply_snapshot(SnapshotMessage {
+        snapshot: StatusSnapshot::default(),
+        shown: true,
+        view: Some(HUB_VIEW_SESSIONS.into()),
+    });
+    let mut buf_empty = Buffer::empty(area);
+    let l_empty = render_frame_at(&mut buf_empty, area, &empty_ctrl, now_ms, Instant::now());
+    let hdr_ye = T::tonal_panel_header_y(l_empty.hit_map.peek_panel);
+    let hdr_empty: String = (l_empty.hit_map.peek.left()..l_empty.hit_map.peek.right())
+        .map(|x| buf_empty[(x, hdr_ye)].symbol())
+        .collect();
+    assert!(
+        hdr_empty.contains(T::ICON_TERM.trim()) && hdr_empty.contains("peek"),
+        "empty Hub should fall back to ICON_TERM + peek header: {hdr_empty:?}"
+    );
 }
 
 #[test]
@@ -1204,7 +1243,10 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
     let peek_hdr_row: String = (peek_x..peek_rect.right())
         .map(|x| buf_bot[(x, 1)].symbol())
         .collect();
-    assert!(peek_hdr_row.contains('↑') && !peek_hdr_row.contains('↓'));
+    assert!(
+        peek_hdr_row.contains("t2") && peek_hdr_row.contains('↑') && !peek_hdr_row.contains('↓'),
+        "expected t2 + ↑ on Peek tonal header row: {peek_hdr_row:?}"
+    );
 
     // Scroll up in Peek via `k` and mouse wheel -> shows both `↑↓`, reveals older lines,
     // and keeps reading position anchored when new lines stream in at the bottom!
@@ -1219,8 +1261,8 @@ fn hub_mouse_wheel_never_moves_focus_and_peek_column_focuses_and_scrolls() {
         .map(|x| buf_mid[(x, 1)].symbol())
         .collect();
     assert!(
-        mid_hdr.contains("↑↓"),
-        "expected ↑↓ mid-scroll: {mid_hdr:?}"
+        mid_hdr.contains("t2") && mid_hdr.contains("↑↓"),
+        "expected t2 + ↑↓ mid-scroll: {mid_hdr:?}"
     );
 
     // Streaming 5 new lines at bottom preserves the user's scrolled reading anchor (`log-line-55`)!

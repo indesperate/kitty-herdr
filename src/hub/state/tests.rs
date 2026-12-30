@@ -987,7 +987,7 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     assert!(ctrl.handle_click(0, 0, false));
     assert!(matches!(ctrl.mode, Mode::Normal));
 
-    // 4. Floating top-right slide-in toast renders at body_y0 inside Peek's tonal panel, click & TTL dismiss.
+    // 4. Floating top-right slide-in toast renders on Peek's tonal header row, click & TTL dismiss.
     ctrl.set_toast("created fresh", false);
     if let Some(t) = ctrl.toast.as_mut() {
         t.created_at = Instant::now() - Duration::from_millis(TOAST_SLIDE_MS + 50);
@@ -995,7 +995,10 @@ fn floating_modals_slide_in_toasts_and_top_host_bar() {
     let mut toast_buf = Buffer::empty(area);
     let t_layout = render_frame(&mut toast_buf, area, &ctrl);
     let tr = t_layout.hit_map.toast_rect.expect("floating toast_rect");
-    assert_eq!(tr.y, t_layout.hit_map.left.y);
+    assert_eq!(
+        tr.y,
+        crate::theme::tonal_panel_header_y(t_layout.hit_map.peek_panel)
+    );
     assert!(tr.right() < area.width);
     assert_eq!(toast_buf[(tr.x, tr.y)].bg, crate::theme::TILE_BG);
     assert_eq!(toast_buf[(area.width - 1, tr.y)].symbol(), " ");
